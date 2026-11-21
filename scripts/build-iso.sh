@@ -3,7 +3,7 @@
 #
 # This script builds the kernel binary and creates a bootable ISO.
 # It requires:
-#   - The Fides compiler (fidesc or fides-c3.exe)
+#   - The self-hosted Fides compiler fid (../p-lang/release/fid)
 #   - grub-mkrescue + xorriso (for ISO creation)
 #
 # Usage:
@@ -14,16 +14,16 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-# Use self-hosted compiler by default, fall back to Rust bootstrap
-FIDES_SELFHOST="/home/medzer/pledge/p-lang/release/fides-c3.exe"
-FIDES_RUST="/home/medzer/pledge/p-lang/target/release/fidesc"
+# The self-hosted compiler fid: $FIDES, else ../p-lang/release/fid, else
+# fid on PATH
 if [ -z "${FIDES:-}" ]; then
-    if [ -x "$FIDES_SELFHOST" ]; then
-        FIDES="$FIDES_SELFHOST"
-    else
-        FIDES="$FIDES_RUST"
-    fi
+    for f in "$ROOT_DIR/../p-lang/release/fid" "$ROOT_DIR/../p-lang/release/fid.exe"; do
+        if [ -x "$f" ]; then FIDES="$f"; break; fi
+    done
+    [ -z "${FIDES:-}" ] && FIDES="$(command -v fid || true)"
 fi
+# Kernel load address (the kernel's tables use 0x150000-0x8FFFFF)
+LOAD="${LOAD:-0x1000000}"
 BUILD_DIR="$ROOT_DIR/build"
 ISO_DIR="$ROOT_DIR/iso"
 KERNEL="$BUILD_DIR/kernel.bin"
@@ -46,10 +46,10 @@ mkdir -p "$BUILD_DIR"
 
 # 1. Build kernel
 echo "[build] Compiling kernel..."
-"$FIDES" emit "$KERNEL_SRC" --boot -o "$KERNEL"
+"$FIDES" emit "$KERNEL_SRC" --boot --load "$LOAD" -o "$KERNEL"
 echo "[build] Kernel: $KERNEL ($(wc -c < "$KERNEL") bytes)"
 
-if [ "$1" = "--kernel-only" ]; then
+if [ "${1:-}" = "--kernel-only" ]; then
     echo "[build] Kernel-only mode. Done."
     exit 0
 fi

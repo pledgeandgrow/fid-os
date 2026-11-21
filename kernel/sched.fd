@@ -13,11 +13,17 @@ pub const PROC_FREE: i64 = 0;
 pub const PROC_READY: i64 = 1;
 pub const PROC_RUNNING: i64 = 2;
 pub const PROC_BLOCKED: i64 = 3;
+pub const PROC_ZOMBIE: i64 = 4;
+pub const PROC_STOPPED: i64 = 5;
+pub const SIGKILL: i64 = 9;
 
 // Preemptive scheduler constants (shared with isr.fd)
 pub const SCHED_QUANTUM_ADDR: i64 = 0x320080;
 pub const SCHED_CURRENT_ADDR: i64 = 0x320084;
 pub const SCHED_RBP_TABLE: i64 = 0x320100;  // per-process saved RBP (8 bytes × 8)
+pub const MAIN_CTX_RBP: i64 = 0x320098;    // saved rbp of the main (shell) context
+pub const IRQ0_IN_HANDLER: i64 = 0x3200A0; // irq0 reentrancy flag
+pub const KTHREAD_QUANTUM: i64 = 3;        // timer ticks per slice (~165 ms)
 
 // Process stacks: 0x360000 (8 processes × 8KB)
 pub const SCHED_STACK_BASE: i64 = 0x360000;
@@ -38,6 +44,8 @@ pub fn sched_init() -> void {
     // Initialize preemptive scheduler state
     p_mem_write8(SCHED_QUANTUM_ADDR, 0);
     p_mem_write32(SCHED_CURRENT_ADDR, 0xFFFFFFFF);
+    p_mem_write64(MAIN_CTX_RBP, 0);
+    p_mem_write8(IRQ0_IN_HANDLER, 0);
 }
 
 // Create a new process. Returns PID or -1 if table is full.
@@ -210,6 +218,11 @@ pub fn kthread_create(entry: i64, arg: i64) -> i64 {
             //   RAX, RBX, RCX, RDX, RSI, RDI, R8-R15 (saved regs)
             //   RBP (saved frame pointer) <- RBP points here
             var stack_top: i64 = KTHREAD_STACKS + i * KTHREAD_STACK_SIZE + KTHREAD_STACK_SIZE;
+            // A thread entry that returns lands on kthread_exit: [stack_top]
+            // is the first word above the thread's initial rsp, which its
+            // epilogue's `ret` pops. `f as i64` is a boxed fn record; its
+            // first qword is the real code address.
+            p_mem_write64(stack_top, p_mem_read64(kthread_exit as i64));
             var sp: i64 = stack_top;
             // iret frame (5 x 8 bytes = 40 bytes)
             sp = sp - 8;  p_mem_write32(sp, 0x10); p_mem_write32(sp + 4, 0);       // SS = 0x10
@@ -220,8 +233,9 @@ pub fn kthread_create(entry: i64, arg: i64) -> i64 {
             // Saved registers (15 x 8 bytes = 120 bytes)
             sp = sp - 8;  p_mem_write32(sp, 0); p_mem_write32(sp + 4, 0);  // RAX
             sp = sp - 8;  p_mem_write32(sp, 0); p_mem_write32(sp + 4, 0);  // RBX
-            sp = sp - 8;  p_mem_write32(sp, arg & 0xFFFFFFFF); p_mem_write32(sp + 4, (arg >> 32) & 0xFFFFFFFF);  // RCX = arg
-            sp = sp - 8;  p_mem_write32(sp, 0); p_mem_write32(sp + 4, 0);  // RDX
+            sp = sp - 8;  p_mem_write32(sp, 0); p_mem_write32(sp + 4, 0);  // RCX
+            // pe_ir passes a Fides function's first argument in RDX
+            sp = sp - 8;  p_mem_write32(sp, arg & 0xFFFFFFFF); p_mem_write32(sp + 4, (arg >> 32) & 0xFFFFFFFF);  // RDX = arg
             sp = sp - 8;  p_mem_write32(sp, 0); p_mem_write32(sp + 4, 0);  // RSI
             sp = sp - 8;  p_mem_write32(sp, 0); p_mem_write32(sp + 4, 0);  // RDI
             sp = sp - 8;  p_mem_write32(sp, 0); p_mem_write32(sp + 4, 0);  // R8
@@ -330,10 +344,63 @@ pub fn kthread_join(tid: i64) -> i64 {
     return 0;
 }
 
-// Exit: mark current thread as done
+// Exit: mark the current thread as done and switch away. The `int 0x20`
+// raises the timer vector: irq0_handler sees the DONE state, picks the next
+// context and never comes back to this thread.
 pub fn kthread_exit() -> void {
-    // Mark thread 0 as done (simplified)
-    p_mem_write32(KTHREAD_TABLE, KTHREAD_DONE);
+    var current: i64 = p_mem_read32(SCHED_CURRENT_ADDR);
+    if current >= 0 && current < KTHREAD_MAX {
+        p_mem_write32(KTHREAD_TABLE + current * KTHREAD_ENTRY_SIZE, KTHREAD_DONE);
+    }
+    p_mem_write8(SCHED_QUANTUM_ADDR, KTHREAD_QUANTUM);
+    asm!("int 0x20");
+    // Never reached: the interrupt's epilogue resumes another context.
+    while true {
+        p_hlt();
+    }
+}
+
+// Where a context's resume rbp is stored. Context -1 is the main shell;
+// 0..KTHREAD_MAX-1 are kernel threads (slot field at +36, written by
+// kthread_create).
+pub fn sched_ctx_save(idx: i64, rbp: i64) -> void {
+    if idx == -1 {
+        p_mem_write64(MAIN_CTX_RBP, rbp);
+        return;
+    }
+    if idx >= 0 && idx < KTHREAD_MAX {
+        p_mem_write64(KTHREAD_TABLE + idx * KTHREAD_ENTRY_SIZE + 36, rbp);
+    }
+}
+
+pub fn sched_ctx_rbp(idx: i64) -> i64 {
+    if idx == -1 {
+        return p_mem_read64(MAIN_CTX_RBP);
+    }
+    if idx >= 0 && idx < KTHREAD_MAX {
+        return p_mem_read64(KTHREAD_TABLE + idx * KTHREAD_ENTRY_SIZE + 36);
+    }
+    return 0;
+}
+
+// Pick the next context after `cur` in round-robin order over
+// -1 (main, always ready) and 0..KTHREAD_MAX-1 (when KTHREAD_READY).
+// Returns -2 when nothing else can run.
+pub fn sched_pick_next(cur: i64) -> i64 {
+    var n: i64 = cur + 1;
+    var scanned: i64 = 0;
+    while scanned < KTHREAD_MAX + 1 {
+        if n >= KTHREAD_MAX { n = -1; }
+        if n == -1 {
+            return -1;
+        }
+        if p_mem_read32(KTHREAD_TABLE + n * KTHREAD_ENTRY_SIZE) == KTHREAD_READY {
+            return n;
+        }
+        n = n + 1;
+        scanned = scanned + 1;
+    }
+    return -2;
 }
 
 // Show thread table
@@ -387,6 +454,24 @@ pub fn proc_next_by_priority(current: i64) -> i64 {
         i = i + 1;
     }
     return best;
+}
+
+// Set the nice level (-20 .. 19, clamped) of process `pid` in syscall.fd's
+// PROC_TABLE. Returns 0, or -1 when no process has that pid.
+pub fn proc_set_priority(pid: i64, nice: i64) -> i64 {
+    var n: i64 = nice;
+    if n < -20 { n = -20; }
+    if n > 19 { n = 19; }
+    var i: i64 = 0;
+    while i < MAX_PROCS {
+        var base: i64 = PROC_TABLE + i * PROC_ENTRY_SIZE;
+        if p_mem_read64(base) == pid {
+            p_mem_write64(base + 40, n);
+            return 0;
+        }
+        i = i + 1;
+    }
+    return -1;
 }
 
 // Set the current process's nice level. Wraps proc_set_priority for the

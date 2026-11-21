@@ -13,7 +13,7 @@ identity-mapped bare-metal OS with a built-in interactive shell.
 p-lang/          ← The Fides compiler (language)
   compiler/*.fd    Self-hosted compiler (52 modules)
   stdlib/*.fd       Language standard library (core, vec, string, ...)
-  release/fides-c3.exe
+  release/fid.exe
 
 fides-os/        ← This project (the OS)
   kernel/*.fd       Kernel source (30+ modules, written in Fides)
@@ -31,15 +31,23 @@ fides-os/        ← This project (the OS)
 ### Build the kernel
 
 ```bash
-# Using the self-hosted Fides compiler:
-../p-lang/release/fides-c3.exe emit kernel/shell.fd --boot -o build/kernel-raw.bin
+# With the self-hosted Fides compiler, fid (../p-lang/release/fid):
+../p-lang/release/fid emit kernel/shell.fd --boot --load 0x1000000 -o build/kernel.bin
 
-# Or using make (handles ELF wrapping + ISO creation):
-make iso
+# Boot it directly (no GRUB, no ISO):
+qemu-system-x86_64 -kernel build/kernel.bin -m 256 -serial stdio -no-reboot
+
+# Build both kernels, boot each, check what they print on COM1 (CI does this,
+# .github/workflows/build.yml):
+make boot-test          # = bash scripts/qemu-boot-test.sh
 ```
 
-This produces a multiboot2-compatible kernel binary (~760 KB), wrapped in
-an ELF for GRUB compatibility.
+`fid emit --boot` writes a kernel with Multiboot 1 and Multiboot 2 headers
+and the compiler's boot code (long mode, identity-mapped page tables at
+0x70000, GDT, TSS, an IDT at 0x1000 with every `@interrupt(N)` function
+wired, the PIC remapped): QEMU's `-kernel` and GRUB's `multiboot2` load it
+as it is. It is loaded at 16 MB (`--load 0x1000000`) because the kernel's
+own tables sit between 0x150000 and 0x8FFFFF.
 
 ### Build a bootable ISO
 
@@ -186,8 +194,9 @@ gpad, gpio, btn, arm
 ### What works
 
 - **Full modular kernel boots in QEMU** — `kernel/shell.fd` compiles with
-  the self-hosted Fides compiler (`fides-c3.exe emit --boot`), producing a
-  ~760 KB multiboot2 binary that boots via GRUB into an interactive shell.
+  the self-hosted Fides compiler (`fid emit --boot --load 0x1000000`),
+  producing a ~430 KB Multiboot 1+2 binary that QEMU's `-kernel` or GRUB
+  boots into an interactive shell.
 - **30+ kernel modules** — all type-check and link under `--boot` mode.
 - **VGA + framebuffer text output** — 80×25 VGA and VBE framebuffer with
   8×16 bitmap font.

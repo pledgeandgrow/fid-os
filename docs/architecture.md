@@ -12,18 +12,17 @@
   BIOS / UEFI
        │
        ▼
-  GRUB (from ISO)
-       │  loads kernel binary at 0x100000
-       │  sets up Multiboot2 info struct
+  GRUB (from ISO, multiboot2) or QEMU -kernel (Multiboot 1)
+       │  loads the kernel image at 16 MB (fid emit --boot --load 0x1000000)
        ▼
-  boot trampoline (in PE backend)
-       │  sets up stack at 0x90000
-       │  saves multiboot pointer at 0x50000
-       │  32-bit → 64-bit long mode switch
-       │  GDT (kernel/user code/data + TSS)
-       │  PAE, page tables (PML4 at 0x70000, PDPT at 0x71000)
-       │  EFER.LME, paging
-       │  far jump to 64-bit code
+  boot code (the compiler's: fid emit --boot, compiler/pe_ir_stubs.fd)
+       │  saves the loader's magic at 0x520, its info pointer at 0x528
+       │  page tables: PML4 0x70000, PDPT 0x71000, PDs 0x76000-0x79FFF
+       │  (first 4 GB identity-mapped, 2 MB pages); user tables 0x72000-0x75FFF
+       │  PAE, EFER.LME, paging, SSE; GDT (kernel/user code/data + TSS 0x28)
+       │  far jump to 64-bit code; TSS at 0x4000 (rsp0 0x90000), stack 0x90000
+       │  IDT at 0x1000 (descriptor 0x500): default handlers, every
+       │  @interrupt(N) function at vector N; PIC at 0x20/0x28; sti
        ▼
   kernel/shell.fd :: main()
        │  p_serial_init()
@@ -50,7 +49,7 @@
   0x008000 - 0x008FFF   ── SMP AP trampoline (SIPI vector 0x08)
   0x10000  - 0x11FFF    ── User program load address
   0x12000              ── User stack (grows down)
-  0x100000             ── Kernel load address (GRUB/Multiboot2)
+  0x1000000            ── Kernel load address (fid emit --boot --load 0x1000000)
   0xB8000              ── VGA text buffer (80×25, 2 bytes/cell)
   0x200000             ── Kernel stack region
   0x300000 - 0x30FFFF  ── Kernel heap (bump allocator, ptr at 0x300000)
@@ -101,7 +100,7 @@
   0x210000 - 0x210FFF  ── Process domain table (16 × 64 bytes)
   0x220000 - 0x220FFF  ── Driver table (8 × 48 bytes)
   0x810000 - 0x8FFFFF  ── Per-process page table pool (bump-allocated)
-  0x50000              ── Multiboot2 info pointer (saved by boot trampoline)
+  0x520 / 0x528        ── boot loader magic / info pointer (saved by the boot code)
   0x70000 - 0x71FFF    ── Boot page tables (PML4 + PDPT, identity-mapped)
   0xFEE00000           ── LAPIC MMIO base
 ```
@@ -434,11 +433,9 @@
 
 ### 4.1 Compile
 ```bash
-# Using self-hosted compiler (preferred):
-../p-lang/release/fides-c3.exe emit kernel/shell.fd --boot -o build/kernel-raw.bin
-
-# Using Rust bootstrap compiler:
-../p-lang/target/release/fidesc.exe emit kernel/shell.fd --boot -o build/kernel-raw.bin
+# With the self-hosted compiler fid (its --boot emits the Multiboot 1+2
+# kernel with boot code, page tables and the IDT built in):
+../p-lang/release/fid.exe emit kernel/shell.fd --boot --load 0x1000000 -o build/kernel.bin
 ```
 
 ### 4.2 ISO
@@ -539,7 +536,7 @@ with bare-metal primitives (i64, port I/O, memory access).
   p-lang/          ── Fides language + compiler (NOT the OS)
     compiler/*.fd    Self-hosted compiler (52 modules)
     src/*.rs         Rust bootstrap reference
-    release/         fides-c3.exe (self-hosted binary)
+    release/         fid.exe (self-hosted compiler binary)
 
   fides-os/        ── The operating system (THIS repo)
     kernel/*.fd      Kernel source (30+ modules)
@@ -584,7 +581,7 @@ The scheduler is cooperative, not preemptive:
 
 ### Self-Hosted Compiler Non-Determinism
 
-The self-hosted compiler (`fides-c3.exe`) occasionally fails to resolve the
+The self-hosted compiler (`fid`) occasionally fails to resolve the
 `con_puts` builtin used by `arm_boot.fd`/`button.fd`, producing spurious
 type errors. A retry succeeds. This does not affect the generated binary.
 

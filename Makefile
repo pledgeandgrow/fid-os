@@ -1,7 +1,9 @@
 # Makefile — Fides OS kernel build with incremental caching
 #
 # Build pipeline:
-#   .fd source → kernel-raw.bin → kernel.elf → kernel.bin → patched ISO
+#   .fd source → kernel.bin (fid emit --boot: a Multiboot 1 + 2 kernel, the
+#   compiler's boot code switches to long mode) → patched ISO
+#   QEMU boots kernel.bin directly: `make run-kernel`, `make boot-test`
 #
 # Caching strategy (like Rust's incremental compilation):
 #   - Base ISO is built once with grub-mkrescue and cached as fides-os-base.iso
@@ -10,8 +12,8 @@
 #   - Full ISO rebuild only needed when GRUB config changes or kernel grows
 #
 # Requirements:
-#   - Fides compiler (fidesc or fides-c3.exe)
-#   - Node.js (for ELF wrapping + ISO patching — no gcc/ld needed)
+#   - Fides compiler: fid (../p-lang/release/fid, or FID=<path>)
+#   - Node.js (for ISO patching only — no gcc/ld needed)
 #   - qemu-system-x86_64 (for testing)
 #   - grub-mkrescue + xorriso (only for `base-iso` and `iso` targets)
 #
@@ -20,15 +22,19 @@
 #   make patch      # same as above, explicit
 #   make base-iso   # build base ISO with grub-mkrescue (run once first time)
 #   make iso        # full rebuild with grub-mkrescue (slow, no caching)
-#   make run        # build + run in QEMU
+#   make run        # build + run in QEMU (from the ISO)
+#   make run-kernel # build + run in QEMU with -kernel (no GRUB, no ISO)
+#   make boot-test  # build minimal + shell, boot each, check COM1 output
 #   make minimal    # build minimal kernel (serial output only)
 #   make clean      # remove kernel + patched ISO (keeps base ISO cache)
 #   make distclean  # remove everything including base ISO cache
 
 # ─── Tools ────────────────────────────────────────────────────────────────
-FIDES_SELFHOST = ../p-lang/release/fides-c3.exe
-FIDES_RUST     = ../p-lang/target/release/fidesc.exe
-FIDES = $(shell if [ -x "$(FIDES_SELFHOST)" ]; then echo "$(FIDES_SELFHOST)"; else echo "$(FIDES_RUST)"; fi)
+# The self-hosted compiler (fid). The kernel goes at 16 MB: the kernel's
+# own tables use 0x150000-0x36FFFF and 0x810000-0x8FFFFF.
+FID   ?= $(shell for f in ../p-lang/release/fid ../p-lang/release/fid.exe; do if [ -x "$$f" ]; then echo "$$f"; exit; fi; done; command -v fid)
+FIDES  = $(FID)
+LOAD  ?= 0x1000000
 QEMU      = qemu-system-x86_64
 GRUB_MKRESCUE = grub-mkrescue
 NODE      = node
@@ -39,8 +45,6 @@ KERNEL_DIR   = kernel
 BUILD_DIR    = build
 ISO_DIR      = iso
 
-KERNEL_RAW   = $(BUILD_DIR)/kernel-raw.bin
-KERNEL_ELF   = $(BUILD_DIR)/kernel.elf
 KERNEL       = $(BUILD_DIR)/kernel.bin
 MINIMAL      = $(BUILD_DIR)/minimal.bin
 BASE_ISO     = $(BUILD_DIR)/fides-os-base.iso
@@ -53,7 +57,7 @@ KERNEL_SRCS = $(wildcard $(KERNEL_DIR)/*.fd)
 # ─── QEMU flags ───────────────────────────────────────────────────────────
 QEMU_FLAGS = -cdrom $(ISO) -m 256 -serial stdio -no-reboot
 
-.PHONY: all patch base-iso iso run minimal clean distclean
+.PHONY: all patch base-iso iso run run-kernel boot-test minimal clean distclean
 
 all: patch
 
@@ -71,18 +75,13 @@ $(ISO): $(BASE_ISO) $(KERNEL)
 
 # ─── Compile kernel (only if .fd sources changed) ────────────────────────
 
-$(KERNEL_RAW): $(KERNEL_SRCS) | $(BUILD_DIR)
-	@echo "[build] Compiling kernel (Fides --boot mode)..."
-	@$(FIDES) emit $(KERNEL_DIR)/shell.fd --boot -o $(KERNEL_RAW)
-	@echo "[build] Raw kernel: $(KERNEL_RAW) ($$(wc -c < $(KERNEL_RAW)) bytes)"
-
-# Wrap raw binary in ELF using make-elf.js (cross-platform, no gcc/ld needed)
-$(KERNEL_ELF): $(KERNEL_RAW)
-	@$(NODE) $(SCRIPTS)/make-elf.js $(KERNEL_RAW) $(KERNEL_ELF) 0x100000 0x100018
-
-$(KERNEL): $(KERNEL_ELF)
-	@cp $(KERNEL_ELF) $(KERNEL)
-	@echo "[build] Kernel ELF: $(KERNEL) ($$(wc -c < $(KERNEL)) bytes)"
+# GRUB's multiboot2 and QEMU's -kernel load it as it is (its Multiboot
+# headers give the load address): no ELF wrapping (scripts/make-elf.js is
+# no longer needed)
+$(KERNEL): $(KERNEL_SRCS) | $(BUILD_DIR)
+	@echo "[build] Compiling kernel (fid emit --boot)..."
+	@$(FIDES) emit $(KERNEL_DIR)/shell.fd --boot --load $(LOAD) -o $(KERNEL)
+	@echo "[build] Kernel: $(KERNEL) ($$(wc -c < $(KERNEL)) bytes)"
 
 # ─── Base ISO: built once with grub-mkrescue, then cached ─────────────────
 # Only needs grub-mkrescue. Uses current kernel so ISO is large enough.
@@ -134,11 +133,17 @@ run: patch
 	@echo "[qemu] Launching Fides OS..."
 	$(QEMU) $(QEMU_FLAGS)
 
+run-kernel: $(KERNEL)
+	$(QEMU) -kernel $(KERNEL) -m 256 -serial stdio -no-reboot
+
+boot-test:
+	FID=$(FIDES) LOAD=$(LOAD) bash $(SCRIPTS)/qemu-boot-test.sh
+
 # ─── Minimal kernel (serial output only) ──────────────────────────────────
 
 $(MINIMAL): $(KERNEL_DIR)/minimal.fd | $(BUILD_DIR)
 	@echo "[build] Compiling minimal kernel..."
-	@$(FIDES) emit $(KERNEL_DIR)/minimal.fd --boot -o $(MINIMAL)
+	@$(FIDES) emit $(KERNEL_DIR)/minimal.fd --boot --load $(LOAD) -o $(MINIMAL)
 	@echo "[build] Minimal kernel: $(MINIMAL) ($$(wc -c < $(MINIMAL)) bytes)"
 
 minimal: $(MINIMAL)
@@ -151,7 +156,7 @@ $(BUILD_DIR):
 # ─── Clean (keep base ISO cache for fast rebuilds) ───────────────────────
 
 clean:
-	@rm -f $(KERNEL_RAW) $(KERNEL_ELF) $(KERNEL) $(MINIMAL) $(ISO)
+	@rm -f $(KERNEL) $(MINIMAL) $(ISO)
 	@rm -rf $(ISO_DIR)
 	@echo "[clean] Build artifacts removed (base ISO cache kept)"
 
