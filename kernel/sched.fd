@@ -185,6 +185,12 @@ pub const KTHREAD_FREE: i64 = 0;
 pub const KTHREAD_READY: i64 = 1;
 pub const KTHREAD_RUNNING: i64 = 2;
 pub const KTHREAD_DONE: i64 = 3;
+pub const KTHREAD_BLOCKED: i64 = 4;
+
+// TCB fields beyond the frame: +44 wake tick (u64), set by kthread_sleep
+pub const KTHREAD_WAKE_OFF: i64 = 44;
+// 32-bit uptime counter incremented every irq0 (wrap-safe compares)
+pub const TICKS32: i64 = 0x3200A8;
 
 // Thread stacks at 0x340000 (16 threads × 4096 bytes)
 pub const KTHREAD_STACKS: i64 = 0x340000;
@@ -201,12 +207,13 @@ pub fn kthread_init() -> void {
 // Create a kernel thread. Returns thread ID or -1 if table is full.
 // Sets up the thread's stack with a fake iret frame and saved registers
 // so the timer handler's epilogue can context-switch to it.
+// A slot left DONE by a thread nobody joined is reused.
 pub fn kthread_create(entry: i64, arg: i64) -> i64 {
     var i: i64 = 0;
     while i < KTHREAD_MAX {
         var base: i64 = KTHREAD_TABLE + i * KTHREAD_ENTRY_SIZE;
         var state: i64 = p_mem_read32(base);
-        if state == KTHREAD_FREE {
+        if state == KTHREAD_FREE || state == KTHREAD_DONE {
             p_mem_write32(base, KTHREAD_READY);
             p_mem_write32(base + 4, entry & 0xFFFFFFFF);
             p_mem_write32(base + 8, (entry >> 32) & 0xFFFFFFFF);
@@ -263,9 +270,25 @@ pub fn kthread_create(entry: i64, arg: i64) -> i64 {
     return -1;
 }
 
-// Yield CPU to next ready thread (cooperative scheduling).
+// Yield CPU to the next ready context immediately: int 0x20 raises the
+// timer vector, irq0 reschedules, and this thread resumes READY later.
 pub fn kthread_yield() -> void {
-    sched_ticks = 0;
+    unsafe { asm!("int 0x20"); }
+}
+
+// Sleep the current kernel thread for `ticks` irq0 ticks. The thread goes
+// BLOCKED; irq0 switches away from it at once and its wake loop flips it
+// back to READY once the uptime counter passes the recorded wake tick.
+// No-op from the main context.
+pub fn kthread_sleep(ticks: i64) -> void {
+    var current: i64 = p_mem_read32(SCHED_CURRENT_ADDR);
+    if current == 0xFFFFFFFF { current = -1; }
+    if current < 0 || current >= KTHREAD_MAX { return; }
+    var base: i64 = KTHREAD_TABLE + current * KTHREAD_ENTRY_SIZE;
+    var wake: i64 = (p_mem_read32(TICKS32) + ticks) & 0xFFFFFFFF;
+    p_mem_write64(base + KTHREAD_WAKE_OFF, wake);
+    p_mem_write32(base, KTHREAD_BLOCKED);
+    unsafe { asm!("int 0x20"); }
 }
 
 // Timer tick handler for preemptive scheduling.
@@ -335,12 +358,14 @@ pub fn kthread_state(tid: i64) -> i64 {
     return p_mem_read32(KTHREAD_TABLE + tid * KTHREAD_ENTRY_SIZE);
 }
 
-// Join: wait for thread to complete
+// Join: wait for thread to complete, then free its slot for reuse
 pub fn kthread_join(tid: i64) -> i64 {
     if tid < 0 || tid >= KTHREAD_MAX { return -1; }
-    while p_mem_read32(KTHREAD_TABLE + tid * KTHREAD_ENTRY_SIZE) != KTHREAD_DONE {
+    var base: i64 = KTHREAD_TABLE + tid * KTHREAD_ENTRY_SIZE;
+    while p_mem_read32(base) != KTHREAD_DONE && p_mem_read32(base) != KTHREAD_FREE {
         kthread_yield();
     }
+    p_mem_write32(base, KTHREAD_FREE);
     return 0;
 }
 
@@ -353,7 +378,7 @@ pub fn kthread_exit() -> void {
         p_mem_write32(KTHREAD_TABLE + current * KTHREAD_ENTRY_SIZE, KTHREAD_DONE);
     }
     p_mem_write8(SCHED_QUANTUM_ADDR, KTHREAD_QUANTUM);
-    asm!("int 0x20");
+    unsafe { asm!("int 0x20"); }
     // Never reached: the interrupt's epilogue resumes another context.
     while true {
         p_hlt();
