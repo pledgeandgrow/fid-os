@@ -1,68 +1,71 @@
 // kernel/keyboard.fd — PS/2 keyboard input (interrupt-driven)
 //
-// Scancode circular buffer at 0x600 (64 entries × 8 bytes = 512 bytes)
+// IRQ1 pushes each scancode into a 16-entry ring at 0x600; the shell loop
+// takes them out with kbd_read_scancode(), which halts the CPU while the
+// ring is empty. A ring (not a single slot) keeps both bytes of an extended
+// scancode and keys that arrive while the shell is busy.
 // Head/tail pointers at 0x680/0x688
 // Shift state at 0x689 (0=none, 1=left or right shift)
 // CapsLock state at 0x68A (0=off, 1=on)
 
 module keyboard;
 
-// Scancode circular buffer at 0x600 (64 entries × 8 bytes = 512 bytes)
-pub const SCANCODE_BUF: i64 = 0x600;
-pub const SCANCODE_HEAD: i64 = 0x680;
-pub const SCANCODE_TAIL: i64 = 0x688;
-pub const KBD_SHIFT: i64 = 0x689;
-pub const KBD_CAPS: i64 = 0x68A;
-pub const KBD_EXTENDED: i64 = 0x68B;  // 1 = next scancode is extended (0xE0 prefix)
-pub const SCANCODE_SIZE: i64 = 64;
+use layout;
 
-// Scancode ready flag and raw scancode storage for the interrupt handler.
-// The handler is minimal (no local vars, no if blocks) due to PE backend
-// limitations with interrupt handler code generation. It stores the raw
-// scancode at KBD_RAW_SCANCODE and sets KBD_SCANCODE_READY.
-// kbd_read_scancode() processes the raw scancode in normal context.
-pub const KBD_RAW_SCANCODE: i64 = 0x6D0;
-pub const KBD_SCANCODE_READY: i64 = 0x6D1;
+// Scancode ring: SCANCODE_SIZE entries of 8 bytes, 0x600–0x67F
+pub const SCANCODE_BUF: i64 = LM_SCANCODE_RING;
+pub const SCANCODE_HEAD: i64 = LM_SCANCODE_HEAD;
+pub const SCANCODE_TAIL: i64 = LM_SCANCODE_TAIL;
+pub const KBD_SHIFT: i64 = LM_KBD_SHIFT;
+pub const KBD_CAPS: i64 = LM_KBD_CAPS;
+pub const KBD_EXTENDED: i64 = LM_KBD_EXTENDED;  // 1 = next scancode is extended (0xE0 prefix)
+pub const SCANCODE_SIZE: i64 = 16;
 
 // IRQ1 keyboard interrupt handler, IDT vector 0x21 (the compiler's boot
-// code wires every @interrupt(N) function to its vector).
-// NOTE: Keep this handler MINIMAL — the PE backend has limitations with
-// interrupt handler code generation:
-//   - No local variables (causes page faults)
-//   - No `return` inside `if` blocks (causes #UD)
-//   - No `p_mem_write32`/`p_mem_write64` (causes #UD)
-//   - No non-zero `p_mem_write8` inside `if` blocks (causes #UD)
-// The handler just stores the raw scancode and sends EOI.
-// All scancode processing (shift, caps, extended, buffer) is done in
-// kbd_read_scancode() which runs in the shell loop (normal context).
+// code wires every @interrupt(N) function to its vector). It only queues
+// the scancode: a full ring drops it. All scancode processing (shift, caps,
+// extended) happens in kbd_read_scancode()'s callers, in the shell loop.
 @interrupt(0x21) fn irq1_handler() -> void {
-    // Read scancode and store it at KBD_RAW_SCANCODE
-    // (non-zero scancode = ready, 0 = no key)
-    p_mem_write8(KBD_RAW_SCANCODE, p_inb(0x60));
+    var sc: i64 = p_inb(0x60);
+    var head: i64 = p_mem_read8(SCANCODE_HEAD);
+    var next: i64 = head + 1;
+    if next >= SCANCODE_SIZE { next = 0; }
+    if next != p_mem_read8(SCANCODE_TAIL) {
+        p_mem_write64(SCANCODE_BUF + head * 8, sc);
+        p_mem_write8(SCANCODE_HEAD, next);
+    }
     // Send EOI to master PIC
     p_outb(0x20, 0x20);
 }
 
-// Read a scancode from the buffer. Returns -1 if no scancode available.
-// Uses hlt to wait for interrupts (CPU sleeps until a key is pressed).
-// The interrupt handler stores the raw scancode at KBD_RAW_SCANCODE and
-// sets KBD_SCANCODE_READY. This function reads the raw scancode and
-// returns it. Scancode processing (shift, caps, extended) is done in
-// scancode_to_ascii().
-//
-// NOTE: No `return` inside `if` blocks — PE backend generates incorrect
-// label resolutions for that pattern, causing jumps to land in the middle
-// of instructions and crash with page faults.
+// Take the next scancode from the ring. Halts the CPU (until an interrupt)
+// while there is none; a scancode is never 0, so 0 means "empty".
 pub fn kbd_read_scancode() -> i64 {
     var sc: i64 = 0;
     while sc == 0 {
-        sc = p_mem_read8(KBD_RAW_SCANCODE);
+        var tail: i64 = p_mem_read8(SCANCODE_TAIL);
+        if tail != p_mem_read8(SCANCODE_HEAD) {
+            sc = p_mem_read64(SCANCODE_BUF + tail * 8);
+            tail = tail + 1;
+            if tail >= SCANCODE_SIZE { tail = 0; }
+            p_mem_write8(SCANCODE_TAIL, tail);
+        }
         if sc == 0 {
             p_hlt();
         }
     }
-    // Clear the scancode (0 = no key)
-    p_mem_write8(KBD_RAW_SCANCODE, 0);
+    return sc;
+}
+
+// Take the next scancode from the ring without waiting: -1 when there is
+// none. (kbd_read_scancode halts until one arrives.)
+pub fn kbd_poll_scancode() -> i64 {
+    var tail: i64 = p_mem_read8(SCANCODE_TAIL);
+    if tail == p_mem_read8(SCANCODE_HEAD) { return -1; }
+    var sc: i64 = p_mem_read64(SCANCODE_BUF + tail * 8);
+    tail = tail + 1;
+    if tail >= SCANCODE_SIZE { tail = 0; }
+    p_mem_write8(SCANCODE_TAIL, tail);
     return sc;
 }
 
@@ -193,8 +196,8 @@ pub fn scancode_to_ascii(sc: i64) -> i64 {
     if sc == 0x35 { if shift != 0 { result = 63; } if shift == 0 { result = 47; } }  // / or ?
 
     // Additional keys
-    if sc == 0x27 { if shift != 0 { result = 123; } if shift == 0 { result = 59; } }  // ; or {
-    if sc == 0x28 { if shift != 0 { result = 125; } if shift == 0 { result = 39; } }  // ' or }
+    if sc == 0x27 { if shift != 0 { result = 58; } if shift == 0 { result = 59; } }   // ; or :
+    if sc == 0x28 { if shift != 0 { result = 34; } if shift == 0 { result = 39; } }   // ' or "
     if sc == 0x29 { if shift != 0 { result = 126; } if shift == 0 { result = 96; } }  // ` or ~
     if sc == 0x2B { if shift != 0 { result = 124; } if shift == 0 { result = 92; } }  // \ or |
     if sc == 0x1A { if shift != 0 { result = 123; } if shift == 0 { result = 91; } }  // [ or {

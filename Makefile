@@ -14,7 +14,7 @@
 # Requirements:
 #   - Fides compiler: fid (../p-lang/release/fid, or FID=<path>)
 #   - Node.js (for ISO patching only — no gcc/ld needed)
-#   - qemu-system-x86_64 (for testing)
+#   - qemu-system-x86_64 (for testing; on Windows it can live in WSL)
 #   - grub-mkrescue + xorriso (only for `base-iso` and `iso` targets)
 #
 # Usage:
@@ -26,12 +26,15 @@
 #   make run-kernel # build + run in QEMU with -kernel (no GRUB, no ISO)
 #   make boot-test  # build minimal + shell, boot each, check COM1 output
 #   make minimal    # build minimal kernel (serial output only)
+#   make check      # type-check every .fd file that is not in the kernel build
+#   make check-caps # check the compiler for the hardware capabilities the
+#                   # kernel's `use` lines declare (compiler-patch/README.md)
 #   make clean      # remove kernel + patched ISO (keeps base ISO cache)
 #   make distclean  # remove everything including base ISO cache
 
 # ─── Tools ────────────────────────────────────────────────────────────────
 # The self-hosted compiler (fid). The kernel goes at 16 MB: the kernel's
-# own tables use 0x150000-0x36FFFF and 0x810000-0x8FFFFF.
+# own tables live below 0x900000 (kernel/layout.fd is the memory map).
 FID   ?= $(shell for f in ../p-lang/release/fid ../p-lang/release/fid.exe; do if [ -x "$$f" ]; then echo "$$f"; exit; fi; done; command -v fid)
 FIDES  = $(FID)
 LOAD  ?= 0x1000000
@@ -41,14 +44,19 @@ NODE      = node
 SCRIPTS   = scripts
 
 # ─── Paths ────────────────────────────────────────────────────────────────
+# (No inline comments after a value: the spaces before `#` stay in it.)
 KERNEL_DIR   = kernel
 BUILD_DIR    = build
+# the tracked iso/ directory holds only the grub.cfg template
 ISO_DIR      = iso
 
 KERNEL       = $(BUILD_DIR)/kernel.bin
 MINIMAL      = $(BUILD_DIR)/minimal.bin
 BASE_ISO     = $(BUILD_DIR)/fides-os-base.iso
 ISO          = $(BUILD_DIR)/fides-os.iso
+# staged ISO tree (under the git-ignored build/)
+ISO_TREE     = $(BUILD_DIR)/iso
+GRUB_CFG     = $(ISO_DIR)/boot/grub/grub.cfg
 
 # ─── Source dependencies (all .fd files) ──────────────────────────────────
 # Any .fd file change triggers a kernel recompile — like Rust tracking deps
@@ -57,7 +65,7 @@ KERNEL_SRCS = $(wildcard $(KERNEL_DIR)/*.fd)
 # ─── QEMU flags ───────────────────────────────────────────────────────────
 QEMU_FLAGS = -cdrom $(ISO) -m 256 -serial stdio -no-reboot
 
-.PHONY: all patch base-iso iso run run-kernel boot-test minimal clean distclean
+.PHONY: all patch base-iso iso run run-kernel boot-test minimal check check-caps clean distclean
 
 all: patch
 
@@ -76,32 +84,29 @@ $(ISO): $(BASE_ISO) $(KERNEL)
 # ─── Compile kernel (only if .fd sources changed) ────────────────────────
 
 # GRUB's multiboot2 and QEMU's -kernel load it as it is (its Multiboot
-# headers give the load address): no ELF wrapping (scripts/make-elf.js is
-# no longer needed)
+# headers give the load address)
 $(KERNEL): $(KERNEL_SRCS) | $(BUILD_DIR)
 	@echo "[build] Compiling kernel (fid emit --boot)..."
 	@$(FIDES) emit $(KERNEL_DIR)/shell.fd --boot --load $(LOAD) -o $(KERNEL)
 	@echo "[build] Kernel: $(KERNEL) ($$(wc -c < $(KERNEL)) bytes)"
 
 # ─── Base ISO: built once with grub-mkrescue, then cached ─────────────────
-# Only needs grub-mkrescue. Uses current kernel so ISO is large enough.
-# Rebuild when: first time, GRUB config changes, or kernel outgrows ISO.
+# Only needs grub-mkrescue. Uses the current kernel so the ISO is large
+# enough. Rebuild when: first time, GRUB config changes, or kernel outgrows
+# the ISO.
+#
+# The ISO tree is staged in build/iso from the kernel and the tracked
+# grub.cfg; the tracked iso/ directory is never written to.
 
-# Order-only prereq: kernel must EXIST to build base ISO, but kernel
-# changes do NOT trigger a base ISO rebuild (that's the caching).
-$(BASE_ISO): | $(KERNEL) $(BUILD_DIR)
+$(ISO_TREE)/boot/kernel.bin: $(KERNEL) $(GRUB_CFG)
+	@rm -rf $(ISO_TREE)
+	@mkdir -p $(ISO_TREE)/boot/grub
+	@cp $(GRUB_CFG) $(ISO_TREE)/boot/grub/grub.cfg
+	@cp $(KERNEL) $(ISO_TREE)/boot/kernel.bin
+
+$(BASE_ISO): $(ISO_TREE)/boot/kernel.bin
 	@echo "[base-iso] Building base ISO with grub-mkrescue..."
-	@rm -rf $(ISO_DIR)
-	@mkdir -p $(ISO_DIR)/boot/grub
-	@echo 'set timeout=0' > $(ISO_DIR)/boot/grub/grub.cfg
-	@echo 'set default=0' >> $(ISO_DIR)/boot/grub/grub.cfg
-	@echo '' >> $(ISO_DIR)/boot/grub/grub.cfg
-	@echo 'menuentry "Fides OS" {' >> $(ISO_DIR)/boot/grub/grub.cfg
-	@echo '    multiboot2 /boot/kernel.bin' >> $(ISO_DIR)/boot/grub/grub.cfg
-	@echo '    boot' >> $(ISO_DIR)/boot/grub/grub.cfg
-	@echo '}' >> $(ISO_DIR)/boot/grub/grub.cfg
-	@cp $(KERNEL) $(ISO_DIR)/boot/kernel.bin
-	$(GRUB_MKRESCUE) -o $(BASE_ISO) $(ISO_DIR) 2>/dev/null || \
+	$(GRUB_MKRESCUE) -o $(BASE_ISO) $(ISO_TREE) 2>/dev/null || \
 		(echo "[base-iso] grub-mkrescue failed. Install grub-common + xorriso." && exit 1)
 	@echo "[base-iso] Base ISO cached: $(BASE_ISO) ($$(wc -c < $(BASE_ISO)) bytes)"
 	@echo "[base-iso] Future builds will patch into this — run: make"
@@ -111,19 +116,9 @@ base-iso: $(BASE_ISO)
 # ─── Full ISO rebuild (grub-mkrescue, no caching) ─────────────────────────
 # Use when GRUB config changes or base ISO is stale.
 
-iso: $(KERNEL) | $(BUILD_DIR)
-	@echo "[iso] Full ISO rebuild with grub-mkrescue..."
-	@rm -rf $(ISO_DIR)
-	@mkdir -p $(ISO_DIR)/boot/grub
-	@echo 'set timeout=0' > $(ISO_DIR)/boot/grub/grub.cfg
-	@echo 'set default=0' >> $(ISO_DIR)/boot/grub/grub.cfg
-	@echo '' >> $(ISO_DIR)/boot/grub/grub.cfg
-	@echo 'menuentry "Fides OS" {' >> $(ISO_DIR)/boot/grub/grub.cfg
-	@echo '    multiboot2 /boot/kernel.bin' >> $(ISO_DIR)/boot/grub/grub.cfg
-	@echo '    boot' >> $(ISO_DIR)/boot/grub/grub.cfg
-	@echo '}' >> $(ISO_DIR)/boot/grub/grub.cfg
-	@cp $(KERNEL) $(ISO_DIR)/boot/kernel.bin
-	$(GRUB_MKRESCUE) -o $(ISO) $(ISO_DIR) 2>/dev/null || \
+iso: $(ISO_TREE)/boot/kernel.bin
+	@echo "[iso] Full rebuild with grub-mkrescue..."
+	$(GRUB_MKRESCUE) -o $(ISO) $(ISO_TREE) 2>/dev/null || \
 		(echo "[iso] grub-mkrescue failed. Install grub-common + xorriso." && exit 1)
 	@echo "[iso] ISO: $(ISO) ($$(wc -c < $(ISO)) bytes)"
 
@@ -136,6 +131,9 @@ run: patch
 run-kernel: $(KERNEL)
 	$(QEMU) -kernel $(KERNEL) -m 256 -serial stdio -no-reboot
 
+# Build both kernels, boot each, and check that COM1 ends with the shell
+# prompt (minimal: its hello line). `bash scripts/qemu-boot-test.sh
+# shell-input` also types at the shell.
 boot-test:
 	FID=$(FIDES) LOAD=$(LOAD) bash $(SCRIPTS)/qemu-boot-test.sh
 
@@ -148,20 +146,43 @@ $(MINIMAL): $(KERNEL_DIR)/minimal.fd | $(BUILD_DIR)
 
 minimal: $(MINIMAL)
 
+# ─── Type-check the sources outside the kernel build (extras/) ───────────
+# They import kernel modules by name, and the compiler looks for a module
+# next to the file that imports it, so they are checked from a staging
+# directory that also holds the kernel's sources.
+
+EXTRA_SRCS = $(wildcard extras/*.fd)
+CHECK_DIR  = $(BUILD_DIR)/check
+check:
+	@rm -rf $(CHECK_DIR)
+	@mkdir -p $(CHECK_DIR)
+	@cp $(KERNEL_DIR)/*.fd $(EXTRA_SRCS) $(CHECK_DIR)/
+	@for f in $(notdir $(EXTRA_SRCS)); do \
+		$(FIDES) check "$(CHECK_DIR)/$$f" > /dev/null || { echo "[check] FAIL extras/$$f"; exit 1; }; \
+	done
+	@echo "[check] $(words $(EXTRA_SRCS)) files in extras/ type-check against the kernel"
+
+# ─── The compiler's hardware capabilities (compiler-patch/) ──────────────
+# Fails with a compiler that lacks the patch: the five programs that must
+# be refused all compile.
+
+check-caps:
+	@bash compiler-patch/tests/run.sh $(FIDES)
+
 # ─── Build directory ───────────────────────────────────────────────────────
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
-# ─── Clean (keep base ISO cache for fast rebuilds) ───────────────────────
+# ─── Clean (keep base ISO cache for fast rebuilds) ────────────────────────
 
 clean:
 	@rm -f $(KERNEL) $(MINIMAL) $(ISO)
-	@rm -rf $(ISO_DIR)
+	@rm -rf $(ISO_TREE) $(CHECK_DIR)
 	@echo "[clean] Build artifacts removed (base ISO cache kept)"
 
-# ─── Distclean (remove everything including cache) ───────────────────────
+# ─── Distclean (remove everything including cache) ────────────────────────
 
 distclean:
-	@rm -rf $(BUILD_DIR) $(ISO_DIR)
+	@rm -rf $(BUILD_DIR)
 	@echo "[distclean] All build artifacts removed (including base ISO cache)"

@@ -3,7 +3,7 @@ REM run-qemu.bat — Boot Fides OS in QEMU on Windows
 REM
 REM Requirements:
 REM   - QEMU for Windows (https://qemu.org/download/#windows)
-REM   - The fides-os.iso file (build with: make iso on Linux, or download from releases)
+REM   - The fides-os.iso file (build it with: make base-iso, or scripts\build-iso.sh)
 REM
 REM Usage:
 REM   run-qemu.bat
@@ -17,8 +17,7 @@ if "%ISO%"=="" set ISO=%ROOT%\build\fides-os.iso
 
 if not exist "%ISO%" (
     echo Error: ISO file not found: %ISO%
-    echo Build it first with: make iso
-    echo Or download from: https://github.com/pledgeandgrow/p-lang/releases
+    echo Build it first with: make base-iso
     exit /b 1
 )
 

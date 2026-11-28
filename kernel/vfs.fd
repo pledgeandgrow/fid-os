@@ -1,38 +1,61 @@
-// kernel/vfs.fd — FAT32 filesystem reader
-// Simplified FAT32 reader. Assumes disk starts at sector 0, partition 0 is FAT32.
+// kernel/vfs.fd — FAT32 filesystem (root directory only)
+//
+// A small FAT32 reader and writer: it lists and reads files, and creates
+// and deletes them, all in the root directory and only by 8.3 names (long
+// names are not handled). The disk must be a partitionless FAT32 volume
+// (its boot sector at LBA 0) on the primary ATA channel, with 512-byte
+// sectors and at most 8 sectors per cluster: fat32_init refuses others.
+//
+// Everything goes through one cluster buffer, FAT32_BUF, so any read of the
+// disk replaces what is in it.
 
 module vfs;
 
+use layout;
 use console;
 use ata;
 use capability;
 
-pub const FAT32_BUF: i64 = 0x40000;     // sector buffer for FS operations
-pub const FAT_ROOT_CLUSTER: i64 = 2;    // FAT32 root dir starts at cluster 2
+// One cluster, up to 8 sectors
+pub const FAT32_BUF: i64 = LM_FAT32_BUF;
+// The FAT32 root directory is a cluster chain that starts at cluster 2
+pub const FAT_ROOT_CLUSTER: i64 = 2;
+// A file being printed is read here
+pub const FILE_BUF: i64 = LM_FILE_BUF;
+pub const FILE_BUF_SIZE: i64 = 8192;
 
-// FAT32 state (stored at 0x41000, each field is 4 bytes)
-pub const FAT_STATE_ADDR: i64 = 0x41000;
-pub const FAT_BYTES_PER_SECTOR: i64 = 0x41000;  // offset 0 (4 bytes)
-pub const FAT_SECTORS_PER_CLUSTER: i64 = 0x41004; // offset 4 (4 bytes)
-pub const FAT_RESERVED_SECTORS: i64 = 0x41008;  // offset 8 (4 bytes)
-pub const FAT_NUM_FATS: i64 = 0x4100C;          // offset 12 (4 bytes)
-pub const FAT_SECTORS_PER_FAT: i64 = 0x41010;   // offset 16 (4 bytes)
-pub const FAT_FIRST_DATA_SECTOR: i64 = 0x41014; // offset 20 (4 bytes)
-pub const FAT_INITIALIZED: i64 = 0x41018;       // offset 24 (1 byte)
+// Values read from the BPB (4 bytes each)
+pub const FAT_BYTES_PER_SECTOR: i64 = LM_FAT_STATE;
+pub const FAT_SECTORS_PER_CLUSTER: i64 = LM_FAT_STATE + 4;
+pub const FAT_RESERVED_SECTORS: i64 = LM_FAT_STATE + 8;
+pub const FAT_NUM_FATS: i64 = LM_FAT_STATE + 12;
+pub const FAT_SECTORS_PER_FAT: i64 = LM_FAT_STATE + 16;
+pub const FAT_FIRST_DATA_SECTOR: i64 = LM_FAT_STATE + 20;
+pub const FAT_INITIALIZED: i64 = LM_FAT_STATE + 24;
 
-// Initialize FAT32 by reading BPB from sector 0
+// Read the BPB from sector 0. Returns 0, or -1 if the disk cannot be read
+// or is not a FAT32 volume this code handles.
 pub fn fat32_init() -> i64 {
-    var result: i64 = ata_read_sector(0, FAT32_BUF);
-    if result != 0 { return -1; }
+    p_mem_write8(FAT_INITIALIZED, 0);
+    if ata_read_sector(0, FAT32_BUF) != 0 { return -1; }
 
-    // Read BPB fields (little-endian)
     var bps: i64 = p_mem_read8(FAT32_BUF + 11) | (p_mem_read8(FAT32_BUF + 12) << 8);
     var spc: i64 = p_mem_read8(FAT32_BUF + 13);
     var reserved: i64 = p_mem_read8(FAT32_BUF + 14) | (p_mem_read8(FAT32_BUF + 15) << 8);
     var num_fats: i64 = p_mem_read8(FAT32_BUF + 16);
-    // sectors_per_fat32 at offset 36 (4 bytes)
-    var spf: i64 = p_mem_read8(FAT32_BUF + 36) | (p_mem_read8(FAT32_BUF + 37) << 8) |
-                    (p_mem_read8(FAT32_BUF + 38) << 16) | (p_mem_read8(FAT32_BUF + 39) << 24);
+    var root_entries: i64 = p_mem_read8(FAT32_BUF + 17) | (p_mem_read8(FAT32_BUF + 18) << 8);
+    // sectors_per_fat32 at offset 36 (0 for FAT12/16)
+    var spf: i64 = p_mem_read32(FAT32_BUF + 36);
+    // root_cluster at offset 44: this code only knows cluster 2
+    var root_cluster: i64 = p_mem_read32(FAT32_BUF + 44);
+
+    // 512-byte sectors: a cluster must fit the 4 KB buffer
+    if bps != 512 { return -1; }
+    if spc < 1 || spc > 8 { return -1; }
+    if num_fats < 1 || num_fats > 2 { return -1; }
+    if spf == 0 { return -1; }
+    if root_cluster != FAT_ROOT_CLUSTER { return -1; }
+    if root_entries != 0 { return -1; }
 
     p_mem_write32(FAT_BYTES_PER_SECTOR, bps);
     p_mem_write32(FAT_SECTORS_PER_CLUSTER, spc);
@@ -41,61 +64,147 @@ pub fn fat32_init() -> i64 {
     p_mem_write32(FAT_SECTORS_PER_FAT, spf);
 
     // first_data_sector = reserved + num_fats * sectors_per_fat
-    var first_data: i64 = reserved + num_fats * spf;
-    p_mem_write32(FAT_FIRST_DATA_SECTOR, first_data);
+    p_mem_write32(FAT_FIRST_DATA_SECTOR, reserved + num_fats * spf);
     p_mem_write8(FAT_INITIALIZED, 1);
 
     return 0;
 }
 
-// Convert cluster number to starting sector
+// The sector a cluster starts at
 pub fn fat32_cluster_to_sector(cluster: i64) -> i64 {
     var first_data: i64 = p_mem_read32(FAT_FIRST_DATA_SECTOR);
     var spc: i64 = p_mem_read32(FAT_SECTORS_PER_CLUSTER);
     return (cluster - 2) * spc + first_data;
 }
 
-// Read FAT entry for a cluster (returns next cluster or 0xFFFFFFFF for end)
+// The FAT entry for a cluster: the next cluster of the chain, or an
+// end-of-chain marker (>= 0x0FFFFFF8). Also returns one if the FAT cannot
+// be read, which ends the chain. Replaces FAT32_BUF.
 pub fn fat32_read_fat(cluster: i64) -> i64 {
     var bps: i64 = p_mem_read32(FAT_BYTES_PER_SECTOR);
     var reserved: i64 = p_mem_read32(FAT_RESERVED_SECTORS);
-    // FAT entry offset = cluster * 4 bytes
     var fat_offset: i64 = cluster * 4;
     var fat_sector: i64 = reserved + (fat_offset / bps);
     var entry_offset: i64 = fat_offset % bps;
 
-    var result: i64 = ata_read_sector(fat_sector, FAT32_BUF);
-    if result != 0 { return 0xFFFFFFFF; }
-
-    var entry: i64 = p_mem_read8(FAT32_BUF + entry_offset) |
-                     (p_mem_read8(FAT32_BUF + entry_offset + 1) << 8) |
-                     (p_mem_read8(FAT32_BUF + entry_offset + 2) << 16) |
-                     (p_mem_read8(FAT32_BUF + entry_offset + 3) << 24);
+    if ata_read_sector(fat_sector, FAT32_BUF) != 0 { return 0xFFFFFFFF; }
+    var entry: i64 = p_mem_read32(FAT32_BUF + entry_offset);
     return entry & 0x0FFFFFFF;
 }
 
-// Read a cluster into a buffer
+// Read a whole cluster into buf (cluster_size bytes). Replaces FAT32_BUF.
 pub fn fat32_read_cluster(cluster: i64, buf: i64) -> i64 {
     var spc: i64 = p_mem_read32(FAT_SECTORS_PER_CLUSTER);
     var sector: i64 = fat32_cluster_to_sector(cluster);
     var i: i64 = 0;
     while i < spc {
-        var result: i64 = ata_read_sector(sector + i, buf + i * 512);
-        if result != 0 { return -1; }
+        if ata_read_sector(sector + i, buf + i * 512) != 0 { return -1; }
         i = i + 1;
     }
     return 0;
 }
 
-// Directory entry structure (32 bytes):
-// [0-10] name (8.3, space-padded)
-// [11]   attributes
-// [12]   reserved
-// [20-21] cluster high
-// [26-27] cluster low
-// [28-31] file size
+// Build the 11-byte on-disk name of a file name at LM_FAT_NAME_SCRATCH:
+// upper-case letters, up to 8 before the dot and up to 3 after it, padded
+// with spaces.
+fn fat_format_83(name_addr: i64, name_len: i64) -> void {
+    var k: i64 = 0;
+    while k < 11 {
+        p_mem_write8(LM_FAT_NAME_SCRATCH + k, 32);
+        k = k + 1;
+    }
+    var in_idx: i64 = 0;
+    var out_idx: i64 = 0;
+    var saw_dot: i64 = 0;
+    while in_idx < name_len {
+        var c: i64 = p_mem_read8(name_addr + in_idx);
+        if c >= 97 && c <= 122 { c = c - 32; }
+        if c == 46 {
+            saw_dot = 1;
+            out_idx = 8;
+        } else {
+            if saw_dot == 0 && out_idx < 8 {
+                p_mem_write8(LM_FAT_NAME_SCRATCH + out_idx, c);
+                out_idx = out_idx + 1;
+            }
+            if saw_dot == 1 && out_idx < 11 {
+                p_mem_write8(LM_FAT_NAME_SCRATCH + out_idx, c);
+                out_idx = out_idx + 1;
+            }
+        }
+        in_idx = in_idx + 1;
+    }
+}
 
-// List files in root directory
+// Find a file in the root directory by name. Returns its first cluster, or
+// 0 if there is none, and writes its size (4 bytes) to file_size_out
+// (which must not be LM_FAT_NAME_SCRATCH). Replaces FAT32_BUF.
+pub fn fat32_find_file(name_addr: i64, name_len: i64, file_size_out: i64) -> i64 {
+    if p_mem_read8(FAT_INITIALIZED) != 1 { return 0; }
+    fat_format_83(name_addr, name_len);
+
+    var cluster: i64 = FAT_ROOT_CLUSTER;
+    var spc: i64 = p_mem_read32(FAT_SECTORS_PER_CLUSTER);
+    var cluster_size: i64 = spc * 512;
+
+    // Directory entry (32 bytes):
+    //   [0-10] name (8.3, space-padded) [11] attributes
+    //   [20-21] cluster high [26-27] cluster low [28-31] file size
+    while cluster < 0x0FFFFFF8 {
+        if fat32_read_cluster(cluster, FAT32_BUF) != 0 { return 0; }
+
+        var offset: i64 = 0;
+        while offset < cluster_size {
+            var first_byte: i64 = p_mem_read8(FAT32_BUF + offset);
+            if first_byte == 0 { return 0; }  // end of directory
+            if first_byte != 0xE5 {
+                var attr: i64 = p_mem_read8(FAT32_BUF + offset + 11);
+                if (attr & 0x0F) != 0x0F {
+                    // Compare the 11 name bytes
+                    var is_match: i64 = 1;
+                    var i: i64 = 0;
+                    while i < 11 {
+                        if p_mem_read8(FAT32_BUF + offset + i) != p_mem_read8(LM_FAT_NAME_SCRATCH + i) {
+                            is_match = 0;
+                        }
+                        i = i + 1;
+                    }
+                    if is_match == 1 {
+                        var clus: i64 = p_mem_read8(FAT32_BUF + offset + 26)
+                                     | (p_mem_read8(FAT32_BUF + offset + 27) << 8)
+                                     | (p_mem_read8(FAT32_BUF + offset + 20) << 16)
+                                     | (p_mem_read8(FAT32_BUF + offset + 21) << 24);
+                        p_mem_write32(file_size_out, p_mem_read32(FAT32_BUF + offset + 28));
+                        return clus;
+                    }
+                }
+            }
+            offset = offset + 32;
+        }
+        cluster = fat32_read_fat(cluster);
+    }
+    return 0;
+}
+
+// Follow a cluster chain, reading up to max_size bytes into buf. Returns
+// the number of bytes read. max_size should be a multiple of the cluster
+// size (or the file's size): a whole cluster is read at a time. buf must
+// not be FAT32_BUF.
+pub fn fat32_read_file(cluster: i64, buf: i64, max_size: i64) -> i64 {
+    var spc: i64 = p_mem_read32(FAT_SECTORS_PER_CLUSTER);
+    var cluster_size: i64 = spc * 512;
+    var total: i64 = 0;
+
+    while cluster < 0x0FFFFFF8 && total < max_size {
+        if fat32_read_cluster(cluster, buf + total) != 0 { return total; }
+        total = total + cluster_size;
+        if total > max_size { total = max_size; }
+        cluster = fat32_read_fat(cluster);
+    }
+    return total;
+}
+
+// List the files in the root directory
 pub fn cmd_ls() -> void {
     con_putc(10);
     if p_mem_read8(FAT_INITIALIZED) != 1 {
@@ -161,352 +270,235 @@ pub fn cmd_ls() -> void {
     }
 }
 
-// Find a file in root directory by 8.3 name.
-// Returns cluster number if found, 0 if not found.
-// Sets file_size_out to the file size.
-pub fn fat32_find_file(name_addr: i64, name_len: i64, file_size_out: i64) -> i64 {
-    if p_mem_read8(FAT_INITIALIZED) != 1 { return 0; }
-
-    var cluster: i64 = FAT_ROOT_CLUSTER;
-    var spc: i64 = p_mem_read32(FAT_SECTORS_PER_CLUSTER);
-    var cluster_size: i64 = spc * 512;
-
-    while cluster < 0x0FFFFFF8 {
-        var result: i64 = fat32_read_cluster(cluster, FAT32_BUF);
-        if result != 0 { return 0; }
-
-        var offset: i64 = 0;
-        while offset < cluster_size {
-            var first_byte: i64 = p_mem_read8(FAT32_BUF + offset);
-            if first_byte == 0 { return 0; }  // end of directory
-            if first_byte != 0xE5 {
-                var attr: i64 = p_mem_read8(FAT32_BUF + offset + 11);
-                if (attr & 0x0F) != 0x0F {
-                    // Convert input filename to 8.3 format at 0x41040
-                    // First, fill with spaces
-                    var k: i64 = 0;
-                    while k < 11 {
-                        p_mem_write8(0x41040 + k, 32);
-                        k = k + 1;
-                    }
-                    // Copy name part (before '.') to positions 0-7
-                    var in_idx: i64 = 0;
-                    var out_idx: i64 = 0;
-                    var saw_dot: i64 = 0;
-                    while in_idx < name_len {
-                        var c: i64 = p_mem_read8(name_addr + in_idx);
-                        // Uppercase
-                        if c >= 97 && c <= 122 { c = c - 32; }
-                        if c == 46 {  // '.'
-                            saw_dot = 1;
-                            out_idx = 8;  // extension starts at position 8
-                        } else {
-                            if saw_dot == 0 && out_idx < 8 {
-                                p_mem_write8(0x41040 + out_idx, c);
-                                out_idx = out_idx + 1;
-                            } else if saw_dot == 1 && out_idx < 11 {
-                                p_mem_write8(0x41040 + out_idx, c);
-                                out_idx = out_idx + 1;
-                            }
-                        }
-                        in_idx = in_idx + 1;
-                    }
-                    // Compare 11 bytes
-                    var is_match: i64 = 1;
-                    var i: i64 = 0;
-                    while i < 11 {
-                        var disk_c: i64 = p_mem_read8(FAT32_BUF + offset + i);
-                        var input_c: i64 = p_mem_read8(0x41040 + i);
-                        if disk_c != input_c {
-                            is_match = 0;
-                            i = 11;
-                        }
-                        i = i + 1;
-                    }
-                    if is_match == 1 {
-                        var clus: i64 = p_mem_read8(FAT32_BUF + offset + 26) +
-                                       (p_mem_read8(FAT32_BUF + offset + 27) * 256);
-                        var sz: i64 = p_mem_read8(FAT32_BUF + offset + 28) +
-                                     (p_mem_read8(FAT32_BUF + offset + 29) * 256);
-                        p_mem_write8(file_size_out, sz);
-                        return clus;
-                    }
-                }
-            }
-            offset = offset + 32;
-        }
-        cluster = fat32_read_fat(cluster);
-    }
-    return 0;
-}
-
-// Read file contents by cluster chain into a buffer
-pub fn fat32_read_file(cluster: i64, buf: i64, max_size: i64) -> i64 {
-    var spc: i64 = p_mem_read32(FAT_SECTORS_PER_CLUSTER);
-    var cluster_size: i64 = spc * 512;
-    var total: i64 = 0;
-
-    while cluster < 0x0FFFFFF8 && total < max_size {
-        var result: i64 = fat32_read_cluster(cluster, buf + total);
-        if result != 0 { return total; }
-        total = total + cluster_size;
-        if total > max_size { total = max_size; }
-        cluster = fat32_read_fat(cluster);
-    }
-    return total;
-}
-
-// Cat a file from FAT32 filesystem
+// `cat <file>`: print a file of the root directory (its first 8 KB)
 pub fn cmd_cat(name_addr: i64, name_len: i64) -> void {
     con_putc(10);
     if p_mem_read8(FAT_INITIALIZED) != 1 {
-        con_putc(70); con_putc(83); con_putc(32); con_putc(110); con_putc(111); con_putc(116); con_putc(32); con_putc(105); con_putc(110); con_putc(105); con_putc(116);
-        con_putc(10);
+        con_puts("FS not initialized (no FAT32 disk)\n");
         return;
     }
 
-    var file_size: i64 = 0;
-    var size_addr: i64 = 0x41020;  // temp storage for file size
-    var cluster: i64 = fat32_find_file(name_addr, name_len, size_addr);
+    var cluster: i64 = fat32_find_file(name_addr, name_len, LM_FAT_SIZE_SCRATCH);
     if cluster == 0 {
-        con_putc(78); con_putc(111); con_putc(116); con_putc(32); con_putc(102); con_putc(111); con_putc(117); con_putc(110); con_putc(100); // "Not found"
-        con_putc(10);
+        con_puts("Not found\n");
         return;
     }
-
-    file_size = p_mem_read8(size_addr);
-    // Direct read: bypass fat32_read_file, read sector directly
-    var sector: i64 = fat32_cluster_to_sector(cluster);
-    var result: i64 = ata_read_sector(sector, FAT32_BUF);
-    if result != 0 {
-        con_putc(82); con_putc(101); con_putc(97); con_putc(100); con_putc(32); con_putc(101); con_putc(114); con_putc(114);
-        con_putc(10);
-        return;
-    }
-
-    // Print file contents
-    var i: i64 = 0;
-    while i < file_size {
-        con_putc(p_mem_read8(FAT32_BUF + i));
-        i = i + 1;
-    }
+    var file_size: i64 = p_mem_read32(LM_FAT_SIZE_SCRATCH);
+    var to_read: i64 = file_size;
+    if to_read > FILE_BUF_SIZE { to_read = FILE_BUF_SIZE; }
+    var got: i64 = fat32_read_file(cluster, FILE_BUF, to_read);
+    con_putn(FILE_BUF, got);
     con_putc(10);
+    if file_size > got {
+        con_puts("(showing the first ");
+        print_dec(got);
+        con_puts(" of ");
+        print_dec(file_size);
+        con_puts(" bytes)\n");
+    }
 }
 
 // ─── FAT32 Write Support ─────────────────────────────────────────────────
 
-// Write a FAT entry (32-bit value at FAT offset)
+// Set the FAT entry for a cluster, in every copy of the FAT.
+// Returns 0, or -1 if the disk cannot be written. Replaces FAT32_BUF.
 pub fn fat32_write_fat(cluster: i64, value: i64) -> i64 {
     var reserved: i64 = p_mem_read32(FAT_RESERVED_SECTORS);
     var bps: i64 = p_mem_read32(FAT_BYTES_PER_SECTOR);
     var fat_offset: i64 = cluster * 4;
     var fat_sector: i64 = reserved + (fat_offset / bps);
     var sector_offset: i64 = fat_offset % bps;
-    // Read the FAT sector
-    var result: i64 = ata_read_sector(fat_sector, FAT32_BUF);
-    if result != 0 { return -1; }
-    // Write the 32-bit FAT entry (lower 28 bits used)
-    p_mem_write32(FAT32_BUF + sector_offset, value & 0x0FFFFFFF);
-    // Write back the FAT sector
-    result = ata_write_sector(fat_sector, FAT32_BUF);
-    if result != 0 { return -1; }
-    // Also update the second FAT copy
+
+    var copy: i64 = 0;
+    var num_fats: i64 = p_mem_read32(FAT_NUM_FATS);
     var spf: i64 = p_mem_read32(FAT_SECTORS_PER_FAT);
-    result = ata_read_sector(fat_sector + spf, FAT32_BUF);
-    if result != 0 { return -1; }
-    p_mem_write32(FAT32_BUF + sector_offset, value & 0x0FFFFFFF);
-    result = ata_write_sector(fat_sector + spf, FAT32_BUF);
-    return result;
+    while copy < num_fats {
+        var sector: i64 = fat_sector + copy * spf;
+        if ata_read_sector(sector, FAT32_BUF) != 0 { return -1; }
+        p_mem_write32(FAT32_BUF + sector_offset, value & 0x0FFFFFFF);
+        if ata_write_sector(sector, FAT32_BUF) != 0 { return -1; }
+        copy = copy + 1;
+    }
+    return 0;
 }
 
-// Find a free cluster in the FAT
+// The first cluster whose FAT entry is free (0), or -1. Replaces FAT32_BUF.
 pub fn fat32_find_free_cluster() -> i64 {
     var reserved: i64 = p_mem_read32(FAT_RESERVED_SECTORS);
     var bps: i64 = p_mem_read32(FAT_BYTES_PER_SECTOR);
     var spf: i64 = p_mem_read32(FAT_SECTORS_PER_FAT);
-    var total_fat_sectors: i64 = reserved + spf;
     var sector: i64 = reserved;
-    while sector < total_fat_sectors {
-        var result: i64 = ata_read_sector(sector, FAT32_BUF);
-        if result != 0 { return -1; }
+    // Entries 0 and 1 of the FAT are reserved and never free
+    while sector < reserved + spf {
+        if ata_read_sector(sector, FAT32_BUF) != 0 { return -1; }
         var i: i64 = 0;
         while i < bps {
-            var entry: i64 = p_mem_read32(FAT32_BUF + i);
-            if entry == 0 {
-                // Found free cluster
-                var cluster: i64 = ((sector - reserved) * bps + i) / 4;
-                return cluster;
+            if p_mem_read32(FAT32_BUF + i) == 0 {
+                return ((sector - reserved) * bps + i) / 4;
             }
             i = i + 4;
         }
         sector = sector + 1;
     }
-    return -1;  // no free clusters
+    return -1;
 }
 
-// Write a cluster to disk
+// Write the first sector of a cluster from buf (512 bytes)
 pub fn fat32_write_cluster(cluster: i64, buf: i64) -> i64 {
     var sector: i64 = fat32_cluster_to_sector(cluster);
     return ata_write_sector(sector, buf);
 }
 
-// Create a file in the root directory with initial data
-// Returns 0 on success, -1 on failure
+// Create a file in the root directory holding up to 512 bytes of data.
+// Returns 0 on success, -1 on failure. Replaces FAT32_BUF.
 pub fn fat32_create_file(name_addr: i64, name_len: i64, data_addr: i64, data_len: i64) -> i64 {
     if p_mem_read8(FAT_INITIALIZED) != 1 { return -1; }
+    if name_len == 0 { return -1; }
+    // One sector is written
+    if data_len > 512 { data_len = 512; }
 
-    // Find a free cluster for the file data
+    // A cluster for the data, marked end-of-chain in the FAT
     var data_cluster: i64 = fat32_find_free_cluster();
     if data_cluster < 2 { return -1; }
+    if fat32_write_fat(data_cluster, 0x0FFFFFFF) != 0 { return -1; }
 
-    // Mark the cluster as end-of-chain in the FAT
-    fat32_write_fat(data_cluster, 0x0FFFFFFF);
-
-    // Write data to the cluster
-    // First, zero the cluster buffer
     var i: i64 = 0;
     while i < 512 {
-        p_mem_write8(FAT32_BUF, 0);
+        p_mem_write8(FAT32_BUF + i, 0);
         i = i + 1;
     }
-    // Copy data to buffer
     i = 0;
-    while i < data_len && i < 512 {
+    while i < data_len {
         p_mem_write8(FAT32_BUF + i, p_mem_read8(data_addr + i));
         i = i + 1;
     }
-    // Write the cluster
-    fat32_write_cluster(data_cluster, FAT32_BUF);
+    if fat32_write_cluster(data_cluster, FAT32_BUF) != 0 { return -1; }
 
-    // Find the root directory (cluster 2 for FAT32)
-    var root_sector: i64 = fat32_cluster_to_sector(2);
-    var result: i64 = ata_read_sector(root_sector, FAT32_BUF);
-    if result != 0 { return -1; }
-
-    // Find a free directory entry (first byte = 0x00 or 0xE5)
+    // A free directory entry (first byte 0x00 or 0xE5) in the root directory
+    var root_sector: i64 = fat32_cluster_to_sector(FAT_ROOT_CLUSTER);
+    if fat32_read_cluster(FAT_ROOT_CLUSTER, FAT32_BUF) != 0 { return -1; }
+    var spc: i64 = p_mem_read32(FAT_SECTORS_PER_CLUSTER);
+    var cluster_size: i64 = spc * 512;
     var entry_offset: i64 = -1;
     i = 0;
-    while i < 512 {
+    while i < cluster_size {
         var first_byte: i64 = p_mem_read8(FAT32_BUF + i);
         if first_byte == 0 || first_byte == 0xE5 {
             entry_offset = i;
-            break;
+            i = cluster_size;
+        } else {
+            i = i + 32;
         }
-        i = i + 32;
     }
+    if entry_offset < 0 { return -1; }  // the root directory is full
 
-    if entry_offset < 0 {
-        // No free entry in this sector — try next root directory sector
-        root_sector = root_sector + 1;
-        result = ata_read_sector(root_sector, FAT32_BUF);
-        if result != 0 { return -1; }
-        entry_offset = 0;
-    }
-
-    // Create the directory entry (8.3 format)
-    // Fill name with spaces (0x20)
+    // The directory entry
+    fat_format_83(name_addr, name_len);
     i = 0;
     while i < 11 {
-        p_mem_write8(FAT32_BUF + entry_offset + i, 0x20);
+        p_mem_write8(FAT32_BUF + entry_offset + i, p_mem_read8(LM_FAT_NAME_SCRATCH + i));
         i = i + 1;
     }
-    // Copy filename (up to 8 chars, pad with spaces)
-    i = 0;
-    while i < name_len && i < 8 {
-        var c: i64 = p_mem_read8(name_addr + i);
-        // Convert to uppercase for FAT32
-        if c >= 97 && c <= 122 { c = c - 32; }
-        p_mem_write8(FAT32_BUF + entry_offset + i, c);
-        i = i + 1;
-    }
-    // Set attributes (0x20 = archive)
-    p_mem_write8(FAT32_BUF + entry_offset + 11, 0x20);
-    // Set first cluster (lower 16 bits at offset 26, upper 16 bits at offset 20)
+    p_mem_write8(FAT32_BUF + entry_offset + 11, 0x20);  // attributes: archive
     p_mem_write8(FAT32_BUF + entry_offset + 26, data_cluster & 0xFF);
     p_mem_write8(FAT32_BUF + entry_offset + 27, (data_cluster >> 8) & 0xFF);
     p_mem_write8(FAT32_BUF + entry_offset + 20, (data_cluster >> 16) & 0xFF);
     p_mem_write8(FAT32_BUF + entry_offset + 21, (data_cluster >> 24) & 0xFF);
-    // Set file size (32-bit at offset 28)
-    p_mem_write8(FAT32_BUF + entry_offset + 28, data_len & 0xFF);
-    p_mem_write8(FAT32_BUF + entry_offset + 29, (data_len >> 8) & 0xFF);
-    p_mem_write8(FAT32_BUF + entry_offset + 30, (data_len >> 16) & 0xFF);
-    p_mem_write8(FAT32_BUF + entry_offset + 31, (data_len >> 24) & 0xFF);
+    p_mem_write32(FAT32_BUF + entry_offset + 28, data_len);
 
-    // Write the directory sector back
-    ata_write_sector(root_sector, FAT32_BUF);
-
-    return 0;
+    // Write back the sector of the directory that holds the entry
+    var in_sector: i64 = entry_offset % 512;
+    var sector: i64 = root_sector + (entry_offset - in_sector) / 512;
+    return ata_write_sector(sector, FAT32_BUF + (entry_offset - in_sector));
 }
 
-// Delete a file (mark directory entry as deleted)
+// Delete a file of the root directory: mark its entry deleted and free its
+// cluster chain. Returns 0, or -1 if it is not found. Replaces FAT32_BUF.
 pub fn fat32_delete_file(name_addr: i64, name_len: i64) -> i64 {
     if p_mem_read8(FAT_INITIALIZED) != 1 { return -1; }
-    var root_sector: i64 = fat32_cluster_to_sector(2);
-    var result: i64 = ata_read_sector(root_sector, FAT32_BUF);
-    if result != 0 { return -1; }
+    var root_sector: i64 = fat32_cluster_to_sector(FAT_ROOT_CLUSTER);
+    if fat32_read_cluster(FAT_ROOT_CLUSTER, FAT32_BUF) != 0 { return -1; }
+    fat_format_83(name_addr, name_len);
+    var spc: i64 = p_mem_read32(FAT_SECTORS_PER_CLUSTER);
+    var cluster_size: i64 = spc * 512;
+
     var i: i64 = 0;
-    while i < 512 {
+    while i < cluster_size {
         var first_byte: i64 = p_mem_read8(FAT32_BUF + i);
-        if first_byte == 0 { break; }  // end of directory
+        if first_byte == 0 { return -1; }  // end of directory
         if first_byte != 0xE5 {
-            // Compare name (first 8 chars, uppercase)
-            var is_match: i64 = 1;
-            var j: i64 = 0;
-            while j < name_len && j < 8 {
-                var c: i64 = p_mem_read8(name_addr + j);
-                if c >= 97 && c <= 122 { c = c - 32; }
-                if p_mem_read8(FAT32_BUF + i + j) != c {
-                    is_match = 0;
-                    break;
+            var attr: i64 = p_mem_read8(FAT32_BUF + i + 11);
+            if (attr & 0x0F) != 0x0F {
+                var is_match: i64 = 1;
+                var j: i64 = 0;
+                while j < 11 {
+                    if p_mem_read8(FAT32_BUF + i + j) != p_mem_read8(LM_FAT_NAME_SCRATCH + j) {
+                        is_match = 0;
+                    }
+                    j = j + 1;
                 }
-                j = j + 1;
-            }
-            if is_match == 1 && name_len <= 8 {
-                // Mark entry as deleted
-                p_mem_write8(FAT32_BUF + i, 0xE5);
-                ata_write_sector(root_sector, FAT32_BUF);
-                return 0;
+                if is_match == 1 {
+                    var first: i64 = p_mem_read8(FAT32_BUF + i + 26)
+                                  | (p_mem_read8(FAT32_BUF + i + 27) << 8)
+                                  | (p_mem_read8(FAT32_BUF + i + 20) << 16)
+                                  | (p_mem_read8(FAT32_BUF + i + 21) << 24);
+                    p_mem_write8(FAT32_BUF + i, 0xE5);
+                    var in_sector: i64 = i % 512;
+                    var sector: i64 = root_sector + (i - in_sector) / 512;
+                    if ata_write_sector(sector, FAT32_BUF + (i - in_sector)) != 0 { return -1; }
+                    // Free the chain (bounded, in case the FAT is a loop)
+                    var c: i64 = first;
+                    var guard: i64 = 0;
+                    while c >= 2 && c < 0x0FFFFFF8 && guard < 65536 {
+                        var nxt: i64 = fat32_read_fat(c);
+                        fat32_write_fat(c, 0);
+                        c = nxt;
+                        guard = guard + 1;
+                    }
+                    return 0;
+                }
             }
         }
         i = i + 32;
     }
-    return -1;  // not found
+    return -1;
 }
 
-// Touch command — create an empty file
+// Create a file in the root directory, replacing one of the same name, with
+// up to 512 bytes of data. Returns 0 on success, -1 on failure.
+pub fn vfs_write_file(name_addr: i64, name_len: i64, data_addr: i64, data_len: i64) -> i64 {
+    if p_mem_read8(FAT_INITIALIZED) != 1 { return -1; }
+    fat32_delete_file(name_addr, name_len);
+    return fat32_create_file(name_addr, name_len, data_addr, data_len);
+}
+
+// `touch <file>`: create an empty file
 pub fn cmd_touch(name_addr: i64, name_len: i64) -> void {
     con_putc(10);
     if p_mem_read8(FAT_INITIALIZED) != 1 {
-        con_putc(70); con_putc(83); con_putc(32); con_putc(110); con_putc(111); con_putc(116); con_putc(32); con_putc(105); con_putc(110); con_putc(105); con_putc(116);
-        con_putc(10);
+        con_puts("FS not initialized (no FAT32 disk)\n");
         return;
     }
-    var result: i64 = fat32_create_file(name_addr, name_len, 0, 0);
-    if result == 0 {
-        con_putc(79); con_putc(75); con_putc(10); // "OK"
+    if fat32_create_file(name_addr, name_len, 0, 0) == 0 {
+        con_puts("OK\n");
     } else {
-        con_putc(70); con_putc(97); con_putc(105); con_putc(108); // "Fail"
-        con_putc(10);
+        con_puts("Failed\n");
     }
 }
 
-// Delete command — delete a file
+// `rm <file>`: delete a file
 pub fn cmd_rm(name_addr: i64, name_len: i64) -> void {
     con_putc(10);
     if p_mem_read8(FAT_INITIALIZED) != 1 {
-        con_putc(70); con_putc(83); con_putc(32); con_putc(110); con_putc(111); con_putc(116); con_putc(32); con_putc(105); con_putc(110); con_putc(105); con_putc(116);
-        con_putc(10);
+        con_puts("FS not initialized (no FAT32 disk)\n");
         return;
     }
-    var result: i64 = fat32_delete_file(name_addr, name_len);
-    if result == 0 {
-        con_putc(79); con_putc(75); con_putc(10); // "OK"
+    if fat32_delete_file(name_addr, name_len) == 0 {
+        con_puts("OK\n");
     } else {
-        con_putc(78); con_putc(111); con_putc(116); con_putc(32); con_putc(102); con_putc(111); con_putc(117); con_putc(110); con_putc(100); // "Not found"
-        con_putc(10);
+        con_puts("Not found\n");
     }
 }
-
 // ─── Capability-gated filesystem (fractal kernel proof of concept) ───────
 // These functions wrap the existing FAT32 operations with capability
 // checks. A caller must present a valid DISK capability with the
@@ -538,9 +530,9 @@ pub fn vfs_cap_read_file(disk_cap: i64, name_addr: i64, name_len: i64, buf: i64)
 
     // Delegate to the existing FAT32 read
     var file_size: i64 = 0;
-    var cluster: i64 = fat32_find_file(name_addr, name_len, 0x41040);
+    var cluster: i64 = fat32_find_file(name_addr, name_len, LM_FAT_SIZE_SCRATCH);
     if cluster == 0 { return -2; }
-    var result: i64 = fat32_read_file(cluster, buf, 0x10000);
+    var result: i64 = fat32_read_file(cluster, buf, 4096);
     return result;
 }
 
@@ -613,7 +605,7 @@ pub fn cmd_capfs() -> void {
     con_putc(10);
 
     // Try to write with the read-only cap — should fail (-1)
-    var dummy_name: i64 = 0x41060;
+    var dummy_name: i64 = LM_FAT_DUMMY_NAME;
     p_mem_write8(dummy_name, 84);  // 'T'
     p_mem_write8(dummy_name + 1, 77);  // 'M'
     p_mem_write8(dummy_name + 2, 80);  // 'P'

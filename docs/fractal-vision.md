@@ -5,18 +5,25 @@
 
 ## Status
 
-**Phase 1 (Capability system): IN PROGRESS**
-- `kernel/cap.fd` — capability table with create/check/grant/revoke
-- Root capabilities created at boot: console, disk, network MMIO, keyboard, memory heap
-- `caps` shell command lists all capabilities
-- Next: convert subsystems to use capabilities instead of hardcoded addresses
+State on November 28, 2026. The five phases exist as tables and functions
+with self-test commands (`caps`, `capfs`, `capcon`, `capnet`, `capkbd`,
+`capfb`, `caprtc`, `cappci`, `msg`, `msgfs`, `msgcon`, `msgproc`,
+`vmproc`, `domains`, `domtest`, `drivers`, `drvtest`, `drvtest2`). None of
+them changes how the kernel runs.
 
-**Phase 2 (Message passing): IN PROGRESS**
-- `kernel/msg.fd` — message endpoints with send/recv (ring buffer)
-- `msg` shell command tests message passing
-- Next: convert filesystem to message-based interface as proof of concept
+| Phase | What exists | What is missing |
+|-------|-------------|-----------------|
+| 1. Capabilities | `capability.fd`: a global table of 128 entries, create, check, grant, revoke; gated wrappers for the console, disk, network, keyboard, framebuffer, RTC and PCI | The checks run only in the `cap*` tests. Every real path calls the subsystem directly, a handle is a plain integer, and the table is ordinary memory |
+| 2. Messages | `msg.fd`: 8 endpoints of 15 messages, send and receive | No waiter: both are non-blocking, and the "servers" are functions the test calls in the same thread |
+| 3. Address spaces | `vm.fd`: per-process PML4s with private page tables for their own mappings, a switch into one | Only `vmproc` uses them; no process runs in one |
+| 4. Domains | `domain.fd`: 16 rows with a parent, a capability mask and a memory range | Nothing owns a scheduler, a heap or endpoints; the rows are written and read back |
+| 5. Drivers | `driver.fd`: 8 rows with a domain, an endpoint and a state | No execution context; `driver_send` queues into the driver's own ring |
 
-**Phases 3-5: BLOCKED** by PE backend interrupt handler bug
+The first real step is on the language side: giving the bare-metal
+intrinsics hardware capabilities in the compiler, granted per module
+(`compiler-patch/`), so that a module cannot touch a device the root did
+not grant it. That is the "no ambient authority" principle, checked at
+compile time; the tables above would then have something to enforce.
 
 ## What is a Fractal Kernel?
 
@@ -116,7 +123,7 @@ from it, with explicit capabilities passed down.
 
 ## What the Current Architecture Actually Is
 
-A **modular monolithic kernel** — modular in source (30+ `.fd` files),
+A **modular monolithic kernel** — modular in source (27 modules),
 monolithic in runtime (one address space, one binary, direct calls).
 
 This is a legitimate design (Linux is this), but it's not fractal. The
@@ -143,7 +150,7 @@ incrementally:
 - Each process gets its own PML4 (not shared identity-mapped)
 - `fork()` copies page tables (or creates new ones)
 - The kernel maps itself into every process's address space (or uses separate ranges)
-- Requires the PE backend interrupt handler bug to be fixed (for page fault handling)
+- Needs a page-fault handler (the kernel has none)
 
 ### Phase 4: Recursive Processes (the fractal moment)
 - A process can call `fork()` to create children
@@ -160,13 +167,13 @@ incrementally:
 
 ## Blockers
 
-1. **PE backend interrupt handler bug** — blocks preemptive scheduling and
-   page fault handling, both required for per-process isolation
-2. **Single address space** — everything is identity-mapped; per-process
-   page tables require a fundamental memory model change
-3. **No capability primitives in the language** — Fides would need capability
-   types and message-passing primitives (or these are built in the kernel
-   using existing i64 + memory primitives)
+1. **No user mode** — the compiler's boot code gives ring 3 no system-call
+   gate, no kernel mapping and no stack page, so no program can run
+   isolated and return
+2. **No page-fault handler** — demand paging and copy-on-write need one
+3. **No capability checks on hardware in the language** — Fid has
+   capabilities on imports, but its bare-metal intrinsics need none today;
+   the hardware-capability patch (`compiler-patch/`) is the first step
 
 ## Non-Goals
 
