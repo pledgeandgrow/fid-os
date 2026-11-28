@@ -3,6 +3,8 @@
 
 module syscall;
 
+use layout;
+
 use console;
 use keyboard;
 use initrd;
@@ -20,7 +22,7 @@ pub const SYS_YIELD: i64 = 4;
 
 // File descriptor table at 0x190000 (16 entries × 32 bytes)
 // Each entry: in_use(4), initrd_idx(4), offset(8), size(8), reserved(8)
-pub const FD_TABLE: i64 = 0x190000;
+pub const FD_TABLE: i64 = LM_FD_TABLE;
 pub const FD_MAX: i64 = 16;
 pub const FD_ENTRY_SIZE: i64 = 32;
 
@@ -213,15 +215,22 @@ pub fn syscall_dispatch(syscall_num: i64, arg1: i64, arg2: i64, arg3: i64) -> i6
 
 // ─── Extended Syscalls ──────────────────────────────────────────────────
 
-// User heap state at 0x6B0: [brk_current:8]
-pub const USER_BRK: i64 = 0x6B0;
-pub const USER_HEAP_START: i64 = 0x13000;  // user heap starts above user stack
+// User heap state: [brk_current:8]
+pub const USER_BRK: i64 = LM_USER_BRK;
+pub const USER_HEAP_START: i64 = LM_USER_HEAP;  // user heap starts above user stack
 
-// Process table at 0x160000 (up to 64 processes × 32 bytes)
-// Entry layout: [pid:8][state:8][entry:8][pml4:8]
-pub const PROC_TABLE: i64 = 0x160000;
+// Process table: up to 64 descriptors of 64 bytes. Fields, by byte offset
+// (sched.fd reads them through the PROC_OFF_* names):
+//   [pid:8] (0 = free slot) [state:8] [entry:8] [pml4:8] [parent pid:8] [nice:8]
+pub const PROC_TABLE: i64 = LM_PROC_TABLE;
 pub const MAX_PROCS: i64 = 64;
-pub const PROC_ENTRY_SIZE: i64 = 32;
+pub const PROC_ENTRY_SIZE: i64 = 64;
+pub const PROC_OFF_PID: i64 = 0;
+pub const PROC_OFF_STATE: i64 = 8;
+pub const PROC_OFF_ENTRY: i64 = 16;
+pub const PROC_OFF_PML4: i64 = 24;
+pub const PROC_OFF_PARENT: i64 = 32;
+pub const PROC_OFF_PRIO: i64 = 40;
 pub const PROC_STATE_FREE: i64 = 0;
 pub const PROC_STATE_RUNNING: i64 = 1;
 pub const PROC_STATE_READY: i64 = 2;
@@ -230,24 +239,43 @@ pub const PROC_STATE_ZOMBIE: i64 = 4;
 pub var current_pid: i64 = 1;
 pub var next_pid: i64 = 2;
 
-// Signal handler table at 0x170000 (64 signals × 8 bytes per process)
-pub const SIGNAL_TABLE: i64 = 0x170000;
+// Signal handler table (64 signals × 8 bytes)
+pub const SIGNAL_TABLE: i64 = LM_SIGNAL_TABLE;
 
-// Pipe buffer at 0x180000 (up to 16 pipes × 4096 bytes)
-pub const PIPE_TABLE: i64 = 0x180000;
-pub const MAX_PIPES: i64 = 16;
+// Pipe table: MAX_PIPES records of (16 bytes of state + PIPE_SIZE of data),
+// which must end below the FD table
+pub const PIPE_TABLE: i64 = LM_PIPE_TABLE;
+pub const MAX_PIPES: i64 = 15;
 pub const PIPE_SIZE: i64 = 4096;
 
 pub fn proc_init() {
     current_pid = 1;
     next_pid = 2;
-    // Initialize process 1 (kernel shell)
-    p_mem_write64(PROC_TABLE, 1);        // pid
-    p_mem_write64(PROC_TABLE + 8, 1);    // state = running
-    p_mem_write64(PROC_TABLE + 16, 0x10000); // entry
-    p_mem_write64(PROC_TABLE + 24, 0x72000); // pml4
+    // Every slot free
+    var i: i64 = 0;
+    while i < MAX_PROCS * PROC_ENTRY_SIZE {
+        p_mem_write8(PROC_TABLE + i, 0);
+        i = i + 1;
+    }
+    // Process 1 is the kernel shell itself
+    p_mem_write64(PROC_TABLE + PROC_OFF_PID, 1);
+    p_mem_write64(PROC_TABLE + PROC_OFF_STATE, PROC_STATE_RUNNING);
+    p_mem_write64(PROC_TABLE + PROC_OFF_PML4, 0x70000);  // the boot page tables
     // Initialize user brk
     p_mem_write64(USER_BRK, USER_HEAP_START);
+}
+
+// Number of process descriptors in use (pid != 0)
+pub fn proc_count() -> i64 {
+    var count: i64 = 0;
+    var i: i64 = 0;
+    while i < MAX_PROCS {
+        if p_mem_read64(PROC_TABLE + i * PROC_ENTRY_SIZE + PROC_OFF_PID) != 0 {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
 }
 
 pub fn sys_brk(new_brk: i64) -> i64 {
@@ -299,48 +327,52 @@ pub fn sys_fork() -> i64 {
     var child_pid: i64 = next_pid;
     next_pid = next_pid + 1;
 
-    // Record the child process
+    // Record the child process. Its parent is process 1 (the shell): the
+    // only process that forks today, so it is the first descriptor.
+    var parent: i64 = PROC_TABLE;
     var base: i64 = PROC_TABLE + slot * PROC_ENTRY_SIZE;
-    p_mem_write64(base, child_pid);              // pid
-    p_mem_write64(base + 8, PROC_STATE_READY);   // state = ready
-    // Copy entry point from parent (process 1)
-    var parent_entry: i64 = p_mem_read64(PROC_TABLE + 16);
-    p_mem_write64(base + 16, parent_entry);      // entry
-    p_mem_write64(base + 24, child_pml4);        // pml4
+    p_mem_write64(base + PROC_OFF_PID, child_pid);
+    p_mem_write64(base + PROC_OFF_STATE, PROC_STATE_READY);
+    p_mem_write64(base + PROC_OFF_ENTRY, p_mem_read64(parent + PROC_OFF_ENTRY));
+    p_mem_write64(base + PROC_OFF_PML4, child_pml4);
+    p_mem_write64(base + PROC_OFF_PARENT, p_mem_read64(parent + PROC_OFF_PID));
+    p_mem_write64(base + PROC_OFF_PRIO, p_mem_read64(parent + PROC_OFF_PRIO));
 
     return child_pid;
 }
 
 pub fn sys_exec(path: i64, path_len: i64) -> i64 {
-    // G2: Exec — replace current process with a new program
-    // For now, load from initrd and jump to it
+    // Exec — copy a program from the initrd to the user program page
     var idx: i64 = initrd_find(path, path_len);
     if idx < 0 { return -1; }
     var size: i64 = initrd_get_size(idx);
     var doff: i64 = initrd_get_data_offset(idx);
-    // Copy to 0x10000
+    // Copy to the user program page (one sector at most)
+    if size > 4096 { size = 4096; }
     var i: i64 = 0;
     while i < size {
-        p_mem_write8(0x10000 + i, p_mem_read8(INITRD_BUF + doff + i));
+        p_mem_write8(LM_USER_PROGRAM + i, p_mem_read8(INITRD_BUF + doff + i));
         i = i + 1;
     }
-    // Enter user mode
-    p_enter_user_mode(0x10000, 0x12000);
-    return 0;  // never reached
+    enter_user_mode(LM_USER_PROGRAM, LM_USER_STACK);
+    return 0;
 }
 
 pub fn sys_wait(pid: i64) -> i64 {
-    // Phase 3: Wait — check if a child process has exited (zombie state).
-    // In a real OS, this would block. For now, check immediately.
+    // Wait: check whether the process has exited (zombie state). This only
+    // polls; nothing blocks on it.
     var i: i64 = 0;
     while i < MAX_PROCS {
         var base: i64 = PROC_TABLE + i * PROC_ENTRY_SIZE;
-        if p_mem_read64(base) == pid {
-            var state: i64 = p_mem_read64(base + 8);
+        if p_mem_read64(base + PROC_OFF_PID) == pid {
+            var state: i64 = p_mem_read64(base + PROC_OFF_STATE);
             if state == PROC_STATE_ZOMBIE {
-                // Reap the zombie
-                p_mem_write64(base, 0);  // clear pid
-                p_mem_write64(base + 8, 0);  // clear state
+                // Reap the zombie: the whole descriptor is free again
+                var j: i64 = 0;
+                while j < PROC_ENTRY_SIZE {
+                    p_mem_write8(base + j, 0);
+                    j = j + 1;
+                }
                 return pid;  // child exited
             }
             return 0;  // child still running
@@ -351,14 +383,15 @@ pub fn sys_wait(pid: i64) -> i64 {
 }
 
 pub fn sys_kill(pid: i64, sig: i64) -> i64 {
-    // Phase 3: Kill — mark a process as zombie and destroy its address space.
-    // Signal 9 (SIGKILL) terminates the process.
-    if sig != 9 { return 0; }  // only SIGKILL for now
+    // Kill: mark a process as zombie and destroy its address space.
+    // Signal 9 (SIGKILL) is the only signal with an effect.
+    if sig != 9 { return 0; }
+    if pid <= 1 { return -1; }  // the shell itself cannot be killed
     var i: i64 = 0;
     while i < MAX_PROCS {
         var base: i64 = PROC_TABLE + i * PROC_ENTRY_SIZE;
-        if p_mem_read64(base) == pid {
-            p_mem_write64(base + 8, PROC_STATE_ZOMBIE);
+        if p_mem_read64(base + PROC_OFF_PID) == pid {
+            p_mem_write64(base + PROC_OFF_STATE, PROC_STATE_ZOMBIE);
             // Destroy the address space
             vm_destroy_address_space(i);
             return 0;
@@ -394,60 +427,46 @@ pub fn sys_pipe() -> i64 {
 }
 
 pub fn sys_shmget(key: i64, size: i64, flags: i64) -> i64 {
-    // G21: Allocate shared memory — return virtual address
-    // Use a fixed shared memory region at 0x200000
-    var current: i64 = p_mem_read64(0x6C0);
-    if current == 0 { current = 0x200000; }
+    // Allocate shared memory: bump upwards from 0x200000
+    var current: i64 = p_mem_read64(LM_SHM_NEXT);
+    if current == 0 { current = LM_SHM_BASE; }
     var aligned: i64 = (size + 0xFFF) & 0xFFFFFFFFFFFFF000;
     var result: i64 = current;
-    p_mem_write64(0x6C0, current + aligned);
+    p_mem_write64(LM_SHM_NEXT, current + aligned);
     return result;
 }
 
-// Load and run a user-mode program from disk sector 1.
-// The user program is a flat binary loaded at 0x10000.
-// User stack is at 0x12000 (grows down).
-// The user program writes to VGA at 0xB8000 and calls int 0x80 to exit.
+// ─── Ring 3 ───────────────────────────────────────────────────────────────
+// User mode is not available in this build. The compiler's boot code gives
+// ring 3 two mapped pages (the program at 0x10000 and VGA text) with no
+// kernel, IDT or stack inside them, and installs no system-call gate, so a
+// program that left ring 0 could never return: its first interrupt cannot be
+// delivered. Programs are loaded and reported, not started.
+pub fn enter_user_mode(entry: i64, stack: i64) -> void {
+    con_puts("Not started: this build has no user mode (the boot code\n");
+    con_puts("installs no system-call gate and maps no stack for ring 3).\n");
+}
+
+// `run`: load the flat user program from disk sector 1 to 0x10000.
+// User stack would be 0x12000 (grows down).
 pub fn cmd_run() -> void {
     con_putc(10);
-    // "Loading user program from sector 1..."
-    con_putc(76); con_putc(111); con_putc(97); con_putc(100); con_putc(105);
-    con_putc(110); con_putc(103); con_putc(32); con_putc(117); con_putc(115);
-    con_putc(101); con_putc(114); con_putc(32); con_putc(112); con_putc(114);
-    con_putc(111); con_putc(103); con_putc(114); con_putc(97); con_putc(109);
-    con_putc(32); con_putc(102); con_putc(114); con_putc(111); con_putc(109);
-    con_putc(32); con_putc(115); con_putc(101); con_putc(99); con_putc(116);
-    con_putc(111); con_putc(114); con_putc(32); con_putc(49); con_putc(46); con_putc(46); con_putc(46);
-    con_putc(10);
+    con_puts("Loading user program from sector 1...\n");
 
-    // Load user program from disk sector 1 to address 0x10000
-    var result: i64 = ata_read_sector(1, 0x10000);
+    // Load user program from disk sector 1 to the user program page
+    var result: i64 = ata_read_sector(1, LM_USER_PROGRAM);
     if result != 0 {
-        // "Failed to load user program"
-        con_putc(70); con_putc(97); con_putc(105); con_putc(108); con_putc(101);
-        con_putc(100); con_putc(32); con_putc(116); con_putc(111); con_putc(32);
-        con_putc(108); con_putc(111); con_putc(97); con_putc(100); con_putc(32);
-        con_putc(117); con_putc(115); con_putc(101); con_putc(114); con_putc(32);
-        con_putc(112); con_putc(114); con_putc(111); con_putc(103); con_putc(114);
-        con_putc(97); con_putc(109);
-        con_putc(10);
+        con_puts("Failed to load user program (no disk, or nothing at sector 1)\n");
         return;
     }
 
-    // "Entering ring 3 (user mode)..."
-    con_putc(69); con_putc(110); con_putc(116); con_putc(101); con_putc(114);
-    con_putc(105); con_putc(110); con_putc(103); con_putc(32); con_putc(114);
-    con_putc(105); con_putc(110); con_putc(103); con_putc(32); con_putc(51);
-    con_putc(32); con_putc(40); con_putc(117); con_putc(115); con_putc(101);
-    con_putc(114); con_putc(32); con_putc(109); con_putc(111); con_putc(100);
-    con_putc(101); con_putc(41); con_putc(46); con_putc(46); con_putc(46);
+    con_puts("Loaded 512 bytes at 0x10000. First 8: ");
+    var i: i64 = 0;
+    while i < 8 {
+        print_hex(p_mem_read8(LM_USER_PROGRAM + i));
+        con_putc(32);
+        i = i + 1;
+    }
     con_putc(10);
-
-    // Enter user mode: entry at 0x10000, stack at 0x12000
-    // This does iret to ring 3 and never returns.
-    // When the user calls int 0x80, the syscall handler returns to
-    // user_program_done() in the kernel.
-    p_enter_user_mode(0x10000, 0x12000);
-
-    // This code is never reached — p_enter_user_mode does iret
+    enter_user_mode(LM_USER_PROGRAM, LM_USER_STACK);
 }

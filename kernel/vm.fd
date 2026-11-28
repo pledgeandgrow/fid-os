@@ -1,146 +1,144 @@
-// kernel/vm.fd — Virtual memory mapping API
-// Kernel PML4 at 0x70000, PDPT at 0x71000
-// vm_map maps a virtual address to a physical address in kernel page tables.
+// kernel/vm.fd — Virtual memory: 2 MB page mappings and per-process tables
+//
+// The compiler's boot code builds the kernel's page tables: a PML4 at
+// 0x70000 whose first entry points at the PDPT at 0x71000, and four PDs at
+// 0x76000-0x79FFF that identity-map the first 4 GB with 2 MB pages (flags
+// 0x83: present, writable, supervisor). Everything here works at that
+// granularity and never allocates a page inside those tables: the levels
+// above a PD must already exist (vm_map fails otherwise).
+//
+// A per-process address space is a PML4 that starts as a copy of the
+// kernel's lower half. vm_map_user gives it private copies of a shared PDPT
+// and PD the first time it maps something there, so the mapping exists in
+// that process only. Its page-table pages come from a pool that
+// vm_destroy_address_space gives back.
 
 module vm;
 
+use layout;
 use console;
 
+// The kernel's tables (fixed by the boot code)
+pub const KERNEL_PML4: i64 = 0x70000;
+pub const KERNEL_PDPT: i64 = 0x71000;
+
+// Page-table entry bits
+pub const PTE_PRESENT: i64 = 0x01;
+pub const PTE_WRITE: i64 = 0x02;
+pub const PTE_USER: i64 = 0x04;
+pub const PTE_PCD: i64 = 0x10;
+pub const PTE_HUGE: i64 = 0x80;
+pub const PTE_ADDR: i64 = 0xFFFFFFFFFFFFF000;      // a table's address
+pub const PTE_2MB_ADDR: i64 = 0xFFFFFFFFFFE00000;  // a 2 MB page's address
+
+// Address of the PD entry that maps vaddr in the tables whose PML4 is at
+// pml4, or 0 if a level above it is missing (or is itself a huge page).
+// Table addresses are physical ones, which are also virtual here.
+fn pd_entry_addr(pml4: i64, vaddr: i64) -> i64 {
+    var pml4_idx: i64 = (vaddr >> 39) & 0x1FF;
+    var pdpt_idx: i64 = (vaddr >> 30) & 0x1FF;
+    var pd_idx: i64 = (vaddr >> 21) & 0x1FF;
+    var pdpt_entry: i64 = p_mem_read64(pml4 + pml4_idx * 8);
+    if (pdpt_entry & PTE_PRESENT) == 0 { return 0; }
+    var pdpt: i64 = pdpt_entry & PTE_ADDR;
+    var pd_entry: i64 = p_mem_read64(pdpt + pdpt_idx * 8);
+    if (pd_entry & PTE_PRESENT) == 0 { return 0; }
+    if (pd_entry & PTE_HUGE) != 0 { return 0; }  // a 1 GB page: there is no PD
+    return (pd_entry & PTE_ADDR) + pd_idx * 8;
+}
+
+// Map vaddr to paddr in the kernel's tables, as one 2 MB page: both are
+// rounded down to 2 MB. flags may hold PTE_USER, PTE_PCD ...
+// Returns 0, or -1 if the kernel tables do not cover vaddr.
 pub fn vm_map(vaddr: i64, paddr: i64, flags: i64) -> i64 {
-    // PML4 index = bits 39-47
-    var pml4_idx: i64 = (vaddr >> 39) & 0x1FF;
-    // PDPT index = bits 30-38
-    var pdpt_idx: i64 = (vaddr >> 30) & 0x1FF;
-    // PD index = bits 21-29
-    var pd_idx: i64 = (vaddr >> 21) & 0x1FF;
-
-    // Get PML4 entry
-    var pml4_entry: i64 = p_mem_read64(0x70000 + pml4_idx * 8);
-    var pdpt_addr: i64 = pml4_entry & 0xFFFFFFFFFFFFF000;  // mask flags
-    if pdpt_addr == 0 {
-        // Allocate a new PDPT
-        pdpt_addr = 0x74000;  // Use fixed address for new PDPT
-        var i: i64 = 0;
-        while i < 4096 {
-            p_mem_write8(pdpt_addr + i, 0);
-            i = i + 1;
-        }
-        p_mem_write64(0x70000 + pml4_idx * 8, pdpt_addr | 0x3);
-    }
-
-    // Get PDPT entry — check if it's a 1GB huge page (PS bit = 0x80)
-    var pdpt_entry: i64 = p_mem_read64(pdpt_addr + pdpt_idx * 8);
-    if (pdpt_entry & 0x80) != 0 {
-        // It's a 1GB huge page — need to split into a PD with 512 2MB entries
-        // Use a fixed address in the heap area for the new PD
-        var pd_addr: i64 = 0x310000 + pdpt_idx * 0x1000;
-        var phys_base: i64 = pdpt_entry & 0xFFFFFFFFFFE00000;  // 1GB aligned physical
-        var i: i64 = 0;
-        while i < 512 {
-            // Each 2MB entry: present | writable | huge | (user if original had it)
-            var entry_flags: i64 = 0x83;
-            if (pdpt_entry & 0x04) != 0 { entry_flags = entry_flags | 0x04; }  // user bit
-            p_mem_write64(pd_addr + i * 8, (phys_base + i * 0x200000) | entry_flags);
-            i = i + 1;
-        }
-        // Replace PDPT entry: clear PS bit, point to new PD
-        var pdpt_flags: i64 = pdpt_entry & 0x7;  // keep present/writable/user
-        p_mem_write64(pdpt_addr + pdpt_idx * 8, pd_addr | pdpt_flags);
-        pdpt_entry = p_mem_read64(pdpt_addr + pdpt_idx * 8);
-    }
-
-    var pd_addr: i64 = pdpt_entry & 0xFFFFFFFFFFFFF000;
-    if pd_addr == 0 {
-        pd_addr = 0x310000 + pdpt_idx * 0x1000;
-        var i: i64 = 0;
-        while i < 4096 {
-            p_mem_write8(pd_addr + i, 0);
-            i = i + 1;
-        }
-        p_mem_write64(pdpt_addr + pdpt_idx * 8, pd_addr | 0x3);
-    }
-
-    // Set PD entry as 2MB page (PS bit = 0x80)
-    // Present | Writable | PS | flags
-    var pd_flags: i64 = 0x83 | (flags & 0x7F);
-    p_mem_write64(pd_addr + pd_idx * 8, (paddr & 0xFFFFFFFFFFE00000) | pd_flags);
-
-    // Flush TLB for this address
+    var slot: i64 = pd_entry_addr(KERNEL_PML4, vaddr);
+    if slot == 0 { return -1; }
+    p_mem_write64(slot, (paddr & PTE_2MB_ADDR) | PTE_PRESENT | PTE_WRITE | PTE_HUGE | (flags & 0x7F));
     p_invlpg(vaddr);
     return 0;
 }
 
+// Remove the 2 MB mapping of vaddr from the kernel's tables.
 pub fn vm_unmap(vaddr: i64) -> i64 {
-    var pml4_idx: i64 = (vaddr >> 39) & 0x1FF;
-    var pdpt_idx: i64 = (vaddr >> 30) & 0x1FF;
-    var pd_idx: i64 = (vaddr >> 21) & 0x1FF;
-
-    var pml4_entry: i64 = p_mem_read64(0x70000 + pml4_idx * 8);
-    var pdpt_addr: i64 = pml4_entry & 0xFFFFFFFFFFFFF000;
-    if pdpt_addr == 0 { return -1; }
-
-    var pdpt_entry: i64 = p_mem_read64(pdpt_addr + pdpt_idx * 8);
-    var pd_addr: i64 = pdpt_entry & 0xFFFFFFFFFFFFF000;
-    if pd_addr == 0 { return -1; }
-
-    // Clear the PD entry
-    p_mem_write64(pd_addr + pd_idx * 8, 0);
+    var slot: i64 = pd_entry_addr(KERNEL_PML4, vaddr);
+    if slot == 0 { return -1; }
+    p_mem_write64(slot, 0);
     p_invlpg(vaddr);
     return 0;
 }
 
+// `vm`: show the kernel's tables and exercise vm_map / vm_unmap on a 2 MB
+// page of the identity map that nothing uses: 2 GB, beyond the guest's RAM.
 pub fn cmd_vm() -> void {
     con_putc(10);
-    // "VM: verify mapping 0x800000"
-    con_putc(86); con_putc(77); con_putc(58); con_putc(32);
-    con_putc(118); con_putc(101); con_putc(114); con_putc(105); con_putc(102); con_putc(121);
-    con_putc(10);
-    // Test read/write to an already-mapped address (first 1GB is identity-mapped)
-    p_mem_write64(0x800000, 0xDEADBEEF);
-    var val: i64 = p_mem_read64(0x800000);
-    con_putc(79); con_putc(75); con_putc(32); // "OK "
-    print_hex(val);
-    con_putc(10);
-    // Show CR3 (page table base)
-    con_putc(67); con_putc(82); con_putc(51); con_putc(58); con_putc(32); // "CR3: "
+    con_puts("CR3: ");
     print_hex(p_cr3_read());
     con_putc(10);
+    con_puts("PML4[0]: ");
+    print_hex(p_mem_read64(KERNEL_PML4));
+    con_putc(10);
+
+    var alias: i64 = 0x80000000;
+    var r: i64 = vm_map(alias, 0x600000, 0);
+    con_puts("map 0x80000000 -> 0x600000: ");
+    print_dec(r);
+    con_putc(10);
+    if r == 0 {
+        // A write through the alias must land in the physical page
+        p_mem_write64(alias, 0x600DF00D);
+        var seen: i64 = 0;
+        if p_mem_read64(0x600000) == 0x600DF00D { seen = 1; }
+        con_puts("write through the alias found at 0x600000: ");
+        print_dec(seen);
+        con_putc(10);
+        p_mem_write64(0x600000, 0);
+        // The identity mapping back where it was
+        vm_map(alias, alias, 0);
+        con_puts("identity mapping restored\n");
+    }
 }
 
-// ─── Phase 3: Per-process address spaces ─────────────────────────────────
-// Each process gets its own PML4. Kernel mappings (identity-mapped first
-// 4GB) are copied into every new PML4 so kernel code remains accessible.
-// User pages are mapped per-process. CR3 is switched on context switch.
-//
-// Page table page pool: 0x800000 - 0x8FFFFF (1MB = 256 page tables)
-// Per-process PML4 directory: 0x200000 (64 processes × 16 bytes)
-//   [0] pml4_addr: i64 — physical address of the process's PML4
-//   [8] used: i64 — 1 if in use
+// ─── Per-process address spaces ───────────────────────────────────────────
+// Each process slot of PROC_PML4_DIR holds [pml4 address:8][in use:8]. The
+// page tables of a process are 4 KB pages from the pool at LM_PT_POOL_BASE;
+// freed pages form a list through their first 8 bytes.
 
-pub const PROC_PML4_DIR: i64 = 0x230000;
-pub const PT_POOL_BASE: i64 = 0x810000;  // page table page pool
-pub const PT_POOL_END: i64 = 0x8FFFFF;
-pub var pt_pool_next: i64 = 0x810000;
+pub const PROC_PML4_DIR: i64 = LM_PROC_PML4_DIR;
+pub const PROC_PML4_MAX: i64 = 64;
+pub const PT_POOL_BASE: i64 = LM_PT_POOL_BASE;
+pub const PT_POOL_END: i64 = LM_PT_POOL_END;
+pub var pt_pool_next: i64 = LM_PT_POOL_BASE;
+pub var pt_free_head: i64 = 0;
 
-// Initialize the per-process PML4 directory
 pub fn vm_proc_init() -> void {
     var i: i64 = 0;
-    while i < 64 * 16 {
+    while i < PROC_PML4_MAX * 16 {
         p_mem_write8(PROC_PML4_DIR + i, 0);
         i = i + 1;
     }
     pt_pool_next = PT_POOL_BASE;
-    // Process 1 (kernel) uses the existing PML4 at 0x70000
-    p_mem_write64(PROC_PML4_DIR, 0x70000);  // pml4_addr
-    p_mem_write64(PROC_PML4_DIR + 8, 1);    // used
+    pt_free_head = 0;
+    // Slot 0 is the kernel itself: the boot page tables
+    p_mem_write64(PROC_PML4_DIR, KERNEL_PML4);
+    p_mem_write64(PROC_PML4_DIR + 8, 1);
 }
 
-// Allocate a 4KB page table page from the pool
+fn pt_in_pool(addr: i64) -> i64 {
+    if addr >= PT_POOL_BASE && addr < PT_POOL_END { return 1; }
+    return 0;
+}
+
+// A zeroed 4 KB page for a page table: from the free list, else the next
+// page of the pool. Returns 0 when the pool is exhausted.
 fn pt_alloc() -> i64 {
-    if pt_pool_next >= PT_POOL_END { return 0; }
-    var addr: i64 = pt_pool_next;
-    pt_pool_next = pt_pool_next + 0x1000;
-    // Zero the page
+    var addr: i64 = pt_free_head;
+    if addr != 0 {
+        pt_free_head = p_mem_read64(addr);
+    } else {
+        if pt_pool_next >= PT_POOL_END { return 0; }
+        addr = pt_pool_next;
+        pt_pool_next = pt_pool_next + 0x1000;
+    }
     var i: i64 = 0;
     while i < 4096 {
         p_mem_write8(addr + i, 0);
@@ -149,153 +147,176 @@ fn pt_alloc() -> i64 {
     return addr;
 }
 
-// Create a new address space for a process.
-// Copies kernel mappings (PML4 entries 0-255 = lower 512GB, identity-mapped)
-// from the kernel PML4 into a new PML4.
-// Returns the PML4 physical address, or 0 on failure.
+fn pt_free(addr: i64) -> void {
+    if pt_in_pool(addr) == 0 { return; }
+    p_mem_write64(addr, pt_free_head);
+    pt_free_head = addr;
+}
+
+// Create an address space for process slot `proc_slot`: a new PML4 whose
+// lower 256 entries (the first 512 GB) are the kernel's, so the kernel is
+// mapped identically in every address space. Returns the PML4's address,
+// or 0 if the pool is exhausted or the slot is out of range.
 pub fn vm_create_address_space(proc_slot: i64) -> i64 {
-    // Allocate a new PML4
+    if proc_slot < 0 || proc_slot >= PROC_PML4_MAX { return 0; }
     var new_pml4: i64 = pt_alloc();
     if new_pml4 == 0 { return 0; }
 
-    // Copy kernel mappings: first 256 PML4 entries (lower 512GB)
-    // These are identity-mapped and shared by all processes
     var i: i64 = 0;
     while i < 256 {
-        var entry: i64 = p_mem_read64(0x70000 + i * 8);
-        p_mem_write64(new_pml4 + i * 8, entry);
+        p_mem_write64(new_pml4 + i * 8, p_mem_read64(KERNEL_PML4 + i * 8));
         i = i + 1;
     }
 
-    // Record in the per-process PML4 directory
     p_mem_write64(PROC_PML4_DIR + proc_slot * 16, new_pml4);
     p_mem_write64(PROC_PML4_DIR + proc_slot * 16 + 8, 1);
-
     return new_pml4;
 }
 
-// Switch to a process's address space by loading CR3.
-// Returns the previous CR3 value.
+// Load the PML4 of an address space into CR3. Returns the previous CR3,
+// to be put back with p_cr3_write when the address space is left.
 pub fn vm_switch_address_space(pml4_addr: i64) -> i64 {
     var old_cr3: i64 = p_cr3_read();
     p_cr3_write(pml4_addr);
     return old_cr3;
 }
 
-// Get the PML4 address for a process slot
+// The PML4 address recorded for a process slot (0 if none)
 pub fn vm_get_pml4(proc_slot: i64) -> i64 {
+    if proc_slot < 0 || proc_slot >= PROC_PML4_MAX { return 0; }
     return p_mem_read64(PROC_PML4_DIR + proc_slot * 16);
 }
 
-// Map a user page in a specific process's PML4.
-// This is like vm_map but operates on a non-kernel PML4.
+// Map vaddr to paddr (2 MB pages) in the address space whose PML4 is at
+// pml4, for ring 3: the user bit is set on the new entry and on the tables
+// above it. Where that address space still shares a PDPT or a PD with the
+// kernel, it gets a private copy of it first, so the mapping exists in this
+// address space only; the copied entries keep their supervisor-only flags.
+// Returns 0, or -1 if the pool is exhausted.
 pub fn vm_map_user(pml4: i64, vaddr: i64, paddr: i64, flags: i64) -> i64 {
     var pml4_idx: i64 = (vaddr >> 39) & 0x1FF;
     var pdpt_idx: i64 = (vaddr >> 30) & 0x1FF;
     var pd_idx: i64 = (vaddr >> 21) & 0x1FF;
+    var table_flags: i64 = PTE_PRESENT | PTE_WRITE | PTE_USER;
 
-    // Get PML4 entry
-    var pml4_entry: i64 = p_mem_read64(pml4 + pml4_idx * 8);
-    var pdpt_addr: i64 = pml4_entry & 0xFFFFFFFFFFFFF000;
-    if pdpt_addr == 0 {
-        // Allocate a new PDPT
-        pdpt_addr = pt_alloc();
-        if pdpt_addr == 0 { return -1; }
-        p_mem_write64(pml4 + pml4_idx * 8, pdpt_addr | 0x7);  // present | writable | user
+    // Level 1: the PDPT. Missing: a new, empty one. Shared with the kernel
+    // (outside the pool): a private copy, so the mapping stays ours.
+    var pdpt_slot: i64 = pml4 + pml4_idx * 8;
+    var pdpt: i64 = p_mem_read64(pdpt_slot) & PTE_ADDR;
+    if pdpt == 0 || pt_in_pool(pdpt) == 0 {
+        var own: i64 = pt_alloc();
+        if own == 0 { return -1; }
+        var i: i64 = 0;
+        while pdpt != 0 && i < 512 {
+            p_mem_write64(own + i * 8, p_mem_read64(pdpt + i * 8));
+            i = i + 1;
+        }
+        pdpt = own;
+        p_mem_write64(pdpt_slot, pdpt | table_flags);
     }
 
-    // Get PDPT entry
-    var pdpt_entry: i64 = p_mem_read64(pdpt_addr + pdpt_idx * 8);
-    var pd_addr: i64 = pdpt_entry & 0xFFFFFFFFFFFFF000;
-    if pd_addr == 0 {
-        pd_addr = pt_alloc();
-        if pd_addr == 0 { return -1; }
-        p_mem_write64(pdpt_addr + pdpt_idx * 8, pd_addr | 0x7);  // present | writable | user
+    // Level 2: the PD, the same way
+    var pd_slot: i64 = pdpt + pdpt_idx * 8;
+    var pd_entry: i64 = p_mem_read64(pd_slot);
+    if (pd_entry & PTE_HUGE) != 0 { return -1; }  // a 1 GB page: not split here
+    var pd: i64 = pd_entry & PTE_ADDR;
+    if pd == 0 || pt_in_pool(pd) == 0 {
+        var own: i64 = pt_alloc();
+        if own == 0 { return -1; }
+        var i: i64 = 0;
+        while pd != 0 && i < 512 {
+            p_mem_write64(own + i * 8, p_mem_read64(pd + i * 8));
+            i = i + 1;
+        }
+        pd = own;
+        p_mem_write64(pd_slot, pd | table_flags);
     }
 
-    // Set PD entry as 2MB page (PS bit = 0x80)
-    var pd_flags: i64 = 0x87 | (flags & 0x7F);  // present | writable | huge | user
-    p_mem_write64(pd_addr + pd_idx * 8, (paddr & 0xFFFFFFFFFFE00000) | pd_flags);
-
+    // The 2 MB page itself
+    p_mem_write64(pd + pd_idx * 8,
+                  (paddr & PTE_2MB_ADDR) | PTE_PRESENT | PTE_WRITE | PTE_USER | PTE_HUGE | (flags & 0x7F));
+    // If this is the running address space, drop the old translation
+    if p_cr3_read() == pml4 { p_invlpg(vaddr); }
     return 0;
 }
 
-// Destroy a process's address space (free the PML4 and user page tables).
-// Does NOT free kernel-shared pages (only frees pages allocated from pool).
+// End the address space of a process slot: every page-table page of the
+// pool reachable from its PML4 goes back to the pool.
 pub fn vm_destroy_address_space(proc_slot: i64) -> void {
+    if proc_slot < 0 || proc_slot >= PROC_PML4_MAX { return; }
     var pml4: i64 = p_mem_read64(PROC_PML4_DIR + proc_slot * 16);
     if pml4 == 0 { return; }
 
-    // Free user PDPTs (entries 256-511 are user space)
-    var i: i64 = 256;
+    var i: i64 = 0;
     while i < 512 {
-        var pml4_entry: i64 = p_mem_read64(pml4 + i * 8);
-        var pdpt_addr: i64 = pml4_entry & 0xFFFFFFFFFFFFF000;
-        if pdpt_addr >= PT_POOL_BASE {
-            if pdpt_addr < PT_POOL_END {
-                // Could free PDPTs and PDs here, but for simplicity
-                // we just mark the slot as free. The pool is bump-allocated.
+        var pdpt: i64 = p_mem_read64(pml4 + i * 8) & PTE_ADDR;
+        if pt_in_pool(pdpt) == 1 {
+            var j: i64 = 0;
+            while j < 512 {
+                var pd_entry: i64 = p_mem_read64(pdpt + j * 8);
+                if (pd_entry & PTE_HUGE) == 0 {
+                    pt_free(pd_entry & PTE_ADDR);
+                }
+                j = j + 1;
             }
+            pt_free(pdpt);
         }
         i = i + 1;
     }
+    pt_free(pml4);
 
-    // Mark the slot as free
     p_mem_write64(PROC_PML4_DIR + proc_slot * 16, 0);
     p_mem_write64(PROC_PML4_DIR + proc_slot * 16 + 8, 0);
 }
 
-// Test per-process address spaces
+// `vmproc`: two address spaces, a user mapping that exists in one of them
+// only, and a switch into it.
 pub fn cmd_vm_proc() -> void {
     con_putc(10);
-    // "VM Proc test:"
-    con_putc(86); con_putc(77); con_putc(32);  // "VM "
-    con_putc(80); con_putc(114); con_putc(111); con_putc(99);  // "Proc"
-    con_putc(32);
-    con_putc(116); con_putc(101); con_putc(115); con_putc(116); con_putc(58);  // "test:"
-    con_putc(10);
-
-    // Create address space for process slot 2
+    // An address space for process slot 2
     var pml4_2: i64 = vm_create_address_space(2);
-    // "pml4_2="
-    con_putc(112); con_putc(109); con_putc(108); con_putc(52); con_putc(95); con_putc(50); con_putc(61);
+    con_puts("slot 2 pml4: ");
     print_hex(pml4_2);
     con_putc(10);
+    if pml4_2 == 0 {
+        con_puts("no page-table pages left\n");
+        return;
+    }
 
-    // Verify kernel mappings were copied (entry 0 should be non-zero)
-    var entry0: i64 = p_mem_read64(pml4_2);
-    // "entry0="
-    con_putc(101); con_putc(110); con_putc(116); con_putc(114); con_putc(121); con_putc(48); con_putc(61);
-    print_hex(entry0);
-    con_putc(10);
-
-    // Map a user page at 0x40000000 (1GB, in user space)
-    var r: i64 = vm_map_user(pml4_2, 0x40000000, 0x500000, 0);
-    // "map="
-    con_putc(109); con_putc(97); con_putc(112); con_putc(61);
+    // A user page at 0x40000000 backed by physical 0x500000
+    var user_page: i64 = 0x40000000;
+    var r: i64 = vm_map_user(pml4_2, user_page, 0x500000, 0);
+    con_puts("map 0x40000000 -> 0x500000 in slot 2: ");
     print_dec(r);
     con_putc(10);
 
-    // Create address space for process slot 3
+    // A second address space, which gets no such page
     var pml4_3: i64 = vm_create_address_space(3);
-    // "pml4_3="
-    con_putc(112); con_putc(109); con_putc(108); con_putc(52); con_putc(95); con_putc(51); con_putc(61);
+    con_puts("slot 3 pml4: ");
     print_hex(pml4_3);
     con_putc(10);
-
-    // Verify they're different
-    if pml4_2 != pml4_3 {
-        con_putc(79); con_putc(75);  // "OK"
-    } else {
-        con_putc(70); con_putc(65); con_putc(73); con_putc(76);  // "FAIL"
-    }
+    var same: i64 = 0;
+    if pml4_3 == pml4_2 { same = 1; }
+    con_puts("distinct tables: ");
+    print_dec(1 - same);
     con_putc(10);
 
-    // Destroy address space 3
+    // Run under slot 2's tables, write through its user page, come back
+    if r == 0 {
+        var old_cr3: i64 = vm_switch_address_space(pml4_2);
+        p_mem_write64(user_page, 0x12345678);
+        p_cr3_write(old_cr3);
+        var seen: i64 = 0;
+        if p_mem_read64(0x500000) == 0x12345678 { seen = 1; }
+        con_puts("write in slot 2's space found at physical 0x500000: ");
+        print_dec(seen);
+        con_putc(10);
+        p_mem_write64(0x500000, 0);
+    }
+
+    vm_destroy_address_space(2);
     vm_destroy_address_space(3);
-    var pml4_after: i64 = vm_get_pml4(3);
-    // "after_destroy="
-    con_putc(97); con_putc(102); con_putc(116); con_putc(101); con_putc(114); con_putc(61);
-    print_hex(pml4_after);
+    con_puts("slot 2 after destroy: ");
+    print_hex(vm_get_pml4(2));
     con_putc(10);
 }

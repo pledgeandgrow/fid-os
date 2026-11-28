@@ -1,217 +1,162 @@
 # Fides OS
 
-A bare-metal operating system written in [Fides](https://github.com/pledgeandgrow/p-lang).
-
-## What is this?
-
-Fides OS is a separate project from the Fides compiler. It uses the Fides
-language to build a kernel that boots on real hardware (or QEMU) via
-Multiboot2/GRUB. The kernel is a modular, single-address-space,
-identity-mapped bare-metal OS with a built-in interactive shell.
-
-```
-p-lang/          ← The Fides compiler (language)
-  compiler/*.fd    Self-hosted compiler (52 modules)
-  stdlib/*.fd       Language standard library (core, vec, string, ...)
-  release/fides-c3.exe
-
-fides-os/        ← This project (the OS)
-  kernel/*.fd       Kernel source (30+ modules, written in Fides)
-  kernel/shell.fd   Canonical kernel entry point (boots directly)
-  kernel/minimal.fd Minimal bootable kernel (serial output only)
-  docs/             Architecture + roadmap
-  initrd/mkinitrd.c Ramdisk builder
-  Makefile          Build system
-  build-iso.sh      ISO builder (no make required)
-  run-qemu.bat      QEMU launcher for Windows
-```
-
-## Quick Start
-
-### Build the kernel
+A bare-metal x86-64 kernel written in [Fid](https://github.com/pledgeandgrow/fid)
+and built by Fid's self-hosted compiler. One command turns the kernel's
+sources into a bootable image: no C compiler, assembler or linker.
 
 ```bash
-# Using the self-hosted Fides compiler:
-../p-lang/release/fides-c3.exe emit kernel/shell.fd --boot -o build/kernel-raw.bin
-
-# Or using make (handles ELF wrapping + ISO creation):
-make iso
+fid emit kernel/shell.fd --boot --load 0x1000000 -o build/kernel.bin
+qemu-system-x86_64 -kernel build/kernel.bin -m 256 -serial stdio -no-reboot
 ```
 
-This produces a multiboot2-compatible kernel binary (~760 KB), wrapped in
-an ELF for GRUB compatibility.
+## What it is
 
-### Build a bootable ISO
-
-```bash
-# Requires: grub-mkrescue + xorriso + gcc + ld
-make iso
-# Or:
-./build-iso.sh
-```
-
-### Run in QEMU
-
-```bash
-make run
-# Or directly:
-qemu-system-x86_64 -cdrom build/fides-os.iso -m 256 -serial stdio -no-reboot
-```
-
-### On Windows
-
-1. Install [QEMU for Windows](https://qemu.org/download/#windows)
-2. Build the ISO on Linux (or download from releases)
-3. Run: `run-qemu.bat path\to\fides-os.iso`
-
-## Architecture
-
-The kernel entry point is `kernel/shell.fd`, which imports 30+ modules via
-`use` declarations. All modules compile under `--boot` mode with bare-metal
-primitives (i64, port I/O, memory access — no stdlib).
-
-### Boot flow
-
-```
-GRUB → boot trampoline (PE backend)
-         → 32-bit → 64-bit long mode switch
-         → GDT, PAE, page tables, EFER.LME, paging
-         → call main() in shell.fd
-              → init serial, VGA, console
-              → init IDT, PIC, keyboard
-              → init heap, buddy allocator, slab allocator
-              → init process table, scheduler
-              → init FAT32, tmpfs, VFS
-              → init E1000, ARP, TCP/UDP
-              → start interactive shell loop
-```
-
-### Kernel modules
-
-| File | Purpose |
-|------|---------|
-| `shell.fd` | Main entry point + shell loop + command dispatch (50+ commands) |
-| `vga.fd` | VGA text mode output (0xB8000) |
-| `serial.fd` | COM1 serial output (0x3F8) |
-| `console.fd` | Console bridge + input buffer + print utils + capture |
-| `isr.fd` | Interrupt service routines (exceptions + IRQ0–IRQ12) |
-| `keyboard.fd` | Interrupt-driven keyboard + scancode buffer |
-| `kalloc.fd` | Heap + buddy page-frame allocator + slab allocator |
-| `vm.fd` | Virtual memory, page mapping, mmap/munmap, NX/guard pages |
-| `sched.fd` | Process table + cooperative scheduler + priority scheduling |
-| `syscall.fd` | Syscall interface, process descriptors, signals, FD table, pipes |
-| `ata.fd` | ATA/PIO disk driver (LBA28) |
-| `vfs.fd` | FAT32 filesystem + VFS layer + tmpfs + procfs |
-| `initrd.fd` | Initrd ramdisk loading + hierarchical file access |
-| `pci.fd` | PCI bus enumeration |
-| `acpi.fd` | ACPI power management |
-| `mouse.fd` | PS/2 mouse driver |
-| `framebuffer.fd` | VBE framebuffer + 8×16 bitmap font + text rendering |
-| `apic.fd` | APIC interrupt controller |
-| `elf.fd` | ELF executable loader |
-| `net.fd` | E1000 driver + ARP/IPv4/ICMP/UDP/TCP + DNS + DHCP + socket API |
-| `dma.fd` | ATA DMA (bus-master) info |
-| `shell_script.fd` | Shell variables, pipes, redirects |
-| `smp.fd` | SMP boot via LAPIC IPIs + AP trampoline |
-| `audio.fd` | PC speaker + audio tones |
-| `graphics.fd` | Graphics primitives |
-| `gamepad.fd` | Gamepad input |
-| `gameloop.fd` | Game loop + snake game |
-| `gpio.fd` | GPIO support |
-| `button.fd` | Button input |
-| `arm_boot.fd` | ARM Cortex-M target info |
-
-### Memory management
-
-- **Bump allocator** — `p_malloc`/`p_free` (heap at 0x300000)
-- **Buddy page-frame allocator** — multi-order free-page tracking
-  (`buddy_alloc`/`buddy_free`/`buddy_free_pages`)
-- **Slab allocator** — 4 size classes (16/32/64/128 bytes) for small kernel
-  objects (`slab_alloc`/`slab_free`/`slab_free_count`)
-- **Virtual memory** — `vm_map`/`vm_unmap` with 2 MB page splitting
-- **mmap/munmap** — anonymous mapping via `mmap_anon`/`munmap`
-- **Memory protection** — `VM_PROT_READ/WRITE/NX` flags, guard pages,
-  `vm_protect`/`vm_guard`
-
-### Process management
-
-- **Process descriptors** — 64-byte entries with PID, state, entry, pml4,
-  parent PID, priority, child count, exit code, pending signals
-- **fork/wait/kill** — `sys_fork` creates child descriptors, `sys_wait`
-  reaps zombies, `sys_kill` delivers signals (SIGKILL/SIGSTOP/SIGTERM/...)
-- **Signal delivery** — `sig_deliver_pending` checks handlers and applies
-  default actions
-- **Priority scheduling** — `proc_next_by_priority` selects runnable
-  processes by nice level (−20..19)
-- **Cooperative threads** — `kthread_create`/`yield`/`join`/`exit`
-
-### Filesystem
-
-- **FAT32** — full read/write (create/delete files, directory listing)
-- **tmpfs** — in-memory filesystem with create/mkdir/read/write/remove
-- **VFS layer** — `vfs_open`/`vfs_read`/`vfs_write` dispatches to tmpfs
-  (`/tmp/`), procfs (`/proc/`), or FAT32 by path prefix
-- **procfs** — synthetic `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`
-- **Directory ops** — `mkdir`, `rmdir`, `readdir`, `chdir`, `pwd`
-- **FD table** — `sys_open`/`sys_close`/`sys_dup2` with per-process entries
-
-### Networking
-
-- **E1000 driver** — PCI discovery, MMIO, TX/RX rings, MAC from EEPROM
-- **ARP** — request/reply with 16-entry cache
-- **IPv4** — packet construction with checksum
-- **ICMP** — echo request/reply (real ping) with statistics
-- **UDP** — send + receive routing to bound sockets
-- **TCP** — 3-way handshake, data transfer, listen/accept, FIN handling
-- **DNS** — A-record query construction + response parsing
-- **DHCP** — full DORA (DISCOVER → OFFER → REQUEST → ACK)
-- **Socket API** — `sock_socket`/`bind`/`listen`/`accept`/`connect`/
-  `send`/`recv`/`close` wrapping TCP and UDP
-
-### Shell commands (50+)
-
-```
-help, clear, echo, mem, info, time, date, reboot, poweroff, halt,
-malloc, free, heap, buddy, slab, mmap,
-disk, run, elf, ticks,
-ps, procs, threads, sched, nice, kill, fork,
-ls, cat, touch, rm, tmpfs, mkdir, rmdir, tmpwrite, tmpread, pwd, cd,
-net, arp, pstats, dhcp, dhcpd, ping, tcp, listen, dns,
-vm, mouse, apic, acpi, fb, smp, dma, vars, audio, music, gfx, snake,
-gpad, gpio, btn, arm
-```
+- A kernel of 27 modules plus a memory map, about 10,000 lines, that boots
+  to an interactive shell with 67 commands on VGA text and the serial port.
+- Real paths to hardware: the PIT timer and PS/2 keyboard through
+  interrupts, preemptive kernel threads, ATA disk sectors, the PCI bus, and
+  QEMU's E1000 network card with ARP, IPv4, ICMP and an active TCP open.
+- A design exercise: the "fractal kernel" tables (capabilities, messages,
+  domains, drivers). They are data structures with self-test commands and
+  enforce nothing yet; `docs/fractal-vision.md` says what is missing.
 
 ## Status
 
-### What works
+- **Builds** with `fid` 1.0.0+dev (the Nov 27, 2026 build) into a 418 KB
+  Multiboot 1 and 2 image.
+- **Not yet booted in this form.** The compiler repository ran the previous
+  kernel under QEMU until Nov 22, 2026. The current sources were verified by
+  building them and reading the generated code, on a machine without QEMU.
+  `make boot-test` (below) is the check to run first.
+- No testing on real hardware.
 
-- **Full modular kernel boots in QEMU** — `kernel/shell.fd` compiles with
-  the self-hosted Fides compiler (`fides-c3.exe emit --boot`), producing a
-  ~760 KB multiboot2 binary that boots via GRUB into an interactive shell.
-- **30+ kernel modules** — all type-check and link under `--boot` mode.
-- **VGA + framebuffer text output** — 80×25 VGA and VBE framebuffer with
-  8×16 bitmap font.
-- **Interrupt-driven keyboard + mouse** — IDT, PIC remap, scancode buffer.
-- **Memory management** — bump heap, buddy allocator, slab allocator,
-  mmap/munmap, NX/guard pages.
-- **Process management** — process descriptors, fork/wait/kill, signals,
-  priority scheduling (cooperative — preemption blocked by PE backend bug).
-- **FAT32 read/write** — create/delete files, directory listing.
-- **tmpfs + VFS + procfs** — in-memory filesystem, unified VFS dispatch,
-  synthetic /proc files.
-- **E1000 networking** — ARP, IPv4, ICMP ping, UDP send/receive, TCP
-  connections (listen/accept/connect), DNS resolver, DHCP DORA.
-- **Shell scripting** — variables, pipes, redirects, 50+ commands.
-- **SMP trampoline** — AP boot code + LAPIC IPIs (AP1 startup still fails).
+## Quick start
 
-### Known limitations
+Requirements: the compiler (`../p-lang/release/fid`, or `fid` on the PATH,
+or `FID=<path>`), QEMU, and GNU make. For an ISO, also `grub-mkrescue` and
+`xorriso`.
 
-- **Preemptive scheduling** — blocked by PE backend interrupt handler code
-  layout bug; scheduler is cooperative only.
-- **SMP AP startup** — AP1 times out; root cause unresolved.
-- **AHCI/SATA DMA** — blocked by the same PE backend bug.
-- **No real hardware testing** — QEMU only.
+```bash
+make                 # build/kernel.bin
+make run-kernel      # boot it directly in QEMU
+make boot-test       # build both kernels, boot each, check COM1
+make check           # type-check the sources in extras/
+make check-caps      # does the compiler check hardware capabilities?
+make minimal         # the 52-line kernel: one line on COM1
+make iso             # a GRUB ISO (needs grub-mkrescue)
+```
+
+Without make:
+
+```bash
+bash scripts/qemu-boot-test.sh            # minimal + shell
+bash scripts/qemu-boot-test.sh shell-input   # also types at the shell
+bash scripts/build-iso.sh
+```
+
+## Tests
+
+`scripts/qemu-boot-test.sh` boots each kernel with `qemu-system-x86_64
+-kernel` and checks what it prints on COM1:
+
+| Case | Must hold |
+|------|-----------|
+| `minimal` | the log is exactly `Hello from Fides OS!` |
+| `shell` | the banner `Fides OS v0.1`, the last line of the command list, and the log ending with the prompt `> ` (the banner alone is printed before any initialisation, so it proves little) |
+| `shell-input` | the same kernel, typed at through the PS/2 keyboard: `echo hi` prints ` hi`, `mem` prints the memory map and a timer tick count above 0 |
+
+QEMU is taken from the `QEMU` variable, then the PATH; on a Windows host
+without it there, it runs in WSL (`WSL_DISTRO` picks the distribution).
+`SELFTEST=1` checks the matcher on built-in samples. The compiler repository
+runs this same script as one of its own tests
+(`p-lang/scripts/fides-os-boot.sh`), which is why `mem` keeps its first
+line, `Memory: kernel at 0x100000`, beside the true load address.
+
+## The shell
+
+67 commands; `help` lists them and Tab completes a name that begins with
+what was typed.
+
+| Area | Commands |
+|------|----------|
+| General | `help` `clear` `echo` `info` `mem` `time` `date` `ticks` `reboot` `poweroff` `halt` |
+| Memory | `malloc` `free` `heap` `buddy` `slab` `vm` `vmproc` |
+| Threads and processes | `threads` `kt` `sched` `ps` `procs` `nice` `kill` `fork` |
+| Disk and files | `disk` `ls` `cat` `touch` `rm` `ils` `itree` `icat` `run` `elf` |
+| Devices | `pci` `apic` `acpi` `dma` `fb` `mouse` `smp` |
+| Network | `net` `arp` `ping` `pstats` `dhcp` `tcp` |
+| Fractal kernel | `caps` `capfs` `capcon` `capnet` `capkbd` `capfb` `caprtc` `cappci` `msg` `msgfs` `msgcon` `msgproc` `domains` `domtest` `drivers` `drvtest` `drvtest2` |
+
+Scripting: `name=value` and `$name`, `cmd1 ; cmd2`, `cmd1 | cmd2` (the first
+command's output becomes the second's input; no command reads it yet),
+`cmd > file` (writes a new file on a FAT32 disk; `>>` is not supported),
+and command history with the up and down arrows.
+
+## Memory map
+
+Every address the kernel keeps state at is named once, in
+[kernel/layout.fd](kernel/layout.fd), with its size. The modules define
+their constants from those names. `docs/architecture.md` explains the
+layout.
+
+## Hardware capabilities
+
+Each `use` line in `kernel/shell.fd` names the hardware its module may
+touch itself, as capability names the compiler checks: `Port` for I/O
+ports, `PhysMem` for physical memory, `Irq` for interrupts on and off,
+`Paging` for address spaces.
+
+```fid
+use serial with { Port };
+use vm with { PhysMem, Paging };
+```
+
+This needs a compiler with [compiler-patch/](compiler-patch/README.md)
+applied; one without it accepts the names and checks nothing.
+`make check-caps` tells which kind of compiler is on the PATH.
+
+## Repository layout
+
+```
+kernel/           the kernel: shell.fd is the entry point, layout.fd the memory map
+kernel/minimal.fd a second, 52-line kernel
+extras/           sources outside the build (see extras/README.md)
+compiler-patch/  a compiler change the kernel's `use` lines rely on
+docs/             architecture, roadmap, fractal kernel vision
+initrd/           mkinitrd.c: a RAM-disk packer (its binary is not kept)
+iso/              the grub.cfg template
+scripts/          build, boot test and QEMU scripts
+Makefile
+```
+
+## Not in this kernel
+
+These were described by earlier documentation but have no source here:
+tmpfs, procfs and a VFS layer; `mkdir`, `rmdir`, `pwd`, `cd`; a DNS
+resolver; DHCP beyond one DISCOVER; a socket API; TCP listen and accept;
+UDP receive; `mmap` and guard pages; SMP (the `smp` command says "not
+available"). Nor is there user mode: the compiler's boot code gives ring 3
+no system-call gate and no stack, so `run` and `elf` load a program and
+report it without starting it. A framebuffer is drawn only if a loader
+provides one; neither QEMU `-kernel` nor the ISO's GRUB configuration does.
+
+## Booting with a disk
+
+Without a disk the file and initrd commands say so and the rest works. The
+kernel reads a FAT32 volume whose boot sector is sector 0 of the primary ATA
+disk (no partition table), with 512-byte sectors and at most 8 sectors per
+cluster, root directory only, 8.3 names. For example, in Linux or WSL:
+
+```bash
+truncate -s 16M build/testdisk.img
+mkfs.fat -F 32 -S 512 -s 1 build/testdisk.img
+qemu-system-x86_64 -kernel build/kernel.bin -drive format=raw,file=build/testdisk.img,if=ide \
+    -m 256 -serial stdio
+```
+
+then `touch hello` and `echo hi > hello` in the shell, and `ls`, `cat hello`.
+(This recipe has not been run; the file code was checked by reading it.)
 
 ## License
 
-Same as Fides (see p-lang repo).
+Same as Fid (MIT).

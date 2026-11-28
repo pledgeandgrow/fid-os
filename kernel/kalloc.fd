@@ -3,13 +3,21 @@
 
 module kalloc;
 
-pub const HEAP_START: i64 = 0x300000;
-pub const HEAP_END:   i64 = 0x400000;  // 1MB heap
-pub const HEAP_BITMAP: i64 = 0x310000;
-pub const HEAP_MAX_PAGES: i64 = 256;  // 256 pages × 4KB = 1MB heap
+use layout;
+
+// Three allocators live in 0x300000–0x31FFFF, each in its own range
+// (kernel/layout.fd, "Heap"). The first 64 KB belongs to the compiler's
+// p_malloc; kernel code allocates with heap_alloc or page_alloc.
+// heap_alloc: a free-list heap of 28 KB
+pub const HEAP_START: i64 = LM_KHEAP_START;
+pub const HEAP_END:   i64 = LM_KHEAP_END;
+// page_alloc: 8 whole pages, tracked one bitmap byte each
+pub const PAGE_FIRST: i64 = LM_PAGE_FIRST;
+pub const PAGE_COUNT: i64 = 8;  // 8 pages × 4KB
+pub const HEAP_BITMAP: i64 = LM_PAGE_BITMAP;
 pub const PAGE_SIZE: i64 = 4096;
 
-pub var heap_next: i64 = 0x300000;
+pub var heap_next: i64 = LM_KHEAP_START;
 pub var heap_free_list: i64 = 0;  // head of free list (0 = empty)
 
 // Initialize the heap
@@ -18,24 +26,24 @@ pub fn heap_init() {
     heap_free_list = 0;
 }
 
-// Allocate a 4KB-aligned page. Returns physical address or 0 if out of memory.
+// Allocate a 4KB page. Returns its address or 0 if all are taken.
 pub fn page_alloc() -> i64 {
     var i: i64 = 0;
-    while i < HEAP_MAX_PAGES {
+    while i < PAGE_COUNT {
         if p_mem_read8(HEAP_BITMAP + i) == 0 {
             p_mem_write8(HEAP_BITMAP + i, 1);  // mark allocated
-            return HEAP_START + i * PAGE_SIZE;
+            return PAGE_FIRST + i * PAGE_SIZE;
         }
         i = i + 1;
     }
     return 0;  // out of memory
 }
 
-// Free a previously allocated page.
+// Free a page previously returned by page_alloc.
 pub fn page_free(addr: i64) -> void {
-    if addr < HEAP_START { return; }
-    var idx: i64 = (addr - HEAP_START) / PAGE_SIZE;
-    if idx >= HEAP_MAX_PAGES { return; }
+    if addr < PAGE_FIRST { return; }
+    var idx: i64 = (addr - PAGE_FIRST) / PAGE_SIZE;
+    if idx >= PAGE_COUNT { return; }
     p_mem_write8(HEAP_BITMAP + idx, 0);  // mark free
 }
 
@@ -94,17 +102,20 @@ pub fn heap_free(ptr: i64) {
 // ─── Buddy Page-Frame Allocator ──────────────────────────────────────────
 // Manages a contiguous physical region with power-of-two block sizes.
 // Free lists per order: order 0 = 1 page (4KB), order 1 = 2 pages, ... order 10 = 1024 pages.
-// Bitmap at 0x1F0000 tracks allocated state; free-list heads at 0x1F2000.
+// The bitmap tracks allocated state; a free list's head is a 64-bit page
+// index, -1 when empty; a next pointer is a 32-bit index, BUDDY_END when
+// the list ends there (p_mem_read32 zero-extends, so it never reads as -1).
 // Managed region: 0x400000 .. 0x800000 (4MB = 1024 pages), max order 10.
 //
 // This is distinct from the simple bitmap page_alloc above: the buddy
 // allocator splits/coalesces blocks to reduce external fragmentation and
 // tracks free pages by order for O(1) allocation of large regions.
 
-pub const BUDDY_BITMAP: i64 = 0x1F0000;       // 1024 bits = 128 bytes
-pub const BUDDY_FREE_LISTS: i64 = 0x1F2000;   // 11 orders × 8 bytes (head index, -1 = empty)
-pub const BUDDY_NEXT: i64 = 0x1F2100;        // 1024 × 4 bytes: next index in free list
-pub const BUDDY_BASE: i64 = 0x400000;        // managed physical base
+pub const BUDDY_BITMAP: i64 = LM_BUDDY_BITMAP;       // 1024 bits = 128 bytes
+pub const BUDDY_FREE_LISTS: i64 = LM_BUDDY_FREE_LISTS;   // 11 orders × 8 bytes (head index, -1 = empty)
+pub const BUDDY_NEXT: i64 = LM_BUDDY_NEXT;        // 1024 × 4 bytes: next index in free list
+pub const BUDDY_END: i64 = 0xFFFFFFFF;            // what a 32-bit next slot holds at the list's end
+pub const BUDDY_BASE: i64 = LM_BUDDY_BASE;        // managed physical base
 pub const BUDDY_PAGES: i64 = 1024;           // 1024 pages = 4MB
 pub const BUDDY_MAX_ORDER: i64 = 10;         // 2^10 = 1024 pages
 pub var buddy_initialized: i64 = 0;
@@ -160,11 +171,14 @@ fn buddy_is_alloc(index: i64) -> i64 {
 fn buddy_list_remove(order: i64, index: i64) -> void {
     var head: i64 = p_mem_read64(BUDDY_FREE_LISTS + order * 8);
     if head == index {
-        p_mem_write64(BUDDY_FREE_LISTS + order * 8, p_mem_read32(BUDDY_NEXT + index * 4));
+        // The head's 32-bit next becomes the 64-bit head: -1 when it ends
+        var after: i64 = p_mem_read32(BUDDY_NEXT + index * 4);
+        if after == BUDDY_END { after = -1; }
+        p_mem_write64(BUDDY_FREE_LISTS + order * 8, after);
         return;
     }
     var cur: i64 = head;
-    while cur != -1 {
+    while cur != BUDDY_END && cur != -1 {
         var nxt: i64 = p_mem_read32(BUDDY_NEXT + cur * 4);
         if nxt == index {
             p_mem_write32(BUDDY_NEXT + cur * 4, p_mem_read32(BUDDY_NEXT + index * 4));
@@ -264,7 +278,7 @@ pub fn buddy_free_pages() -> i64 {
     var o: i64 = 0;
     while o <= BUDDY_MAX_ORDER {
         var cur: i64 = p_mem_read64(BUDDY_FREE_LISTS + o * 8);
-        while cur != -1 {
+        while cur != BUDDY_END && cur != -1 {
             total = total + (1 << o);
             cur = p_mem_read32(BUDDY_NEXT + cur * 4);
         }
@@ -275,19 +289,19 @@ pub fn buddy_free_pages() -> i64 {
 
 // ─── Slab Allocator ─────────────────────────────────────────────────────
 // For small kernel objects (16/32/64/128 bytes). Each size class has a free
-// list of pre-allocated slots. Metadata at 0x1E0000, slots carved from the
-// buddy-managed region on demand.
+// list of slots carved from a private arena (LM_SLAB_ARENA, 16 KB).
 //
 // Slab cache layout (per size class, 16 bytes of metadata):
 //   [slot_size:8][free_head:8]
 // Free slots form a singly-linked list; the first 8 bytes of a free slot hold
 // the next free slot's address (0 = end).
 
-pub const SLAB_META: i64 = 0x1E0000;       // 4 classes × 16 bytes
-pub const SLAB_ARENA: i64 = 0x1E0100;      // 64KB arena for slab slots
-pub const SLAB_ARENA_END: i64 = 0x1EFFFF;
+pub const SLAB_META: i64 = LM_SLAB_META;       // 4 classes × 16 bytes
+pub const SLAB_ARENA: i64 = LM_SLAB_ARENA;      // 16 KB arena for slab slots
+pub const SLAB_ARENA_END: i64 = LM_SLAB_ARENA_END;
 pub const SLAB_CLASSES: i64 = 4;
-pub var slab_arena_next: i64 = 0x1E0100;
+pub var slab_arena_next: i64 = LM_SLAB_ARENA;
+pub var slab_initialized: i64 = 0;
 
 pub fn slab_init() -> void {
     var i: i64 = 0;
@@ -299,6 +313,7 @@ pub fn slab_init() -> void {
         i = i + 1;
     }
     slab_arena_next = SLAB_ARENA;
+    slab_initialized = 1;
 }
 
 // Pick the smallest slab class >= size. Returns class index or -1.
@@ -314,6 +329,7 @@ fn slab_class_for(size: i64) -> i64 {
 // Allocate a small object of `size` bytes. Returns address or 0.
 pub fn slab_alloc(size: i64) -> i64 {
     if size <= 0 { return 0; }
+    if slab_initialized == 0 { slab_init(); }
     var cls: i64 = slab_class_for(size);
     if cls < 0 { return 0; }  // too large for slab
     var slot_size: i64 = p_mem_read64(SLAB_META + cls * 16);
