@@ -1,0 +1,141 @@
+// kernel/intr.fd — interrupts through the I/O APIC
+//
+// Devices raise interrupt lines; an I/O APIC turns them into messages to a
+// processor's local APIC. That is the way every current PC takes, and the
+// ACPI tables (the MADT) say where the I/O APIC is and how the lines are
+// numbered. The 8259 PIC is the older way, which the compiler's boot code
+// programs and most firmware leaves working — but not all, and not for
+// long: this takes the I/O APIC as soon as the tables give one, and leaves
+// the PIC alone otherwise.
+//
+// The vectors do not change: IRQ0 the timer is 0x20, IRQ1 the keyboard
+// 0x21, IRQ12 the mouse 0x2C. A handler ends its interrupt with intr_eoi,
+// which acknowledges both controllers, whichever raised it.
+//
+// For devices on PCI there is better still (intr.fd's msi_*): the device
+// writes the message itself, and no line is shared.
+
+module intr;
+
+use layout;
+use console;
+use acpi;
+
+// Local APIC registers (the processor's; smp.fd says more of it)
+const INTR_LAPIC_ID: i64 = 0xFEE00020;
+const INTR_LAPIC_EOI: i64 = 0xFEE000B0;
+const INTR_LAPIC_TPR: i64 = 0xFEE00080;
+const INTR_LAPIC_LINT0: i64 = 0xFEE00350;
+const INTR_LAPIC_LINT1: i64 = 0xFEE00360;
+const INTR_LAPIC_SIVR: i64 = 0xFEE000F0;
+
+// The I/O APIC: two registers, the index and the data window
+const IOAPIC_WINDOW: i64 = 0x10;
+
+// Where the I/O APIC is, or 0 (then the 8259 stays the way in)
+pub var ioapic: i64 = 0;
+
+fn ioapic_read(reg: i64) -> i64 {
+    p_mem_write32(ioapic, reg);
+    return p_mem_read32(ioapic + IOAPIC_WINDOW);
+}
+
+fn ioapic_write(reg: i64, value: i64) -> void {
+    p_mem_write32(ioapic, reg);
+    p_mem_write32(ioapic + IOAPIC_WINDOW, value);
+}
+
+// The global interrupt an ISA line is on: the MADT may move it (an
+// "interrupt source override", entry of type 2: bus 0, the line, where)
+fn isa_gsi(irq: i64) -> i64 {
+    var madt: i64 = acpi_madt();
+    if madt != 0 {
+        var at: i64 = madt + 44;
+        var end: i64 = madt + p_mem_read32(madt + 4);
+        while at + 8 <= end {
+            var kind: i64 = p_mem_read8(at);
+            var len: i64 = p_mem_read8(at + 1);
+            if len == 0 {
+                at = end;
+            } else {
+                if kind == 2 && p_mem_read8(at + 2) == 0 && p_mem_read8(at + 3) == irq {
+                    return p_mem_read32(at + 4);
+                }
+                at = at + len;
+            }
+        }
+    }
+    return irq;
+}
+
+// Have global interrupt `gsi` arrive as `vector`, on this processor only
+pub fn intr_route(gsi: i64, vector: i64) -> void {
+    if ioapic == 0 { return; }
+    var dest: i64 = (p_mem_read32(INTR_LAPIC_ID) >> 24) & 0xFF;
+    // Fixed delivery, an edge, active high, not masked
+    ioapic_write(0x10 + 2 * gsi, vector);
+    ioapic_write(0x11 + 2 * gsi, dest << 24);
+}
+
+// Take the interrupts over from the 8259, where there is an I/O APIC
+pub fn intr_init() -> void {
+    ioapic = 0;
+    var madt: i64 = acpi_madt();
+    if madt != 0 {
+        var at: i64 = madt + 44;
+        var end: i64 = madt + p_mem_read32(madt + 4);
+        while at + 8 <= end {
+            var kind: i64 = p_mem_read8(at);
+            var len: i64 = p_mem_read8(at + 1);
+            if len == 0 {
+                at = end;
+            } else {
+                // An I/O APIC (type 1): its address is the second word
+                if kind == 1 && at + 12 <= end && ioapic == 0 {
+                    ioapic = p_mem_read32(at + 4);
+                }
+                at = at + len;
+            }
+        }
+    }
+
+    // This processor's local APIC: on, taking every priority, and its
+    // spurious interrupts (which it raises now and then) harmless
+    p_mem_write32(INTR_LAPIC_SIVR, (p_mem_read32(INTR_LAPIC_SIVR) & 0xFFFFFF00) | 0x100 | 0xFF);
+    p_mem_write32(INTR_LAPIC_TPR, 0);
+    if ioapic == 0 { return; }
+
+    intr_route(isa_gsi(0), 0x20);            // the timer
+    intr_route(isa_gsi(1), 0x21);            // the keyboard
+    intr_route(isa_gsi(12), 0x2C);           // the mouse
+    // The PIC's way into the processor is closed (LINT0 carried it), and
+    // its lines are masked: nothing arrives twice
+    p_mem_write32(INTR_LAPIC_LINT0, 0x10000);
+    p_mem_write32(INTR_LAPIC_LINT1, 0x10000);
+    p_outb(0xA1, 0xFF);
+    p_outb(0x21, 0xFF);
+}
+
+// End an interrupt: said to both controllers, and harmless to the one that
+// did not raise it
+pub fn intr_eoi() -> void {
+    p_outb(0x20, 0x20);
+    p_mem_write32(INTR_LAPIC_EOI, 0);
+}
+
+// ─── Messages from a device (MSI) ────────────────────────────────────────
+// A PCI device that can (xhci.fd, nvme.fd) is told to write a message to
+// the local APIC instead of raising a line: the address and the data below
+// make it interrupt this processor as `vector`. Needs the local APIC on,
+// which intr_init sees to.
+
+// The address a device writes to
+pub fn intr_msi_address() -> i64 {
+    var dest: i64 = (p_mem_read32(INTR_LAPIC_ID) >> 24) & 0xFF;
+    return 0xFEE00000 | (dest << 12);
+}
+
+// What it writes there, for a vector
+pub fn intr_msi_data(vector: i64) -> i64 {
+    return vector;
+}

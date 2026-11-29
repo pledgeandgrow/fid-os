@@ -107,6 +107,11 @@ pub fn fb_init() -> i64 {
     // Try to parse multiboot2 framebuffer info
     var result: i64 = fb_parse_multiboot2();
     if result != 0 {
+        // No boot-loader framebuffer: switch the card into graphics mode
+        // ourselves through the Bochs VBE interface (QEMU's standard VGA).
+        result = fb_bga_init(FB_GFX_WIDTH, FB_GFX_HEIGHT);
+    }
+    if result != 0 {
         // No framebuffer — zero out metadata
         p_mem_write32(FB_ADDR, 0);
         p_mem_write32(FB_ADDR + 4, 0);
@@ -123,8 +128,132 @@ pub fn fb_init() -> i64 {
     p_mem_write32(FB_CURSOR_X + 4, 0);
     p_mem_write32(FB_CURSOR_Y, 0);
     p_mem_write32(FB_CURSOR_Y + 4, 0);
+    // The console mirror is on whenever a mode is active; games turn it
+    // off while they own the screen (LM_FB_INFO + 56, see below)
+    p_mem_write8(LM_FB_INFO + 56, 1);
     // Initialize built-in font
     fb_init_font();
+    return result;
+}
+
+// ─── Bochs Graphics Adapter (BGA) ────────────────────────────────────────
+// QEMU's standard VGA (-vga std, the default) speaks the Bochs VBE
+// interface on ports 0x1CE/0x1CF: a mode is set with four 16-bit writes,
+// no BIOS or boot-loader support needed. The linear framebuffer is the
+// card's PCI BAR0; the first 4 GB are identity-mapped, so it can be
+// written at once. Detection: the ID register reads 0xB0C0..0xB0CF.
+
+pub const BGA_INDEX_PORT: i64 = 0x1CE;
+pub const BGA_DATA_PORT: i64 = 0x1CF;
+pub const BGA_REG_ID: i64 = 0;
+pub const BGA_REG_XRES: i64 = 1;
+pub const BGA_REG_YRES: i64 = 2;
+pub const BGA_REG_BPP: i64 = 3;
+pub const BGA_REG_ENABLE: i64 = 4;
+pub const BGA_ENABLED: i64 = 1;
+pub const BGA_LFB: i64 = 0x40;
+
+pub const FB_GFX_WIDTH: i64 = 1024;
+pub const FB_GFX_HEIGHT: i64 = 768;
+
+fn bga_write(idx: i64, val: i64) {
+    p_outw(BGA_INDEX_PORT, idx);
+    p_outw(BGA_DATA_PORT, val);
+}
+
+fn bga_read(idx: i64) -> i64 {
+    p_outw(BGA_INDEX_PORT, idx);
+    return p_inw(BGA_DATA_PORT);
+}
+
+// PCI config space access (same mechanism as pci.fd; duplicated here so
+// this module does not depend on the scan having run, or on pci.fd at all)
+fn fb_pci_read(bus: i64, dev: i64, func: i64, offset: i64) -> i64 {
+    var addr: i64 = (1 << 31) | (bus << 16) | (dev << 11) | (func << 8) | (offset & 0xFC);
+    p_outl(0xCF8, addr);
+    return p_inl(0xCFC);
+}
+
+fn fb_pci_write(bus: i64, dev: i64, func: i64, offset: i64, val: i64) {
+    var addr: i64 = (1 << 31) | (bus << 16) | (dev << 11) | (func << 8) | (offset & 0xFC);
+    p_outl(0xCF8, addr);
+    p_outl(0xCFC, val);
+}
+
+// Find the first VGA-compatible PCI device (class 3) and return the
+// physical address of its BAR0 — the linear framebuffer — as a positive
+// 32-bit address. -1 when there is none. Also enables memory-space access
+// in the device's command register, in case the firmware did not.
+pub fn fb_find_lfb() -> i64 {
+    var result: i64 = -1;
+    var found: i64 = 0;
+    var bus: i64 = 0;
+    while bus < 256 {
+        if found == 0 {
+            var dev: i64 = 0;
+            while dev < 32 {
+                if found == 0 {
+                    var vendclass: i64 = fb_pci_read(bus, dev, 0, 0);
+                    if (vendclass & 0xFFFF) != 0xFFFF {
+                        var classreg: i64 = fb_pci_read(bus, dev, 0, 8);
+                        var classcode: i64 = (classreg >> 24) & 0xFF;
+                        if classcode == 3 {
+                            var bar0: i64 = fb_pci_read(bus, dev, 0, 0x10);
+                            // memory BAR: bit 0 clear. Mask the type bits
+                            // and keep it a positive 32-bit address.
+                            if (bar0 & 1) == 0 {
+                                result = (bar0 & 0xFFFFFFF0) & 0xFFFFFFFF;
+                                // command register: set bit 1 (memory space)
+                                var cmd: i64 = fb_pci_read(bus, dev, 0, 4);
+                                fb_pci_write(bus, dev, 0, 4, (cmd & 0xFFFF) | 0x2);
+                                found = 1;
+                            }
+                        }
+                    }
+                }
+                dev = dev + 1;
+            }
+        }
+        bus = bus + 1;
+    }
+    return result;
+}
+
+// Switch the card into a 32-bpp linear-framebuffer mode through the Bochs
+// VBE interface and fill in the framebuffer metadata. 0 on success.
+pub fn fb_bga_init(w: i64, h: i64) -> i64 {
+    var result: i64 = -1;
+    var id: i64 = bga_read(BGA_REG_ID);
+    if id >= 0xB0C0 {
+        if id <= 0xB0CF {
+            bga_write(BGA_REG_ENABLE, 0);
+            bga_write(BGA_REG_XRES, w);
+            bga_write(BGA_REG_YRES, h);
+            bga_write(BGA_REG_BPP, 32);
+            bga_write(BGA_REG_ENABLE, BGA_ENABLED | BGA_LFB);
+            var xr: i64 = bga_read(BGA_REG_XRES);
+            var yr: i64 = bga_read(BGA_REG_YRES);
+            var bp: i64 = bga_read(BGA_REG_BPP);
+            if xr == w {
+                if yr == h {
+                    if bp == 32 {
+                        var lfb: i64 = fb_find_lfb();
+                        if lfb > 0 {
+                            fb_set_info(lfb, w, h, 32, w * 4);
+                            result = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return result;
+}
+
+// 1 when a graphics mode is active (a framebuffer exists to draw on)
+pub fn fb_active() -> i64 {
+    var result: i64 = 0;
+    if p_mem_read32(FB_ADDR) != 0 { result = 1; }
     return result;
 }
 
@@ -138,16 +267,37 @@ pub fn fb_putpixel(x: i64, y: i64, color: i64) {
     p_mem_write32(addr + offset, color);
 }
 
-// Fill a rectangle with a solid color
+// Fill a rectangle with a solid color. Fast path for 32 bpp: one write
+// per pixel straight into the scanline, no per-pixel function calls.
 pub fn fb_fillrect(x: i64, y: i64, w: i64, h: i64, color: i64) {
-    var i: i64 = 0;
-    while i < h {
-        var j: i64 = 0;
-        while j < w {
-            fb_putpixel(x + j, y + i, color);
-            j = j + 1;
+    var addr: i64 = fb_read64(FB_ADDR);
+    var pitch: i64 = fb_read64(FB_PITCH);
+    var bpp: i64 = fb_read64(FB_BPP);
+    if addr == 0 { return; }
+    if bpp == 32 {
+        var i: i64 = 0;
+        while i < h {
+            var row: i64 = addr + (y + i) * pitch + x * 4;
+            var j: i64 = 0;
+            while j < w {
+                p_mem_write32(row + j * 4, color);
+                j = j + 1;
+            }
+            i = i + 1;
         }
-        i = i + 1;
+    }
+    if bpp != 32 {
+        if bpp != 0 {
+            var pi: i64 = 0;
+            while pi < h {
+                var pj: i64 = 0;
+                while pj < w {
+                    fb_putpixel(x + pj, y + pi, color);
+                    pj = pj + 1;
+                }
+                pi = pi + 1;
+            }
+        }
     }
 }
 
@@ -376,28 +526,24 @@ pub fn fb_draw_char(x: i64, y: i64, c: i64, fg: i64, bg: i64) {
     }
 }
 
-// Scroll the framebuffer up by one text line (16 pixels)
+// Scroll the framebuffer up by one text line (16 pixels). One forward
+// memory copy of the scanlines — forward is safe because the destination
+// is below the source.
 pub fn fb_scroll() {
     var addr: i64 = fb_read64(FB_ADDR);
     var pitch: i64 = fb_read64(FB_PITCH);
     var w: i64 = fb_read64(FB_WIDTH);
     var h: i64 = fb_read64(FB_HEIGHT);
-    if addr == 0 || w == 0 || h == 0 { return; }
-    var bpp: i64 = fb_read64(FB_BPP);
-    var bytes_per_pixel: i64 = bpp / 8;
+    if addr == 0 { return; }
+    if w == 0 { return; }
+    if h == 0 { return; }
 
-    // Copy pixels from y+16 to y
-    var y: i64 = 0;
-    while y < h - 16 {
-        var x: i64 = 0;
-        while x < w {
-            var src_off: i64 = (y + 16) * pitch + x * bytes_per_pixel;
-            var dst_off: i64 = y * pitch + x * bytes_per_pixel;
-            var pixel: i64 = p_mem_read32(addr + src_off);
-            p_mem_write32(addr + dst_off, pixel);
-            x = x + 1;
-        }
-        y = y + 1;
+    var bytes: i64 = (h - 16) * pitch;
+    var src: i64 = addr + 16 * pitch;
+    var i: i64 = 0;
+    while i < bytes {
+        p_mem_write32(addr + i, p_mem_read32(src + i));
+        i = i + 4;
     }
     // Clear bottom 16 rows
     fb_fillrect(0, h - 16, w, 16, FB_BG_COLOR);
@@ -461,6 +607,173 @@ pub fn fb_set_info(addr: i64, width: i64, height: i64, bpp: i64, pitch: i64) {
     fb_write64(FB_PITCH, pitch);
     fb_write64(FB_CURSOR_X, 0);
     fb_write64(FB_CURSOR_Y, 0);
+}
+
+// ─── Back buffer and game drawing ────────────────────────────────────────
+// Games draw into a packed 32-bpp back buffer in RAM (LM_GFX_BACKBUF) and
+// copy it to the linear framebuffer in one burst per frame (fb_present).
+// The console mirror keeps writing straight to the card; a game owns the
+// screen while it runs and resets the console when it exits.
+
+pub const FB_CONSOLE_FLAG: i64 = LM_FB_INFO + 56;  // 1 byte: mirror console
+
+// Copy the whole back buffer to the linear framebuffer. BGA modes are
+// packed (pitch == width × 4), so the common case is one flat copy of
+// qwords; a boot-loader framebuffer with padding takes the row loop.
+pub fn fb_present() {
+    var lfb: i64 = fb_read64(FB_ADDR);
+    if lfb == 0 { return; }
+    var w: i64 = p_mem_read32(FB_WIDTH);
+    var h: i64 = p_mem_read32(FB_HEIGHT);
+    var pitch: i64 = p_mem_read32(FB_PITCH);
+    var rowbytes: i64 = w * 4;
+    if pitch == rowbytes {
+        var qwords: i64 = (rowbytes * h) / 8;
+        var i: i64 = 0;
+        while i < qwords {
+            p_mem_write64(lfb + i * 8, p_mem_read64(LM_GFX_BACKBUF + i * 8));
+            i = i + 1;
+        }
+    }
+    if pitch != rowbytes {
+        var y: i64 = 0;
+        while y < h {
+            var dst: i64 = lfb + y * pitch;
+            var src: i64 = LM_GFX_BACKBUF + y * rowbytes;
+            var i2: i64 = 0;
+            while i2 < rowbytes {
+                p_mem_write32(dst + i2, p_mem_read32(src + i2));
+                i2 = i2 + 4;
+            }
+            y = y + 1;
+        }
+    }
+}
+
+// Fill the whole back buffer with one color (qword stores, both halves
+// the color — it is 32 bpp, so the high dword is the same pixel)
+pub fn bb_clear(color: i64) {
+    var w: i64 = p_mem_read32(FB_WIDTH);
+    var h: i64 = p_mem_read32(FB_HEIGHT);
+    var total: i64 = w * h;
+    var wide: i64 = (color & 0xFFFFFFFF) * 0x100000000 + (color & 0xFFFFFFFF);
+    var pairs: i64 = total / 2;
+    var i: i64 = 0;
+    while i < pairs {
+        p_mem_write64(LM_GFX_BACKBUF + i * 8, wide);
+        i = i + 1;
+    }
+}
+
+// One clipped pixel in the back buffer
+pub fn bb_pixel(x: i64, y: i64, color: i64) {
+    var w: i64 = p_mem_read32(FB_WIDTH);
+    var h: i64 = p_mem_read32(FB_HEIGHT);
+    var ok: i64 = 1;
+    if x < 0 { ok = 0; }
+    if y < 0 { ok = 0; }
+    if x >= w { ok = 0; }
+    if y >= h { ok = 0; }
+    if ok == 1 {
+        p_mem_write32(LM_GFX_BACKBUF + (y * w + x) * 4, color);
+    }
+}
+
+// A clipped rectangle in the back buffer, fast scanline writes
+pub fn bb_rect(x: i64, y: i64, rw: i64, rh: i64, color: i64) {
+    var width: i64 = p_mem_read32(FB_WIDTH);
+    var height: i64 = p_mem_read32(FB_HEIGHT);
+    var x0: i64 = x;
+    var y0: i64 = y;
+    var x1: i64 = x + rw;
+    var y1: i64 = y + rh;
+    if x0 < 0 { x0 = 0; }
+    if y0 < 0 { y0 = 0; }
+    if x1 > width { x1 = width; }
+    if y1 > height { y1 = height; }
+    if x1 > x0 {
+        if y1 > y0 {
+            var row: i64 = y0;
+            while row < y1 {
+                var base: i64 = LM_GFX_BACKBUF + (row * width + x0) * 4;
+                var col: i64 = x0;
+                while col < x1 {
+                    p_mem_write32(base, color);
+                    base = base + 4;
+                    col = col + 1;
+                }
+                row = row + 1;
+            }
+        }
+    }
+}
+
+// A character in the back buffer at pixel position, scaled scale×, with a
+// transparent background (only the glyph's set bits are drawn)
+pub fn bb_char(x: i64, y: i64, c: i64, fg: i64, scale: i64) {
+    if c < 32 { c = 32; }
+    if c > 127 { c = 32; }
+    var font_off: i64 = FB_FONT_ADDR + (c - 32) * 16;
+    var row: i64 = 0;
+    while row < 16 {
+        var bits: i64 = p_mem_read8(font_off + row);
+        var col: i64 = 0;
+        while col < 8 {
+            if (bits & (0x80 >> col)) != 0 {
+                bb_rect(x + col * scale, y + row * scale, scale, scale, fg);
+            }
+            col = col + 1;
+        }
+        row = row + 1;
+    }
+}
+
+// A NUL-terminated string in the back buffer; newline (10) moves down one
+// glyph row and back to the left edge
+pub fn bb_text(x: i64, y: i64, s: str, fg: i64, scale: i64) {
+    var a: i64 = s as i64;
+    var i: i64 = 0;
+    var cx: i64 = x;
+    var cy: i64 = y;
+    var c: i64 = p_mem_read8(a + i);
+    while c != 0 {
+        if c == 10 {
+            cx = x;
+            cy = cy + 16 * scale;
+        }
+        if c != 10 {
+            bb_char(cx, cy, c, fg, scale);
+            cx = cx + 8 * scale;
+        }
+        i = i + 1;
+        c = p_mem_read8(a + i);
+    }
+}
+
+// A non-negative decimal number in the back buffer (scores, counters)
+pub fn bb_num(x: i64, y: i64, n: i64, fg: i64, scale: i64) {
+    var digits: i64 = 1;
+    var t: i64 = n;
+    while t >= 10 {
+        digits = digits + 1;
+        t = t / 10;
+    }
+    var cx: i64 = x + (digits - 1) * 8 * scale;
+    var m: i64 = n;
+    var i: i64 = 0;
+    while i < digits {
+        var d: i64 = m % 10;
+        bb_char(cx, y, 48 + d, fg, scale);
+        cx = cx - 8 * scale;
+        m = m / 10;
+        i = i + 1;
+    }
+}
+
+// Reset the graphics console after a game: clear the card and put the
+// cursor back home, so the shell prompt is drawn at the top again.
+pub fn fb_console_reset() {
+    fb_clear_screen();
 }
 
 // Framebuffer info command

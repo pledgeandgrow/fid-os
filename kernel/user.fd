@@ -1,0 +1,2108 @@
+// kernel/user.fd — user programs in ring 3
+//
+// A user program runs at privilege level 3 in its own address space: the
+// kernel is mapped in it, supervisor-only, and the program has pages of its
+// own at the start of memory (kernel/layout.fd):
+//
+//   0x10000-0x11FFF  the program (8 KB), put there by the kernel
+//   0x12000-0x13FFF  its stack; the stack pointer starts at 0x14000
+//   0x14000-0x1FFFF  its heap (48 KB); brk moves inside it
+//   0x20000-0x2FFFF  the pages mmap hands out, each backed by a page of its own
+//
+// It asks the kernel with `int 0x80`: rax holds the number, rdi, rsi and
+// rdx the arguments, and the answer comes back in rax.
+//
+//   0 exit(code)                1 write(fd, buffer, length)
+//   2 read(fd, buffer, length)  3 getpid()          4 ticks()
+//   5 brk(delta)                6 mmap(length)     7 sleep(ticks)
+//   8 open(name, flags)         9 close(fd)
+//   10 mail(to, text, length)   11 sms(from, to, text)
+//
+// Descriptors 0, 1 and 2 are the keyboard and the console; open returns
+// from 3 up, for a file of the name space (fs.fd): "/name" is a file of
+// the memory filesystem or of /proc, a name with no slash one of the disk.
+// flags: 0 to read, 1 to write after what the file has, 2 for a new empty
+// file. The flags, the names and the numbers are in user/hello.doc.
+//
+// Capabilities. Nothing here is the program's by right: each call that
+// touches something of the kernel's asks for a capability first, and the
+// answer is -1 without it. The program's capabilities are derived, when it
+// is run, from the kernel's own (capability.fd), as the shell has left them
+// with `grant`: console (write, and the keyboard), files, memory (brk and
+// mmap), and the network — the two calls 10 and 11, which are the kernel's
+// own clients for mail (smtp.fd) and short messages (smpp.fd), as they are.
+// `run 8` and `run 10` show it at work.
+//
+// Entering. run_user saves what a return needs (the registers the compiled
+// code of the caller keeps in registers, its frame pointer, the address and
+// stack to return to), points the TSS at a kernel stack of its own (every
+// interrupt from ring 3 lands on it, so the kernel's own stack is left as it
+// is), and calls p_enter_user_mode, which loads the user tables (0x72000) and
+// iretqs to the program.
+//
+// Leaving. `exit`, or any fault in the program, rewrites the interrupt frame
+// that entered the kernel so that it returns to where the program was
+// started instead: the saved registers go into the frame's register slots
+// and the saved stack and address into its iretq part. The epilogue the
+// compiler gives every @interrupt function (pop the registers, iretq) then
+// lands in ring 0 exactly as if run_user had returned. Esc does the same
+// from the timer interrupt (user_kill), for a program that does not exit.
+//
+// The gate lets interrupts in again at once: a system call may wait for a
+// tick or a key, and both arrive by interrupt. The scheduler may then switch
+// to a kernel thread in the middle of a call, and back; it works by frame
+// and leaves the page tables alone, and the kernel is mapped in the user
+// tables (for ring 0), so nothing else is needed.
+//
+// An interrupt frame, after the compiler's prologue, from the frame pointer
+// (rbp) of the handler: rbp at +0, r15 +8, r14 +16, r13 +24, r12 +32,
+// r11 +40, r10 +48, r9 +56, r8 +64, rdi +72, rsi +80, rdx +88, rcx +96,
+// rbx +104, rax +112, then what iretq returns through: rip +120, cs +128,
+// rflags +136, rsp +144, ss +152.
+
+module user;
+
+use layout;
+use console;
+use keyboard;
+use ata;
+use vm;
+use fs;
+use capability;
+use user_programs;
+use smtp;
+use smpp;
+use sched;
+use elf;
+use rng;
+
+// Fixed by the compiler's boot code (docs/architecture.md, "The compiler")
+const TSS_RSP0: i64 = 0x4004;
+const KERNEL_STACK_TOP: i64 = 0x90000;
+const IDT: i64 = 0x1000;
+const SYSCALL_VECTOR: i64 = 0x80;
+const KERNEL_CS: i64 = 0x08;
+const KERNEL_SS: i64 = 0x10;
+const KERNEL_RFLAGS: i64 = 0x202;
+
+// The program's memory
+const PROGRAM_START: i64 = LM_USER_PROGRAM;
+const PROGRAM_SIZE: i64 = 0x2000;
+const STACK_TOP: i64 = LM_USER_STACK_TOP;
+const USER_HEAP_START: i64 = 0x14000;
+const USER_HEAP_END: i64 = 0x20000;
+const MMAP_START: i64 = 0x20000;
+const MMAP_END: i64 = 0x30000;
+// The kernel's uptime in timer ticks (scheduler state)
+const UPTIME: i64 = LM_SCHED_STATE + 20;
+
+// What returning needs, saved by run_user: [rbx][r12][r13][r14][r15]
+// [the caller's rbp][the address to return to][the caller's rsp]
+const CTX: i64 = LM_USER_CTX;
+
+// The program's open files: 8 entries of 64 bytes, [0] open, [8] kind,
+// [16] what fs_lookup found it to be, [24] its size, [32] where it is read
+// or written, [40] whether it may be written. Descriptor 3 is the first.
+const FDS: i64 = LM_USER_FDS;
+const UFD_MAX: i64 = 8;
+
+// Its capabilities, one handle each: the console, the keyboard, the files,
+// the memory
+const CAPS: i64 = LM_USER_CAPS;
+const CAP_CONSOLE: i64 = 0;
+const CAP_KEYBOARD: i64 = 1;
+const CAP_FILES: i64 = 2;
+const CAP_MEMORY: i64 = 3;
+const CAP_NETWORK: i64 = 4;
+
+// A name copied in from a program
+const NAME: i64 = LM_USER_NAME;
+
+pub var user_active: i64 = 0;        // a program is running in ring 3
+var mmap_next: i64 = MMAP_START;     // the next free page of the mmap area
+// Processes (the end of this file)
+pub var user_lock: i64 = 0;         // a system call is being served: no context switch
+pub var user_in_call: i64 = 0;      // ... in a program's: a fault in it ends the program
+pub var proc_cur: i64 = 0;          // the process whose thread is the current context, 0 if none
+pub var proc_fg: i64 = 0;           // the one the shell waits for (elf), 0 if none
+var proc_tab: i64 = 0;              // a page: PROC_MAX pointers to the processes' pages
+var proc_next_pid: i64 = 1;
+var pr_nx_bit: i64 = 0;             // the no-execute bit of a table entry
+var pr_thread_addr: i64 = 0;        // the code of a process's thread, to know one by
+
+// What programs may be given (cmd_grant)
+pub var allow_console: i64 = 1;
+pub var allow_files: i64 = 1;
+pub var allow_memory: i64 = 1;
+pub var allow_network: i64 = 1;
+
+pub fn user_init() -> void {
+    // The gate of int 0x80: present, an interrupt gate, and ring 3 may call it
+    p_mem_write8(IDT + SYSCALL_VECTOR * 16 + 5, 0xEE);
+    vm_setup_user_space();
+    // The processor's no-execute bit (the top bit of a table entry): from
+    // now on a page can be data without being code (vm_enable_nx)
+    pr_nx_bit = 1 << 63;
+    vm_enable_nx();
+    // The kernel may neither run a program's pages nor touch them unasked
+    vm_enable_smep_smap();
+}
+
+// ─── Capabilities ────────────────────────────────────────────────────────
+
+// The kernel's own capability of a kind: the first with the grant permission
+fn root_cap(cap_type: i64) -> i64 {
+    var h: i64 = 1;
+    while h <= CAP_MAX {
+        if capability_get_type(h) == cap_type {
+            if capability_check(h, CAP_PERM_GRANT) == 1 { return h; }
+        }
+        h = h + 1;
+    }
+    return 0;
+}
+
+// Give the program a capability of a kind with `perms`, if the shell leaves
+// it on; 0 there is a program without it
+fn grant_cap(caps: i64, slot: i64, cap_type: i64, perms: i64, allowed: i64) -> void {
+    var h: i64 = 0;
+    if allowed != 0 {
+        var root: i64 = root_cap(cap_type);
+        if root != 0 { h = capability_grant(root, perms, 0); }
+    }
+    p_mem_write64(caps + slot * 8, h);
+}
+
+// The table of the open files, of the capabilities: the current process's,
+// or the foreground program's
+fn u_fds() -> i64 {
+    if proc_cur != 0 { return proc_cur + PR_FDS; }
+    return FDS;
+}
+
+fn u_caps() -> i64 {
+    if proc_cur != 0 { return proc_cur + PR_CAPS; }
+    return CAPS;
+}
+
+// Where a file name is copied in from the program
+fn u_name() -> i64 {
+    if proc_cur != 0 { return proc_cur + PR_TMPNAME; }
+    return NAME;
+}
+
+// Whether the program holds a capability with a permission
+fn may(slot: i64, perm: i64) -> i64 {
+    return capability_check(p_mem_read64(u_caps() + slot * 8), perm);
+}
+
+// Whether the argument is the literal `lit`
+fn word_is(addr: i64, len: i64, lit: i64) -> i64 {
+    var n: i64 = 0;
+    while p_mem_read8(lit + n) != 0 { n = n + 1; }
+    if n != len { return 0; }
+    var i: i64 = 0;
+    while i < n {
+        if p_mem_read8(addr + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// `grant`: what programs may do; `grant console|files|memory|network on|off`
+pub fn cmd_grant(arg_addr: i64, arg_len: i64) -> void {
+    con_putc(10);
+    if arg_len == 0 {
+        con_puts("console  ");
+        if allow_console != 0 { con_puts("on"); } else { con_puts("off"); }
+        con_putc(10);
+        con_puts("files    ");
+        if allow_files != 0 { con_puts("on"); } else { con_puts("off"); }
+        con_putc(10);
+        con_puts("memory   ");
+        if allow_memory != 0 { con_puts("on"); } else { con_puts("off"); }
+        con_putc(10);
+        con_puts("network  ");
+        if allow_network != 0 { con_puts("on"); } else { con_puts("off"); }
+        con_putc(10);
+        con_puts("grant console|files|memory|network on|off\n");
+        return;
+    }
+    // What is named: the first word, up to a space or the end
+    var which: i64 = 0;
+    var wlen: i64 = 0;
+    while wlen < arg_len && p_mem_read8(arg_addr + wlen) != 32 { wlen = wlen + 1; }
+    if word_is(arg_addr, wlen, "console" as i64) == 1 { which = 1; }
+    if word_is(arg_addr, wlen, "files" as i64) == 1 { which = 2; }
+    if word_is(arg_addr, wlen, "memory" as i64) == 1 { which = 3; }
+    if word_is(arg_addr, wlen, "network" as i64) == 1 { which = 4; }
+    // The word after it, on or off
+    var p: i64 = wlen;
+    while p < arg_len && p_mem_read8(arg_addr + p) == 32 { p = p + 1; }
+    var on: i64 = -1;
+    if word_is(arg_addr + p, arg_len - p, "on" as i64) == 1 { on = 1; }
+    if word_is(arg_addr + p, arg_len - p, "off" as i64) == 1 { on = 0; }
+    if which == 0 || on < 0 {
+        con_puts("grant console|files|memory|network on|off\n");
+        return;
+    }
+    if which == 1 {
+        allow_console = on;
+        con_puts("programs may ");
+        if on == 0 { con_puts("not "); }
+        con_puts("use the console and the keyboard\n");
+    }
+    if which == 2 {
+        allow_files = on;
+        con_puts("programs may ");
+        if on == 0 { con_puts("not "); }
+        con_puts("open files\n");
+    }
+    if which == 4 {
+        allow_network = on;
+        con_puts("programs may ");
+        if on == 0 { con_puts("not "); }
+        con_puts("use the network (mail, sms)");
+        con_putc(10);
+    }
+    if which == 3 {
+        allow_memory = on;
+        con_puts("programs may ");
+        if on == 0 { con_puts("not "); }
+        con_puts("take memory (brk, mmap)\n");
+    }
+}
+
+// ─── Entering and leaving ────────────────────────────────────────────────
+
+// Run the program loaded at 0x10000 (entry is its first instruction) until
+// it exits, and return its exit code.
+pub fn run_user(entry: i64) -> i64 {
+    // What a return needs: the caller's registers that this function must
+    // give back, and where and on what stack to return to. A compiled
+    // function keeps its frame at rbp, with the caller's rbp at [rbp], the
+    // return address at [rbp + 8], and the caller's stack at rbp + 16.
+    var rbp: i64 = p_get_rbp();
+    p_mem_write64(CTX + 40, p_mem_read64(rbp));       // the caller's rbp
+    p_mem_write64(CTX + 48, p_mem_read64(rbp + 8));   // the return address
+    p_mem_write64(CTX + 56, rbp + 16);                // the caller's rsp
+    var r: i64 = 0;
+    unsafe { r = asm!("mov rax, rbx", out("rax") r); }
+    p_mem_write64(CTX, r);
+    unsafe { r = asm!("mov rax, r12", out("rax") r); }
+    p_mem_write64(CTX + 8, r);
+    unsafe { r = asm!("mov rax, r13", out("rax") r); }
+    p_mem_write64(CTX + 16, r);
+    unsafe { r = asm!("mov rax, r14", out("rax") r); }
+    p_mem_write64(CTX + 24, r);
+    unsafe { r = asm!("mov rax, r15", out("rax") r); }
+    p_mem_write64(CTX + 32, r);
+
+    // The tables of ring 3 with their first entry in place (a process
+    // beside the shell swaps that entry for its own), and their own stack
+    // for the interrupts from ring 3
+    p_mem_write64(USER_PML4, USER_PDPT | PTE_PRESENT | PTE_WRITE | PTE_USER);
+    p_mem_write64(TSS_RSP0, LM_USER_INT_STACK_TOP);
+    user_active = 1;
+    p_enter_user_mode(entry, STACK_TOP);
+    // Not reached: the program's exit returns to the caller of run_user
+    return -1;
+}
+
+// Leave the program: the interrupt frame at `hbp` (the frame pointer of the
+// handler that is about to return) is made to take the kernel back to where
+// the program was started, with the registers it had there, and rax = code.
+pub fn user_return_to_kernel(hbp: i64, code: i64) -> void {
+    p_mem_write64(hbp + 112, code);                    // rax
+    p_mem_write64(hbp + 104, p_mem_read64(CTX));       // rbx
+    p_mem_write64(hbp + 32, p_mem_read64(CTX + 8));    // r12
+    p_mem_write64(hbp + 24, p_mem_read64(CTX + 16));   // r13
+    p_mem_write64(hbp + 16, p_mem_read64(CTX + 24));   // r14
+    p_mem_write64(hbp + 8, p_mem_read64(CTX + 32));    // r15
+    p_mem_write64(hbp, p_mem_read64(CTX + 40));        // rbp
+    // The frame iretq returns through: ring 0, the saved stack and address
+    p_mem_write64(hbp + 120, p_mem_read64(CTX + 48));  // rip
+    p_mem_write64(hbp + 128, KERNEL_CS);
+    p_mem_write64(hbp + 136, KERNEL_RFLAGS);
+    p_mem_write64(hbp + 144, p_mem_read64(CTX + 56));  // rsp
+    p_mem_write64(hbp + 152, KERNEL_SS);
+
+    // Back on the kernel's own page tables and interrupt stack
+    p_cr3_write(KERNEL_PML4);
+    p_mem_write64(TSS_RSP0, KERNEL_STACK_TOP);
+    user_active = 0;
+}
+
+// Whether the interrupt frame at `hbp` came from ring 3
+pub fn user_frame(hbp: i64) -> i64 {
+    if (p_mem_read64(hbp + 128) & 3) != 0 { return 1; }
+    return 0;
+}
+
+// A fault in the program (exception `vector`, at address `cr2` for a page
+// fault): say so and end the program.
+pub fn user_fault(hbp: i64, vector: i64, cr2: i64) -> void {
+    if user_in_call == 0 {
+        con_puts("\nrun: the program faulted (");
+    } else {
+        con_puts("\nrun: the program faulted inside the kernel's side of its call (");
+    }
+    if vector == 14 {
+        con_puts("page fault at ");
+        print_hex(cr2);
+        // What was tried: bit 1 a write, bit 4 an instruction fetch; bit 0 says the page is there
+        var err: i64 = p_mem_read64(0x510);
+        con_puts(" (");
+        if (err & 1) == 0 { con_puts("no page mapped"); } else { con_puts("not allowed"); }
+        if (err & 2) != 0 { con_puts(", a write"); }
+        if (err & 16) != 0 { con_puts(", an instruction fetch"); }
+        con_putc(41);
+    }
+    if vector == 13 { con_puts("general protection fault"); }
+    if vector == 6 { con_puts("invalid instruction"); }
+    if vector == 0 { con_puts("divide error"); }
+    if user_in_call != 0 {
+        // Where in the kernel: for `fault` reports and the one who fixes it
+        con_puts("; ip ");
+        print_hex(p_mem_read64(hbp + 120));
+        con_puts(" from ");
+        print_hex(p_mem_read64(p_mem_read64(hbp + 144)));
+        con_puts(" rcx ");
+        print_hex(p_mem_read64(hbp + 96));
+        con_puts(" rdx ");
+        print_hex(p_mem_read64(hbp + 88));
+        if vector == 13 {
+            con_puts(" error ");
+            print_hex(p_mem_read64(0x510));
+        }
+    }
+    con_puts("); the kernel ended it\n");
+    user_lock = 0;
+    if proc_cur != 0 {
+        pr_exit(hbp, -11, 1);
+        return;
+    }
+    user_return_to_kernel(hbp, -11);
+}
+
+// Esc: end the program that is running in ring 3. The shell is waiting for
+// it, so the timer interrupt does this (isr.fd); `hbp` is the frame of it.
+pub fn user_kill(hbp: i64) -> void {
+    con_putc(10);
+    con_puts("run: the program was ended (Esc)");
+    con_putc(10);
+    user_return_to_kernel(hbp, -2);
+}
+
+// ─── The system call ────────────────────────────────────────────────────
+
+// Whether ring 3 may use `len` bytes at `addr`: the program's own memory
+// user_ok_write: where the kernel writes for the program (read): a page it
+// may write. A process beside the shell is asked page by page (its heap and
+// its mmap pages come as needed).
+fn user_ok(addr: i64, len: i64) -> i64 {
+    return user_ok_to(addr, len, 0);
+}
+
+fn user_ok_write(addr: i64, len: i64) -> i64 {
+    return user_ok_to(addr, len, 1);
+}
+
+fn user_ok_to(addr: i64, len: i64, write: i64) -> i64 {
+    // No length the kernel would not add to an address
+    if len < 0 || len > 0x10000000 { return 0; }
+    if proc_cur != 0 { return proc_range_ok(addr, len, write); }
+    if addr < PROGRAM_START { return 0; }
+    if addr + len > MMAP_END { return 0; }
+    return legacy_range_ok(addr, len, write);
+}
+
+// Whether every page of [addr, addr + len) is mapped for ring 3 in the
+// foreground tables (their first 2 MB are one page table), and may be
+// written with `write`. (The pages mmap hands out are mapped only once
+// mmap was asked: a range check alone would let the kernel at a page that
+// is not there.)
+fn legacy_range_ok(addr: i64, len: i64, write: i64) -> i64 {
+    var v: i64 = addr & PTE_ADDR;
+    var end: i64 = addr + len;
+    var need: i64 = PTE_PRESENT | PTE_USER;
+    if write != 0 { need = need | PTE_WRITE; }
+    while v < end {
+        if v < 0 || v >= 0x200000 { return 0; }
+        var e: i64 = p_mem_read64(USER_PT + ((v >> 12) & 0x1FF) * 8);
+        if (e & need) != need { return 0; }
+        v = v + 0x1000;
+    }
+    return 1;
+}
+
+// One character from the keyboard, waiting for it
+fn user_read_key() -> i64 {
+    var ch: i64 = -1;
+    // While it waits, the lock is let go: the timer must get through (Esc
+    // ends the program from there)
+    var held: i64 = user_lock;
+    user_lock = 0;
+    while ch < 0 {
+        var sc: i64 = kbd_process_modifiers(kbd_read_scancode());
+        if sc >= 0 { ch = scancode_to_ascii(sc); }
+    }
+    user_lock = held;
+    return ch;
+}
+
+// Wait for `ticks` timer interrupts, by the clock (a context switch in
+// between must not make the wait longer)
+fn user_wait(ticks: i64) -> void {
+    var start: i64 = p_mem_read32(UPTIME);
+    // While it waits, the lock is let go
+    var held: i64 = user_lock;
+    user_lock = 0;
+    while ((p_mem_read32(UPTIME) - start) & 0xFFFFFFFF) < ticks {
+        p_hlt();
+    }
+    user_lock = held;
+}
+
+// The length of the text ending in a 0 at `addr`, at most `max` — each
+// byte of it checked to be the program's. Returns -1 if it is not theirs,
+// or has no end in `max`.
+fn user_text_len(addr: i64, max: i64) -> i64 {
+    var n: i64 = 0;
+    var len: i64 = -1;
+    while n < max && len < 0 {
+        if user_ok(addr + n, 1) == 0 { return -1; }
+        vm_user_access_begin();
+        if p_mem_read8(addr + n) == 0 { len = n; }
+        vm_user_access_end();
+        n = n + 1;
+    }
+    return len;
+}
+
+fn fd_entry(fd: i64) -> i64 {
+    return u_fds() + (fd - 3) * 64;
+}
+
+// Whether fd is one of the file descriptors
+fn fd_is_file(fd: i64) -> i64 {
+    if fd < 3 { return 0; }
+    if fd >= 3 + UFD_MAX { return 0; }
+    return 1;
+}
+
+// open(name, flags): a file of the name space, as descriptor from 3 up.
+// Returns -1: no such file, no descriptor free, the name is not the
+// program's to read, or it lacks the capability.
+fn user_open(name_ptr: i64, flags: i64) -> i64 {
+    // The name, out of the program's memory: 63 characters at most
+    var len: i64 = 0;
+    var ended: i64 = 0;
+    while ended == 0 && len < 63 {
+        if user_ok(name_ptr + len, 1) == 0 { return -1; }
+        vm_user_access_begin();
+        var c: i64 = p_mem_read8(name_ptr + len);
+        vm_user_access_end();
+        if c == 0 {
+            ended = 1;
+        } else {
+            p_mem_write8(u_name() + len, c);
+            len = len + 1;
+        }
+    }
+    if ended == 0 || len == 0 { return -1; }
+    var need: i64 = CAP_PERM_READ;
+    if flags != 0 { need = CAP_PERM_WRITE; }
+    if may(CAP_FILES, need) == 0 { return -1; }
+    // A new, empty file
+    if flags == 2 {
+        if fs_write_file(u_name(), len, u_name(), 0) != 0 { return -1; }
+    }
+    var kind: i64 = fs_lookup(u_name(), len);
+    if kind == FS_NONE { return -1; }
+    var fd: i64 = 3;
+    while fd < 3 + UFD_MAX && p_mem_read8(fd_entry(fd)) == 1 { fd = fd + 1; }
+    if fd >= 3 + UFD_MAX { return -1; }
+    var fe: i64 = fd_entry(fd);
+    p_mem_write64(fe + 8, kind);
+    p_mem_write64(fe + 16, p_mem_read64(LM_FS_REF));
+    p_mem_write64(fe + 24, p_mem_read64(LM_FS_SIZE));
+    // Writing goes on after what the file has; a new file has nothing
+    var offset: i64 = 0;
+    if flags == 1 { offset = p_mem_read64(LM_FS_SIZE); }
+    p_mem_write64(fe + 32, offset);
+    p_mem_write64(fe + 40, 1);
+    if flags == 0 { p_mem_write64(fe + 40, 0); }
+    p_mem_write8(fe, 1);
+    return fd;
+}
+
+// close(fd)
+fn user_close(fd: i64) -> i64 {
+    if fd_is_file(fd) == 0 { return -1; }
+    var fe: i64 = fd_entry(fd);
+    if p_mem_read8(fe) == 0 { return -1; }
+    p_mem_write8(fe, 0);
+    return 0;
+}
+
+// read(fd, buffer, length): what was read; 0 at the end of a file
+fn user_read(fd: i64, buf: i64, len: i64) -> i64 {
+    if len < 0 { return -1; }
+    if len > 0 && user_ok_write(buf, len) == 0 { return -1; }
+    if fd == 0 {
+        // The keyboard: one character, however many were asked for. (A
+        // process beside the shell has none: the shell's is the user's.)
+        if may(CAP_KEYBOARD, CAP_PERM_READ) == 0 { return -1; }
+        if proc_cur != 0 { return -1; }
+        if len == 0 { return 0; }
+        var key: i64 = user_read_key();
+        vm_user_access_begin();
+        p_mem_write8(buf, key);
+        vm_user_access_end();
+        return 1;
+    }
+    if fd_is_file(fd) == 0 { return -1; }
+    var fe: i64 = fd_entry(fd);
+    if p_mem_read8(fe) == 0 { return -1; }
+    if may(CAP_FILES, CAP_PERM_READ) == 0 { return -1; }
+    vm_user_access_begin();
+    var got: i64 = fs_read_at(p_mem_read64(fe + 8), p_mem_read64(fe + 16),
+                              p_mem_read64(fe + 24), p_mem_read64(fe + 32), buf, len);
+    vm_user_access_end();
+    if got > 0 {
+        p_mem_write64(fe + 32, p_mem_read64(fe + 32) + got);
+    }
+    return got;
+}
+
+// write(fd, buffer, length): what was written
+fn user_write(fd: i64, buf: i64, len: i64) -> i64 {
+    if len < 0 { return -1; }
+    if len > 0 && user_ok(buf, len) == 0 { return -1; }
+    if fd == 1 || fd == 2 {
+        if may(CAP_CONSOLE, CAP_PERM_WRITE) == 0 { return -1; }
+        vm_user_access_begin();
+        con_putn(buf, len);
+        vm_user_access_end();
+        return len;
+    }
+    if fd_is_file(fd) == 0 { return -1; }
+    var fe: i64 = fd_entry(fd);
+    if p_mem_read8(fe) == 0 { return -1; }
+    if p_mem_read64(fe + 40) == 0 { return -1; }
+    if may(CAP_FILES, CAP_PERM_WRITE) == 0 { return -1; }
+    vm_user_access_begin();
+    var n: i64 = fs_write_at(p_mem_read64(fe + 8), p_mem_read64(fe + 16),
+                             p_mem_read64(fe + 32), buf, len);
+    vm_user_access_end();
+    if n > 0 {
+        p_mem_write64(fe + 32, p_mem_read64(fe + 32) + n);
+    }
+    return n;
+}
+
+fn syscall(nr: i64, a1: i64, a2: i64, a3: i64, hbp: i64) -> i64 {
+    if nr == 1 { return user_write(a1, a2, a3); }
+    if nr == 2 { return user_read(a1, a2, a3); }
+    if nr == 3 {                                       // getpid
+        if proc_cur != 0 { return p_mem_read64(proc_cur + PR_PID); }
+        return 1;
+    }
+    if nr == 4 { return p_mem_read32(UPTIME); }        // ticks
+    // brk(delta): the new break, or -1 if it leaves the heap
+    if nr == 5 {
+        if may(CAP_MEMORY, CAP_PERM_WRITE) == 0 { return -1; }
+        // A delta so large that the sum would leave the numbers the kernel
+        // counts with is refused before it is added
+        if a1 > 0x1000000 || a1 < -0x1000000 { return -1; }
+        if proc_cur != 0 { return pr_brk(a1); }
+        var brk: i64 = p_mem_read64(LM_USER_BRK);
+        if brk == 0 { brk = USER_HEAP_START; }
+        var next: i64 = brk + a1;
+        if next < USER_HEAP_START || next > USER_HEAP_END { return -1; }
+        p_mem_write64(LM_USER_BRK, next);
+        return next;
+    }
+    // mmap(length): whole pages, zeroed, backed by pages of their own
+    if nr == 6 {
+        if a1 <= 0 || a1 > 0x10000000 { return -1; }
+        if may(CAP_MEMORY, CAP_PERM_WRITE) == 0 { return -1; }
+        if proc_cur != 0 { return pr_mmap(a1); }
+        var pages: i64 = (a1 + 0xFFF) / 0x1000;
+        if mmap_next + pages * 0x1000 > MMAP_END { return -1; }
+        var first: i64 = mmap_next;
+        var i: i64 = 0;
+        while i < pages {
+            var page: i64 = vm_alloc_page();
+            if page == 0 { return -1; }
+            vm_map_page(USER_PML4, first + i * 0x1000, page, 1);
+            // Data, not code
+            p_mem_write64(USER_PT + (((first + i * 0x1000) >> 12) & 0x1FF) * 8,
+                          p_mem_read64(USER_PT + (((first + i * 0x1000) >> 12) & 0x1FF) * 8) | pr_nx_bit);
+            p_invlpg(first + i * 0x1000);
+            i = i + 1;
+        }
+        mmap_next = first + pages * 0x1000;
+        return first;
+    }
+    if nr == 12 {                                      // random(): the kernel's source
+        return random64();
+    }
+    if nr == 13 {                                      // fork()
+        if proc_cur == 0 { return -1; }
+        return pr_fork(hbp);
+    }
+    if nr == 14 {                                      // exec(name): the program in the file, in its place
+        if proc_cur == 0 { return -1; }
+        var name_len: i64 = user_text_len(a1, 63);
+        if name_len < 0 { return -1; }
+        vm_user_access_begin();
+        var ran: i64 = pr_exec(a1, name_len);
+        vm_user_access_end();
+        if ran == 0 { pr_exec_frame(hbp); }
+        return ran;
+    }
+    if nr == 15 {                                      // wait(pid)
+        if proc_cur == 0 { return -1; }
+        return pr_wait(a1);
+    }
+    if nr == 7 {                                       // sleep(ticks)
+        user_wait(a1);
+        return 0;
+    }
+    if nr == 8 { return user_open(a1, a2); }
+    if nr == 9 { return user_close(a1); }
+    // mail(to, text, length): a message of one line, by smtp.fd
+    // sms(from, to, text): a short message, by smpp.fd. Each 0, or -1.
+    if nr == 10 {
+        if may(CAP_NETWORK, CAP_PERM_WRITE) == 0 { return -1; }
+        var to_len: i64 = user_text_len(a1, 63);
+        if to_len < 0 { return -1; }
+        if a3 <= 0 || a3 > 4000 || user_ok(a2, a3) == 0 { return -1; }
+        vm_user_access_begin();
+        var sent: i64 = smtp_send_text(a1, to_len, a2, a3);
+        vm_user_access_end();
+        return sent;
+    }
+    if nr == 11 {
+        if may(CAP_NETWORK, CAP_PERM_WRITE) == 0 { return -1; }
+        var from_len: i64 = user_text_len(a1, 31);
+        var dest_len: i64 = user_text_len(a2, 20);
+        var text_len: i64 = user_text_len(a3, 70);
+        if from_len < 0 || dest_len < 0 || text_len < 0 { return -1; }
+        vm_user_access_begin();
+        var sent: i64 = smpp_submit(a1, from_len, a2, dest_len, a3, text_len);
+        vm_user_access_end();
+        return sent;
+    }
+    return -1;
+}
+
+@interrupt(0x80) fn syscall_entry() -> void {
+    // Interrupts were off since the gate: a call may wait for one
+    unsafe { asm!("sti"); }
+    var hbp: i64 = 0;
+    unsafe { hbp = asm!("mov rax, rbp", out("rax") hbp); }
+    // The program's registers, as the interrupt saved them
+    var nr: i64 = p_mem_read64(hbp + 112);     // rax
+    var a1: i64 = p_mem_read64(hbp + 72);      // rdi
+    var a2: i64 = p_mem_read64(hbp + 80);      // rsi
+    var a3: i64 = p_mem_read64(hbp + 88);      // rdx
+    if nr == 0 {
+        // exit(code). A process beside the shell ends its thread; one in the
+        // foreground goes back to the kernel: the epilogue's pops and iretq
+        // return to where the program was started
+        user_lock = 0;
+        if proc_cur != 0 {
+            pr_exit(hbp, a1, 0);
+            return;
+        }
+        user_return_to_kernel(hbp, a1);
+        return;
+    }
+    // What the kernel does for the call is not cut through by a switch to
+    // another context; a fault in it ends the program, not the kernel
+    user_lock = 1;
+    user_in_call = 1;
+    p_mem_write64(hbp + 112, syscall(nr, a1, a2, a3, hbp));
+    user_in_call = 0;
+    user_lock = 0;
+}
+
+// Whether the current process was asked to end (`end`, or Esc): for the
+// timer interrupt, which ends it
+pub fn proc_wants_end() -> i64 {
+    if proc_cur == 0 { return 0; }
+    // Asked once: the end is on its way now (the frame it is asked from is
+    // made to return to kthread_exit, which raises this interrupt again)
+    var asked: i64 = p_mem_read64(proc_cur + PR_KILL);
+    p_mem_write64(proc_cur + PR_KILL, 0);
+    return asked;
+}
+
+// ─── Loading programs ───────────────────────────────────────────────────
+
+// Make the address space ready for a program: the program, stack and heap
+// pages are the program's, the mmap area is empty again, the break is at
+// the start of the heap. The memory is zeroed. Its capabilities are derived
+// anew, and it has no open files.
+pub fn user_prepare() -> void {
+    // The stack and the heap are the program's, not executable; the
+    // program's own two pages are (a flat binary: nothing says which of its
+    // bytes are code)
+    var p: i64 = PROGRAM_START;
+    while p < USER_HEAP_END {
+        vm_grant_user_page(p);
+        if p >= LM_USER_STACK {
+            p_mem_write64(USER_PT + ((p >> 12) & 0x1FF) * 8,
+                          p_mem_read64(USER_PT + ((p >> 12) & 0x1FF) * 8) | pr_nx_bit);
+        }
+        var i: i64 = 0;
+        while i < 0x1000 {
+            p_mem_write8(p + i, 0);
+            i = i + 1;
+        }
+        p = p + 0x1000;
+    }
+    var v: i64 = MMAP_START;
+    while v < MMAP_END {
+        var phys: i64 = vm_physical(USER_PML4, v);
+        if phys >= PAGE_POOL_BASE { vm_free_page(phys); }
+        p_mem_write64(USER_PT + ((v >> 12) & 0x1FF) * 8, 0);
+        v = v + 0x1000;
+    }
+    mmap_next = MMAP_START;
+    p_mem_write64(LM_USER_BRK, USER_HEAP_START);
+
+    // No open file of the program before
+    var i: i64 = 0;
+    while i < UFD_MAX * 64 {
+        p_mem_write8(FDS + i, 0);
+        i = i + 1;
+    }
+    // Its capabilities go back, and the new program gets its own
+    i = 0;
+    while i < 5 {
+        capability_revoke(p_mem_read64(CAPS + i * 8));
+        i = i + 1;
+    }
+    grant_cap(CAPS, CAP_CONSOLE, CAP_TYPE_CONSOLE, CAP_PERM_WRITE, allow_console);
+    grant_cap(CAPS, CAP_KEYBOARD, CAP_TYPE_KEYBOARD, CAP_PERM_READ, allow_console);
+    grant_cap(CAPS, CAP_FILES, CAP_TYPE_DISK, CAP_PERM_READ | CAP_PERM_WRITE, allow_files);
+    grant_cap(CAPS, CAP_MEMORY, CAP_TYPE_MEMORY, CAP_PERM_READ | CAP_PERM_WRITE, allow_memory);
+    // The network: the kernel's own capability for the card's registers
+    grant_cap(CAPS, CAP_NETWORK, CAP_TYPE_MMIO, CAP_PERM_READ | CAP_PERM_WRITE, allow_network);
+}
+
+// One hex digit of the built-in programs' bytes
+fn hex_digit(c: i64) -> i64 {
+    if c >= 97 { return c - 87; }      // a to f
+    return c - 48;                     // 0 to 9
+}
+
+// Put a built-in program of `len` bytes (from `bytes`, as hex digits) at
+// the start of its page. Returns 0, or -1 if it does not fit.
+fn user_load(bytes: i64, len: i64) -> i64 {
+    if len <= 0 || len > PROGRAM_SIZE { return -1; }
+    var i: i64 = 0;
+    while i < len {
+        p_mem_write8(PROGRAM_START + i,
+                     hex_digit(p_mem_read8(bytes + i * 2)) * 16 +
+                     hex_digit(p_mem_read8(bytes + i * 2 + 1)));
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Run what is loaded, saying which program it is
+fn user_run_loaded(name: i64, desc: i64) -> void {
+    con_puts("run: ");
+    con_putz(name);
+    con_puts(" (");
+    con_putz(desc);
+    con_puts(")\n");
+    var code: i64 = run_user(PROGRAM_START);
+    con_puts("run: ");
+    con_putz(name);
+    con_puts(" exited with ");
+    print_dec(code);
+    con_putc(10);
+}
+
+// List the built-in programs
+pub fn cmd_programs() -> void {
+    con_putc(10);
+    con_puts("User programs (run N):\n");
+    var n: i64 = 1;
+    while n <= PROGRAM_COUNT {
+        con_puts("  ");
+        print_dec(n);
+        con_puts("  ");
+        con_putz(program_name(n));
+        con_putc(10);
+        con_puts("     ");
+        con_putz(program_desc(n));
+        con_putc(10);
+        n = n + 1;
+    }
+}
+
+// `run`: the first program. `run N`: a built-in program by number.
+// `run /file`: a flat binary from a file, linked at 0x10000.
+pub fn cmd_run(input_len: i64) -> void {
+    con_putc(10);
+    var arg: i64 = 4;
+    while arg < input_len && input_get(arg) == 32 { arg = arg + 1; }
+    var arg_addr: i64 = INPUT_BUF_ADDR + arg;
+    var arg_len: i64 = input_len - arg;
+
+    // An argument of digits, or none, names a built-in program
+    var digits: i64 = 1;
+    var n: i64 = 1;
+    if arg_len > 0 {
+        n = 0;
+        var i: i64 = 0;
+        while i < arg_len {
+            var c: i64 = p_mem_read8(arg_addr + i);
+            if c < 48 || c > 57 {
+                digits = 0;
+            } else {
+                n = n * 10 + (c - 48);
+            }
+            i = i + 1;
+        }
+    }
+    if digits == 1 {
+        if n < 1 || n > PROGRAM_COUNT {
+            con_puts("run: run N runs a built-in program; run /file one from a file\n");
+            cmd_programs();
+            return;
+        }
+        user_prepare();
+        if user_load(program_bytes(n), program_size(n)) != 0 {
+            con_puts("run: the program does not fit\n");
+            return;
+        }
+        user_run_loaded(program_name(n), program_desc(n));
+        return;
+    }
+
+    // A file
+    user_prepare();
+    var got: i64 = fs_read(arg_addr, arg_len, PROGRAM_START, PROGRAM_SIZE);
+    if got <= 0 {
+        con_puts("run: no such file: ");
+        con_putn(arg_addr, arg_len);
+        con_putc(10);
+        return;
+    }
+    con_puts("run: ");
+    con_putn(arg_addr, arg_len);
+    con_puts(" (");
+    print_dec(got);
+    con_puts(" bytes, a flat binary at 0x10000)\n");
+    var code: i64 = run_user(PROGRAM_START);
+    con_puts("run: ");
+    con_putn(arg_addr, arg_len);
+    con_puts(" exited with ");
+    print_dec(code);
+    con_putc(10);
+}
+
+// ─── Processes: programs beside the shell ────────────────────────────────
+// The programs above run one at a time, in the foreground. A *process* is a
+// program that runs beside the shell: `spawn` starts one and answers at
+// once, `jobs` lists them, `end` stops one; `elf` runs one in the foreground
+// (the shell waits). Up to four.
+//
+// Each is a kernel thread of sched.fd whose time is spent in ring 3, and the
+// timer's context switch (isr.fd) moves from one to the other as from any
+// thread, with one thing more: the next one's tables and kernel stack are
+// put in place first (pr_switch).
+//
+// An address space. The page tables of ring 3 are at one place (0x72000,
+// which p_enter_user_mode loads), so the entry for the first 512 GB of them
+// is swapped for each process: that is where a program's memory lies. The
+// rest is the kernel's, as in every address space. The three tables under
+// that entry (for 512 GB, 1 GB and 2 MB) are the process's own, copies of
+// the kernel's where the kernel has them: ring 3 sees the kernel's memory as
+// supervisor pages it cannot touch, and its own as user pages, wherever its
+// program is linked.
+//
+// What a program may do to its pages. An ELF program's segments are mapped
+// as their flags say: code executable and not writable, data writable and
+// not executable (the processor's no-execute bit, vm_enable_nx); a segment
+// that is both is not loaded. A flat binary (run N, or a file that is not an
+// ELF) is one writable, executable whole: nothing says which of its bytes
+// are code. The stack, the heap and what mmap hands out are never
+// executable.
+//
+// What else a process has of its own, in one page of the pool (PR_* below):
+// a kernel stack of 16 KB, on which every interrupt from its ring 3 lands;
+// its open files; its capabilities; its break; the pages that are its own.
+//
+// Leaving. `exit`, a fault, or `end` makes the thread's interrupt frame
+// return to kthread_exit (pr_exit); the scheduler finds the thread done and
+// never comes back to it. What it had goes back to the pool from the shell
+// (proc_reap), which is on the kernel's tables then.
+//
+// The kernel's side of a system call holds a lock (user_lock): the timer
+// interrupt switches contexts only outside it, so what that side uses of the
+// kernel is never shared midway. A call that waits (for a key, for time)
+// lets go of the lock while it waits.
+
+const PROC_MAX: i64 = 4;
+const PR_PD_MAX: i64 = 4;          // page directories of its own, besides the first
+const PR_PT_MAX: i64 = 64;         // page tables it remembers (the first one too)
+// Of a process's page
+const PR_STATE: i64 = 0;           // 0 unused, 1 running, 2 ended (what it had is not yet given back), 3 ended and given back
+const PR_TID: i64 = 8;             // its kernel thread; -1 once that is gone
+const PR_PDPT: i64 = 16;
+const PR_PD0: i64 = 24;
+const PR_PT0: i64 = 32;
+const PR_KTOP: i64 = 40;           // the top of its kernel stack
+const PR_ENTRY: i64 = 64;
+const PR_SP: i64 = 72;
+const PR_EXIT: i64 = 80;
+const PR_KILL: i64 = 88;           // 1: asked to end (`end`, or Esc in the foreground)
+const PR_PID: i64 = 96;
+const PR_HEAP0: i64 = 104;
+const PR_HEAP1: i64 = 112;
+const PR_BRK: i64 = 120;
+const PR_MMAP: i64 = 128;
+const PR_MMAP_END: i64 = 136;
+const PR_CAPS: i64 = 144;          // 5 × 8 bytes
+const PR_NAME: i64 = 192;          // 48 bytes, ended by 0
+const PR_FDS: i64 = 256;           // 8 × 64 bytes
+const PR_PDS: i64 = 768;           // PR_PD_MAX × 16: [the gigabyte's number][the directory]
+const PR_TMPNAME: i64 = 840;       // 64 bytes: a file name copied in
+const PR_BITS: i64 = 1024;         // 1024 bytes: the pages of the pool that are its own
+const PR_PTS: i64 = 2048;          // PR_PT_MAX × 16: the page tables it remembers, each with the address it covers
+const PR_SEG: i64 = 3072;          // 48 bytes: a segment being read
+const PR_FRAME: i64 = 3136;        // 160 bytes: a forked program's registers, as its parent's were
+
+// Where a program that is not flat has its memory
+const PR_STACK_TOP: i64 = 0x80000000;          // 16 pages of stack below 2 GB
+const PR_STACK_PAGES: i64 = 16;
+const PR_HEAP_GAP: i64 = 0x1000000;            // 16 MB after the program, before the heap
+const PR_HEAP_SIZE: i64 = 0x1000000;           // 16 MB
+const PR_MMAP0: i64 = 0x70000000;              // what mmap hands out, to PR_STACK_TOP - 1 MB
+const PR_MMAP1: i64 = 0x7FF00000;
+
+fn pr_zero(addr: i64, len: i64) -> void {
+    var i: i64 = 0;
+    while i < len {
+        p_mem_write8(addr + i, 0);
+        i = i + 1;
+    }
+}
+
+// Once: the table of processes, and the processor's no-execute bit
+fn pr_init() -> void {
+    if proc_tab == 0 {
+        proc_tab = vm_alloc_page();
+        pr_thread_addr = p_mem_read64(pr_thread as i64);
+    }
+}
+
+// A process's page: one that ended and was given back, else a new one in a
+// free place of the table. 0 when there is none.
+fn pr_alloc() -> i64 {
+    // A free place first, so that what `jobs` can say about the ended ones
+    // stays said as long as there is room
+    var slot: i64 = -1;
+    var old: i64 = 0;
+    var i: i64 = 0;
+    while i < PROC_MAX {
+        var p: i64 = p_mem_read64(proc_tab + i * 8);
+        if p == 0 {
+            if slot < 0 { slot = i; }
+        } else {
+            if old == 0 && p_mem_read32(p + PR_STATE) == 3 { old = p; }
+        }
+        i = i + 1;
+    }
+    if slot < 0 {
+        if old == 0 { return 0; }
+        pr_zero(old, 4096);
+        return old;
+    }
+    var q: i64 = vm_alloc_page();
+    if q == 0 { return 0; }
+    p_mem_write64(proc_tab + slot * 8, q);
+    return q;
+}
+
+// The three tables under the swapped entry, as the header says. Returns 0,
+// or -1 (no page for a table left: what was taken is given back).
+fn pr_tables(p: i64) -> i64 {
+    var pdpt: i64 = vm_table_alloc();
+    var pd0: i64 = 0;
+    var pt0: i64 = 0;
+    if pdpt != 0 { pd0 = vm_table_alloc(); }
+    if pd0 != 0 { pt0 = vm_table_alloc(); }
+    if pt0 == 0 {
+        if pdpt != 0 { vm_table_free(pdpt); }
+        if pd0 != 0 { vm_table_free(pd0); }
+        return -1;
+    }
+    var i: i64 = 1;
+    while i < 512 {
+        p_mem_write64(pdpt + i * 8, p_mem_read64(KERNEL_PDPT + i * 8));
+        p_mem_write64(pd0 + i * 8, p_mem_read64(KERNEL_PD0 + i * 8));
+        i = i + 1;
+    }
+    var own: i64 = PTE_PRESENT | PTE_WRITE | PTE_USER;
+    p_mem_write64(pdpt, pd0 | own);
+    p_mem_write64(pd0, pt0 | own);
+    // The first 2 MB, the kernel's low memory, in pages of 4 KB: for ring 0
+    // only (page 0 among them, see vm_setup_user_space)
+    i = 0;
+    while i < 512 {
+        p_mem_write64(pt0 + i * 8, (i * 0x1000) | PTE_PRESENT | PTE_WRITE);
+        i = i + 1;
+    }
+    p_mem_write64(p + PR_PDPT, pdpt);
+    p_mem_write64(p + PR_PD0, pd0);
+    p_mem_write64(p + PR_PT0, pt0);
+    p_mem_write64(p + PR_PTS, pt0);
+    return 0;
+}
+
+// The page directory the process has for gigabyte `idx`, one it already
+// has: its address, or 0
+fn pr_pd_find(p: i64, idx: i64) -> i64 {
+    if idx == 0 { return p_mem_read64(p + PR_PD0); }
+    var i: i64 = 0;
+    while i < PR_PD_MAX {
+        if p_mem_read64(p + PR_PDS + i * 16) == idx { return p_mem_read64(p + PR_PDS + i * 16 + 8); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The same, made if it has none: a copy of what its tables have for that
+// gigabyte (the kernel's directory, or nothing) that is the process's to
+// change. 0 when it cannot have one more.
+fn pr_pd(p: i64, idx: i64) -> i64 {
+    var have: i64 = pr_pd_find(p, idx);
+    if have != 0 { return have; }
+    var slot: i64 = 0;
+    while slot < PR_PD_MAX && p_mem_read64(p + PR_PDS + slot * 16 + 8) != 0 {
+        slot = slot + 1;
+    }
+    if slot >= PR_PD_MAX { return 0; }
+    var own: i64 = vm_table_alloc();
+    if own == 0 { return 0; }
+    var e: i64 = p_mem_read64(p_mem_read64(p + PR_PDPT) + idx * 8);
+    if (e & PTE_PRESENT) != 0 && (e & PTE_HUGE) == 0 {
+        var old: i64 = e & PTE_ADDR;
+        var i: i64 = 0;
+        while i < 512 {
+            p_mem_write64(own + i * 8, p_mem_read64(old + i * 8));
+            i = i + 1;
+        }
+    }
+    p_mem_write64(p_mem_read64(p + PR_PDPT) + idx * 8, own | PTE_PRESENT | PTE_WRITE | PTE_USER);
+    p_mem_write64(p + PR_PDS + slot * 16, idx);
+    p_mem_write64(p + PR_PDS + slot * 16 + 8, own);
+    return own;
+}
+
+// Whether the process remembers the page table `pt` as its own
+fn pr_pt_known(p: i64, pt: i64) -> i64 {
+    var i: i64 = 0;
+    while i < PR_PT_MAX {
+        if p_mem_read64(p + PR_PTS + i * 16) == pt { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Remember a page table as the process's, with the 2 MB of addresses it
+// covers (`base`). Returns 0, or -1: no room
+fn pr_pt_keep(p: i64, pt: i64, base: i64) -> i64 {
+    var i: i64 = 0;
+    while i < PR_PT_MAX {
+        if p_mem_read64(p + PR_PTS + i * 16) == 0 {
+            p_mem_write64(p + PR_PTS + i * 16, pt);
+            p_mem_write64(p + PR_PTS + i * 16 + 8, base);
+            return 0;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// Map the page at vaddr to the page frame paddr, for ring 3, with `flags`:
+// PTE_WRITE where the program may write, the no-execute bit where it may
+// not execute. Returns 0, or -1: not in the first 512 GB, no page left for
+// a table, no room to remember one more.
+fn pr_map(p: i64, vaddr: i64, paddr: i64, flags: i64) -> i64 {
+    if vaddr < 0 { return -1; }
+    if vaddr >= 0x8000000000 { return -1; }
+    var pd: i64 = pr_pd(p, (vaddr >> 30) & 0x1FF);
+    if pd == 0 { return -1; }
+    var slot: i64 = pd + ((vaddr >> 21) & 0x1FF) * 8;
+    var e: i64 = p_mem_read64(slot);
+    var pt: i64 = 0;
+    if (e & PTE_PRESENT) != 0 && (e & PTE_HUGE) == 0 && pr_pt_known(p, e & PTE_ADDR) == 1 {
+        // Its own table is there already
+        pt = e & PTE_ADDR;
+    } else {
+        // Nothing, or a page of 2 MB, or a table of the kernel's: a table
+        // of its own, with the same mapping where there was one
+        pt = vm_table_alloc();
+        if pt == 0 { return -1; }
+        if pr_pt_keep(p, pt, vaddr & 0xFFE00000) != 0 {
+            vm_table_free(pt);
+            return -1;
+        }
+        if (e & PTE_HUGE) != 0 {
+            var base: i64 = e & PTE_2MB_ADDR;
+            var i: i64 = 0;
+            while i < 512 {
+                p_mem_write64(pt + i * 8, (base + i * 0x1000) | PTE_PRESENT | PTE_WRITE);
+                i = i + 1;
+            }
+        } else if (e & PTE_PRESENT) != 0 {
+            // A table of the kernel's: copied, so that the change is the process's
+            var old: i64 = e & PTE_ADDR;
+            var i: i64 = 0;
+            while i < 512 {
+                p_mem_write64(pt + i * 8, p_mem_read64(old + i * 8));
+                i = i + 1;
+            }
+        }
+        p_mem_write64(slot, pt | PTE_PRESENT | PTE_WRITE | PTE_USER);
+    }
+    p_mem_write64(pt + ((vaddr >> 12) & 0x1FF) * 8, (paddr & PTE_ADDR) | PTE_PRESENT | PTE_USER | flags);
+    return 0;
+}
+
+// A page of the pool that is the process's own
+fn pr_own(p: i64, frame: i64) -> void {
+    if frame < PAGE_POOL_BASE { return; }
+    var i: i64 = (frame - PAGE_POOL_BASE) / 0x1000;
+    if i >= PAGE_POOL_COUNT { return; }
+    var byte: i64 = p_mem_read8(p + PR_BITS + i / 8);
+    p_mem_write8(p + PR_BITS + i / 8, byte | (1 << (i % 8)));
+}
+
+// A new, zeroed page of the pool for the process, mapped at vaddr with the
+// flags. Returns 0, or -1 when there is none or the address cannot be mapped.
+fn pr_page(p: i64, vaddr: i64, flags: i64) -> i64 {
+    var frame: i64 = vm_alloc_page();
+    if frame == 0 { return -1; }
+    if pr_map(p, vaddr, frame, flags) != 0 {
+        vm_free_page(frame);
+        return -1;
+    }
+    pr_own(p, frame);
+    return 0;
+}
+
+// The page frame of the page at vaddr, where ring 3 may use it; -1 if there
+// is none such
+fn pr_phys(p: i64, vaddr: i64) -> i64 {
+    if vaddr < 0 { return -1; }
+    if vaddr >= 0x8000000000 { return -1; }
+    var pd: i64 = pr_pd_find(p, (vaddr >> 30) & 0x1FF);
+    if pd == 0 { return -1; }
+    var e: i64 = p_mem_read64(pd + ((vaddr >> 21) & 0x1FF) * 8);
+    if (e & PTE_PRESENT) == 0 { return -1; }
+    if (e & PTE_HUGE) != 0 { return -1; }         // the kernel's: not the program's
+    var t: i64 = p_mem_read64((e & PTE_ADDR) + ((vaddr >> 12) & 0x1FF) * 8);
+    if (t & PTE_PRESENT) == 0 { return -1; }
+    if (t & PTE_USER) == 0 { return -1; }
+    return (t & PTE_ADDR) | (vaddr & 0xFFF);
+}
+
+// Put a flat binary (linked at 0x10000, `len` bytes at `src`) into the
+// process where user.fd has always put a program, its stack, heap and mmap
+// area included: 0x10000-0x2FFFF, 16 pages of its own. Returns 0, or -1.
+fn pr_load_flat(p: i64, src: i64, len: i64) -> i64 {
+    if len <= 0 || len > PROGRAM_SIZE { return -1; }
+    var i: i64 = 0;
+    while i < 16 {
+        var flags: i64 = PTE_WRITE | pr_nx_bit;      // stack and heap: not executable
+        if i < 2 { flags = PTE_WRITE; }              // the program: executable, and writable
+        if pr_page(p, PROGRAM_START + i * 0x1000, flags) != 0 { return -1; }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len {
+        p_mem_write8(pr_phys(p, PROGRAM_START + i), p_mem_read8(src + i));
+        i = i + 1;
+    }
+    p_mem_write64(p + PR_HEAP0, USER_HEAP_START);
+    p_mem_write64(p + PR_HEAP1, USER_HEAP_END);
+    p_mem_write64(p + PR_BRK, USER_HEAP_START);
+    p_mem_write64(p + PR_MMAP, MMAP_START);
+    p_mem_write64(p + PR_MMAP_END, MMAP_END);
+    p_mem_write64(p + PR_ENTRY, PROGRAM_START);
+    p_mem_write64(p + PR_SP, STACK_TOP);
+    return 0;
+}
+
+// Put the ELF program in the buffer (`len` bytes at `buf`) into the process:
+// each loadable segment where its address says and as its flags say, then
+// the stack, and the heap and the mmap area after it. Returns 0; -1 when it
+// is not one this kernel loads (a segment outside the file, or where its
+// memory cannot go); -2 when a segment is both writable and executable;
+// -3 when a page was not to be had.
+fn pr_load_elf(p: i64, buf: i64, len: i64) -> i64 {
+    var top: i64 = 0x100000;
+    var n: i64 = 0;
+    var more: i64 = 1;
+    while more == 1 {
+        var r: i64 = elf_load_segment(buf, len, n, p + PR_SEG);
+        if r <= 0 {
+            more = 0;
+            if r < 0 { return -1; }
+        } else {
+            var flags: i64 = p_mem_read64(p + PR_SEG);
+            if (flags & PF_X) != 0 && (flags & PF_W) != 0 { return -2; }
+            var vaddr: i64 = p_mem_read64(p + PR_SEG + 16);
+            var filesz: i64 = p_mem_read64(p + PR_SEG + 24);
+            var memsz: i64 = p_mem_read64(p + PR_SEG + 32);
+            var last: i64 = vaddr + memsz;
+            // Not under the kernel's low memory, and room for the heap after it
+            if vaddr < 0x10000 || last < vaddr { return -1; }
+            if last > PR_MMAP0 - PR_HEAP_GAP - PR_HEAP_SIZE { return -1; }
+            var map_flags: i64 = pr_nx_bit;              // read, and not executable unless it says so
+            if (flags & PF_W) != 0 { map_flags = PTE_WRITE | pr_nx_bit; }
+            if (flags & PF_W) == 0 && (flags & PF_X) != 0 { map_flags = 0; }
+            var v: i64 = vaddr & PTE_ADDR;
+            var upto: i64 = (last + 0xFFF) & PTE_ADDR;
+            while v < upto {
+                var frame: i64 = vm_alloc_page();
+                if frame == 0 { return -3; }
+                if pr_map(p, v, frame, map_flags) != 0 {
+                    vm_free_page(frame);
+                    return -1;
+                }
+                pr_own(p, frame);
+                // The file's bytes that fall in this page (the rest of the
+                // page is zero, as a segment says it is)
+                var from: i64 = vaddr;
+                if v > from { from = v; }
+                var to: i64 = vaddr + filesz;
+                if to > v + 0x1000 { to = v + 0x1000; }
+                var i: i64 = 0;
+                while from + i < to {
+                    p_mem_write8(frame + (from - v) + i,
+                                 p_mem_read8(buf + p_mem_read64(p + PR_SEG + 8) + (from - vaddr) + i));
+                    i = i + 1;
+                }
+                v = v + 0x1000;
+            }
+            if upto > top { top = upto; }
+            n = n + 1;
+        }
+    }
+    // Where the stack, the heap and the mmap pages go is not the same
+    // twice: an address of this program has to be guessed (its code and
+    // data are where they were linked: nothing here moves a segment)
+    var r: i64 = random64();
+    var stack_top: i64 = PR_STACK_TOP - ((r >> 12) & 0xFF0) * 0x1000;
+    var v: i64 = stack_top - PR_STACK_PAGES * 0x1000;
+    while v < stack_top {
+        if pr_page(p, v, PTE_WRITE | pr_nx_bit) != 0 { return -3; }
+        v = v + 0x1000;
+    }
+    var gap: i64 = PR_HEAP_GAP + ((r >> 28) & 0xFF) * 0x1000;
+    p_mem_write64(p + PR_HEAP0, top + gap);
+    p_mem_write64(p + PR_HEAP1, top + gap + PR_HEAP_SIZE);
+    p_mem_write64(p + PR_BRK, top + gap);
+    var mmap0: i64 = PR_MMAP0 + ((r >> 36) & 0xFFF) * 0x1000;
+    p_mem_write64(p + PR_MMAP, mmap0);
+    // The mmap pages stop short of the stack
+    p_mem_write64(p + PR_MMAP_END, stack_top - 0x10000);
+    var entry: i64 = elf_entry(buf);
+    if entry < 0 || pr_phys(p, entry) < 0 { return -1; }
+    p_mem_write64(p + PR_ENTRY, entry);
+    p_mem_write64(p + PR_SP, stack_top);
+    return 0;
+}
+
+// The length of the text ending in 0 at `addr`, at most `max`
+fn pr_text_len(addr: i64, max: i64) -> i64 {
+    var n: i64 = 0;
+    while n < max && p_mem_read8(addr + n) != 0 {
+        n = n + 1;
+    }
+    return n;
+}
+
+// The capabilities a process starts with, derived as a foreground program's
+fn pr_grant_caps(p: i64) -> void {
+    var caps: i64 = p + PR_CAPS;
+    grant_cap(caps, CAP_CONSOLE, CAP_TYPE_CONSOLE, CAP_PERM_WRITE, allow_console);
+    grant_cap(caps, CAP_KEYBOARD, CAP_TYPE_KEYBOARD, CAP_PERM_READ, allow_console);
+    grant_cap(caps, CAP_FILES, CAP_TYPE_DISK, CAP_PERM_READ | CAP_PERM_WRITE, allow_files);
+    grant_cap(caps, CAP_MEMORY, CAP_TYPE_MEMORY, CAP_PERM_READ | CAP_PERM_WRITE, allow_memory);
+    // The network: the kernel's own capability for the card's registers
+    grant_cap(caps, CAP_NETWORK, CAP_TYPE_MMIO, CAP_PERM_READ | CAP_PERM_WRITE, allow_network);
+}
+
+// Give back what a process had: its pages, its tables, its capabilities.
+// (Called from the shell, on the kernel's tables: never on its own.)
+fn pr_release(p: i64) -> void {
+    var i: i64 = 0;
+    while i < PAGE_POOL_COUNT {
+        if (p_mem_read8(p + PR_BITS + i / 8) & (1 << (i % 8))) != 0 {
+            vm_free_page(PAGE_POOL_BASE + i * 0x1000);
+        }
+        i = i + 1;
+    }
+    pr_zero(p + PR_BITS, 1024);
+    i = 0;
+    while i < PR_PT_MAX {
+        var pt: i64 = p_mem_read64(p + PR_PTS + i * 16);
+        if pt != 0 { vm_table_free(pt); }
+        i = i + 1;
+    }
+    pr_zero(p + PR_PTS, PR_PT_MAX * 16);
+    i = 0;
+    while i < PR_PD_MAX {
+        var pd: i64 = p_mem_read64(p + PR_PDS + i * 16 + 8);
+        if pd != 0 { vm_table_free(pd); }
+        i = i + 1;
+    }
+    pr_zero(p + PR_PDS, PR_PD_MAX * 16);
+    if p_mem_read64(p + PR_PDPT) != 0 { vm_table_free(p_mem_read64(p + PR_PDPT)); }
+    if p_mem_read64(p + PR_PD0) != 0 { vm_table_free(p_mem_read64(p + PR_PD0)); }
+    p_mem_write64(p + PR_PDPT, 0);
+    p_mem_write64(p + PR_PD0, 0);
+    p_mem_write64(p + PR_PT0, 0);
+    i = 0;
+    while i < 5 {
+        capability_revoke(p_mem_read64(p + PR_CAPS + i * 8));
+        i = i + 1;
+    }
+    pr_zero(p + PR_CAPS, 40);
+}
+
+// Start a program as a process: `len` bytes at `src`, an ELF program if
+// they begin with its mark, else a flat binary. Its name is copied in.
+// Returns its number, or -1 (said why).
+fn pr_start(name: i64, name_len: i64, src: i64, len: i64) -> i64 {
+    pr_init();
+    proc_reap();
+    // Until the thread is made and said, no switch to another context: it
+    // must not start before its process is whole
+    user_lock = 1;
+    var r: i64 = pr_build(name, name_len, src, len);
+    user_lock = 0;
+    return r;
+}
+
+fn pr_build(name: i64, name_len: i64, src: i64, len: i64) -> i64 {
+    if proc_tab == 0 {
+        con_puts("spawn: no page for the table of processes\n");
+        return -1;
+    }
+    var p: i64 = pr_alloc();
+    if p == 0 {
+        con_puts("spawn: no place for a program (four at a time; jobs lists them)\n");
+        return -1;
+    }
+    var why: i64 = 0;
+    var is_elf: i64 = elf_is_valid(src);
+    if pr_tables(p) != 0 {
+        why = -3;
+    } else if is_elf == 1 {
+        why = pr_load_elf(p, src, len);
+    } else {
+        why = pr_load_flat(p, src, len);
+    }
+    if why == 0 {
+        // Its kernel stack: four pages next to each other
+        var ks: i64 = vm_alloc_pages(4);
+        if ks == 0 {
+            why = -3;
+        } else {
+            var i: i64 = 0;
+            while i < 4 {
+                pr_own(p, ks + i * 0x1000);
+                i = i + 1;
+            }
+            p_mem_write64(p + PR_KTOP, ks + 4 * 0x1000);
+        }
+    }
+    if why != 0 {
+        pr_release(p);
+        p_mem_write32(p + PR_STATE, 3);
+        if why == -3 { con_puts("spawn: no page left for it\n"); }
+        else if why == -2 { con_puts("spawn: a segment of it is both writable and executable: not loaded\n"); }
+        else if is_elf == 1 { con_puts("spawn: not an ELF program this kernel loads (segments below 1.75 GB, in the file)\n"); }
+        else { con_puts("spawn: a flat binary is at most 8 KB, linked at 0x10000\n"); }
+        return -1;
+    }
+    var i: i64 = 0;
+    while i < 47 && i < name_len {
+        p_mem_write8(p + PR_NAME + i, p_mem_read8(name + i));
+        i = i + 1;
+    }
+    p_mem_write8(p + PR_NAME + i, 0);
+    p_mem_write64(p + PR_PID, proc_next_pid);
+    proc_next_pid = proc_next_pid + 1;
+    pr_grant_caps(p);
+    p_mem_write64(p + PR_TID, -1);
+    p_mem_write32(p + PR_STATE, 1);
+    var tid: i64 = kthread_create(pr_thread_addr, p);
+    if tid < 0 {
+        pr_release(p);
+        p_mem_write32(p + PR_STATE, 3);
+        con_puts("spawn: no thread free\n");
+        return -1;
+    }
+    p_mem_write64(p + PR_TID, tid);
+    con_putn(p + PR_NAME, pr_text_len(p + PR_NAME, 47));
+    con_puts(" started as ");
+    print_dec(p_mem_read64(p + PR_PID));
+    if is_elf == 1 {
+        con_puts(" (an ELF program, entry ");
+        print_hex(p_mem_read64(p + PR_ENTRY));
+        con_putc(41);
+    }
+    con_putc(10);
+    return p_mem_read64(p + PR_PID);
+}
+
+// The thread of a process: enters its program. The switch to this thread
+// has put its tables in place (pr_switch). Never returns.
+fn pr_thread(p: i64) -> void {
+    p_enter_user_mode(p_mem_read64(p + PR_ENTRY), p_mem_read64(p + PR_SP));
+}
+
+// The process whose kernel thread is `tid`, 0 if none. Known from the
+// thread table: a thread whose entry is pr_thread has a process's page for
+// its argument.
+fn pr_by_tid(tid: i64) -> i64 {
+    if proc_tab == 0 || tid < 0 || tid >= KTHREAD_MAX { return 0; }
+    var state: i64 = p_mem_read32(KTHREAD_TABLE + tid * KTHREAD_ENTRY_SIZE);
+    if state == KTHREAD_FREE || state == KTHREAD_DONE { return 0; }
+    return pr_of_thread(tid);
+}
+
+// The process whose thread is `tid`, whatever the thread's state, 0 if none
+fn pr_of_thread(tid: i64) -> i64 {
+    if proc_tab == 0 || tid < 0 || tid >= KTHREAD_MAX { return 0; }
+    var t: i64 = KTHREAD_TABLE + tid * KTHREAD_ENTRY_SIZE;
+    if p_mem_read64(t + KTHREAD_OFF_ENTRY) != pr_thread_addr { return 0; }
+    var p: i64 = p_mem_read64(t + KTHREAD_OFF_ARG);
+    var i: i64 = 0;
+    while i < PROC_MAX {
+        if p_mem_read64(proc_tab + i * 8) == p { return p; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The process of number `pid` that has not been given back, 0 if none
+fn pr_by_pid(pid: i64) -> i64 {
+    if proc_tab == 0 { return 0; }
+    var i: i64 = 0;
+    while i < PROC_MAX {
+        var p: i64 = p_mem_read64(proc_tab + i * 8);
+        if p != 0 && p_mem_read32(p + PR_STATE) != 0 && p_mem_read64(p + PR_PID) == pid { return p; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Where the shell starts again after a kernel fault dropped a command: the
+// address of shell_after_fault, which shell.fd puts here at its start
+pub var shell_restart_addr: i64 = 0;
+
+// A kernel fault in the shell's own context (isr.fd's kernel_fault): the
+// frame is made to return to the shell's restart, on the kernel's stack,
+// with the kernel's tables and its interrupt stack in place again
+pub fn shell_fault_frame(hbp: i64) -> void {
+    var i: i64 = 0;
+    while i < 15 {
+        p_mem_write64(hbp + i * 8, 0);
+        i = i + 1;
+    }
+    p_mem_write64(hbp + 120, shell_restart_addr);
+    p_mem_write64(hbp + 128, KERNEL_CS);
+    p_mem_write64(hbp + 136, KERNEL_RFLAGS);
+    p_mem_write64(hbp + 144, KERNEL_STACK_TOP - 0x200);
+    p_mem_write64(hbp + 152, KERNEL_SS);
+    p_mem_write64(TSS_RSP0, KERNEL_STACK_TOP);
+    p_cr3_write(KERNEL_PML4);
+    user_active = 0;
+    proc_cur = 0;
+    user_lock = 0;
+    user_in_call = 0;
+}
+
+// A kernel fault in a kernel thread: the thread is ended as one that
+// called kthread_exit (its process, if it is one, is ended with it)
+pub fn thread_fault_end(hbp: i64, tid: i64) -> void {
+    var p: i64 = pr_of_thread(tid);
+    if p != 0 {
+        con_putn(p + PR_NAME, pr_text_len(p + PR_NAME, 47));
+        con_puts(" (");
+        print_dec(p_mem_read64(p + PR_PID));
+        con_puts(") ended with it");
+        con_putc(10);
+        p_mem_write64(p + PR_EXIT, -12);
+        p_mem_write32(p + PR_STATE, 2);
+        if proc_fg == p { proc_fg = 0; }
+    }
+    var i: i64 = 0;
+    while i < 15 {
+        p_mem_write64(hbp + i * 8, 0);
+        i = i + 1;
+    }
+    p_mem_write64(hbp + 120, p_mem_read64(kthread_exit as i64));
+    p_mem_write64(hbp + 128, KERNEL_CS);
+    p_mem_write64(hbp + 136, KERNEL_RFLAGS);
+    p_mem_write64(hbp + 144, KTHREAD_STACKS + tid * KTHREAD_STACK_SIZE + KTHREAD_STACK_SIZE);
+    p_mem_write64(hbp + 152, KERNEL_SS);
+    user_lock = 0;
+    user_in_call = 0;
+}
+
+// The context switch (isr.fd) is about to leave the context `cur` for
+// `next`: the tables of ring 3 and the kernel stack are made the next one's.
+// A process that has ended lets go of its thread here (the scheduler will
+// not come back to it).
+pub fn pr_switch(cur: i64, next: i64) -> void {
+    // A thread that has just ended (kthread_exit): its process lets go of
+    // it, and what the process had may go back to the pool (proc_reap)
+    if cur >= 0 {
+        if p_mem_read32(KTHREAD_TABLE + cur * KTHREAD_ENTRY_SIZE) == KTHREAD_DONE {
+            var old: i64 = pr_of_thread(cur);
+            if old != 0 && p_mem_read32(old + PR_STATE) == 2 {
+                p_mem_write64(old + PR_TID, -1);
+            }
+        }
+    }
+    var p: i64 = pr_by_tid(next);
+    if p != 0 {
+        p_mem_write64(USER_PML4, p_mem_read64(p + PR_PDPT) | PTE_PRESENT | PTE_WRITE | PTE_USER);
+        p_mem_write64(TSS_RSP0, p_mem_read64(p + PR_KTOP));
+        proc_cur = p;
+        p_cr3_write(USER_PML4);
+        return;
+    }
+    proc_cur = 0;
+    if user_active != 0 {
+        // The shell is inside a program of the foreground kind
+        p_mem_write64(USER_PML4, USER_PDPT | PTE_PRESENT | PTE_WRITE | PTE_USER);
+        p_mem_write64(TSS_RSP0, LM_USER_INT_STACK_TOP);
+        p_cr3_write(USER_PML4);
+    } else {
+        p_mem_write64(TSS_RSP0, KERNEL_STACK_TOP);
+        p_cr3_write(KERNEL_PML4);
+    }
+}
+
+// End the current process with `code`, from the interrupt frame at `hbp`
+// (its exit, a fault, `end` from the timer): said here, and the frame is
+// made to return to kthread_exit, which the scheduler finds the thread done
+// after. `why`: 0 it exited, 1 the kernel ended it after a fault, 2 `end`.
+pub fn pr_exit(hbp: i64, code: i64, why: i64) -> void {
+    var p: i64 = proc_cur;
+    if p == 0 { return; }
+    p_mem_write64(p + PR_EXIT, code);
+    p_mem_write32(p + PR_STATE, 2);
+    con_putc(10);
+    con_putn(p + PR_NAME, pr_text_len(p + PR_NAME, 47));
+    con_puts(" (");
+    print_dec(p_mem_read64(p + PR_PID));
+    con_puts(") ");
+    if why == 0 {
+        con_puts("exited with ");
+        print_dec(code);
+    } else if why == 1 {
+        con_puts("ended by the kernel after its fault");
+    } else {
+        con_puts("was ended (end, or Esc in the foreground)");
+    }
+    con_putc(10);
+    if proc_fg == p { proc_fg = 0; }
+    // The frame returns to kthread_exit, on the thread's own stack (nothing
+    // on it is needed: kthread_exit never returns)
+    // The thread this is: the context the scheduler says is current
+    var tid: i64 = p_mem_read32(SCHED_CURRENT_ADDR);
+    if tid == 0xFFFFFFFF { tid = -1; }
+    var i: i64 = 0;
+    while i < 15 {
+        p_mem_write64(hbp + i * 8, 0);
+        i = i + 1;
+    }
+    p_mem_write64(hbp + 120, p_mem_read64(kthread_exit as i64));   // rip
+    p_mem_write64(hbp + 128, KERNEL_CS);
+    p_mem_write64(hbp + 136, KERNEL_RFLAGS);
+    p_mem_write64(hbp + 144, KTHREAD_STACKS + tid * KTHREAD_STACK_SIZE + KTHREAD_STACK_SIZE);
+    p_mem_write64(hbp + 152, KERNEL_SS);
+    user_lock = 0;
+}
+
+// Give back what the processes that ended no longer need. Called from the
+// shell (on the kernel's tables): in its wait for a key, and before a start.
+pub fn proc_reap() -> void {
+    if proc_tab == 0 { return; }
+    var i: i64 = 0;
+    while i < PROC_MAX {
+        var p: i64 = p_mem_read64(proc_tab + i * 8);
+        if p != 0 {
+            if p_mem_read32(p + PR_STATE) == 2 && p_mem_read64(p + PR_TID) == -1 {
+                pr_release(p);
+                p_mem_write32(p + PR_STATE, 3);
+            }
+        }
+        i = i + 1;
+    }
+}
+
+// The table entry of the page at vaddr in the process, 0 unless it is there
+// and the program's (and may be written, with `write`)
+fn pr_page_entry(p: i64, vaddr: i64, write: i64) -> i64 {
+    if vaddr < 0 { return 0; }
+    if vaddr >= 0x8000000000 { return 0; }
+    var pd: i64 = pr_pd_find(p, (vaddr >> 30) & 0x1FF);
+    if pd == 0 { return 0; }
+    var e: i64 = p_mem_read64(pd + ((vaddr >> 21) & 0x1FF) * 8);
+    if ((e & PTE_PRESENT) == 0) || ((e & PTE_HUGE) != 0) { return 0; }
+    var t: i64 = p_mem_read64((e & PTE_ADDR) + ((vaddr >> 12) & 0x1FF) * 8);
+    if (t & PTE_PRESENT) == 0 || (t & PTE_USER) == 0 { return 0; }
+    if write != 0 && (t & PTE_WRITE) == 0 { return 0; }
+    return t;
+}
+
+// Whether ring 3 may use `len` bytes at `addr` of the current process: every
+// page of it is there and the program's; with `write`, one it may write.
+// (The kernel's side of a call checks what it is handed with this.)
+pub fn proc_range_ok(addr: i64, len: i64, write: i64) -> i64 {
+    var p: i64 = proc_cur;
+    if p == 0 { return 0; }
+    if len < 0 || len > 0x8000000000 || addr < 0 { return 0; }
+    if addr >= 0x8000000000 { return 0; }
+    if len == 0 { return 1; }
+    if addr + len > 0x8000000000 { return 0; }
+    var v: i64 = addr & PTE_ADDR;
+    var end: i64 = addr + len;
+    var ok: i64 = 1;
+    while v < end && ok == 1 {
+        if pr_page_entry(p, v, write) == 0 { ok = 0; }
+        v = v + 0x1000;
+    }
+    return ok;
+}
+
+// Run a process in the foreground: the shell waits for it (Esc ends it).
+// Returns its exit code.
+fn pr_run_wait(p: i64) -> i64 {
+    proc_fg = p;
+    while p_mem_read32(p + PR_STATE) == 1 {
+        p_hlt();
+    }
+    proc_fg = 0;
+    proc_reap();
+    return p_mem_read64(p + PR_EXIT);
+}
+
+// ─── fork, exec, wait ─────────────────────────────────────────────────────
+// A program beside the shell can start a copy of itself (fork), put
+// another program in its place, keeping its number (exec), and wait for a
+// program to end, learning how it ended (wait). In the foreground layout
+// there is one address space and no numbers: the three answer -1 there.
+
+// n bytes from `from` to `to`, one at a time
+fn pr_copy_bytes(from: i64, to: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(to + i, p_mem_read8(from + i));
+        i = i + 1;
+    }
+}
+
+// Every page of ring 3 in the process `from`, copied into a new page of
+// the process `to` at the same address with the same permissions (what a
+// fork's child starts from). Returns 0, or -1 when a page was not to be
+// had (the pages given out so far stay the child's: it is released).
+fn pr_copy_space(from: i64, to: i64) -> i64 {
+    var k: i64 = 0;
+    while k < PR_PT_MAX {
+        var pt: i64 = p_mem_read64(from + PR_PTS + k * 16);
+        if pt != 0 {
+            var base: i64 = p_mem_read64(from + PR_PTS + k * 16 + 8);
+            var i: i64 = 0;
+            while i < 512 {
+                var e: i64 = p_mem_read64(pt + i * 8);
+                if (e & PTE_USER) != 0 && (e & PTE_PRESENT) != 0 {
+                    var frame: i64 = vm_alloc_page();
+                    if frame == 0 { return -1; }
+                    pr_copy_bytes(e & PTE_ADDR, frame, 4096);
+                    var flags: i64 = 0;
+                    if (e & PTE_WRITE) != 0 { flags = flags | PTE_WRITE; }
+                    if e < 0 { flags = flags | pr_nx_bit; }
+                    if pr_map(to, base + i * 4096, frame, flags) != 0 {
+                        vm_free_page(frame);
+                        return -1;
+                    }
+                    pr_own(to, frame);
+                }
+                i = i + 1;
+            }
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+// A kernel stack of four pages for the process, marked its own. Returns 0,
+// or -1.
+fn pr_kstack(p: i64) -> i64 {
+    var ks: i64 = vm_alloc_pages(4);
+    if ks == 0 { return -1; }
+    var i: i64 = 0;
+    while i < 4 {
+        pr_own(p, ks + i * 0x1000);
+        i = i + 1;
+    }
+    p_mem_write64(p + PR_KTOP, ks + 4 * 0x1000);
+    return 0;
+}
+
+// fork: a copy of the current process, to go on from where its parent is
+// (the registers are in the interrupt frame at `hbp`; the copy answers 0,
+// the parent gets the copy's number). Returns the number, or -1.
+fn pr_fork(hbp: i64) -> i64 {
+    var parent: i64 = proc_cur;
+    var child: i64 = pr_alloc();
+    if child == 0 { return -1; }
+    if pr_tables(child) != 0 {
+        p_mem_write32(child + PR_STATE, 3);
+        return -1;
+    }
+    // What the copy has where its parent has it: the program's pages
+    var fields: i64 = 104;
+    while fields <= 136 {
+        p_mem_write64(child + fields, p_mem_read64(parent + fields));
+        fields = fields + 8;
+    }
+    p_mem_write64(child + PR_ENTRY, p_mem_read64(parent + PR_ENTRY));
+    p_mem_write64(child + PR_SP, p_mem_read64(parent + PR_SP));
+    pr_copy_bytes(parent + PR_NAME, child + PR_NAME, 48);
+    if pr_copy_space(parent, child) != 0 || pr_kstack(child) != 0 {
+        pr_release(child);
+        p_mem_write32(child + PR_STATE, 3);
+        return -1;
+    }
+    // The open files are copied; the capabilities are derived anew
+    pr_copy_bytes(parent + PR_FDS, child + PR_FDS, UFD_MAX * 64);
+    pr_grant_caps(child);
+    p_mem_write64(child + PR_PID, proc_next_pid);
+    proc_next_pid = proc_next_pid + 1;
+    // The copy's thread. It is not started at an entry: its first switch-in
+    // makes the timer's epilogue return to ring 3 with the saved registers,
+    // rax 0. So its "resume frame pointer" names a frame laid out as the
+    // epilogue pops one, at the top of the thread's stack
+    var tid: i64 = kthread_create(pr_thread_addr, child);
+    if tid < 0 {
+        pr_release(child);
+        p_mem_write32(child + PR_STATE, 3);
+        return -1;
+    }
+    var top: i64 = KTHREAD_STACKS + tid * KTHREAD_STACK_SIZE + KTHREAD_STACK_SIZE - 160;
+    pr_copy_bytes(hbp, top, 160);
+    p_mem_write64(top + 14 * 8, 0);                     // rax: the copy's answer
+    // The frame's ring-3 selectors are kept as they were (0x1B, 0x23)
+    p_mem_write64(KTHREAD_TABLE + tid * KTHREAD_ENTRY_SIZE + KTHREAD_OFF_RBP, top);
+    p_mem_write64(child + PR_TID, tid);
+    p_mem_write32(child + PR_STATE, 1);
+    return p_mem_read64(child + PR_PID);
+}
+
+// exec: the program in the file `name` (len characters) put in the place
+// of the current process, which keeps its number. Never returns when it
+// works; -1 when the file is not a program that can be loaded.
+fn pr_exec(name: i64, name_len: i64) -> i64 {
+    var old: i64 = proc_cur;
+    if old == 0 { return -1; }
+    var got: i64 = fs_read(name, name_len, LM_PROGRAM_BUF, 0x10000);
+    if got <= 0 { return -1; }
+    var fresh: i64 = pr_alloc();
+    if fresh == 0 { return -1; }
+    var why: i64 = -3;
+    var is_elf: i64 = elf_is_valid(LM_PROGRAM_BUF);
+    if pr_tables(fresh) == 0 {
+        why = -3;
+        if is_elf == 1 { why = pr_load_elf(fresh, LM_PROGRAM_BUF, got); }
+        else { why = pr_load_flat(fresh, LM_PROGRAM_BUF, got); }
+    }
+    if why == 0 { why = pr_kstack(fresh); }
+    if why != 0 {
+        pr_release(fresh);
+        p_mem_write32(fresh + PR_STATE, 3);
+        return -1;
+    }
+    // The number and the open files stay; the capabilities are derived anew
+    p_mem_write64(fresh + PR_PID, p_mem_read64(old + PR_PID));
+    pr_copy_bytes(old + PR_FDS, fresh + PR_FDS, UFD_MAX * 64);
+    pr_grant_caps(fresh);
+    var at: i64 = 0;
+    while at + 47 < name_len { at = at + 1; }
+    var n: i64 = name_len - at;
+    if n > 47 { n = 47; }
+    pr_copy_bytes(name + at, fresh + PR_NAME, n);
+    p_mem_write8(fresh + PR_NAME + n, 0);
+    // The thread belongs to the new program now; the old one's memory is
+    // given back from the shell (its thread is "gone")
+    var tid: i64 = p_mem_read32(SCHED_CURRENT_ADDR);
+    p_mem_write64(KTHREAD_TABLE + tid * KTHREAD_ENTRY_SIZE + KTHREAD_OFF_ARG, fresh);
+    p_mem_write64(fresh + PR_TID, tid);
+    p_mem_write32(fresh + PR_STATE, 1);
+    p_mem_write64(old + PR_EXIT, 0);
+    p_mem_write32(old + PR_STATE, 2);
+    p_mem_write64(old + PR_TID, -1);
+    // The new program's tables, stack and entry: the interrupt frame that
+    // called returns to ring 3 there, with every register 0
+    p_mem_write64(USER_PML4, p_mem_read64(fresh + PR_PDPT) | PTE_PRESENT | PTE_WRITE | PTE_USER);
+    p_mem_write64(TSS_RSP0, p_mem_read64(fresh + PR_KTOP));
+    p_cr3_write(USER_PML4);
+    proc_cur = fresh;
+    return 0;
+}
+
+// The interrupt frame at `hbp` is made to enter the current process's
+// program from its first instruction (exec's way back)
+fn pr_exec_frame(hbp: i64) -> void {
+    var p: i64 = proc_cur;
+    var i: i64 = 0;
+    while i < 15 {
+        p_mem_write64(hbp + i * 8, 0);
+        i = i + 1;
+    }
+    p_mem_write64(hbp + 120, p_mem_read64(p + PR_ENTRY));
+    p_mem_write64(hbp + 128, 0x1B);
+    p_mem_write64(hbp + 136, KERNEL_RFLAGS);
+    p_mem_write64(hbp + 144, p_mem_read64(p + PR_SP));
+    p_mem_write64(hbp + 152, 0x23);
+}
+
+// The process of number `pid` that has not been given back, 0 if none
+fn pr_by_pid(pid: i64) -> i64 {
+    if proc_tab == 0 { return 0; }
+    var i: i64 = 0;
+    while i < PROC_MAX {
+        var p: i64 = p_mem_read64(proc_tab + i * 8);
+        if p != 0 && p_mem_read32(p + PR_STATE) != 0 && p_mem_read64(p + PR_PID) == pid { return p; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// wait: the end of the process of number `pid`: its code once it has
+// ended, -1 at once if there is no such process
+fn pr_wait(pid: i64) -> i64 {
+    var p: i64 = pr_by_pid(pid);
+    if p == 0 { return -1; }
+    while p_mem_read32(p + PR_STATE) == 1 {
+        // While it waits, the lock is let go: the other has to run
+        user_lock = 0;
+        p_hlt();
+        user_lock = 1;
+    }
+    return p_mem_read64(p + PR_EXIT);
+}
+
+// `elf /file`: an ELF program from a file, in the foreground, wherever its
+// segments say they go.
+pub fn user_cmd_elf(name_addr: i64, name_len: i64) -> void {
+    con_putc(10);
+    con_puts("elf: ");
+    con_putn(name_addr, name_len);
+    con_putc(10);
+    user_lock = 1;
+    var got: i64 = fs_read(name_addr, name_len, LM_PROGRAM_BUF, 0x10000);
+    user_lock = 0;
+    if got <= 0 {
+        con_puts("No such file\n");
+        return;
+    }
+    if elf_is_valid(LM_PROGRAM_BUF) == 0 {
+        con_puts("Not an ELF64 program this kernel loads\n");
+        return;
+    }
+    var pid: i64 = pr_start(name_addr, name_len, LM_PROGRAM_BUF, got);
+    if pid < 0 { return; }
+    pr_run_wait(pr_by_pid(pid));
+}
+
+// `spawn N` (a built-in program) or `spawn /file`: a program as a process,
+// beside the shell. Says its number.
+pub fn cmd_spawn(input_len: i64) -> void {
+    con_putc(10);
+    var arg: i64 = 6;
+    while arg < input_len && input_get(arg) == 32 {
+        arg = arg + 1;
+    }
+    if arg >= input_len {
+        con_puts("spawn N | spawn /file: a program as a process, beside the shell\n");
+        return;
+    }
+    var arg_addr: i64 = INPUT_BUF_ADDR + arg;
+    var arg_len: i64 = input_len - arg;
+    // Digits name a built-in program
+    var digits: i64 = 1;
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < arg_len {
+        var c: i64 = p_mem_read8(arg_addr + i);
+        if c < 48 || c > 57 {
+            digits = 0;
+        } else {
+            n = n * 10 + (c - 48);
+        }
+        i = i + 1;
+    }
+    if digits == 1 {
+        if n < 1 || n > PROGRAM_COUNT {
+            con_puts("spawn: no built-in program of that number (programs lists them)\n");
+            return;
+        }
+        if user_load(program_bytes(n), program_size(n)) != 0 {
+            con_puts("spawn: the program does not fit\n");
+            return;
+        }
+        pr_start(program_name(n), pr_text_len(program_name(n), 47), PROGRAM_START, program_size(n));
+        return;
+    }
+    user_lock = 1;
+    var got: i64 = fs_read(arg_addr, arg_len, LM_PROGRAM_BUF, 0x10000);
+    user_lock = 0;
+    if got <= 0 {
+        con_puts("spawn: no such file: ");
+        con_putn(arg_addr, arg_len);
+        con_putc(10);
+        return;
+    }
+    pr_start(arg_addr, arg_len, LM_PROGRAM_BUF, got);
+}
+
+// `jobs`: the programs started with spawn, those that ended still among them
+pub fn cmd_jobs() -> void {
+    con_putc(10);
+    con_puts("Programs beside the shell:\n");
+    if proc_tab == 0 {
+        con_puts("  none\n");
+        return;
+    }
+    var i: i64 = 0;
+    var any: i64 = 0;
+    while i < PROC_MAX {
+        var p: i64 = p_mem_read64(proc_tab + i * 8);
+        if p != 0 && p_mem_read32(p + PR_STATE) != 0 {
+            any = 1;
+            con_puts("  ");
+            print_dec(p_mem_read64(p + PR_PID));
+            con_puts("  ");
+            con_putn(p + PR_NAME, pr_text_len(p + PR_NAME, 47));
+            con_puts("  ");
+            if p_mem_read32(p + PR_STATE) == 1 {
+                con_puts("running");
+            } else if p_mem_read64(p + PR_EXIT) == -11 {
+                con_puts("ended by the kernel after its fault");
+            } else if p_mem_read64(p + PR_EXIT) == -2 {
+                con_puts("was ended (end, or Esc)");
+            } else {
+                con_puts("exited with ");
+                print_dec(p_mem_read64(p + PR_EXIT));
+            }
+            con_putc(10);
+        }
+        i = i + 1;
+    }
+    if any == 0 { con_puts("  none\n"); }
+    con_puts("pages of the pool free: ");
+    print_dec(vm_free_pages());
+    con_putc(10);
+}
+
+// `end N`: end the program of number N (at its next tick)
+pub fn cmd_end(input_len: i64) -> void {
+    con_putc(10);
+    var n: i64 = 0;
+    var digits: i64 = 0;
+    var i: i64 = 4;
+    while i < input_len && input_get(i) == 32 {
+        i = i + 1;
+    }
+    while i < input_len {
+        var c: i64 = input_get(i);
+        if c < 48 || c > 57 {
+            digits = 0;
+            i = input_len;
+        } else {
+            n = n * 10 + (c - 48);
+            digits = 1;
+            i = i + 1;
+        }
+    }
+    if digits == 0 || n <= 0 {
+        con_puts("end N: the number of a program (jobs lists them)\n");
+        return;
+    }
+    var p: i64 = pr_by_pid(n);
+    if p == 0 || p_mem_read32(p + PR_STATE) != 1 {
+        con_puts("No program of that number is running\n");
+        return;
+    }
+    p_mem_write64(p + PR_KILL, 1);
+    con_puts("ending ");
+    print_dec(n);
+    con_putc(10);
+}
+
+// ─── What a process asks for as it runs ──────────────────────────────────
+
+// Where isr.fd asks a process to end (its PR_KILL, which is not its own to name)
+pub const PR_KILL_ADDR: i64 = PR_KILL;
+
+// brk(delta) of a process: the heap is mapped as the break needs it.
+// Returns the new break, or -1 if it leaves the heap or no page is left.
+fn pr_brk(delta: i64) -> i64 {
+    var p: i64 = proc_cur;
+    var brk: i64 = p_mem_read64(p + PR_BRK);
+    var next: i64 = brk + delta;
+    if next < p_mem_read64(p + PR_HEAP0) { return -1; }
+    if next > p_mem_read64(p + PR_HEAP1) { return -1; }
+    var v: i64 = brk & PTE_ADDR;
+    var upto: i64 = (next + 0xFFF) & PTE_ADDR;
+    while v < upto {
+        if pr_page_entry(p, v, 1) == 0 {
+            if pr_page(p, v, PTE_WRITE | pr_nx_bit) != 0 { return -1; }
+        }
+        p_invlpg(v);
+        v = v + 0x1000;
+    }
+    p_mem_write64(p + PR_BRK, next);
+    return next;
+}
+
+// mmap(length) of a process: whole pages of its own, zeroed, writable and
+// not executable. Returns where they are, or -1.
+fn pr_mmap(len: i64) -> i64 {
+    var p: i64 = proc_cur;
+    var pages: i64 = (len + 0xFFF) / 0x1000;
+    var first: i64 = p_mem_read64(p + PR_MMAP);
+    var end: i64 = p_mem_read64(p + PR_MMAP_END);
+    if pages > (end - first) / 0x1000 { return -1; }
+    var i: i64 = 0;
+    while i < pages {
+        if pr_page(p, first + i * 0x1000, PTE_WRITE | pr_nx_bit) != 0 { return -1; }
+        p_invlpg(first + i * 0x1000);
+        i = i + 1;
+    }
+    p_mem_write64(p + PR_MMAP, first + pages * 0x1000);
+    return first;
+}

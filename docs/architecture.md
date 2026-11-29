@@ -1,45 +1,64 @@
 # Fides OS — Architecture
 
 > A bare-metal x86-64 kernel in Fid, built by `fid emit --boot` into a
-> Multiboot 1 and 2 image that QEMU's `-kernel` or GRUB loads as it is.
-> Verified by building and by reading the generated code; see "Testing".
+> Multiboot 1 and 2 image. Started directly (`qemu -kernel`, GRUB) it runs
+> on the compiler's own boot code; from a USB stick a small loader hands it
+> the machine after the firmware. Exercised in QEMU on both paths; see
+> "Testing".
 
 ## 1. Boot
 
+Two ways in, one kernel:
+
 ```
-  QEMU -kernel or GRUB
-       │  loads the image at 0x1000000 (--load 0x1000000)
-       ▼
-  the compiler's boot code (p-lang compiler/pe_ir_stubs.fd)
-       │  saves the loader's magic at 0x520 and its info pointer at 0x528
-       │  page tables: PML4 0x70000, PDPT 0x71000, PDs 0x76000-0x79FFF
-       │  (the first 4 GB identity-mapped, 2 MB pages, flags 0x83)
-       │  user tables 0x72000-0x75FFF (they map only 0x10000 and 0xB8000)
-       │  TSS at 0x4000 (rsp0 0x90000), stack top 0x90000
-       │  IDT at 0x1000, every @interrupt(N) function on its vector,
-       │  PIC remapped to vectors 0x20 and 0x28, IRQ0 and IRQ1 unmasked
-       ▼
+  QEMU -kernel or GRUB                          a USB stick on a UEFI PC
+       │  loads the image at 0x1000000               │  the firmware starts \EFI\BOOT\BOOTX64.EFI
+       ▼                                            ▼
+  the compiler's boot code                     boot/efi/loader.c (C)
+       │  saves the loader's magic at 0x520          │  watchdog off; notes the firmware's display
+       │  and its info pointer at 0x528              │  reads \kernel.bin, leaves the firmware's services
+       │  page tables: PML4 0x70000, PDPT 0x71000,   │  writes a Multiboot 2 information structure
+       │  PDs 0x76000-0x79FFF                         │  (the display, the memory map, the ACPI root),
+       │  (the first 4 GB identity-mapped,            │  leaves the kernel a 64-byte note at 0x58000,
+       │  2 MB pages, flags 0x83)                     │  goes down to 32-bit protected mode, enters
+       │  user tables 0x72000-0x75FFF                 │
+       │  TSS at 0x4000, stack top 0x90000            ▼
+       │  IDT at 0x1000, every @interrupt(N)     the compiler's boot code
+       │  function on its vector, PIC remapped,      │  (the same as at left, from its own entry on)
+       │  IRQ0 and IRQ1 unmasked                     ▼
+       ▼                                       kernel/shell.fd :: main()
   kernel/shell.fd :: main()
-       │  serial, VGA; scancode ring, shift and caps, tick counter
-       │  heap, history, ping statistics, FD table, thread table
-       │  disk cache, scheduler, FAT32 and initrd (each reads the disk,
-       │  which may be absent), PCI scan, mouse controller, process table
-       │  network tables, capability, message, domain and driver tables
-       ▼
-  banner, `help`, then the shell loop at the prompt "> "
 ```
 
-Nothing is read from a disk before the prompt: with no disk the file
-commands report it, and everything else works.
+What `main()` starts, in order: the consoles, the scancode ring and the
+shift and caps state, the heap, the tables of threads, processes, files,
+history and statistics, the scheduler, the network tables; the FAT32
+volume and the initrd if an ATA disk answers; the PCI scan and ACPI; then
+the display as the loader left it (mapped where it is, above 4 GB if
+need be), interrupts through the I/O APIC when ACPI gives one, the NVMe
+disk and its EFI partition (read-only), the USB controller, the sound
+controller, the gate for user programs and their address space, the
+memory filesystem, and the other processors the ACPI tables name.
+
+Nothing is needed from a disk before the prompt: with none, the file
+commands say so and everything else works.
+
+The loader's note (`LM_BOOT_INFO`, 0x58000): a magic at `[0]`, at `[8]`
+where the firmware's memory map was copied to, `[16]` its size, `[24]`
+the size of one entry, `[32]` the ACPI root pointer. `boot.fd` reads it:
+the page pools never give out a page the firmware still holds, `acpi.fd`
+takes the root pointer from it before searching, and `boot` reports where
+the firmware's memory lies on the kernel's fixed tables.
 
 ## 2. Memory
 
 One file names every region: `kernel/layout.fd`. The table below is its
-content, lowest address first (that file is the source of truth).
+content, lowest address first (that file is the source of truth;
+`python scripts/layout-check.py` checks the regions do not overlap).
 
 | Address | Name | Size and use |
 |---------|------|--------------|
-| `0x600` | `LM_SCANCODE_RING` | 16 × 8 bytes: scancodes from IRQ1 to the shell |
+| `0x600` | `LM_SCANCODE_RING` | 16 × 8 bytes: scancodes from the keyboard to the shell |
 | `0x680` | `LM_SCANCODE_HEAD` | 1 byte: next slot to write |
 | `0x688` | `LM_SCANCODE_TAIL` | 1 byte: next slot to read |
 | `0x689` | `LM_KBD_SHIFT` | 1 byte |
@@ -48,18 +67,19 @@ content, lowest address first (that file is the source of truth).
 | `0x690` | `LM_TIMER_TICKS` | 1 byte: IRQ0 count, wraps at 256 |
 | `0x695` | `LM_INITRD_LOADED` | 1 byte |
 | `0x696` | `LM_INITRD_NUM_ENTRIES` | 4 bytes |
-| `0x6A0` | `LM_MOUSE_STATE` | 6 bytes |
+| `0x6A0` | `LM_MOUSE_STATE` | 7 bytes: dx, dy, buttons, packet byte, x sign, y sign, moved |
 | `0x6B0` | `LM_MOUSE_CURSOR_X` | 4 bytes |
 | `0x6B4` | `LM_MOUSE_CURSOR_Y` | 4 bytes |
 | `0x6B8` | `LM_USER_BRK` | 8 bytes: user program break |
-| `0x6C0` | `LM_SHM_NEXT` | 8 bytes: shared-memory bump pointer |
+| `0x6C0` | `LM_SHM_NEXT` | 8 bytes: shared-memory bump pointer (unused) |
 | `0x6F0` | `LM_AUDIO_FREQ` | 4 bytes |
 | `0x6F4` | `LM_AUDIO_ON` | 4 bytes |
 | `0x6F8` | `LM_NOTE_TABLE` | 48 × 4 bytes: note frequencies |
 | `0x780` | `LM_MELODY_BUF` | melody being played |
-| `0x10000` | `LM_USER_PROGRAM` | 4 KB page: flat user program |
-| `0x12000` | `LM_USER_STACK` | user stack top (grows down) |
-| `0x13000` | `LM_USER_HEAP` | to 0x1F000: sys_brk |
+| `0x8000` | `LM_AP_TRAMPOLINE` | 4 KB: real-mode code that brings another processor into long mode (`ap_trampoline.asm`) |
+| `0x10000` | `LM_USER_PROGRAM` | 8 KB: the user program |
+| `0x12000` | `LM_USER_STACK` | 8 KB of stack; the pointer starts at its top, 0x14000 |
+| `0x14000` | `LM_USER_HEAP` | 48 KB, to 0x1FFFF: `brk` moves in it |
 | `0x20000` | `LM_ELF_BUF` | 1 sector: ELF image from disk |
 | `0x40000` | `LM_FAT32_BUF` | 4 KB: one cluster, up to 8 sectors |
 | `0x41000` | `LM_FAT_STATE` | 32 bytes: values from the BPB |
@@ -73,6 +93,7 @@ content, lowest address first (that file is the source of truth).
 | `0x50400` | `LM_NET_IP_BUF` | 4 KB: IPv4 header + payload of the frame being sent |
 | `0x51000` | `LM_NET_PKT_BUF` | 4 KB: an ICMP, UDP, TCP or DHCP packet being built |
 | `0x53000` | `LM_HTTP_BUF` | 256 bytes: HTTP request (tcp command) |
+| `0x58000` | `LM_BOOT_INFO` | 64 bytes: the loader's note (boot.fd) |
 | `0x80000` | `LM_INPUT_BUF` | 256 bytes: the shell's input line |
 | `0x80100` | `LM_INITRD_NAME_BUF` | 256 bytes: initrd entry name |
 | `0x81000` | `LM_VAR_EXPAND_BUF` | 512 bytes: line after $var expansion |
@@ -99,7 +120,7 @@ content, lowest address first (that file is the source of truth).
 | `0x1B0000` | `LM_FB_INFO` | 64 bytes: address, size, cursor |
 | `0x1B1000` | `LM_FB_FONT` | 96 × 16 bytes |
 | `0x1C0000` | `LM_SLAB_META` | 4 × 16 bytes |
-| `0x1C0100` | `LM_SLAB_ARENA` | to `LM_SLAB_ARENA_END` (0x1C4000, exclusive) |
+| `0x1C0100` | `LM_SLAB_ARENA` | to 0x1C4000 (exclusive) |
 | `0x1C4000` | `LM_TCP_RECV_BUF` | 4 × 4 KB |
 | `0x1C8000` | `LM_E1000_RX_BUF` | 16 × 2048 bytes, ends at 0x1CFFFF |
 | `0x1D0000` | `LM_VAR_TABLE` | 32 × 64 bytes: [name:32][value:32] |
@@ -111,6 +132,8 @@ content, lowest address first (that file is the source of truth).
 | `0x1D6000` | `LM_HIST_COUNT` | 4 bytes |
 | `0x1D6004` | `LM_HIST_INDEX` | 4 bytes |
 | `0x1D6100` | `LM_HIST_ENTRIES` | 16 × 128 bytes |
+| `0x1D7000` | `LM_TMPFS_TABLE` | 64 × 160 bytes: the memory filesystem's files (tmpfs.fd) |
+| `0x1D9800` | `LM_FS_REF`, `LM_FS_SIZE` | 8 bytes each: the file `fs_lookup` found (fs.fd) |
 | `0x1E0000` | `LM_CAP_TABLE` | 128 × 32 bytes |
 | `0x1E1000` | `LM_MSG_ENDPOINTS` | 8 × 1 KB: [head:8][tail:8][count:8][max:8][15 × 64] |
 | `0x1E3000` | `LM_MSG_FS_BUF` | 4 KB: file data crossing a message |
@@ -118,7 +141,8 @@ content, lowest address first (that file is the source of truth).
 | `0x1F0000` | `LM_BUDDY_BITMAP` | 128 bytes: 1024 pages |
 | `0x1F2000` | `LM_BUDDY_FREE_LISTS` | 11 × 8 bytes |
 | `0x1F2100` | `LM_BUDDY_NEXT` | 1024 × 4 bytes |
-| `0x200000` | `LM_SHM_BASE` | shared memory grows up from here, to 0x2FFFFF |
+| `0x1F8000` | `LM_PAGE_POOL_BITMAP` | 1024 bytes: one bit a page of the page pool |
+| `0x200000` | `LM_PROGRAM_BUF` | 64 KB, to 0x20FFFF: an ELF or flat binary being loaded from a file (`LM_SHM_BASE` names the same address for shared memory, which nothing uses) |
 | `0x210000` | `LM_DOMAIN_TABLE` | 16 × 64 bytes |
 | `0x220000` | `LM_DRIVER_TABLE` | 8 × 48 bytes |
 | `0x230000` | `LM_PROC_PML4_DIR` | 64 × 16 bytes |
@@ -126,13 +150,31 @@ content, lowest address first (that file is the source of truth).
 | `0x310000` | `LM_PAGE_BITMAP` | 8 bytes, one per page_alloc page |
 | `0x311000` | `LM_KHEAP_START` | heap_alloc: 28 KB, bump + free list, to 0x317FFF |
 | `0x318000` | `LM_PAGE_FIRST` | page_alloc: 8 pages of 4 KB, to 0x31FFFF |
-| `0x320000` | `LM_SCHED_STATE` | 24 bytes: quantum, current context, the shell context's saved rbp, in-irq0 flag, 32-bit uptime |
+| `0x320000` | `LM_SCHED_STATE` | 24 bytes: quantum, current context, the shell context's saved rbp, in-irq0 flag, 32-bit uptime in milliseconds |
 | `0x330000` | `LM_KTHREAD_TABLE` | 16 × 128 bytes: thread control blocks |
 | `0x340000` | `LM_KTHREAD_STACKS` | 16 × 4 KB; each thread's return address sits at the top of its stack |
 | `0x352000` | `LM_DISK_CACHE` | 8 × 520 bytes |
+| `0x360000` | the user programs' interrupt stack | 8 KB, top at `LM_USER_INT_STACK_TOP` 0x362000 |
+| `0x362100` | `LM_USER_CTX` | 64 bytes: what returning from a program to the kernel needs |
+| `0x362200` | `LM_USER_BRK` | 8 bytes: the program's break |
+| `0x362300` | `LM_USER_FDS` | 8 × 64 bytes: the program's open files |
+| `0x362600` | `LM_USER_CAPS` | 4 × 8 bytes: its capabilities (console, keyboard, files, memory) |
+| `0x362700` | `LM_USER_NAME` | 64 bytes: a file name copied in from a program |
+| `0x362900` | `LM_PROC_BUF` | 512 bytes: what a read of a /proc file is made into |
+| `0x380000` | `LM_AP_STACKS` | 112 KB: 7 stacks of 16 KB for the other processors |
+| `0x3A0000` | `LM_AP_STATE` | 8 × 64 bytes: up, the job, its result, its ticks, the IPIs |
+| `0x3A0200` | `LM_AP_IDS` | 8 × 8 bytes: local APIC IDs, the bootstrap processor first |
+| `0x3B0000` | `LM_TS_BUF` | 64 KB: 4 × 16 KB, what each socket's stream has gathered (tcpstream.fd) |
+| `0x3C0000` | `LM_TS_STATE` | 4 × 32 bytes: bytes gathered, the stream ended |
+| `0x3D0000` | `LM_SMTP_BUF` | 16 KB: the message being sent (smtp.fd) |
+| `0x3D4000` | `LM_SMTP_LINE` | 512 bytes: a line of the dialogue |
+| `0x3D5000` | `LM_SMTP_CFG` | 192 bytes: the user, the password, the sender |
+| `0x3E0000` | `LM_SMPP_PDU` | 512 bytes: a PDU being sent or read (smpp.fd) |
+| `0x3E1000` | `LM_SMPP_CFG` | 192 bytes: the system id, the password, the system type |
 | `0x400000` | `LM_BUDDY_BASE` | the buddy allocator's 1024 pages of 4 KB, to 0x7FFFFF |
-| `0x810000` | `LM_PT_POOL_BASE` | 1 MB of pages for per-process page tables, to `LM_PT_POOL_END` (0x900000, exclusive) |
+| `0x810000` | `LM_PT_POOL_BASE` | 960 KB of pages for page tables, to `LM_PT_POOL_END` (0x900000, exclusive) |
 | `0x1000000` | `LM_KERNEL_LOAD` | the kernel image |
+| `0x2000000` | `LM_PAGE_POOL` | 8192 pages of 4 KB (32 MB), to 0x3FFFFFF: `vm_alloc_page` |
 
 Below `0x600` is the boot code's (`0x500` the IDT descriptor, `0x510` the
 exception error code, `0x520/0x528` the loader's magic and info pointer),
@@ -140,6 +182,11 @@ exception error code, `0x520/0x528` the loader's magic and info pointer),
 tables and the user tables, and the kernel stack grows down from `0x90000`.
 Everything the shell keeps between `0x10000` and `0x84000` is at least 44 KB
 below the stack top.
+
+The four drivers of November 28 (NVMe, USB, sound, the Realtek chip) keep
+their rings, contexts and buffers in pages of the page pool, not in the
+map: they need whole, blank, 64-byte-aligned pages, and more of them than
+a fixed region would spare.
 
 ## 3. What the kernel relies on in the compiler
 
@@ -158,31 +205,59 @@ below the stack top.
 - **Bare builds** have no register allocation and no optimizer: every
   local lives in a slot of the frame, and every function is emitted, used
   or not. The borrow checker is off in no-stdlib builds.
-- **String literals** live in the image; `con_puts` (console.fd) prints
-  one by walking its bytes.
+- **String literals** live in the image and are UTF-8: `\xNN` of a byte
+  128 or more makes two bytes, so binary data is kept as hexadecimal text
+  and decoded (the user programs).
+- **Module-level names are global to the program**, private or not: a
+  private name of one module that another also defines is a clash. The
+  newer modules prefix theirs (`xhci_`, `x_`, `h_`, `rtl_`).
 
-## 4. Interrupts, time, threads
+## 4. Interrupts, time, threads, processors
 
 - **Exceptions** (`isr.fd`): vectors 0, 6, 8, 13 and 14 print what happened
-  (`CR2`, the error code, `RBP`, `RSP`), walk the frame chain and halt.
-  Other exceptions are handled by the boot code's default stubs.
-- **IRQ0, the PIT timer** (`isr.fd: irq0_handler`), 18.2 Hz: counts ticks,
-  wakes sleeping threads, and switches context when the running context's
-  slice of 3 ticks is over, or when it has exited or gone to sleep. It
-  saves the interrupted context by storing its `rbp` and loads the next
-  context's `rbp` into `rcx` just before returning; the epilogue then
-  restores the next context from wherever its own frame left off. A flag
-  keeps a nested irq0 from switching.
+  (`CR2`, the error code, `RBP`, `RSP`), walk the frame chain and halt
+  when the kernel is at fault. A fault in a user program ends the program
+  and tells the shell. The handlers for vectors with an error code store
+  it at `0x510` first, so page 0 is mapped supervisor in the user tables.
+- **The controller** (`intr.fd`): when ACPI's MADT gives an I/O APIC, the
+  local APIC is enabled and the timer, keyboard and mouse interrupts are
+  routed through it; otherwise the 8259 pair stays the way in. The first
+  is what QEMU's machines have on both boot paths (verified there); the
+  fallback has not been exercised. `intr_eoi()` ends an interrupt on
+  whichever is in use; every handler calls it. The LAPIC's
+  timer and inter-processor interrupts are used by `smp.fd`.
+- **IRQ0, the PIT timer** (`isr.fd: irq0_handler`): 1000 Hz since
+  `pit_init` (the firmware leaves 18.2 Hz). It counts ticks, keeps the
+  32-bit millisecond uptime at `LM_SCHED_STATE + 20`, wakes sleeping
+  threads, and switches context when the running context's slice is over,
+  or when it has exited or gone to sleep. It saves the interrupted context
+  by storing its `rbp` and loads the next context's `rbp` into `rcx` just
+  before returning; the epilogue then restores the next context from
+  wherever its own frame left off. A flag keeps a nested irq0 from
+  switching. While a user program runs, it also takes what a USB keyboard
+  has sent (the program may never ask itself) and looks for Esc, which ends
+  the program.
 - **Kernel threads** (`sched.fd`): 16 threads of 4 KB stacks, created with
   an entry function and one argument, scheduled round-robin with the shell
   (`kthread_create`, `kthread_yield`, `kthread_sleep`, `kthread_join`,
   `kthread_exit`). `kt` runs two threads that print and sleep.
-- **IRQ1, the keyboard** (`keyboard.fd`): each scancode goes into a
-  16-entry ring; `kbd_read_scancode` halts the CPU while the ring is empty.
-  Shift, Caps Lock and `0xE0` extended scancodes are tracked; the US layout
-  is mapped by `scancode_to_ascii`.
-- **IRQ12, the mouse** (`mouse.fd`): the controller is programmed at boot;
-  the interrupt is masked until the first `mouse` command lets it through.
+- **Other processors** (`smp.fd`): the ACPI MADT names them; each is
+  started with an INIT and two SIPIs at `LM_AP_TRAMPOLINE`, where
+  `ap_trampoline.asm` takes it from real mode to long mode and into
+  `ap_main`. A processor enables its own local APIC (it ignores
+  inter-processor interrupts until then) and idles until `smp_job` gives it
+  work; `smp test` counts primes on all of them, `smp ipi` passes a token
+  round. The GDT keeps 64-bit code at selector 0x08 because the IDT's gates
+  select it.
+- **The keyboard** (`keyboard.fd`): each scancode goes into a 16-entry
+  ring; `kbd_read_scancode` halts the CPU while the ring is empty. A USB
+  keyboard's reports are turned into the same Set-1 scancodes whenever a
+  key is looked for (`kbd_usb_step`, through `xhci.fd`). Shift, Caps Lock
+  and `0xE0` extended scancodes are tracked; the US layout is mapped by
+  `scancode_to_ascii`.
+- **The mouse** (`mouse.fd`): the PS/2 controller is programmed at boot
+  and its interrupt let through; a USB mouse's reports are applied the
+  same way when the pointer is looked for.
 
 Nothing is shared between threads except memory: the print helpers' digit
 buffer, the input line and the FAT buffer are single-context scratch, so
@@ -193,112 +268,325 @@ kernel threads should only print (as `kt`'s do) until those are guarded.
 - `vga.fd`: 80×25 text at `0xB8000` with scrolling. `serial.fd`: COM1.
   `console.fd` writes to both, holds the input line, the capture buffer
   (8 KB, for `|` and `>`), `print_dec`, `print_hex`, `print_hex8`,
-  `con_puts`.
+  `con_puts`. `framebuffer.fd` mirrors the text onto the display the boot
+  loader left (a Multiboot 2 framebuffer tag) or onto the mode it sets
+  itself through the Bochs VBE interface.
 - `shell.fd`: the loop, the command tables, `shell_dispatch`. The tables
   of names and descriptions are one source for `help` and for Tab
   completion. `shell_script.fd`: variables, `$name` expansion, the pipe
   input buffer, command chaining.
 
-## 6. Memory management (`kalloc.fd`)
+## 6. Memory management (`kalloc.fd`, `vm.fd`)
 
 | Allocator | Range | Use |
 |-----------|-------|-----|
 | the compiler's `p_malloc` | 0x300000-0x30FFFF | a bump allocator that never frees; only the compiler allocates from it (function records for `fn as i64`) |
 | `heap_alloc` / `heap_free` | 0x311000-0x317FFF | first-fit free list, then bump; 8-byte size headers |
 | `page_alloc` / `page_free` | 0x318000-0x31FFFF | 8 whole pages, one bitmap byte each |
-| buddy allocator | pages 0x400000-0x7FFFFF | orders 0-10 over 1024 pages; `buddy` tests it; nothing else uses it |
+| buddy allocator | pages 0x400000-0x7FFFFF | orders 0-10 over 1024 pages; `buddy` tests it |
 | slab allocator | 0x1C0000-0x1C3FFF | four classes of 16, 32, 64 and 128 bytes; `slab` tests it |
+| `vm_alloc_page` / `vm_free_page` | 0x2000000-0x3FFFFFF | 8192 pages, blanked when given: the memory filesystem, the drivers' rings and buffers, the user programs' `mmap` |
 
-## 7. Virtual memory (`vm.fd`)
+The page pool never gives out a page the firmware still holds
+(`boot.fd`); the buddy allocator's and the page-table pool's fixed ranges
+cannot move out of the firmware's way, and `boot` says when it lies on
+them.
 
-All mappings are 2 MB pages in the boot code's tables. `vm_map` and
-`vm_unmap` change one PD entry of the kernel's tables and fail if the
-address is outside the 4 GB they cover; `vm` remaps an unused page and
-back. `apic.fd` and `net.fd` use `vm_map` to turn caching off for their
-MMIO pages.
+All mappings are 2 MB pages in the boot code's tables, which cover the
+first 4 GB. `vm_map_identity(addr, len)` maps a range beyond them (a
+display or device registers above 4 GB, where a machine with much memory
+puts them) with new tables: a page of the pool at `LM_PT_POOL_BASE`, or —
+when that pool is used up, or held by the firmware, as it is under OVMF —
+a page of the page pool. `vm_map` and `vm_unmap` change one PD entry of
+the kernel's tables and fail outside the 4 GB; `vm` remaps an unused page
+and back.
 
 A per-process address space is a PML4 copied from the kernel's lower half,
-allocated from a 1 MB pool of pages that `vm_destroy_address_space` returns.
-`vm_map_user` maps a user page into one, giving that address space private
-copies of the PDPT and PD it would otherwise share with the kernel, so the
-page exists there only. `vmproc` creates two, writes through a user page
-under one set of tables, and destroys both.
+allocated from the pool of page-table pages that `vm_destroy_address_space`
+returns. `vm_map_user` maps a user page into one, giving that address
+space private copies of the PDPT and PD it would otherwise share with the
+kernel, so the page exists there only.
+
+## 7. User programs (`user.fd`, `user_programs.fd`, `elf.fd`)
+
+A program runs at privilege level 3 in an address space where the kernel
+is mapped supervisor-only. Two ways:
+
+- *Foreground* (`run N`, `run /file`): one program at a time in the user
+  tables (0x72000-0x75FFF): its 8 KB at 0x10000, an 8 KB stack ending at
+  0x14000, a 48 KB heap to 0x1FFFF, whatever it maps with `mmap` at
+  0x20000; page 0 is mapped supervisor (exception handlers store the error
+  code there). The shell waits; `exit` or a fault rewrites the interrupt
+  frame to return to where the program was started.
+- *Beside the shell* (`spawn N`, `spawn /file`, and `elf /file` in the
+  foreground): a *process*, up to four. Each is a kernel thread of
+  `sched.fd` whose time is spent in ring 3. The page tables of ring 3 are
+  at one place (`p_enter_user_mode` loads 0x72000), so the entry of their
+  first 512 GB is swapped for each process at the context switch
+  (`pr_switch`, called by the timer's handler in `isr.fd`, which also puts
+  the process's kernel stack of 16 KB in the TSS and loads CR3): under it
+  are the process's own three tables (512 GB, 1 GB, 2 MB), copies of the
+  kernel's where the kernel has them. An ELF program's segments go where
+  their addresses say (under 1.75 GB), its stack is 16 pages below 2 GB,
+  its heap (16 MB, mapped as `brk` needs it) 16 MB after the program, its
+  `mmap` pages from 0x70000000. A flat binary keeps the foreground
+  layout. `elf.fd` reads the headers and checks each segment against the
+  file; `user.fd` places them.
+
+What a program may do to its pages: a segment executable and not
+writable, or writable and not executable (the processor's no-execute bit,
+EFER.NXE, enabled at init), never both — a segment that is both is not
+loaded. The stack, the heap and `mmap` pages are never executable, for a
+flat binary too (its own two pages are writable and executable: nothing
+says which bytes are its code).
+
+The gate is `int 0x80` (its descriptor an interrupt gate with `sti` at
+once: a program's `read` and `sleep` need the timer). Its dispatcher
+(`user.fd`) offers:
+
+| Number | Call |
+|--------|------|
+| 0 | `exit(code)` |
+| 1 | `write(fd, text, len)` — if the console was granted |
+| 2 | `read(fd, buf, len)` — one key, if the keyboard was granted (a process beside the shell has none) |
+| 3 | `getpid()` — 1 in the foreground, the number `jobs` lists for a process |
+| 4 | `ticks()` |
+| 5 | `brk(delta)` |
+| 6 | `mmap(len)` — pages from the pool, not executable |
+| 7 | `sleep(ticks)` |
+| 8 | `open(name, flags)` — 8 descriptors, if files were granted |
+| 9 | `close(fd)` |
+| 10 | `mail(to, text, len)` — if the network was granted |
+| 11 | `sms(from, to, text)` |
+
+Each process has its own descriptors, capabilities and break (one page of
+the pool per process, `PR_*` in `user.fd`); the foreground program keeps
+the fixed places. `user_prepare` (foreground) and `pr_grant_caps` (a
+process) derive the capabilities from the kernel's root ones with
+`grant_cap`, as `grant` leaves them; `may(slot, perm)` is asked at the
+gate.
+
+Surviving a program. Every pointer the kernel is handed is checked against
+the program's pages (`proc_range_ok`, page by page, and that it may be
+written where the kernel writes). Should the kernel fault anyway on a
+program's behalf (`user_in_call`), or the program fault in ring 3, the
+program is ended: the frame is made to return to the kernel (foreground)
+or to `kthread_exit` (a process), and the shell says what was tried. The
+kernel's side of a call holds `user_lock`: the timer's handler switches
+contexts only outside it (a call that waits lets go of it). A process's
+pages and tables go back to the pool from the shell (`proc_reap`) once
+the scheduler has found its thread done.
+
+`run N` starts one of the twelve built-in programs (kept as hexadecimal
+text, decoded into place). `spawn N` starts one beside the shell; `jobs`
+lists them with how each ended and the pages of the pool still free;
+`end N` stops one (from the timer's handler, at its next tick). `Esc`
+ends a foreground one. `grant console off` takes from the next programs
+started what it names; `run 8` shows the refusals.
 
 ## 8. Disk and files
 
+- `block.fd`: every disk the kernel has a driver for is the same thing
+  from here up — a number of 512-byte blocks that can be read and, unless
+  mounted read-only, written (`blk_read`, `blk_write`, up to 2048 at a
+  time). The drivers are asked by kind: `ata.fd` (IDE), `ahci.fd` (SATA),
+  `nvme.fd`, `xhci.fd` (USB sticks). What is on a disk is read from its
+  first block: a volume that starts there, or a partition table (MBR:
+  four entries at the end of the first block; EFI: a header in the second
+  block and a list of entries after it). One partition is mounted at a
+  time, read-only unless `mount <disk> <partition> rw` says otherwise;
+  `fat32_automount` mounts the first FAT volume it finds, read-only. The
+  tables are pages of the pool.
 - `ata.fd`: one sector at a time over the primary ATA channel in PIO mode
-  (LBA28), with polling timeouts; an unused 8-sector cache.
-- `vfs.fd`: FAT32, root directory only. The volume's boot sector must be
-  sector 0 (no partition table), with 512-byte sectors and 1 to 8 sectors
-  per cluster; `fat32_init` refuses anything else. Files are found,
-  created and deleted by their 8.3 names (`ls`, `cat`, `touch`, `rm`, and
-  `cmd > file`). A new file holds up to 512 bytes; `cat` prints up to 8 KB.
+  (LBA28), with polling timeouts; `ata_identify` for the disk's size.
+- `ahci.fd`: SATA disks behind an AHCI controller (class 01, subclass
+  06): BAR5 for the registers, the controller put into AHCI mode (with
+  the BIOS hand-over), each port with a device stopped, identified and
+  started with a command list and a command table of its own; reads and
+  writes by DMA (`READ DMA EXT`, `WRITE DMA EXT`), one command at a time,
+  polled. `ahci` says where it stopped.
+- `nvme.fd`: the first NVMe disk (class 01, subclass 08): its registers in
+  BAR0, the admin queue (2 entries) for identify and for making one I/O
+  queue pair (2 entries each), which takes the reads and writes. One
+  command at a time, polled.
+- `xhci.fd`: USB mass storage as well as keyboards and mice (section 11).
+- `vfs.fd`: FAT32 with folders and paths: a path may be relative to the
+  current directory and hold `.` and `..`; files of any size up to 16 MB
+  are made, replaced and deleted, folders made and removed; names are
+  matched by their short form (8.3, any case) and their long form where a
+  file has one. The volume's boot sector must be the first block of what
+  is mounted, with 512-byte sectors and 1 to 8 sectors per cluster;
+  `fat32_init` refuses anything else. Everything goes through one cluster
+  buffer, so any read replaces what it holds. A file marked read-only on
+  the disk is left alone, and nothing is written on a volume mounted
+  read-only.
+- `tmpfs.fd`: the memory filesystem: 64 files, each whole pages from the
+  pool, up to 48 KB.
+- `fs.fd`: the name space. `/name` is a memory file, or one of
+  `/proc/version`, `/proc/uptime`, `/proc/meminfo` (made when read); a
+  name with no slash is on the disk, relative to the current folder.
+  `write /file text` makes a memory file of one line.
 - `initrd.fd`: the RAM disk of `initrd/mkinitrd.c`, read from sector 10
   (one sector), listed by `ils` and `itree`, printed by `icat`.
-- `elf.fd`: parses an ELF image from sector 2 and reports its entry point.
-- `syscall.fd: run` loads a flat program from sector 1 and reports it.
-  Neither is started: this build has no user mode (section 9).
 
-## 9. Processes and syscalls (`syscall.fd`, `sched.fd`)
+## 9. Processes and the tables (`syscall.fd`, `sched.fd`, `user.fd`)
 
+- Kernel threads (`sched.fd`): 16, each on a 4 KB stack, started by
+  `kthread_create` with a frame the timer's handler can return to; the
+  handler saves the interrupted context's frame pointer in its slot and
+  loads the next one's (`mov rbp, rcx`, then the epilogue's `iretq`), by
+  the quantum (3 ticks) among the shell and the ready threads; `sleep`
+  blocks one until its tick. A user program beside the shell is such a
+  thread (section 7): for it the handler also swaps the tables of ring 3,
+  the kernel stack in the TSS and CR3 (`pr_switch`).
 - Process descriptors: 64 of 64 bytes, `[pid][state][entry][pml4][parent
   pid][nice]`. `fork` gives a child descriptor its own address space;
   `kill` marks it a zombie and destroys that; `wait` reaps it. `ps` and
   `procs` list the table; `nice` sets a level, which `proc_next_by_priority`
-  reads. No process is ever run: the kernel has one address space in use,
-  and these are bookkeeping.
-- The `int 0x80` dispatcher (`syscall_dispatch`) is in the source, but the
-  boot code installs no gate for it, and ring 3 has no system-call path, no
-  kernel mapping and no stack page. `enter_user_mode` explains this instead
-  of switching.
+  reads. These are bookkeeping beside the real user programs (section 7).
 
-## 10. Network (`net.fd`)
+## 10. Network (`net.fd`, `netproto.fd`, `tcpstream.fd`, `smtp.fd`, `smpp.fd`)
 
-Polled E1000 (QEMU's default NIC): PCI discovery, BAR0 for the registers,
-MAC from the EEPROM, 16 TX and 16 RX descriptors. Everything is polled; the
-NIC raises no interrupt. ARP with a 16-entry cache, IPv4, ICMP echo
-(`ping <address>`, statistics in `pstats`), UDP send, and TCP active open
-(`tcp`, which sends an HTTP request to the QEMU gateway). `dhcp` sends one
-DISCOVER as a broadcast and only reports whether a reply came. The address
-is fixed at 10.0.2.15.
+- `net.fd`: polled E1000 (QEMU's default NIC): PCI discovery, BAR0 for the
+  registers, MAC from the EEPROM, 16 TX and 16 RX descriptors; the NIC
+  raises no interrupt. ARP with a 16-entry cache (`net_resolve` asks for
+  two and a half seconds, the request again every tenth of one: the
+  emulator's card holds back what it receives for a second after it is
+  started; who asks is remembered too). IPv4, ICMP echo (`ping <address>`,
+  statistics in `pstats`), UDP send with its checksum, and TCP: active
+  open (`tcp_connect` sends its first segment again every quarter second
+  for two seconds) and listening (`tcp_socket_listen`: the first SYN on
+  the port is answered, the connection is open once its ACK comes); a
+  segment for a port nobody has is answered with a reset. The address,
+  the mask, the gateway and the name server are variables (QEMU's user
+  network's until `dhcp` says otherwise); a packet to another network
+  goes to the gateway. What comes in over UDP is kept (seven datagrams of
+  up to 512 bytes, the oldest dropped when all wait) until `udp_take`
+  asks for a port. The card is asked for frames while the shell waits for
+  a key (`net_idle_poll`), so what comes unasked is handled.
+- `netproto.fd`: the conversations. `dhcp` is the whole exchange
+  (discover, offer, request, acknowledge; each again every second, four
+  seconds at most) and sets the address, mask, gateway, name server and
+  lease from the options. `resolve <name>` asks the name server over UDP
+  (port 53). `udpecho [port]` waits for one datagram and answers it with
+  the same bytes; `serve [port]` takes connections one by one, says the
+  first line of what was asked and answers a plain page over HTTP/1.0,
+  until Esc.
+- `rtl.fd`: the Realtek RTL8168, used when there is no E1000: send and
+  receive rings of 16-byte descriptors with owner bits, the PHY through
+  the chip's own window. Written for the Lenovo; not verified.
+- `tcpstream.fd`: a socket's data as a stream — `ts_read_line`,
+  `ts_read_exact`, `ts_send` (which waits for the other side's
+  acknowledgement) — on the TCP socket table.
+- `smtp.fd`: `mail to text`, `mailf file to subject`, `mailauth user
+  password` (AUTH PLAIN); `smtp ip port` names the relay (10.0.2.2:2525).
+- `smpp.fd`: `sms from to text` as UCS-2 (data coding 8), `smpp ip port`
+  and `smppbind id password type` (10.0.2.2:2775, `fides`/`fides`).
 
 ## 11. Devices
 
 `pci.fd` scans buses 0-255 with config cycles at `0xCF8`/`0xCFC` (256
-entries). `apic.fd` maps the LAPIC and can enable its timer (`apic`);
-the kernel's clock is the PIT. `acpi.fd` and `dma.fd` only print
-information. `framebuffer.fd` has a bitmap font and a renderer, but no boot
-path in this repository provides a framebuffer, so `fb` reports none.
-`audio.fd` (PC speaker) has no shell command.
+entries). `apic.fd` maps the LAPIC and can enable its timer (`apic`).
+`acpi.fd` finds the root pointer (from the loader's note, or the EBDA and
+0xE0000) and the list of tables: `acpi` lists them and the processors of
+the MADT. Power management comes from the tables: the FADT names PM1a_CNT
+and PM1b_CNT (where a sleep is asked for) and the reset register; the
+DSDT's code holds the package `_S5_` with the two values of soft off,
+found by its name (no reader of ACPI's language). `poweroff` writes S5
+there (bit 13 says "go"); `reboot` uses the reset register when the FADT
+has one, else the keyboard controller. `dma.fd` prints information.
+
+`xhci.fd` (USB 3 controllers): reset and start with one event ring; each
+port with a device is reset, the device is addressed, its descriptors
+read, and — if it is a boot keyboard or mouse (HID class, boot subclass,
+protocol 1 or 2) — configured and given a 64-entry transfer ring for its
+interrupt-in endpoint, on which one report is waited for at a time. A
+device of the mass-storage class gets a ring for each of its bulk
+endpoints and speaks SCSI over USB only (the 31-byte command wrapper and
+its 13-byte status): capacity, reads and writes of up to 64 blocks, which
+`block.fd` asks for as for any disk. Commands and transfers are one at a
+time, polled; `xhci_poll` runs whenever a key or a move is looked for.
+`usb` says what is on the ports.
+
+`hda.fd` (HD audio controllers, class 04 subclass 03): a ring of commands
+to the codecs and one of answers; on the first codec, the speaker's pin is
+found among the widgets (the output pin with no jack, made for a speaker)
+and the way back from it to a converter; everything on the way is woken,
+unmuted and pointed at the converter; one output stream carries 16-bit
+stereo at 48 kHz from a list of page buffers. `sound hz ms` plays a tone;
+`hda` says what was found and plays four notes.
+
+`audio.fd` is the PC speaker (`beep`, `audio`, `music`).
 
 ## 12. The fractal kernel tables
 
 `capability.fd`, `msg.fd`, `domain.fd` and `driver.fd` are the "fractal
 kernel" layers: a table of capabilities, message endpoints, process
 domains and drivers, each with self-test commands. They are data structures
-and wrappers: the capability checks run only in the `cap*` and `msg*`
-tests, the "servers" are functions called synchronously by the test, and
-every real path in the kernel calls the subsystem directly. What that
-means for the design, and what would make it real, is in
-`fractal-vision.md`.
+and wrappers: the capability checks run in the `cap*` and `msg*` tests and,
+for real, at the gate of user programs (section 7, where the program's
+grants are asked); the "servers" are functions called synchronously by the
+test, and every other real path in the kernel calls the subsystem
+directly. What that means for the design, and what would make it real, is
+in `fractal-vision.md`.
 
 ## 13. Testing
 
 - `make boot-test` (`scripts/qemu-boot-test.sh`): boots `minimal` and
-  `shell` under QEMU and checks COM1; `shell-input` also types at the
-  shell. The compiler repository runs the same script as its own test.
+  `shell` under QEMU and checks COM1; `shell-input` types at the shell,
+  `shell-user` runs three ring-3 programs there, `shell-spawn` one beside
+  it. The compiler repository runs the same script as its own test.
 - `make check`: the sources in `extras/` type-check against the kernel.
 - The build itself: `fid emit kernel/shell.fd --boot --load 0x1000000`.
-- By hand in QEMU: each command of the tables.
+- By hand, repeatable: `scripts/qemu-try.sh` boots the kernel, types the
+  commands given and prints COM1 (`ARGS` for QEMU's arguments, `WORK` for
+  another directory than `build`, `NETLAB=1` for the test servers of
+  `scripts/netlab.sh`, `UEFI=1` to boot a stick image through OVMF; a line
+  `@run PROGRAM` runs a program next to QEMU, with `QEMU_LOG` naming the
+  serial log, and waits for it: `scripts/tests/guest_clients.py` is one,
+  a client of `udpecho` and `serve` through the ports QEMU forwards).
+- `python scripts/layout-check.py`: the memory map's regions do not
+  overlap.
+
+What was run on November 28 and 29, 2026, all in QEMU 8.2.2: the commands
+of the tables on both boot paths (the direct one and the USB stick under
+OVMF); the ring-3 programs, each of the twelve, in the foreground and
+beside the shell; two taking turns; an ELF program linked at 0x400000; the
+files on ATA, SATA, NVMe and a USB stick, on whole disks and partitions
+of both tables, written and found again after a reboot (and by a reader of
+the image outside the kernel); DHCP, a name resolved, a datagram and a
+page answered to clients on the host side; `ping`, mail and SMS against
+the test servers; 2 and 4 processors; the USB keyboard and mouse on
+`qemu-xhci`; tones recorded from `hda-duplex` and measured; `poweroff` and
+`reboot` on the `pc` and the `q35` machine. Not run: anything on hardware
+other than QEMU, and the Realtek chip (the emulator has no model of it).
+
+Two habits came out of that day and are worth keeping:
+
+- The emulator can say why a device refuses: `-trace enable=<event>* -D
+  file` (QEMU in WSL) names every command and answer (`pci_nvme_*`,
+  `usb_xhci_*`, `hda_audio_*`), and QEMU's own source of the device model
+  says what it checks.
+- A device's model and the firmware's drivers touch the same device before
+  the kernel does (SeaBIOS has NVMe and xHCI drivers; OVMF does too): the
+  kernel's drivers must reset a device, never assume it is untouched.
 
 ## 14. Limits
 
-- No user mode (section 9), no SMP, no page-fault handling, no disk
-  interrupt, no NIC interrupt: each poll has a bounded count of tries.
-- One CPU, one address space in use. The spinlocks in `sched.fd` are
-  unused.
-- FAT32 only, root directory only, 8.3 names, files of 512 bytes.
-- The network stack fits QEMU's user networking: a fixed address, no
-  routing, no retransmission, a 4-socket TCP table.
-- No testing on hardware other than QEMU, and the current sources have not
-  yet been run in QEMU (README, "Status").
+- A fault in the kernel itself still ends in the dump and a halt (a fault
+  in a program, or on its behalf, ends the program). No interrupts for the
+  disks, the USB controller, the sound controller and the network cards:
+  each poll has a bounded count of tries (the network card is polled while
+  the shell waits).
+- Four programs beside the shell, each with a 16 MB heap and no keyboard;
+  no `fork` that runs, no demand paging (a process's heap and `mmap`
+  pages are mapped as `brk` and `mmap` ask, by the call); the kernel's
+  side of a system call is not pre-empted.
+- FAT32 only; the memory filesystem keeps 64 files and nothing across
+  boots; what is on a disk can be written only once it is mounted `rw`.
+- The network stack is small: a 4-socket TCP table,
+  retransmission for the first segment of a connection and for sends,
+  pages of at most 16 MB served; no routing but through one gateway.
+- The sound controller plays only; the USB driver knows keyboards, mice
+  and sticks only.
+- Nothing on hardware other than QEMU.

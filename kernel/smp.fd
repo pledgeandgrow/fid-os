@@ -1,0 +1,444 @@
+// kernel/smp.fd — the other processors
+//
+// The kernel comes up on one processor, the bootstrap processor (BSP). The
+// ACPI tables (the MADT, read by acpi.fd) say which others there are, by
+// their local APIC IDs. Each is started with an INIT IPI and two STARTUP IPIs pointed at a
+// page of real-mode code, the trampoline (ap_trampoline.asm), which takes it
+// to long mode on the kernel's page tables and calls ap_main with its number.
+//
+// An application processor (AP) then idles in hlt until an IPI wakes it. It
+// has a job slot: smp_job puts a job there and sends the IPI; the processor
+// runs it and leaves the result and the ticks it took. Nothing else is
+// shared. No AP prints, the shell and all the devices stay with the BSP, and
+// a user program runs on the BSP only (the TSS that an interrupt from ring 3
+// needs is the BSP's).
+//
+// The state of processor i is at LM_AP_STATE + 64 × i (0 is the BSP):
+//   [0] 1 if it is up   [8] the job, 0 none   [16] the job's argument
+//   [24] its result     [32] 1 while it has one to do
+//   [40], [48] the tick it started, ended   [56] the IPIs it has had
+
+module smp;
+
+use layout;
+use console;
+use apic;
+use ap_trampoline;
+use sched;
+use acpi;
+
+// The trampoline, copied to this page before the first STARTUP IPI
+const TRAMPOLINE: i64 = LM_AP_TRAMPOLINE;
+// Where in it the BSP writes its processor's number, stack and target
+const CPU_WORD: i64 = TRAMPOLINE + TRAMPOLINE_CPU;
+const STACK_WORD: i64 = TRAMPOLINE + TRAMPOLINE_STACK;
+const TARGET_WORD: i64 = TRAMPOLINE + TRAMPOLINE_TARGET;
+
+const STATE: i64 = LM_AP_STATE;
+const IDS: i64 = LM_AP_IDS;
+const STACKS: i64 = LM_AP_STACKS;
+const STACK_SIZE: i64 = 0x4000;
+const MAX_CPUS: i64 = 8;
+
+// Local APIC registers (apic.fd has them as offsets from its base)
+const LAPIC_ID_REG: i64 = 0xFEE00020;
+const LAPIC_EOI_REG: i64 = 0xFEE000B0;
+const LAPIC_ICR_LO: i64 = 0xFEE00300;
+const LAPIC_ICR_HI: i64 = 0xFEE00310;
+const LAPIC_SIVR: i64 = 0xFEE000F0;
+
+// The vector of the wake-up IPI, and of the APIC's spurious interrupts
+const IPI_VECTOR: i64 = 0xF0;
+const SPURIOUS_VECTOR: i64 = 0xFF;
+
+// How many processors there are, the BSP among them; 0 until smp_init
+pub var cpu_count: i64 = 0;
+// Whether the ACPI tables told (an MADT was found)
+pub var found_cpus: i64 = 0;
+// ap_main's code address: `fn as i64` is a record whose first word is it
+var ap_code: i64 = 0;
+
+fn st(i: i64) -> i64 {
+    return STATE + i * 64;
+}
+
+fn id_of(i: i64) -> i64 {
+    return p_mem_read64(IDS + i * 8);
+}
+
+// ─── The ACPI tables ─────────────────────────────────────────────────────
+
+// Read the processors from the MADT: the BSP first (whatever the table says
+// of it), then the others that are enabled. Returns how many there are.
+fn read_cpus() -> i64 {
+    var madt: i64 = acpi_madt();
+    if madt == 0 { return 0; }
+    var bsp: i64 = p_mem_read32(LAPIC_ID_REG) >> 24;
+    p_mem_write64(IDS, bsp);
+    var n: i64 = 1;
+    var at: i64 = madt + 44;
+    var end: i64 = madt + p_mem_read32(madt + 4);
+    while at + 8 <= end {
+        var kind: i64 = p_mem_read8(at);
+        var len: i64 = p_mem_read8(at + 1);
+        if len == 0 {
+            at = end;
+        } else {
+            // A processor local APIC: able to be enabled, or already
+            if kind == 0 {
+                var id: i64 = p_mem_read8(at + 3);
+                if id != bsp && (p_mem_read32(at + 4) & 3) != 0 && n < MAX_CPUS {
+                    p_mem_write64(IDS + n * 8, id);
+                    n = n + 1;
+                }
+            }
+            at = at + len;
+        }
+    }
+    return n;
+}
+
+// ─── The local APIC ──────────────────────────────────────────────────────
+
+// Send an IPI to the processor with local APIC ID `id`: `low` is the
+// command word of the Interrupt Command Register
+fn ipi(id: i64, low: i64) -> void {
+    // The register is busy while the last command is sent
+    var t: i64 = 0;
+    while (p_mem_read32(LAPIC_ICR_LO) & 0x1000) != 0 {
+        t = t + 1;
+        if t > 1000000 { return; }
+    }
+    p_mem_write32(LAPIC_ICR_HI, id << 24);
+    p_mem_write32(LAPIC_ICR_LO, low);
+}
+
+// Wait `ticks` timer ticks (1 ms each), counted by the BSP's irq0
+fn pause_ticks(ticks: i64) -> void {
+    var last: i64 = p_mem_read32(TICKS32);
+    var seen: i64 = 0;
+    while seen < ticks {
+        var now: i64 = p_mem_read32(TICKS32);
+        if now != last {
+            seen = seen + 1;
+            last = now;
+        }
+        p_hlt();
+    }
+}
+
+// The wake-up IPI (vector 0xF0): the processor that gets it only has to
+// look at its job slot, which it does after the hlt returns.
+@interrupt(0xF0) fn ipi_handler() -> void {
+    p_mem_write32(LAPIC_EOI_REG, 0);
+    var me: i64 = p_mem_read32(LAPIC_ID_REG) >> 24;
+    var i: i64 = 0;
+    while i < cpu_count && id_of(i) != me {
+        i = i + 1;
+    }
+    if i < cpu_count {
+        p_mem_write64(st(i) + 56, p_mem_read64(st(i) + 56) + 1);
+    }
+}
+
+// A spurious interrupt: nothing is wrong and it takes no EOI
+@interrupt(0xFF) fn spurious_handler() -> void {
+}
+
+// ─── Starting the processors ─────────────────────────────────────────────
+
+// What a processor does once it is up: say so, then wait for work. It never
+// returns, and the trampoline's stack is its own.
+fn ap_main(i: i64) -> void {
+    // Its own local APIC: it came up software-disabled, and takes no
+    // interrupt, the wake-up IPI included, until it is enabled. Its
+    // spurious interrupts take the vector the BSP's do.
+    p_mem_write32(LAPIC_SIVR, (p_mem_read32(LAPIC_SIVR) & 0xFFFFFF00) | 0x100 | SPURIOUS_VECTOR);
+    p_mem_write8(st(i), 1);
+    while true {
+        // No wake-up is lost: interrupts are off while the slot is looked
+        // at, and the IPI that comes after `sti` is taken before hlt can sleep
+        unsafe { asm!("cli"); }
+        var job: i64 = p_mem_read64(st(i) + 8);
+        if job != 0 {
+            p_mem_write64(st(i) + 8, 0);
+            p_mem_write64(st(i) + 40, p_mem_read32(TICKS32));
+            p_mem_write64(st(i) + 24, run_job(job, p_mem_read64(st(i) + 16)));
+            p_mem_write64(st(i) + 48, p_mem_read32(TICKS32));
+            p_mem_write64(st(i) + 32, 0);
+        }
+        unsafe { asm!("sti"); }
+        p_hlt();
+    }
+}
+
+// Start processor i. Returns 0 once it is up, or -1 if it never said so.
+fn ap_start(i: i64) -> i64 {
+    p_mem_write64(CPU_WORD, i);
+    // The stack's top leaves 32 bytes above the return address for the
+    // compiler's shadow space (stack_top - 40 is 8 mod 16, as after a call)
+    p_mem_write64(STACK_WORD, STACKS + (i - 1) * STACK_SIZE + STACK_SIZE - 40);
+    p_mem_write64(TARGET_WORD, ap_code);
+    p_mem_write8(st(i), 0);
+    p_mem_write64(st(i) + 32, 0);
+
+    // INIT, then the STARTUP IPIs at the page of the trampoline (twice, as
+    // the architecture asks; a processor that took the first ignores the second)
+    ipi(id_of(i), 0x4500);
+    pause_ticks(10);
+    ipi(id_of(i), 0x4600 | (TRAMPOLINE >> 12));
+    pause_ticks(1);
+    ipi(id_of(i), 0x4600 | (TRAMPOLINE >> 12));
+
+    // Up to two seconds for it to come up
+    var deadline: i64 = p_mem_read32(TICKS32) + 2000;
+    while p_mem_read8(st(i)) == 0 {
+        if p_mem_read32(TICKS32) >= deadline { return -1; }
+        p_hlt();
+    }
+    return 0;
+}
+
+// Find the other processors and start them. Called once, from the shell
+// at boot, with interrupts on.
+pub fn smp_init() -> void {
+    // The BSP's local APIC: enabled, and its spurious interrupts harmless
+    p_mem_write32(LAPIC_SIVR, (p_mem_read32(LAPIC_SIVR) & 0xFFFFFF00) | 0x100 | SPURIOUS_VECTOR);
+    cpu_count = 0;
+    found_cpus = read_cpus();
+    cpu_count = found_cpus;
+    if found_cpus < 2 { return; }
+
+    // The trampoline, as bytes
+    var src: i64 = TRAMPOLINE_BYTES as i64;
+    var n: i64 = TRAMPOLINE_SIZE;
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(TRAMPOLINE + i,
+                     hex_value(p_mem_read8(src + i * 2)) * 16 +
+                     hex_value(p_mem_read8(src + i * 2 + 1)));
+        i = i + 1;
+    }
+    ap_code = p_mem_read64(ap_main as i64);
+
+    // The state of the processors
+    i = 0;
+    while i < MAX_CPUS * 64 {
+        p_mem_write8(STATE + i, 0);
+        i = i + 1;
+    }
+    p_mem_write8(st(0), 1);
+    i = 1;
+    while i < cpu_count {
+        if ap_start(i) != 0 {
+            p_mem_write8(st(i), 2);      // it never came up
+        }
+        i = i + 1;
+    }
+}
+
+fn hex_value(c: i64) -> i64 {
+    if c >= 97 { return c - 87; }      // a to f
+    return c - 48;                     // 0 to 9
+}
+
+// ─── Jobs ────────────────────────────────────────────────────────────────
+
+// How many primes are below `limit`, by trial division: the job `smp test`
+// gives every processor, the BSP included
+pub fn count_primes(limit: i64) -> i64 {
+    var count: i64 = 0;
+    var n: i64 = 2;
+    while n < limit {
+        var prime: i64 = 1;
+        var d: i64 = 2;
+        while d * d <= n {
+            if n % d == 0 {
+                prime = 0;
+                d = n;
+            } else {
+                d = d + 1;
+            }
+        }
+        if prime == 1 { count = count + 1; }
+        n = n + 1;
+    }
+    return count;
+}
+
+// The jobs, by number; -1 if there is none such
+fn run_job(job: i64, arg: i64) -> i64 {
+    if job == 1 { return count_primes(arg); }
+    return -1;
+}
+
+// Give processor i (not the BSP) the job `job`, then return at once: 0, or
+// -1 if it is not up or still has one to do.
+pub fn smp_job(i: i64, job: i64, arg: i64) -> i64 {
+    if i < 1 || i >= cpu_count { return -1; }
+    if p_mem_read8(st(i)) != 1 { return -1; }
+    if p_mem_read64(st(i) + 32) != 0 { return -1; }
+    p_mem_write64(st(i) + 16, arg);
+    p_mem_write64(st(i) + 32, 1);
+    p_mem_write64(st(i) + 8, job);
+    ipi(id_of(i), 0x4000 | IPI_VECTOR);
+    return 0;
+}
+
+// Wait for processor i to be done (it must be up). Returns 0, or -1 after
+// five seconds, with the IPI sent again meanwhile every tenth of a second.
+pub fn smp_wait(i: i64) -> i64 {
+    var start: i64 = p_mem_read32(TICKS32);
+    var last: i64 = start;
+    while p_mem_read64(st(i) + 32) != 0 {
+        var now: i64 = p_mem_read32(TICKS32);
+        if now - start > 5000 { return -1; }
+        if now - last > 100 {
+            // In case the wake-up went missing
+            ipi(id_of(i), 0x4000 | IPI_VECTOR);
+            last = now;
+        }
+        p_hlt();
+    }
+    return 0;
+}
+
+pub fn smp_result(i: i64) -> i64 {
+    return p_mem_read64(st(i) + 24);
+}
+
+// ─── The commands ────────────────────────────────────────────────────────
+
+// One line on the state of processor i
+fn show_cpu(i: i64) -> void {
+    con_puts("  ");
+    print_dec(i);
+    con_puts("  APIC ");
+    print_dec(id_of(i));
+    if i == 0 {
+        con_puts("  the bootstrap processor");
+    } else {
+        if p_mem_read8(st(i)) == 1 {
+            con_puts("  up");
+        } else {
+            con_puts("  it never came up");
+        }
+        con_puts(", ");
+        print_dec(p_mem_read64(st(i) + 56));
+        con_puts(" IPIs");
+    }
+    con_putc(10);
+}
+
+// `smp`: the processors
+pub fn cmd_smp() -> void {
+    con_putc(10);
+    if found_cpus == 0 {
+        con_puts("Processors: 1 (no ACPI MADT to say there are others)\n");
+        return;
+    }
+    con_puts("Processors: ");
+    print_dec(cpu_count);
+    con_puts(" (from the ACPI MADT)\n");
+    var i: i64 = 0;
+    while i < cpu_count {
+        show_cpu(i);
+        i = i + 1;
+    }
+}
+
+// `smp test`: the same job on every processor at once, and what it took
+pub fn cmd_smp_test() -> void {
+    con_putc(10);
+    if found_cpus == 0 {
+        con_puts("There is one processor\n");
+        return;
+    }
+    // What every processor gets
+    var limit: i64 = 20000;
+    var alone_start: i64 = p_mem_read32(TICKS32);
+    var alone: i64 = count_primes(limit / 10);
+    var alone_ticks: i64 = p_mem_read32(TICKS32) - alone_start;
+    con_puts("Counting the primes below ");
+    print_dec(limit);
+    con_puts(" on ");
+    print_dec(cpu_count);
+    con_puts(" processors at once...\n");
+
+    var i: i64 = 1;
+    while i < cpu_count {
+        if smp_job(i, 1, limit) != 0 {
+            p_mem_write64(st(i) + 24, -1);
+            p_mem_write64(st(i) + 40, 0);
+            p_mem_write64(st(i) + 48, 0);
+            p_mem_write64(st(i) + 32, 0);
+        }
+        i = i + 1;
+    }
+    // The BSP is one of them
+    p_mem_write64(st(0) + 40, p_mem_read32(TICKS32));
+    p_mem_write64(st(0) + 24, count_primes(limit));
+    p_mem_write64(st(0) + 48, p_mem_read32(TICKS32));
+
+    var first: i64 = p_mem_read64(st(0) + 40);
+    var last: i64 = p_mem_read64(st(0) + 48);
+    var work: i64 = last - first;
+    i = 1;
+    while i < cpu_count {
+        if smp_wait(i) != 0 {
+            p_mem_write64(st(i) + 24, -1);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < cpu_count {
+        con_puts("  processor ");
+        print_dec(i);
+        con_puts(": ");
+        print_dec(smp_result(i));
+        con_puts(" primes in ");
+        print_dec(p_mem_read64(st(i) + 48) - p_mem_read64(st(i) + 40));
+        con_puts(" ticks\n");
+        if p_mem_read64(st(i) + 40) < first { first = p_mem_read64(st(i) + 40); }
+        if p_mem_read64(st(i) + 48) > last { last = p_mem_read64(st(i) + 48); }
+        work = work + p_mem_read64(st(i) + 48) - p_mem_read64(st(i) + 40);
+        i = i + 1;
+    }
+    con_puts("The first began at tick ");
+    print_dec(first);
+    con_puts(" and the last was done at ");
+    print_dec(last);
+    con_puts(": together ");
+    print_dec(last - first);
+    con_puts(" ticks, for ");
+    print_dec(work);
+    con_puts(" ticks of work. (One processor alone takes about ");
+    print_dec(alone_ticks * 10);
+    con_puts(" ticks for the job.)\n");
+}
+
+// `smp ipi`: a wake-up IPI to every other processor, and how many each has had
+pub fn cmd_smp_ipi() -> void {
+    con_putc(10);
+    if cpu_count < 2 {
+        con_puts("There is one processor\n");
+        return;
+    }
+    var i: i64 = 1;
+    while i < cpu_count {
+        if p_mem_read8(st(i)) == 1 {
+            ipi(id_of(i), 0x4000 | IPI_VECTOR);
+        }
+        i = i + 1;
+    }
+    pause_ticks(2);
+    i = 1;
+    while i < cpu_count {
+        con_puts("  processor ");
+        print_dec(i);
+        con_puts(" has had ");
+        print_dec(p_mem_read64(st(i) + 56));
+        con_puts(" IPIs\n");
+        i = i + 1;
+    }
+}

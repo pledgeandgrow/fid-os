@@ -1,0 +1,318 @@
+// kernel/rtl.fd — Realtek gigabit Ethernet: the RTL8168 family
+//
+// The Lenovo's network socket hangs off a Realtek RTL8168 (PCI 10EC:8168
+// and its relations). Like the Intel card (net.fd), it works with two
+// rings of 16-byte descriptors in memory: one of frames to send, one of
+// buffers to fill with frames received. Each descriptor has an "owner"
+// bit: software sets it to hand a descriptor to the chip, the chip
+// clears it when done.
+//
+// This driver is polled, not interrupted, and keeps to what a network
+// stack asks of a card: send a frame, say whether one arrived.
+//
+// NOT VERIFIED ON HARDWARE, nor in the emulator: QEMU has no model of
+// this chip. It was written from the chip family's register set as the
+// Linux driver uses it (reset, unlock, receive and transmit setup,
+// ring addresses, PHY access through the chip's own window), with none
+// of the per-revision fine tuning the Linux driver does. `rtl` reports
+// what the chip answered at each step, which is where to look first on
+// the real machine.
+
+module rtl;
+
+use layout;
+use console;
+use pci;
+use vm;
+
+// Registers (offsets in the memory BAR)
+const RTL_MAC0: i64 = 0x00;          // the address, 6 bytes
+const RTL_PHYAR: i64 = 0x10;         // a window onto the PHY: the register
+                                     // and the data in one word
+const RTL_TX_ADDR: i64 = 0x20;       // where the send ring begins (64 bits)
+const RTL_CHIP_CMD: i64 = 0x37;
+const RTL_TX_POLL: i64 = 0x38;
+const RTL_INTR_MASK: i64 = 0x3C;     // 16 bits (left shut: polling)
+const RTL_INTR_STATUS: i64 = 0x3E;   // 16 bits
+const RTL_TX_CONFIG: i64 = 0x40;
+const RTL_RX_CONFIG: i64 = 0x44;
+const RTL_RX_MISSED: i64 = 0x4C;
+const RTL_CFG_UNLOCK: i64 = 0x50;    // 0xC0 lets the address and
+                                     // configuration be written; 0x00 locks
+const RTL_RX_MAX_SIZE: i64 = 0xDA;   // 16 bits
+const RTL_RX_ADDR: i64 = 0xE4;       // where the receive ring begins (64 bits)
+// The rings: as many descriptors each as fit in a page
+const RTL_DESCS: i64 = 256;
+const RTL_RX_DESCS: i64 = 64;        // (each has a page of buffer)
+// The chip's command byte
+const RTL_CMD_RESET: i64 = 0x10;
+const RTL_CMD_TX: i64 = 0x04;
+const RTL_CMD_RX: i64 = 0x08;
+// A descriptor's first word: the owner bit, first and last segment, and
+// (received) the frame's length
+const RTL_OWN: i64 = 0x80000000;
+const RTL_FIRST: i64 = 0x20000000;
+const RTL_LAST: i64 = 0x10000000;
+const RTL_RX_ERROR: i64 = 0x00380000;   // a runt, a bad checksum, any error
+
+pub var rtl_ready: i64 = 0;
+pub var rtl_why: i64 = 0;          // the step where the start stopped, for `rtl`
+pub var rtl_link: i64 = 0;         // the PHY's answer, for `rtl`
+var rtl_base: i64 = 0;
+var rtl_tx: i64 = 0;               // the send ring
+var rtl_rx: i64 = 0;               // the receive ring
+var rtl_tx_buf: i64 = 0;
+var rtl_rx_next: i64 = 0;
+var rtl_rx_len: i64 = 0;
+var rtl_rx_buf: i64 = 0;
+
+// The registers are of 8, 16 and 32 bits; the 16-bit ones are reached two
+// bytes at a time, as the chip family likes
+fn rtl_w8(offset: i64, value: i64) -> void { p_mem_write8(rtl_base + offset, value); }
+fn rtl_r8(offset: i64) -> i64 { return p_mem_read8(rtl_base + offset); }
+fn rtl_w16(offset: i64, value: i64) -> void {
+    rtl_w8(offset, value & 0xFF);
+    rtl_w8(offset + 1, (value >> 8) & 0xFF);
+}
+fn rtl_w32(offset: i64, value: i64) -> void { p_mem_write32(rtl_base + offset, value); }
+fn rtl_r32(offset: i64) -> i64 { return p_mem_read32(rtl_base + offset); }
+
+// The PHY on the other side of its window: a register read, one written
+fn rtl_phy_read(reg: i64) -> i64 {
+    rtl_w32(RTL_PHYAR, RTL_OWN | (reg << 16));
+    var tries: i64 = 0;
+    while (rtl_r32(RTL_PHYAR) & RTL_OWN) != 0 && tries < 100000 {
+        tries = tries + 1;
+    }
+    return rtl_r32(RTL_PHYAR) & 0xFFFF;
+}
+
+fn rtl_phy_write(reg: i64, value: i64) -> void {
+    rtl_w32(RTL_PHYAR, RTL_OWN | (reg << 16) | (value & 0xFFFF));
+    var tries: i64 = 0;
+    while (rtl_r32(RTL_PHYAR) & RTL_OWN) != 0 && tries < 100000 {
+        tries = tries + 1;
+    }
+}
+
+// ─── Start ───────────────────────────────────────────────────────────────
+
+// Find the chip, reset it, and start it with its rings. Returns 0, or -1
+// (with `rtl_why` saying where).
+pub fn rtl_init() -> i64 {
+    rtl_ready = 0;
+    rtl_why = 0;
+    var found: i64 = -1;
+    var bus: i64 = 0;
+    while bus < 256 && found < 0 {
+        var dev: i64 = 0;
+        while dev < 32 && found < 0 {
+            var func: i64 = 0;
+            while func < 8 && found < 0 {
+                if pci_get_vendor(bus, dev, func) == 0x10EC {
+                    if pci_get_class(bus, dev, func) == 2 && pci_get_subclass(bus, dev, func) == 0 {
+                        found = bus * 2048 + dev * 8 + func;
+                    }
+                }
+                func = func + 1;
+            }
+            dev = dev + 1;
+        }
+        bus = bus + 1;
+    }
+    if found < 0 { rtl_why = 1; return -1; }
+    var b: i64 = found / 2048;
+    var d: i64 = (found / 8) % 32;
+    var f: i64 = found % 8;
+
+    // The registers: the chip has an I/O window first, then two memory
+    // ones; the registers are in the first memory one (the third BAR),
+    // which is where the Linux driver looks on the RTL8168
+    var bar: i64 = pci_config_read(b, d, f, 0x14);
+    if (bar & 1) != 0 { rtl_why = 2; return -1; }
+    rtl_base = bar & 0xFFFFFFF0;
+    if (bar & 0xF) == 4 { rtl_base = rtl_base | (pci_config_read(b, d, f, 0x18) << 32); }
+    // Where the registers are, if the machine has put them above the
+    // first 4 GB (vm.fd)
+    if vm_map_identity(rtl_base, 0x10000) != 0 { rtl_why = 2; return -1; }
+
+    // Memory space and bus mastering on
+    var command: i64 = pci_config_read(b, d, f, 0x04);
+    pci_config_write(b, d, f, 0x04, command | 0x6);
+
+    // Reset, and waited for (the bit clears itself)
+    rtl_w8(RTL_CHIP_CMD, RTL_CMD_RESET);
+    var tries: i64 = 0;
+    while (rtl_r8(RTL_CHIP_CMD) & RTL_CMD_RESET) != 0 && tries < 10000000 {
+        tries = tries + 1;
+    }
+    if (rtl_r8(RTL_CHIP_CMD) & RTL_CMD_RESET) != 0 { rtl_why = 3; return -1; }
+    // No interrupts: every status cleared, none let through
+    rtl_w16(RTL_INTR_MASK, 0);
+    rtl_w16(RTL_INTR_STATUS, 0xFFFF);
+
+    // The address, and the rings' memory
+    var i: i64 = 0;
+    while i < 6 {
+        p_mem_write8(LM_NET_MAC + i, rtl_r8(RTL_MAC0 + i));
+        i = i + 1;
+    }
+    rtl_tx = vm_alloc_page();
+    rtl_rx = vm_alloc_page();
+    rtl_tx_buf = vm_alloc_page();
+    if rtl_tx == 0 || rtl_rx == 0 || rtl_tx_buf == 0 { rtl_why = 4; return -1; }
+    i = 0;
+    var short: i64 = 0;
+    while i < RTL_RX_DESCS {
+        var page: i64 = vm_alloc_page();
+        if page == 0 { short = 1; }
+        // Handed to the chip: the owner bit set, the buffer's address
+        p_mem_write32(rtl_rx + i * 16, RTL_OWN);
+        p_mem_write32(rtl_rx + i * 16 + 4, 0);
+        p_mem_write64(rtl_rx + i * 16 + 8, page);
+        i = i + 1;
+    }
+    if short == 1 { rtl_why = 4; return -1; }
+    rtl_rx_next = 0;
+
+    // The PHY asked to negotiate its link again (it may have been left
+    // asleep): everything it can, then the link's state is looked at
+    rtl_phy_write(0, 0x1140);
+
+    rtl_w8(RTL_CFG_UNLOCK, 0xC0);
+    // Sending: as much as the FIFO takes at a time, and the usual gap
+    // between frames. Receiving: the same, for frames to this address,
+    // to the broadcast address, and to the multicast groups registered;
+    // a frame at most 1600 bytes long to a descriptor
+    rtl_w32(RTL_TX_CONFIG, 0x00800000 | (7 << 8));
+    rtl_w32(RTL_RX_CONFIG, (1 << 15) | (1 << 14) | (7 << 8) | (1 << 16) | (1 << 17));
+    rtl_w16(RTL_RX_MAX_SIZE, 1600);
+    // Every multicast group let through (the filter is a hash: all ones)
+    rtl_w32(0x08, 0xFFFFFFFF);
+    rtl_w32(0x0C, 0xFFFFFFFF);
+    rtl_w32(RTL_TX_ADDR, rtl_tx);
+    rtl_w32(RTL_TX_ADDR + 4, 0);
+    rtl_w32(RTL_RX_ADDR, rtl_rx);
+    rtl_w32(RTL_RX_ADDR + 4, 0);
+    rtl_w8(RTL_CFG_UNLOCK, 0x00);
+    // Go
+    rtl_w8(RTL_CHIP_CMD, RTL_CMD_TX | RTL_CMD_RX);
+    rtl_r32(RTL_RX_MISSED);
+    rtl_link = rtl_phy_read(1);
+    rtl_ready = 1;
+    return 0;
+}
+
+// ─── Frames ──────────────────────────────────────────────────────────────
+
+// The frame received, once rtl_poll_rx has said there is one
+pub fn rtl_rx_length() -> i64 { return rtl_rx_len; }
+pub fn rtl_rx_buffer() -> i64 { return rtl_rx_buf; }
+
+// Send one frame: to `dst_mac` (6 bytes), of type `ethertype`, with
+// `data` (data_len bytes) in it. Returns its length, or -1.
+pub fn rtl_send_frame(dst_mac: i64, ethertype: i64, data: i64, data_len: i64) -> i64 {
+    if rtl_ready == 0 { return -1; }
+    if data_len > 1500 { return -1; }
+    var buf: i64 = rtl_tx_buf;
+    // The header: to, from, the type
+    var i: i64 = 0;
+    while i < 6 {
+        p_mem_write8(buf + i, p_mem_read8(dst_mac + i));
+        p_mem_write8(buf + 6 + i, p_mem_read8(LM_NET_MAC + i));
+        i = i + 1;
+    }
+    p_mem_write8(buf + 12, (ethertype >> 8) & 0xFF);
+    p_mem_write8(buf + 13, ethertype & 0xFF);
+    var total: i64 = 14 + data_len;
+    i = 0;
+    while i < data_len {
+        p_mem_write8(buf + 14 + i, p_mem_read8(data + i));
+        i = i + 1;
+    }
+    // To the least length of a frame (the chip adds the checksum)
+    while total < 60 {
+        p_mem_write8(buf + total, 0);
+        total = total + 1;
+    }
+    // The one send descriptor, if the chip has given it back
+    var tries: i64 = 0;
+    while (p_mem_read32(rtl_tx) & RTL_OWN) != 0 && tries < 10000000 {
+        tries = tries + 1;
+    }
+    if (p_mem_read32(rtl_tx) & RTL_OWN) != 0 { return -1; }
+    p_mem_write32(rtl_tx, RTL_OWN | RTL_FIRST | RTL_LAST);
+    p_mem_write32(rtl_tx + 4, 0);
+    p_mem_write64(rtl_tx + 8, buf);
+    rtl_w8(RTL_TX_POLL, 0x40);
+    return total;
+}
+
+// Is a frame waiting? 0 if one is (then in rtl_rx_buffer, rtl_rx_length
+// long), -1 if not.
+pub fn rtl_poll_rx() -> i64 {
+    if rtl_ready == 0 { return -1; }
+    var desc: i64 = rtl_rx + rtl_rx_next * 16;
+    var word: i64 = p_mem_read32(desc);
+    // Still the chip's: nothing has come into it
+    if (word & RTL_OWN) != 0 { return -1; }
+    rtl_rx_buf = p_mem_read64(desc + 8);
+    rtl_rx_len = word & 0x3FFF;
+    // Handed back, for the next frame
+    p_mem_write32(desc, RTL_OWN);
+    rtl_rx_next = rtl_rx_next + 1;
+    if rtl_rx_next >= RTL_RX_DESCS { rtl_rx_next = 0; }
+    if (word & RTL_RX_ERROR) != 0 { return -1; }
+    if rtl_rx_len < 14 || rtl_rx_len > 1600 { return -1; }
+    return 0;
+}
+
+// `rtl`: the chip, and its link
+pub fn cmd_rtl() -> void {
+    con_putc(10);
+    con_puts("Realtek Ethernet: ");
+    // The chip is started when the network first needs it: unless it was,
+    // it is started now, to be asked about
+    if rtl_ready == 0 {
+        rtl_why = 0;
+        rtl_init();
+    }
+    if rtl_ready == 0 {
+        if rtl_why == 1 {
+            con_puts("none found\n");
+        } else {
+            con_puts("the chip did not come up (step ");
+            print_dec(rtl_why);
+            con_puts(")\n");
+        }
+        return;
+    }
+    con_puts("registers ");
+    print_hex(rtl_base);
+    con_puts(", address ");
+    print_hex(p_mem_read8(LM_NET_MAC));
+    con_puts(":");
+    print_hex(p_mem_read8(LM_NET_MAC + 1));
+    con_puts(":");
+    print_hex(p_mem_read8(LM_NET_MAC + 2));
+    con_puts(":");
+    print_hex(p_mem_read8(LM_NET_MAC + 3));
+    con_puts(":");
+    print_hex(p_mem_read8(LM_NET_MAC + 4));
+    con_puts(":");
+    print_hex(p_mem_read8(LM_NET_MAC + 5));
+    con_putc(10);
+    var link: i64 = rtl_phy_read(1);
+    con_puts("  link: ");
+    if (link & 4) == 0 {
+        con_puts("none");
+    } else {
+        con_puts("up");
+    }
+    con_puts(" (PHY status ");
+    print_hex(link);
+    con_puts("); missed ");
+    print_dec(rtl_r32(RTL_RX_MISSED) & 0xFFFFFF);
+    con_putc(10);
+    rtl_r32(RTL_RX_MISSED);
+}

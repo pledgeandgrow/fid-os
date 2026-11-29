@@ -1,0 +1,535 @@
+// kernel/fs.fd — the file name space
+//
+// One name space for three kinds of file:
+//
+//   /name          the memory filesystem (tmpfs.fd): read and write, gone
+//                  with the power. A name may hold slashes, and what is
+//                  before one is a directory when files are listed.
+//   name           the FAT32 disk's root directory (vfs.fd): 8.3 names;
+//                  read and write, where there is a disk
+//   /proc/name     what the kernel knows of itself, made when it is read:
+//                  version, uptime, meminfo
+//
+// A file is found by name (fs_lookup) and then read where it is, from any
+// offset (fs_read_at): what the shell's `cat` and a user program's `read`
+// both use.
+
+module fs;
+
+use layout;
+use console;
+use ata;
+use vfs;
+use tmpfs;
+use sched;
+use vm;
+use ext4;
+use ext4;
+
+// Kinds of file
+pub const FS_NONE: i64 = 0;
+pub const FS_MEM: i64 = 1;       // the memory filesystem
+pub const FS_DISK: i64 = 2;      // the disk
+pub const FS_PROC: i64 = 3;      // made when read
+
+const PROC_VERSION: i64 = 0;
+const PROC_UPTIME: i64 = 1;
+const PROC_MEMINFO: i64 = 2;
+
+const PROC_BUF: i64 = LM_PROC_BUF;
+const PROC_BUF_SIZE: i64 = 512;
+const PROC_DIR: i64 = 0x363000;      // 36 bytes: a directory name being listed
+
+
+// ─── Finding and reading ─────────────────────────────────────────────────
+
+// Whether a name is that literal
+fn lit_equal(name_addr: i64, name_len: i64, lit: i64) -> i64 {
+    var n: i64 = 0;
+    while p_mem_read8(lit + n) != 0 { n = n + 1; }
+    if n != name_len { return 0; }
+    var i: i64 = 0;
+    while i < n {
+        if p_mem_read8(name_addr + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// ─── /proc ────────────────────────────────────────────────────────────────
+
+// The text of a /proc file is made here, one file at a time
+var proc_at: i64 = 0;
+
+fn proc_ch(c: i64) -> void {
+    if proc_at < PROC_BUF_SIZE - 1 {
+        p_mem_write8(PROC_BUF + proc_at, c);
+        proc_at = proc_at + 1;
+    }
+}
+
+// A literal (its address: a string handed over would need a drop)
+fn proc_str(lit: i64) -> void {
+    var i: i64 = 0;
+    while p_mem_read8(lit + i) != 0 {
+        proc_ch(p_mem_read8(lit + i));
+        i = i + 1;
+    }
+}
+
+fn proc_dec(n: i64) -> void {
+    var m: i64 = n;
+    if m < 0 {
+        proc_ch(45);
+        m = 0 - m;
+    }
+    if m == 0 { proc_ch(48); return; }
+    // The digits, back to front, in the console's scratch
+    var i: i64 = 0;
+    while m > 0 {
+        p_mem_write8(LM_PRINT_BUF + i, 48 + (m % 10));
+        m = m / 10;
+        i = i + 1;
+    }
+    while i > 0 {
+        i = i - 1;
+        proc_ch(p_mem_read8(LM_PRINT_BUF + i));
+    }
+}
+
+// The threads of the kernel that are not gone
+fn threads_alive() -> i64 {
+    var total: i64 = 0;
+    var i: i64 = 0;
+    while i < KTHREAD_MAX {
+        if p_mem_read32(KTHREAD_TABLE + i * KTHREAD_ENTRY_SIZE + KTHREAD_OFF_STATE) != KTHREAD_FREE {
+            total = total + 1;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+// Make the text of /proc file `which`; returns its length
+fn proc_make(which: i64) -> i64 {
+    proc_at = 0;
+    if which == PROC_VERSION {
+        proc_str("Fides OS v0.1 (x86-64): the kernel is written in Fid and built by fid; user programs run in ring 3\n" as i64);
+    }
+    if which == PROC_UPTIME {
+        var t: i64 = p_mem_read32(TICKS32);
+        proc_str("Uptime: " as i64);
+        proc_dec(t);
+        proc_str(" ticks (" as i64);
+        proc_dec(t / 1000);
+        proc_ch(46);
+        proc_dec((t % 1000) / 100);
+        proc_dec((t % 100) / 10);
+        proc_dec(t % 10);
+        proc_str(" s)\n" as i64);
+    }
+    if which == PROC_MEMINFO {
+        var free_pages: i64 = vm_free_pages();
+        proc_str("MemTotal: " as i64);
+        proc_dec(PAGE_POOL_COUNT * 4);
+        proc_str(" kB\nMemFree:  " as i64);
+        proc_dec(free_pages * 4);
+        proc_str(" kB\nTmpFiles: " as i64);
+        proc_dec(tmpfs_count());
+        proc_str("\nTmpBytes: " as i64);
+        proc_dec(tmpfs_used());
+        proc_str("\nThreads:  " as i64);
+        proc_dec(threads_alive());
+        proc_ch(10);
+    }
+    p_mem_write8(PROC_BUF + proc_at, 0);
+    return proc_at;
+}
+
+// Which /proc file a name under / is, or -1
+fn proc_which(name_addr: i64, name_len: i64) -> i64 {
+    if lit_equal(name_addr, name_len, "proc/version" as i64) == 1 { return PROC_VERSION; }
+    if lit_equal(name_addr, name_len, "proc/uptime" as i64) == 1 { return PROC_UPTIME; }
+    if lit_equal(name_addr, name_len, "proc/meminfo" as i64) == 1 { return PROC_MEMINFO; }
+    return -1;
+}
+
+// ─── The disk ─────────────────────────────────────────────────────────────
+
+// Part of a disk file from `offset`, of its `size` bytes, at most `max`.
+// One cluster at a time, through the FAT32 cluster buffer, so that no more
+// than what was asked for is ever written to buf.
+fn disk_read_at(first: i64, offset: i64, size: i64, buf: i64, max: i64) -> i64 {
+    var cluster_size: i64 = p_mem_read32(FAT_SECTORS_PER_CLUSTER) * 512;
+    var count: i64 = size - offset;
+    if count > max { count = max; }
+    if count <= 0 { return 0; }
+    var cluster: i64 = first;
+    var skip: i64 = offset / cluster_size;
+    while skip > 0 {
+        cluster = fat32_read_fat(cluster);
+        if cluster < 2 || cluster >= 0x0FFFFFF8 { return 0; }
+        skip = skip - 1;
+    }
+    if fat32_read_cluster(cluster, FAT32_BUF) != 0 { return 0; }
+    var i: i64 = 0;
+    while i < count {
+        var pos: i64 = offset + i;
+        if pos % cluster_size == 0 && i > 0 {
+            cluster = fat32_read_fat(cluster);
+            if cluster < 2 || cluster >= 0x0FFFFFF8 { return i; }
+            if fat32_read_cluster(cluster, FAT32_BUF) != 0 { return i; }
+        }
+        p_mem_write8(buf + i, p_mem_read8(FAT32_BUF + (pos % cluster_size)));
+        i = i + 1;
+    }
+    return count;
+}
+
+// ─── The name space ───────────────────────────────────────────────────────
+
+// Find a file by name. Returns its kind (FS_NONE if there is none); what it
+// is (an entry, a first cluster, a number) is then at LM_FS_REF and its
+// size at LM_FS_SIZE, until the next lookup.
+pub fn fs_lookup(name_addr: i64, name_len: i64) -> i64 {
+    if name_len <= 0 { return FS_NONE; }
+    // The disk: a name with no leading slash. (FAT32, or ext4: one of the
+    // two is what is mounted)
+    if p_mem_read8(name_addr) != 47 {
+        if ext4_mounted() == 1 {
+            var e_ino: i64 = ext4_lookup(name_addr, name_len);
+            if e_ino == 0 { return FS_NONE; }
+            p_mem_write64(LM_FS_REF, e_ino);
+            p_mem_write64(LM_FS_SIZE, ext4_size);
+            return FS_DISK;
+        }
+        if p_mem_read8(FAT_INITIALIZED) != 1 { return FS_NONE; }
+        var cluster: i64 = fat32_find_file(name_addr, name_len, LM_FAT_SIZE_SCRATCH);
+        if cluster == 0 { return FS_NONE; }
+        p_mem_write64(LM_FS_REF, cluster);
+        p_mem_write64(LM_FS_SIZE, p_mem_read32(LM_FAT_SIZE_SCRATCH));
+        return FS_DISK;
+    }
+    // Under /
+    var mem_name: i64 = name_addr + 1;
+    var mem_len: i64 = name_len - 1;
+    var which: i64 = proc_which(mem_name, mem_len);
+    if which >= 0 {
+        p_mem_write64(LM_FS_REF, which);
+        p_mem_write64(LM_FS_SIZE, proc_make(which));
+        return FS_PROC;
+    }
+    var e: i64 = tmpfs_find(mem_name, mem_len);
+    if e == 0 { return FS_NONE; }
+    p_mem_write64(LM_FS_REF, e);
+    p_mem_write64(LM_FS_SIZE, p_mem_read64(e + 40));
+    return FS_MEM;
+}
+
+// Read from a found file, at `offset`, at most `max` bytes. Returns what
+// was read: 0 at its end, -1 if it cannot be read.
+pub fn fs_read_at(kind: i64, ref: i64, size: i64, offset: i64, buf: i64, max: i64) -> i64 {
+    if kind == FS_MEM { return tmpfs_read(ref, offset, buf, max); }
+    if kind == FS_PROC {
+        var count: i64 = size - offset;
+        if offset >= size { return 0; }
+        if count > max { count = max; }
+        var i: i64 = 0;
+        while i < count {
+            p_mem_write8(buf + i, p_mem_read8(PROC_BUF + offset + i));
+            i = i + 1;
+        }
+        return count;
+    }
+    if kind == FS_DISK {
+        if ext4_mounted() == 1 { return ext4_read_at(ref, offset, size, buf, max); }
+        return disk_read_at(ref, offset, size, buf, max);
+    }
+    return -1;
+}
+
+// Write to a found file at `offset`: only the memory filesystem can; a
+// disk file is replaced whole (fs_write_file).
+pub fn fs_write_at(kind: i64, ref: i64, offset: i64, data: i64, len: i64) -> i64 {
+    if kind != FS_MEM { return -1; }
+    return tmpfs_write(ref, offset, data, len);
+}
+
+// Whether a name can be made in the memory filesystem: 1 to 34 characters,
+// no empty part, and not in /proc
+pub fn fs_name_ok(name_addr: i64, name_len: i64) -> i64 {
+    if name_len <= 0 || name_len > 34 { return 0; }
+    if p_mem_read8(name_addr) == 47 { return 0; }
+    if p_mem_read8(name_addr + name_len - 1) == 47 { return 0; }
+    var i: i64 = 0;
+    while i + 1 < name_len {
+        if p_mem_read8(name_addr + i) == 47 && p_mem_read8(name_addr + i + 1) == 47 { return 0; }
+        i = i + 1;
+    }
+    // "proc", and what is under it
+    if name_len >= 4 {
+        var is_proc: i64 = 1;
+        i = 0;
+        while i < 4 {
+            if p_mem_read8(name_addr + i) != p_mem_read8("proc" as i64 + i) { is_proc = 0; }
+            i = i + 1;
+        }
+        if is_proc == 1 {
+            if name_len == 4 { return 0; }
+            if p_mem_read8(name_addr + 4) == 47 { return 0; }
+        }
+    }
+    return 1;
+}
+
+// Read a whole file into buf (at most `max` bytes): what was read, or -1
+pub fn fs_read(name_addr: i64, name_len: i64, buf: i64, max: i64) -> i64 {
+    var kind: i64 = fs_lookup(name_addr, name_len);
+    if kind == FS_NONE { return -1; }
+    return fs_read_at(kind, p_mem_read64(LM_FS_REF), p_mem_read64(LM_FS_SIZE), 0, buf, max);
+}
+
+// Replace a file by `len` bytes of data, making it if it is not there. In
+// the memory filesystem it may be 48 KB; on the disk one sector. Returns 0
+// or -1.
+pub fn fs_write_file(name_addr: i64, name_len: i64, data: i64, len: i64) -> i64 {
+    if p_mem_read8(name_addr) == 47 {
+        if fs_name_ok(name_addr + 1, name_len - 1) == 0 { return -1; }
+        var e: i64 = tmpfs_create(name_addr + 1, name_len - 1);
+        if e == 0 { return -1; }
+        if tmpfs_write(e, 0, data, len) < 0 {
+            tmpfs_delete(e);
+            return -1;
+        }
+        return 0;
+    }
+    if ext4_mounted() == 1 {
+        ext4_readonly();
+        return -1;
+    }
+    if ext4_mounted() == 1 {
+        ext4_readonly();
+        return -1;
+    }
+    return vfs_write_file(name_addr, name_len, data, len);
+}
+
+// ─── Listing the memory filesystem ────────────────────────────────────────
+
+// How the file `name` stands to the directory `dir` ("" is the root):
+// 0 not in it, 1 a file in it, 2 in a directory that is in it (its name
+// is then the file's name up to the next slash)
+fn list_kind(name_addr: i64, name_len: i64, dir_addr: i64, dir_len: i64) -> i64 {
+    if name_len <= dir_len { return 0; }
+    var i: i64 = 0;
+    while i < dir_len {
+        if p_mem_read8(name_addr + i) != p_mem_read8(dir_addr + i) { return 0; }
+        i = i + 1;
+    }
+    var rest: i64 = dir_len;
+    if dir_len != 0 {
+        if p_mem_read8(name_addr + dir_len) != 47 { return 0; }
+        rest = dir_len + 1;
+    }
+    var rest_len: i64 = name_len - rest;
+    var k: i64 = 0;
+    while k < rest_len {
+        if p_mem_read8(name_addr + rest + k) == 47 { return 2; }
+        k = k + 1;
+    }
+    return 1;
+}
+
+// The length of the name of the directory a file is in, below `dir`: its
+// name from `dir` to the next slash
+fn list_dir_len(name_addr: i64, name_len: i64, dir_len: i64) -> i64 {
+    var rest: i64 = dir_len;
+    if dir_len != 0 { rest = dir_len + 1; }
+    var k: i64 = 0;
+    while rest + k < name_len {
+        if p_mem_read8(name_addr + rest + k) == 47 { return k; }
+        k = k + 1;
+    }
+    return k;
+}
+
+// Whether a file before `e` is in the same directory, below the one being
+// listed, as the one whose name starts at `sub_addr`
+fn list_dir_seen(dir_addr: i64, dir_len: i64, sub_addr: i64, sub_len: i64, e: i64) -> i64 {
+    var p: i64 = tmpfs_next(0);
+    while p != 0 && p < e {
+        var p_len: i64 = p_mem_read32(p + 36);
+        if list_kind(p + 1, p_len, dir_addr, dir_len) == 2 {
+            var off: i64 = dir_len;
+            if dir_len != 0 { off = dir_len + 1; }
+            if list_dir_len(p + 1, p_len, dir_len) == sub_len {
+                var same: i64 = 1;
+                var i: i64 = 0;
+                while i < sub_len {
+                    if p_mem_read8(p + 1 + off + i) != p_mem_read8(sub_addr + i) { same = 0; }
+                    i = i + 1;
+                }
+                if same == 1 { return 1; }
+            }
+        }
+        p = tmpfs_next(p);
+    }
+    return 0;
+}
+
+// A name, then spaces up to 24 columns
+fn put_name(addr: i64, len: i64) -> void {
+    con_putc(32); con_putc(32);
+    con_putn(addr, len);
+    var i: i64 = len;
+    while i < 24 {
+        con_putc(32);
+        i = i + 1;
+    }
+}
+
+// `ls /dir`: the root of the memory filesystem (dir is empty) or one of
+// its directories (dir is its name under the root, "tmp" for /tmp)
+pub fn cmd_ls_mem(dir_addr: i64, dir_len: i64) -> void {
+    con_putc(10);
+    var e: i64 = tmpfs_next(0);
+    var shown: i64 = 0;
+    while e != 0 {
+        var n_addr: i64 = e + 1;
+        var n_len: i64 = p_mem_read32(e + 36);
+        var kind: i64 = list_kind(n_addr, n_len, dir_addr, dir_len);
+        var off: i64 = dir_len;
+        if dir_len != 0 { off = dir_len + 1; }
+        if kind == 1 {
+            put_name(n_addr + off, n_len - off);
+            print_dec(p_mem_read64(e + 40));
+            con_puts(" B\n");
+            shown = shown + 1;
+        }
+        if kind == 2 {
+            var d_len: i64 = list_dir_len(n_addr, n_len, dir_len);
+            if list_dir_seen(dir_addr, dir_len, n_addr + off, d_len, e) == 0 {
+                put_name(n_addr + off, d_len);
+                con_puts("<DIR>\n");
+                shown = shown + 1;
+            }
+        }
+        e = tmpfs_next(e);
+    }
+    if shown == 0 { con_puts("  (empty)\n"); }
+}
+
+// ─── The commands ─────────────────────────────────────────────────────────
+
+// `cat` of a file under /: the memory filesystem, or /proc
+fn fs_cat_mem(name_addr: i64, name_len: i64) -> void {
+    con_putc(10);
+    var kind: i64 = fs_lookup(name_addr, name_len);
+    if kind == FS_NONE {
+        con_puts("Not found\n");
+        return;
+    }
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    var size: i64 = p_mem_read64(LM_FS_SIZE);
+    var offset: i64 = 0;
+    var got: i64 = 1;
+    while got > 0 {
+        got = fs_read_at(kind, ref, size, offset, FILE_BUF, FILE_BUF_SIZE);
+        if got > 0 {
+            con_putn(FILE_BUF, got);
+            offset = offset + got;
+        }
+    }
+    con_putc(10);
+}
+
+// `cat <file>`: under / or on the disk
+pub fn fs_cat_cmd(name_addr: i64, name_len: i64) -> void {
+    if p_mem_read8(name_addr) == 47 {
+        fs_cat_mem(name_addr, name_len);
+    } else {
+        cmd_cat(name_addr, name_len);
+    }
+}
+
+// `touch <file>`
+pub fn fs_touch_cmd(name_addr: i64, name_len: i64) -> void {
+    if p_mem_read8(name_addr) != 47 {
+        cmd_touch(name_addr, name_len);
+        return;
+    }
+    con_putc(10);
+    if fs_name_ok(name_addr + 1, name_len - 1) == 0 || tmpfs_create(name_addr + 1, name_len - 1) == 0 {
+        con_puts("Failed\n");
+    } else {
+        con_puts("OK\n");
+    }
+}
+
+// `rm <file>`
+pub fn fs_rm_cmd(name_addr: i64, name_len: i64) -> void {
+    if p_mem_read8(name_addr) != 47 {
+        cmd_rm(name_addr, name_len);
+        return;
+    }
+    con_putc(10);
+    var e: i64 = tmpfs_find(name_addr + 1, name_len - 1);
+    if e == 0 {
+        con_puts("Not found\n");
+    } else {
+        tmpfs_delete(e);
+        con_puts("OK\n");
+    }
+}
+
+// `write /file text`: a file holding the text and a newline
+pub fn fs_write_cmd(name_addr: i64, name_len: i64, text_addr: i64, text_len: i64) -> void {
+    con_putc(10);
+    if p_mem_read8(name_addr) != 47 {
+        con_puts("write: the name is under / (the memory filesystem)\n");
+        return;
+    }
+    if fs_name_ok(name_addr + 1, name_len - 1) == 0 {
+        con_puts("write: not a name the memory filesystem takes\n");
+        return;
+    }
+    var e: i64 = tmpfs_create(name_addr + 1, name_len - 1);
+    if e == 0 {
+        con_puts("write: no room for another file\n");
+        return;
+    }
+    var i: i64 = 0;
+    while i < text_len {
+        p_mem_write8(FILE_BUF + i, p_mem_read8(text_addr + i));
+        i = i + 1;
+    }
+    p_mem_write8(FILE_BUF + text_len, 10);
+    var n: i64 = tmpfs_write(e, 0, FILE_BUF, text_len + 1);
+    con_puts("wrote ");
+    print_dec(n);
+    con_puts(" bytes to ");
+    con_putn(name_addr, name_len);
+    con_putc(10);
+}
+
+// `fs`: the name space
+pub fn cmd_fs() -> void {
+    con_putc(10);
+    con_puts("/        the memory filesystem: ");
+    print_dec(tmpfs_count());
+    con_puts(" files, ");
+    print_dec(tmpfs_used());
+    con_puts(" bytes; ");
+    print_dec(vm_free_pages());
+    con_puts(" of ");
+    print_dec(PAGE_POOL_COUNT);
+    con_puts(" pages free\n");
+    con_puts("/proc    version, uptime, meminfo: made when read\n");
+    if ext4_mounted() == 1 {
+        con_puts("(none)   the disk's ext4 volume, read-only: ls, cd, pwd, cat; a bare name is on it\n");
+    } else if p_mem_read8(FAT_INITIALIZED) == 1 {
+        con_puts("(none)   the disk's FAT32 volume: cd, pwd, mkdir; a bare name is on it\n");
+    } else {
+        con_puts("(none)   no FAT32 disk on the primary ATA channel\n");
+    }
+}

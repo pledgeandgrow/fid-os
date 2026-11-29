@@ -16,6 +16,10 @@
 #                monitor `sendkey`): `echo hi` must print " hi" and `mem`
 #                the memory map and a timer tick count above 0, so the
 #                keyboard and timer interrupts and the command loop run
+#   shell-user   ring 3: a program runs, one that writes into kernel memory
+#                faults and is ended, and cli is refused the same way
+#   shell-spawn  a program beside the shell (a process of its own, with its
+#                address space): it runs, ends, and the shell is back
 #
 # Usage:   bash scripts/qemu-boot-test.sh [minimal|shell|shell-input]...
 #          (default: minimal shell)
@@ -41,7 +45,7 @@ KERNELS=("$@")
 [ ${#KERNELS[@]} = 0 ] && KERNELS=(minimal shell)
 
 # the source each kernel is built from, and its binary (the Makefile's names)
-src_of() { case "$1" in shell-input) echo shell ;; *) echo "$1" ;; esac; }
+src_of() { case "$1" in shell-input|shell-user|shell-spawn) echo shell ;; *) echo "$1" ;; esac; }
 bin_of() { case "$1" in shell) echo build/kernel.bin ;; *) echo "build/$1.bin" ;; esac; }
 
 # expected COM1 output, one check a line, every one must hold (CR dropped):
@@ -57,6 +61,20 @@ expect_of() {
     shell-input)
              printf '%s\n' "has:Fides OS v0.1" "line:> echo hi" "line: hi" \
                "line:Memory: kernel at 0x100000" "re:^Timer ticks: [1-9][0-9]*$" "ends:> " ;;
+    shell-user)
+             # ring 3: a program runs, one that writes into kernel memory
+             # faults and is ended, and cli is refused the same way
+             printf '%s\n' "line:Hello from user mode (ring 3)!" \
+               "line:run: hello exited with 0" \
+               "line:run: the program faulted (page fault at 0x300000 (not allowed, a write)); the kernel ended it" \
+               "line:run: the program faulted (general protection fault); the kernel ended it" \
+               "ends:> " ;;
+    shell-spawn)
+             # a process: beside the shell, in an address space of its own.
+             # (Its lines come while the next command is being typed, so
+             # they are looked for in the whole log, not as lines of it.)
+             printf '%s\n' "has:Hello from user mode (ring 3)!" \
+               "has:hello (1) exited with 0" "line:  1  hello  exited with 0" "ends:> " ;;
     *)       echo "" ;;
   esac
 }
@@ -65,6 +83,8 @@ expect_of() {
 keys_of() {
   case "$1" in
     shell-input) echo "e c h o spc h i ret m e m ret" ;;
+    shell-user)  echo "r u n spc 1 ret r u n spc 3 ret r u n spc 6 ret" ;;
+    shell-spawn) echo "s p a w n spc 1 ret j o b s ret" ;;
     *)           echo "" ;;
   esac
 }
