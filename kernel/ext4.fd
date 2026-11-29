@@ -1,0 +1,722 @@
+// kernel/ext4.fd — the file system of Linux, read-only
+//
+// ext2, ext3 and ext4 volumes (one family: what differs is the journal and
+// the features, neither of which moves a file's bytes) as mkfs.ext4 makes
+// them:
+//
+//   - blocks of 1, 2 or 4 KB;
+//   - the superblock a kilobyte into the volume; the block groups'
+//     descriptors in the block after the superblock's;
+//   - each group's inodes (128 or 256 bytes) in a table the descriptor
+//     names;
+//   - a file's blocks are found through extents — a small tree of runs of
+//     blocks — or, on a volume without them, the old block pointers (12
+//     direct, then single, double and triple indirect);
+//   - a directory is a list of entries, each naming an inode. The large
+//     ones are indexed by a hash tree; they are read as lists all the
+//     same, every entry checked before it is believed (the tree's own
+//     records do not pass as entries).
+//
+// Read-only: nothing here writes, and the journal is not read: a volume
+// that was not unmounted cleanly shows its files as they were before the
+// writes its journal still holds. A name is matched as it is written, then
+// without regard to case. A symlink is listed, not followed.
+//
+// The volume is whatever block.fd has mounted (a whole disk, or a
+// partition): fs.fd asks here when FAT32 is not what is there, and the
+// shell's file commands come here while an ext4 volume is the one mounted.
+//
+// The buffers are pages of the page pool, used one at a time. A file
+// command of the shell holds the system call's lock meanwhile, so that a
+// program's open() never finds them half-used.
+
+module ext4;
+
+use layout;
+use console;
+use vm;
+use block;
+
+
+pub var ext4_on: i64 = 0;           // an ext4 volume is the one mounted
+pub var ext4_size: i64 = 0;         // the size of what the last lookup found
+pub var ext4_why: i64 = 0;          // why the volume was refused (ext4 says it)
+
+var e_block: i64 = 4096;            // the volume's block size
+var e_inodes: i64 = 0;              // inodes in the volume
+var e_ipg: i64 = 0;                 // inodes in a block group
+var e_isize: i64 = 128;             // an inode's bytes
+var e_dsize: i64 = 32;              // a group descriptor's bytes
+var e_dblock: i64 = 1;              // the block the descriptors start at
+var e_ftype: i64 = 0;               // 1: a directory entry says what its inode is
+
+var e_sb: i64 = 0;                  // the superblock
+var e_buf: i64 = 0;                 // a block being read: a descriptor's, an inode's, a pointer block's, a file's
+var e_ext: i64 = 0;                 // a block of the extent tree
+var e_dir: i64 = 0;                 // a block of a directory
+var e_ino: i64 = 0;                 // an inode, and at +256 a copy of the directory being read
+var e_stack: i64 = 0;               // 64 inodes: the chain of directories being resolved; at +504 a block number; at +512 the current directory's chain
+var e_names: i64 = 0;               // 16 × 256 bytes: the names along the chain being resolved
+var e_cwd_names: i64 = 0;           // the same for the current directory
+var e_cwd_text: i64 = 0;            // the current directory as text
+var e_cwd_depth: i64 = 1;           // how many directories the current chain holds (the root alone: 1)
+var e_depth: i64 = 1;               // ... and the chain being resolved
+
+// ─── Little-endian words ──────────────────────────────────────────────────
+
+fn e_r16(a: i64) -> i64 {
+    return p_mem_read8(a) | (p_mem_read8(a + 1) << 8);
+}
+
+fn e_r32(a: i64) -> i64 {
+    return p_mem_read8(a) | (p_mem_read8(a + 1) << 8) | (p_mem_read8(a + 2) << 16) | (p_mem_read8(a + 3) << 24);
+}
+
+// The sector a block of the volume starts at
+fn e_lba(block: i64) -> i64 {
+    return block * (e_block / 512);
+}
+
+// One block of the volume into buf: 0, or -1
+fn e_read(block: i64, buf: i64) -> i64 {
+    if block <= 0 { return -1; }
+    if blk_mounted_read_many(e_lba(block), e_block / 512, buf) != e_block / 512 { return -1; }
+    return 0;
+}
+
+// ─── Inodes ───────────────────────────────────────────────────────────────
+
+// Inode number `ino` (from 1) into e_ino: 0, or -1
+fn e_inode(ino: i64) -> i64 {
+    if ino < 1 || ino > e_inodes { return -1; }
+    var group: i64 = (ino - 1) / e_ipg;
+    var index: i64 = (ino - 1) % e_ipg;
+    // The group's descriptor, in the block of the table that holds it
+    var where: i64 = group * e_dsize;
+    if e_read(e_dblock + where / e_block, e_buf) != 0 { return -1; }
+    var d: i64 = e_buf + where % e_block;
+    var table: i64 = e_r32(d + 8);
+    if e_dsize >= 64 { table = table | (e_r32(d + 40) << 32); }
+    // The inode, in the block of the table that holds it
+    var at: i64 = index * e_isize;
+    if e_read(table + at / e_block, e_buf) != 0 { return -1; }
+    var i: i64 = 0;
+    while i < 128 && i < e_isize {
+        p_mem_write8(e_ino + i, p_mem_read8(e_buf + at % e_block + i));
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The type of the inode at `a` (its mode's top four bits): 4 a directory,
+// 8 a file, 10 a symlink
+fn e_type(a: i64) -> i64 {
+    return (e_r16(a) >> 12) & 0xF;
+}
+
+// An inode's size in bytes
+fn e_size(a: i64) -> i64 {
+    var s: i64 = e_r32(a + 4);
+    if e_type(a) == 8 { s = s | (e_r32(a + 108) << 32); }
+    return s;
+}
+
+// The directory whose inode is in e_ino is read entry by entry: a copy of
+// its inode is kept at +256, so that its entries' inodes can be loaded in
+// its place. The copy's address.
+fn e_dir_copy() -> i64 {
+    var i: i64 = 0;
+    while i < 128 {
+        p_mem_write8(e_ino + 256 + i, p_mem_read8(e_ino + i));
+        i = i + 1;
+    }
+    return e_ino + 256;
+}
+
+// ─── A file's blocks ──────────────────────────────────────────────────────
+
+// In a chain of blocks of pointers `level` deep (the first is the inode's
+// pointer), the volume's block for logical block `logical` of the file:
+// into e_stack + 504, 1; 0 for a hole; -1 when it cannot be said
+fn e_indirect(block: i64, level: i64, logical: i64) -> i64 {
+    var n: i64 = e_block / 4;
+    // Which pointer of this block: the index, in base n, is the top
+    // `level` digits of the logical block's number
+    var idx: i64 = logical;
+    var k: i64 = level - 1;
+    while k > 0 {
+        idx = idx / n;
+        k = k - 1;
+    }
+    if e_read(block, e_buf) != 0 { return -1; }
+    var p: i64 = e_r32(e_buf + (idx % n) * 4);
+    if p == 0 { return 0; }
+    if level == 1 {
+        p_mem_write64(e_stack + 504, p);
+        return 1;
+    }
+    return e_indirect(p, level - 1, logical);
+}
+
+// The extent tree whose root is at `h`, for logical block `logical`: the
+// volume's block into e_stack + 504, 1; 0 for a hole; -1 when it cannot be
+// said
+fn e_extents(h: i64, logical: i64) -> i64 {
+    if e_r16(h) != 0xF30A { return -1; }
+    var depth: i64 = e_r16(h + 6);
+    var count: i64 = e_r16(h + 2);
+    if depth > 5 { return -1; }
+    if depth == 0 {
+        // The leaves: runs of blocks
+        var i: i64 = 0;
+        while i < count {
+            var x: i64 = h + 12 + 12 * i;
+            var first: i64 = e_r32(x);
+            var len: i64 = e_r16(x + 4) & 0x7FFF;
+            if first <= logical && logical - first < len {
+                p_mem_write64(e_stack + 504, (e_r32(x + 8) | (e_r16(x + 6) << 32)) + (logical - first));
+                return 1;
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+    // Down the tree: the last index that starts at or before the block wanted
+    var leaf: i64 = 0;
+    var i: i64 = 0;
+    while i < count {
+        var x: i64 = h + 12 + 12 * i;
+        if e_r32(x) <= logical {
+            leaf = e_r32(x + 4) | (e_r16(x + 8) << 32);
+        }
+        i = i + 1;
+    }
+    if leaf == 0 { return 0; }
+    if e_read(leaf, e_ext) != 0 { return -1; }
+    return e_extents(e_ext, logical);
+}
+
+// The volume's block that holds logical block `logical` of the file whose
+// inode is at `ino`: into e_stack + 504, 1; 0 for a hole (zeros); -1
+fn e_file_block(ino: i64, logical: i64) -> i64 {
+    if (e_r32(ino + 32) & 0x80000) != 0 { return e_extents(ino + 40, logical); }
+    // The old pointers: twelve blocks in the inode, then blocks of pointers
+    var n: i64 = e_block / 4;
+    if logical < 12 {
+        var p: i64 = e_r32(ino + 40 + 4 * logical);
+        if p == 0 { return 0; }
+        p_mem_write64(e_stack + 504, p);
+        return 1;
+    }
+    var rest: i64 = logical - 12;
+    if rest < n { return e_indirect(e_r32(ino + 88), 1, rest); }
+    rest = rest - n;
+    if rest < n * n { return e_indirect(e_r32(ino + 92), 2, rest); }
+    rest = rest - n * n;
+    if rest < n * n * n { return e_indirect(e_r32(ino + 96), 3, rest); }
+    return -1;
+}
+
+// Part of the file of inode number `ino`, from `offset`, at most `max`
+// bytes into buf: what was read; 0 at its end; -1 if it cannot be read
+pub fn ext4_read_at(ino: i64, offset: i64, size: i64, buf: i64, max: i64) -> i64 {
+    if offset >= size { return 0; }
+    if e_inode(ino) != 0 { return -1; }
+    var count: i64 = size - offset;
+    if count > max { count = max; }
+    var got: i64 = 0;
+    while got < count {
+        var logical: i64 = (offset + got) / e_block;
+        var within: i64 = (offset + got) % e_block;
+        var chunk: i64 = e_block - within;
+        if chunk > count - got { chunk = count - got; }
+        var r: i64 = e_file_block(e_ino, logical);
+        if r < 0 { break; }
+        var i: i64 = 0;
+        if r == 1 {
+            if e_read(p_mem_read64(e_stack + 504), e_buf) != 0 { break; }
+            while i < chunk {
+                p_mem_write8(buf + got + i, p_mem_read8(e_buf + within + i));
+                i = i + 1;
+            }
+        } else {
+            // A hole: zeros
+            while i < chunk {
+                p_mem_write8(buf + got + i, 0);
+                i = i + 1;
+            }
+        }
+        got = got + chunk;
+    }
+    return got;
+}
+
+// ─── Directories ──────────────────────────────────────────────────────────
+
+// The entry at `at` of the block in e_dir is one to believe: its length is
+// whole, its name has letters, its inode is one of the volume's
+fn e_entry_ok(at: i64) -> i64 {
+    var rec: i64 = e_r16(at + 4);
+    var nl: i64 = p_mem_read8(at + 6);
+    if rec < 8 || at + rec > e_dir + e_block { return 0; }
+    if nl < 1 || nl > 255 { return 0; }
+    if 8 + nl > rec { return 0; }
+    if e_r32(at) > e_inodes { return 0; }
+    return 1;
+}
+
+// Whether the `len` bytes at `a` and `b` are the same letters
+fn e_same(a: i64, b: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len {
+        if p_mem_read8(a + i) != p_mem_read8(b + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// The same without regard to case (the ASCII letters)
+fn e_same_ci(a: i64, b: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len {
+        var x: i64 = p_mem_read8(a + i);
+        var y: i64 = p_mem_read8(b + i);
+        if x >= 97 && x <= 122 { x = x - 32; }
+        if y >= 97 && y <= 122 { y = y - 32; }
+        if x != y { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// The inode of the entry named by the `len` bytes at `name` in the
+// directory whose inode is at `dir`, or 0. The letters as written are
+// tried first, then without regard to case.
+fn e_dir_find(dir: i64, name: i64, len: i64) -> i64 {
+    if len < 1 || len > 255 { return 0; }
+    var size: i64 = e_size(dir);
+    var pass: i64 = 0;
+    while pass < 2 {
+        var lblock: i64 = 0;
+        while lblock * e_block < size {
+            var r: i64 = e_file_block(dir, lblock);
+            if r < 0 { return 0; }
+            if r == 1 {
+                if e_read(p_mem_read64(e_stack + 504), e_dir) != 0 { return 0; }
+                var at: i64 = e_dir;
+                while at + 8 <= e_dir + e_block {
+                    var rec: i64 = e_r16(at + 4);
+                    if rec < 8 {
+                        // Not a list of entries from here on (an index's records)
+                        at = e_dir + e_block;
+                    } else {
+                        if e_entry_ok(at) == 1 && p_mem_read8(at + 6) == len {
+                            var hit: i64 = e_same(at + 8, name, len);
+                            if pass == 1 { hit = e_same_ci(at + 8, name, len); }
+                            if hit == 1 { return e_r32(at); }
+                        }
+                        at = at + rec;
+                    }
+                }
+            }
+            lblock = lblock + 1;
+        }
+        pass = pass + 1;
+    }
+    return 0;
+}
+
+// Whether the entry at `at` is "." or ".."
+fn e_entry_dot(at: i64) -> i64 {
+    var nl: i64 = p_mem_read8(at + 6);
+    if p_mem_read8(at + 8) != 46 { return 0; }
+    if nl == 1 { return 1; }
+    if nl == 2 && p_mem_read8(at + 9) == 46 { return 1; }
+    return 0;
+}
+
+// The directory whose inode is at `dir`, a line per entry ("." and ".."
+// left out)
+fn e_list(dir: i64) -> void {
+    var size: i64 = e_size(dir);
+    var lblock: i64 = 0;
+    while lblock * e_block < size {
+        var r: i64 = e_file_block(dir, lblock);
+        if r < 0 { return; }
+        if r == 1 {
+            if e_read(p_mem_read64(e_stack + 504), e_dir) != 0 { return; }
+            var at: i64 = e_dir;
+            while at + 8 <= e_dir + e_block {
+                var rec: i64 = e_r16(at + 4);
+                if rec < 8 {
+                    at = e_dir + e_block;
+                } else {
+                    if e_entry_ok(at) == 1 && e_entry_dot(at) == 0 {
+                        var nl: i64 = p_mem_read8(at + 6);
+                        var kind: i64 = p_mem_read8(at + 7);
+                        var fsize: i64 = 0;
+                        // The entry's kind, as the inode's type is written
+                        // (4: a directory, 10: a symlink)
+                        if kind == 2 { kind = 4; }
+                        if kind == 7 { kind = 10; }
+                        if e_ftype == 0 || (kind != 4 && kind != 10) {
+                            // The inode says what it is, and how big
+                            if e_inode(e_r32(at)) != 0 { kind = 0; } else { kind = e_type(e_ino); }
+                            fsize = e_size(e_ino);
+                        }
+                        var i: i64 = 0;
+                        while i < nl {
+                            con_putc(p_mem_read8(at + 8 + i));
+                            i = i + 1;
+                        }
+                        while i < 28 {
+                            con_putc(32);
+                            i = i + 1;
+                        }
+                        if kind == 4 {
+                            con_puts("<DIR>");
+                        } else if kind == 10 {
+                            con_puts("<LINK>");
+                        } else if kind == 0 {
+                            con_puts("?");
+                        } else {
+                            print_dec(fsize);
+                            con_puts(" B");
+                        }
+                        con_putc(10);
+                    }
+                    at = at + rec;
+                }
+            }
+        }
+        lblock = lblock + 1;
+    }
+}
+
+// ─── Paths ────────────────────────────────────────────────────────────────
+
+// Where, in a names page, the name of the directory `level` levels under
+// the root is written (256 bytes each)
+fn e_name_at(page: i64, level: i64) -> i64 {
+    return page + level * 256;
+}
+
+// One level's name, from one names page to another
+fn e_name_copy(from_page: i64, to_page: i64, level: i64) -> void {
+    var i: i64 = 0;
+    var c: i64 = p_mem_read8(from_page + level * 256);
+    while i < 255 && c != 0 {
+        p_mem_write8(to_page + level * 256 + i, c);
+        i = i + 1;
+        c = p_mem_read8(from_page + level * 256 + i);
+    }
+    p_mem_write8(to_page + level * 256 + i, 0);
+}
+
+// A chain of directories, as text: "/a/b" (the root: "/")
+fn e_chain_text(page: i64, depth: i64) -> void {
+    var at: i64 = e_cwd_text;
+    p_mem_write8(at, 47);
+    at = at + 1;
+    var level: i64 = 1;
+    while level < depth && level < 16 {
+        var a: i64 = e_name_at(page, level);
+        var i: i64 = 0;
+        var c: i64 = p_mem_read8(a);
+        while c != 0 && i < 255 && at < e_cwd_text + 3000 {
+            p_mem_write8(at, c);
+            at = at + 1;
+            i = i + 1;
+            c = p_mem_read8(a + i);
+        }
+        if level + 1 < depth {
+            p_mem_write8(at, 47);
+            at = at + 1;
+        }
+        level = level + 1;
+    }
+    p_mem_write8(at, 0);
+}
+
+// The current directory's chain is the one being resolved
+fn e_from_cwd() -> void {
+    e_depth = e_cwd_depth;
+    var i: i64 = 0;
+    while i < e_depth && i < 15 {
+        p_mem_write64(e_stack + i * 8, p_mem_read64(e_stack + 512 + i * 8));
+        if i > 0 { e_name_copy(e_cwd_names, e_names, i); }
+        i = i + 1;
+    }
+}
+
+// What the path `name` (with slashes; relative to the current directory
+// unless it starts with a slash; "." and ".." allowed) names: its inode
+// number, or 0. The chain of directories to it is left in the stack page
+// (e_depth inodes from the root, their names in the names page), and the
+// inode itself is in e_ino.
+fn e_resolve(name: i64, len: i64) -> i64 {
+    if len > 0 && p_mem_read8(name) == 47 {
+        e_depth = 1;
+        p_mem_write64(e_stack, 2);
+    } else {
+        e_from_cwd();
+    }
+    var start: i64 = 0;
+    var at: i64 = 0;
+    while at <= len {
+        if at == len || p_mem_read8(name + at) == 47 {
+            var n: i64 = at - start;
+            var c0: i64 = 0;
+            var c1: i64 = 0;
+            if n > 0 { c0 = p_mem_read8(name + start); }
+            if n > 1 { c1 = p_mem_read8(name + start + 1); }
+            if n == 1 && c0 == 46 {
+                // ".": the same directory
+            } else if n == 2 && c0 == 46 && c1 == 46 {
+                if e_depth > 1 { e_depth = e_depth - 1; }
+            } else if n > 0 {
+                // A name in the directory at the top of the chain
+                if e_depth >= 15 || n > 255 { return 0; }
+                if e_inode(p_mem_read64(e_stack + (e_depth - 1) * 8)) != 0 { return 0; }
+                if e_type(e_ino) != 4 { return 0; }
+                var dir: i64 = e_dir_copy();
+                var child: i64 = e_dir_find(dir, name + start, n);
+                if child == 0 { return 0; }
+                p_mem_write64(e_stack + e_depth * 8, child);
+                var a: i64 = e_name_at(e_names, e_depth);
+                var i: i64 = 0;
+                while i < n {
+                    p_mem_write8(a + i, p_mem_read8(name + start + i));
+                    i = i + 1;
+                }
+                p_mem_write8(a + n, 0);
+                e_depth = e_depth + 1;
+            }
+            start = at + 1;
+        }
+        at = at + 1;
+    }
+    var top: i64 = p_mem_read64(e_stack + (e_depth - 1) * 8);
+    if e_inode(top) != 0 { return 0; }
+    return top;
+}
+
+// ─── What fs.fd and the shell ask ─────────────────────────────────────────
+
+// A file by path (as fs_lookup's bare names are): its inode number, or 0;
+// its size is then ext4_size
+pub fn ext4_lookup(name: i64, len: i64) -> i64 {
+    var ino: i64 = e_resolve(name, len);
+    if ino == 0 { return 0; }
+    ext4_size = e_size(e_ino);
+    return ino;
+}
+
+// Whether an ext4 volume is the one mounted
+pub fn ext4_mounted() -> i64 {
+    return ext4_on;
+}
+
+// Why nothing can be written
+pub fn ext4_readonly() -> void {
+    con_putc(10);
+    con_puts("The ext4 volume is read-only (nothing writes ext4 here)\n");
+}
+
+// The chain being resolved, said as the header of a listing
+fn e_say_chain() -> void {
+    e_chain_text(e_names, e_depth);
+    con_putc(47);
+    con_putz(e_cwd_text + 1);
+    con_puts(" (ext4, read-only)\n");
+}
+
+// `ls <path>`: a directory of an ext4 volume, or a file's line
+pub fn ext4_ls(name: i64, len: i64) -> void {
+    con_putc(10);
+    var ino: i64 = e_resolve(name, len);
+    if ino == 0 {
+        con_puts("Not found\n");
+        return;
+    }
+    if e_type(e_ino) == 4 {
+        e_say_chain();
+        var dir: i64 = e_dir_copy();
+        e_list(dir);
+        return;
+    }
+    var a: i64 = e_name_at(e_names, e_depth - 1);
+    var i: i64 = 0;
+    var c: i64 = p_mem_read8(a);
+    while c != 0 && i < 255 {
+        con_putc(c);
+        i = i + 1;
+        c = p_mem_read8(a + i);
+    }
+    while i < 28 {
+        con_putc(32);
+        i = i + 1;
+    }
+    print_dec(e_size(e_ino));
+    con_puts(" B\n");
+}
+
+// `cd <path>`: the current directory of an ext4 volume
+pub fn ext4_cd(name: i64, len: i64) -> void {
+    con_putc(10);
+    var ino: i64 = e_resolve(name, len);
+    if ino == 0 || e_type(e_ino) != 4 {
+        con_puts("No such folder\n");
+        return;
+    }
+    e_cwd_depth = e_depth;
+    var i: i64 = 0;
+    while i < e_depth {
+        p_mem_write64(e_stack + 512 + i * 8, p_mem_read64(e_stack + i * 8));
+        if i > 0 { e_name_copy(e_names, e_cwd_names, i); }
+        i = i + 1;
+    }
+    e_chain_text(e_cwd_names, e_cwd_depth);
+    con_putc(47);
+    con_putz(e_cwd_text + 1);
+    con_putc(10);
+}
+
+// `pwd` on an ext4 volume
+pub fn ext4_pwd() -> void {
+    con_putc(10);
+    e_chain_text(e_cwd_names, e_cwd_depth);
+    con_putc(47);
+    con_putz(e_cwd_text + 1);
+    con_putc(10);
+}
+
+// `cat <file>` on an ext4 volume
+pub fn ext4_cat(name: i64, len: i64) -> void {
+    con_putc(10);
+    var ino: i64 = e_resolve(name, len);
+    if ino == 0 {
+        con_puts("Not found\n");
+        return;
+    }
+    if e_type(e_ino) != 8 {
+        if e_type(e_ino) == 4 {
+            con_puts("That is a folder\n");
+        } else {
+            con_puts("That is not a file to read\n");
+        }
+        return;
+    }
+    var size: i64 = e_size(e_ino);
+    var at: i64 = 0;
+    while at < size {
+        var got: i64 = ext4_read_at(ino, at, size, e_buf, e_block);
+        if got <= 0 { break; }
+        con_putn(e_buf, got);
+        at = at + got;
+    }
+}
+
+// ─── The volume ───────────────────────────────────────────────────────────
+
+// Is what is mounted an ext4 volume? 0 if so (ext4_on is 1 then), -1 if
+// not, or if it is one this cannot read (ext4_why says why).
+pub fn ext4_init() -> i64 {
+    ext4_on = 0;
+    ext4_why = 0;
+    if blk_mounted() < 0 { return -1; }
+    if e_sb == 0 {
+        e_sb = vm_alloc_page();
+        e_buf = vm_alloc_page();
+        e_ext = vm_alloc_page();
+        e_dir = vm_alloc_page();
+        e_ino = vm_alloc_page();
+        e_stack = vm_alloc_page();
+        e_names = vm_alloc_page();
+        e_cwd_names = vm_alloc_page();
+        e_cwd_text = vm_alloc_page();
+        if e_sb == 0 || e_buf == 0 || e_ext == 0 || e_dir == 0 || e_ino == 0 || e_stack == 0 || e_names == 0 || e_cwd_names == 0 || e_cwd_text == 0 {
+            ext4_why = 1;
+            return -1;
+        }
+    }
+    // The superblock: the volume's second kilobyte
+    if blk_mounted_read_many(2, 2, e_sb) != 2 {
+        ext4_why = 2;
+        return -1;
+    }
+    if e_r16(e_sb + 56) != 0xEF53 {
+        ext4_why = 3;
+        return -1;
+    }
+    var log: i64 = e_r32(e_sb + 24);
+    if log > 2 {
+        ext4_why = 4;
+        return -1;
+    }
+    e_block = 1024 << log;
+    e_inodes = e_r32(e_sb);
+    e_ipg = e_r32(e_sb + 40);
+    e_isize = e_r16(e_sb + 88);
+    if e_isize < 128 { e_isize = 128; }
+    e_ftype = 0;
+    // What is not read here: compression, the meta block group layout,
+    // inline data, encryption, case-folding; and blocks allocated in clusters
+    var inc: i64 = e_r32(e_sb + 96);
+    if (inc & 0x2) != 0 { e_ftype = 1; }
+    if (inc & 0x1) != 0 || (inc & 0x10) != 0 || (inc & 0x1000) != 0 || (inc & 0x10000) != 0 || (inc & 0x2000) != 0 {
+        ext4_why = 5;
+        return -1;
+    }
+    if (e_r32(e_sb + 100) & 0x200) != 0 {
+        ext4_why = 5;
+        return -1;
+    }
+    e_dsize = e_r16(e_sb + 254);
+    if e_dsize < 32 { e_dsize = 32; }
+    e_dblock = e_r32(e_sb + 20) + 1;
+    if e_ipg < 1 || e_inodes < 11 {
+        ext4_why = 3;
+        return -1;
+    }
+    // At the root
+    e_cwd_depth = 1;
+    p_mem_write64(e_stack + 512, 2);
+    p_mem_write8(e_cwd_text, 0);
+    ext4_on = 1;
+    return 0;
+}
+
+// `ext4`: the volume, or why it was refused
+pub fn cmd_ext4() -> void {
+    con_putc(10);
+    if ext4_on == 0 {
+        if blk_mounted() < 0 {
+            con_puts("ext4: nothing is mounted\n");
+            return;
+        }
+        con_puts("ext4: what is mounted was not taken as ext4 (");
+        if ext4_why == 0 { ext4_init(); }
+        if ext4_why == 0 { con_puts("it was not looked at; try again"); }
+        if ext4_why == 2 { con_puts("the superblock could not be read"); }
+        if ext4_why == 3 { con_puts("no ext superblock in it"); }
+        if ext4_why == 4 { con_puts("its blocks are larger than 4 KB"); }
+        if ext4_why == 5 { con_puts("it uses features this reader does not know"); }
+        con_puts(")\n");
+        return;
+    }
+    con_puts("ext4 volume, read-only: blocks of ");
+    print_dec(e_block);
+    con_puts(" bytes, ");
+    print_dec(e_inodes);
+    con_puts(" inodes of ");
+    print_dec(e_isize);
+    con_puts(" bytes; the current directory is ");
+    e_chain_text(e_cwd_names, e_cwd_depth);
+    con_putc(47);
+    con_putz(e_cwd_text + 1);
+    if e_r16(e_sb + 58) != 1 {
+        con_puts("; not unmounted cleanly: the journal was not read");
+    }
+    con_putc(10);
+}

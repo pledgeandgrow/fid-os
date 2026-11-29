@@ -1,0 +1,183 @@
+// kernel/tmpfs.fd — the memory filesystem
+//
+// Files that live in RAM, on pages of their own from the page pool
+// (kernel/vm.fd): they are written, read, replaced and deleted, and are gone
+// with the power. fs.fd puts them under "/" and the disk's own files next to
+// them.
+//
+// The name space is flat, but a name may hold slashes (`tmp/notes.txt`), and
+// fs.fd takes what is before a slash for a directory when it lists: `ls /`
+// shows `tmp` as one entry and `ls /tmp` what is in it. No empty directory
+// can exist; that is the whole difference.
+//
+// A file is one entry of 160 bytes in the table and at most 12 pages:
+//   [0] used   [1] its name, up to 34 characters   [36] the name's length
+//   [40] its size   [48] its pages, 12 × 8 bytes, 0 past its end
+
+module tmpfs;
+
+use layout;
+use vm;
+
+pub const TMPFS_TABLE: i64 = LM_TMPFS_TABLE;
+pub const TMPFS_FILES: i64 = 64;
+pub const ENTRY_SIZE: i64 = 160;
+pub const NAME_MAX: i64 = 34;
+pub const MAX_PAGES: i64 = 12;
+pub const MAX_SIZE: i64 = MAX_PAGES * 0x1000;
+
+fn entry(n: i64) -> i64 {
+    return TMPFS_TABLE + n * ENTRY_SIZE;
+}
+
+pub fn tmpfs_init() -> void {
+    var i: i64 = 0;
+    while i < TMPFS_FILES * ENTRY_SIZE {
+        p_mem_write8(TMPFS_TABLE + i, 0);
+        i = i + 1;
+    }
+}
+
+// Whether the file `e` is called so
+fn same_name(e: i64, name_addr: i64, name_len: i64) -> i64 {
+    if p_mem_read32(e + 36) != name_len { return 0; }
+    var i: i64 = 0;
+    while i < name_len {
+        if p_mem_read8(e + 1 + i) != p_mem_read8(name_addr + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// The entry of the file of this name, 0 if there is none
+pub fn tmpfs_find(name_addr: i64, name_len: i64) -> i64 {
+    var n: i64 = 0;
+    while n < TMPFS_FILES {
+        var e: i64 = entry(n);
+        if p_mem_read8(e) == 1 {
+            if same_name(e, name_addr, name_len) == 1 { return e; }
+        }
+        n = n + 1;
+    }
+    return 0;
+}
+
+// An empty file of this name, in the place of one of that name if there is
+// one. Returns its entry, or 0: no room, or the name is too long.
+pub fn tmpfs_create(name_addr: i64, name_len: i64) -> i64 {
+    if name_len <= 0 || name_len > NAME_MAX { return 0; }
+    var old: i64 = tmpfs_find(name_addr, name_len);
+    if old != 0 { tmpfs_delete(old); }
+    var n: i64 = 0;
+    while n < TMPFS_FILES {
+        var e: i64 = entry(n);
+        if p_mem_read8(e) == 0 {
+            var i: i64 = 0;
+            while i < ENTRY_SIZE {
+                p_mem_write8(e + i, 0);
+                i = i + 1;
+            }
+            i = 0;
+            while i < name_len {
+                p_mem_write8(e + 1 + i, p_mem_read8(name_addr + i));
+                i = i + 1;
+            }
+            p_mem_write32(e + 36, name_len);
+            p_mem_write8(e, 1);
+            return e;
+        }
+        n = n + 1;
+    }
+    return 0;
+}
+
+// The entry after `e` (0 for the first), or 0 at the end
+pub fn tmpfs_next(prev: i64) -> i64 {
+    var n: i64 = 0;
+    if prev != 0 {
+        n = (prev - TMPFS_TABLE) / ENTRY_SIZE + 1;
+    }
+    while n < TMPFS_FILES {
+        var e: i64 = entry(n);
+        if p_mem_read8(e) == 1 { return e; }
+        n = n + 1;
+    }
+    return 0;
+}
+
+// Read the file from `offset` into buf, at most `max` bytes. Returns what
+// was read; 0 at its end.
+pub fn tmpfs_read(e: i64, offset: i64, buf: i64, max: i64) -> i64 {
+    var size: i64 = p_mem_read64(e + 40);
+    if offset >= size { return 0; }
+    var count: i64 = size - offset;
+    if count > max { count = max; }
+    var i: i64 = 0;
+    while i < count {
+        var pos: i64 = offset + i;
+        var page: i64 = p_mem_read64(e + 48 + (pos / 0x1000) * 8);
+        p_mem_write8(buf + i, p_mem_read8(page + (pos & 0xFFF)));
+        i = i + 1;
+    }
+    return count;
+}
+
+// Write at `offset`; the file grows to the end of what is written, and what
+// was skipped over it reads as zeros. Returns the bytes written, or -1 if
+// the file cannot hold them or no page is free.
+pub fn tmpfs_write(e: i64, offset: i64, data: i64, len: i64) -> i64 {
+    if offset < 0 || offset >= MAX_SIZE { return -1; }
+    if offset + len > MAX_SIZE { len = MAX_SIZE - offset; }
+    var i: i64 = 0;
+    while i < len {
+        var pos: i64 = offset + i;
+        var slot: i64 = e + 48 + (pos / 0x1000) * 8;
+        var page: i64 = p_mem_read64(slot);
+        if page == 0 {
+            page = vm_alloc_page();
+            if page == 0 { return -1; }
+            p_mem_write64(slot, page);
+        }
+        p_mem_write8(page + (pos & 0xFFF), p_mem_read8(data + i));
+        i = i + 1;
+    }
+    var end: i64 = offset + len;
+    if end > p_mem_read64(e + 40) { p_mem_write64(e + 40, end); }
+    return len;
+}
+
+// Delete a file and give its pages back
+pub fn tmpfs_delete(e: i64) -> void {
+    var i: i64 = 0;
+    while i < MAX_PAGES {
+        var page: i64 = p_mem_read64(e + 48 + i * 8);
+        if page != 0 {
+            vm_free_page(page);
+            p_mem_write64(e + 48 + i * 8, 0);
+        }
+        i = i + 1;
+    }
+    p_mem_write8(e, 0);
+}
+
+// How many files there are
+pub fn tmpfs_count() -> i64 {
+    var total: i64 = 0;
+    var e: i64 = tmpfs_next(0);
+    while e != 0 {
+        total = total + 1;
+        e = tmpfs_next(e);
+    }
+    return total;
+}
+
+// The bytes the files hold
+pub fn tmpfs_used() -> i64 {
+    var total: i64 = 0;
+    var e: i64 = tmpfs_next(0);
+    while e != 0 {
+        total = total + p_mem_read64(e + 40);
+        e = tmpfs_next(e);
+    }
+    return total;
+}

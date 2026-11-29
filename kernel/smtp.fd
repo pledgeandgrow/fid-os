@@ -1,0 +1,482 @@
+// kernel/smtp.fd — mail by SMTP
+//
+// A client of the Simple Mail Transfer Protocol (RFC 5321): one message to
+// one server. The dialogue is EHLO (and AUTH PLAIN when credentials are
+// set), MAIL FROM, RCPT TO, DATA, the message and a line holding one dot,
+// QUIT.
+//
+// It speaks in the clear: no TLS (no STARTTLS), and no authentication
+// beyond PLAIN. A server on the public internet will insist on both. This
+// is for a relay that takes mail as it is — one on the same host or
+// network, which then sends it on with all of that.
+//
+//   smtp                       the relay: where, who the mail is from, the user
+//   smtp <ip> [port]           (10.0.2.2, the host QEMU runs on; port 2525)
+//   mailfrom <address>         who the mail is from
+//   mailauth <user> <password> to authenticate; mailauth off
+//   mail <to> <text>           a message whose body is the text
+//   mailf <file> <to> <subject>  a message whose body is the file
+//
+// scripts/netlab.sh starts a server to try it against (scripts/tests/smtp_sink.py).
+
+module smtp;
+
+use layout;
+use console;
+use net;
+use vfs;
+use fs;
+use tcpstream;
+
+// The message being sent, a line of the dialogue, and the settings: the
+// user, the password, the sender
+const SMTP_BUF: i64 = LM_SMTP_BUF;
+const SMTP_BUF_SIZE: i64 = 16384;
+const SMTP_LINE: i64 = LM_SMTP_LINE;
+const SMTP_LINE_SIZE: i64 = 512;
+const SMTP_CFG: i64 = LM_SMTP_CFG;
+
+pub var relay_ip: i64 = 0x0A000202;
+pub var relay_port: i64 = 2525;
+
+// ─── Small things ────────────────────────────────────────────────────────
+
+// The length of text ending in a 0, at most `max`
+fn smtp_strlen(addr: i64, max: i64) -> i64 {
+    var n: i64 = 0;
+    while n < max && p_mem_read8(addr + n) != 0 { n = n + 1; }
+    return n;
+}
+
+// Copy text and end it with a 0
+fn smtp_copy(dst: i64, src: i64, len: i64) -> void {
+    var i: i64 = 0;
+    while i < len {
+        p_mem_write8(dst + i, p_mem_read8(src + i));
+        i = i + 1;
+    }
+    p_mem_write8(dst + len, 0);
+}
+
+// The first space of the argument, or its end
+fn smtp_token_end(addr: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len && p_mem_read8(addr + i) != 32 { i = i + 1; }
+    return i;
+}
+
+// Where the next token of the argument begins, or its end
+fn smtp_next(addr: i64, at: i64, len: i64) -> i64 {
+    var i: i64 = at;
+    while i < len && p_mem_read8(addr + i) == 32 { i = i + 1; }
+    return i;
+}
+
+// One character of base64
+fn smtp_b64_char(s: i64) -> i64 {
+    if s < 26 { return 65 + s; }
+    if s < 52 { return 97 + (s - 26); }
+    if s < 62 { return 48 + (s - 52); }
+    if s == 62 { return 43; }
+    return 47;
+}
+
+// base64 (RFC 4648) of `len` bytes: written to `out`, its length returned
+fn smtp_base64(src: i64, len: i64, out: i64) -> i64 {
+    var i: i64 = 0;
+    var n: i64 = 0;
+    while i < len {
+        var b0: i64 = p_mem_read8(src + i);
+        var b1: i64 = 0;
+        var b2: i64 = 0;
+        var have: i64 = 1;
+        if i + 1 < len { b1 = p_mem_read8(src + i + 1); have = 2; }
+        if i + 2 < len { b2 = p_mem_read8(src + i + 2); have = 3; }
+        var v: i64 = (b0 << 16) | (b1 << 8) | b2;
+        p_mem_write8(out + n, smtp_b64_char((v >> 18) & 63));
+        p_mem_write8(out + n + 1, smtp_b64_char((v >> 12) & 63));
+        p_mem_write8(out + n + 2, 61);
+        p_mem_write8(out + n + 3, 61);
+        if have >= 2 { p_mem_write8(out + n + 2, smtp_b64_char((v >> 6) & 63)); }
+        if have == 3 { p_mem_write8(out + n + 3, smtp_b64_char(v & 63)); }
+        n = n + 4;
+        i = i + have;
+    }
+    return n;
+}
+
+// Digits at `addr`, and nothing else, as a number; -1
+fn smtp_parse_number(addr: i64, len: i64) -> i64 {
+    if len <= 0 { return -1; }
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(addr + i);
+        if c < 48 || c > 57 { return -1; }
+        n = n * 10 + (c - 48);
+        i = i + 1;
+    }
+    return n;
+}
+
+// ─── The dialogue ─────────────────────────────────────────────────────────
+
+// The server's reply: each of its lines said, and its status returned
+// (-1 when none came)
+fn smtp_reply(sid: i64) -> i64 {
+    while true {
+        var n: i64 = ts_read_line(sid, SMTP_LINE, SMTP_LINE_SIZE, 5000);
+        if n <= 0 {
+            con_puts("  S: (nothing)");
+            con_putc(10);
+            return -1;
+        }
+        con_puts("  S: ");
+        con_putn(SMTP_LINE, n);
+        con_putc(10);
+        // A '-' after the code: more lines follow
+        if n < 4 || p_mem_read8(SMTP_LINE + 3) != 45 {
+            if n < 3 { return -1; }
+            return (p_mem_read8(SMTP_LINE) - 48) * 100 +
+                   (p_mem_read8(SMTP_LINE + 1) - 48) * 10 + (p_mem_read8(SMTP_LINE + 2) - 48);
+        }
+    }
+}
+
+// Send the first `n` characters of SMTP_LINE as a line, say them (or
+// `shown`, when it is not 0), and take the reply
+fn smtp_command(sid: i64, n: i64, shown: i64) -> i64 {
+    p_mem_write8(SMTP_LINE + n, 13);
+    p_mem_write8(SMTP_LINE + n + 1, 10);
+    if ts_send(sid, SMTP_LINE, n + 2) < 0 {
+        con_puts("  S: (the line was not acknowledged)");
+        con_putc(10);
+        return -1;
+    }
+    con_puts("  C: ");
+    if shown != 0 {
+        con_putz(shown);
+    } else {
+        con_putn(SMTP_LINE, n);
+    }
+    con_putc(10);
+    return smtp_reply(sid);
+}
+
+// Text into SMTP_LINE at `at`; where it ends
+fn smtp_line_add(at: i64, src: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len && at + i < SMTP_LINE_SIZE - 4 {
+        p_mem_write8(SMTP_LINE + at + i, p_mem_read8(src + i));
+        i = i + 1;
+    }
+    return at + i;
+}
+
+// Text into SMTP_LINE from its start
+fn smtp_line_of(lit: i64) -> i64 {
+    return smtp_line_add(0, lit, smtp_strlen(lit, 200));
+}
+
+// ─── The message ──────────────────────────────────────────────────────────
+
+// Text into the message at `end`; where it ends
+fn message_text(end: i64, text: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len && end < SMTP_BUF_SIZE - 4 {
+        p_mem_write8(SMTP_BUF + end, p_mem_read8(text + i));
+        end = end + 1;
+        i = i + 1;
+    }
+    return end;
+}
+
+// The end of a line of the message
+fn message_end_line(end: i64) -> i64 {
+    p_mem_write8(SMTP_BUF + end, 13);
+    p_mem_write8(SMTP_BUF + end + 1, 10);
+    return end + 2;
+}
+
+// A line of the body as the wire wants it: a line that begins with a dot
+// gets one more in front of it, so that only a line of one dot ends the data
+fn message_body_line(end: i64, text: i64, len: i64) -> i64 {
+    if len > 0 && p_mem_read8(text) == 46 {
+        end = message_text(end, "." as i64, 1);
+    }
+    end = message_text(end, text, len);
+    return message_end_line(end);
+}
+
+// A header line: its name, its value
+fn message_header(end: i64, name: i64, value: i64, value_len: i64) -> i64 {
+    end = message_text(end, name, smtp_strlen(name, 64));
+    end = message_text(end, value, value_len);
+    return message_end_line(end);
+}
+
+// The sender, set with mailfrom or the kernel's own name the first time
+fn smtp_sender() -> i64 {
+    if p_mem_read8(SMTP_CFG + 128) == 0 {
+        smtp_copy(SMTP_CFG + 128, "fides@fides-os.dev" as i64, smtp_strlen("fides@fides-os.dev" as i64, 63));
+    }
+    return SMTP_CFG + 128;
+}
+
+// The headers of a message, and the empty line after them: where the body starts
+fn message_begin(to: i64, to_len: i64, subject: i64, subject_len: i64) -> i64 {
+    var end: i64 = message_header(0, "From: " as i64, smtp_sender(), smtp_strlen(smtp_sender(), 63));
+    end = message_header(end, "To: " as i64, to, to_len);
+    end = message_header(end, "Subject: " as i64, subject, subject_len);
+    end = message_header(end, "MIME-Version: 1.0" as i64, 0, 0);
+    end = message_header(end, "Content-Type: text/plain; charset=utf-8" as i64, 0, 0);
+    end = message_header(end, "Content-Transfer-Encoding: 8bit" as i64, 0, 0);
+    return message_end_line(end);
+}
+
+// Put the message out as data, then the line that ends it: the reply
+fn message_send(sid: i64, end: i64) -> i64 {
+    con_puts("  C: (");
+    print_dec(end);
+    con_puts(" bytes of message, then a line holding one dot)");
+    con_putc(10);
+    var at: i64 = 0;
+    while at < end {
+        var n: i64 = end - at;
+        if n > 1000 { n = 1000; }
+        if ts_send(sid, SMTP_BUF + at, n) < 0 { return -1; }
+        at = at + n;
+    }
+    if ts_send(sid, ".\r\n" as i64, 3) < 0 { return -1; }
+    return smtp_reply(sid);
+}
+
+// ─── Sending ──────────────────────────────────────────────────────────────
+
+// Deliver the message in SMTP_BUF (headers, an empty line, the body) to
+// the address. Returns 0, or -1: the dialogue says where it stopped.
+fn smtp_deliver(to: i64, to_len: i64, end: i64) -> i64 {
+    con_puts("SMTP: ");
+    print_ip(relay_ip);
+    con_putc(58);
+    print_dec(relay_port);
+    con_putc(10);
+    var sid: i64 = ts_connect(relay_ip, relay_port);
+    if sid < 0 {
+        con_puts("no connection to the relay");
+        con_putc(10);
+        return -1;
+    }
+    var r: i64 = smtp_reply(sid);              // the greeting
+    if r != 220 { ts_close(sid); return -1; }
+
+    var n: i64 = smtp_line_of("EHLO fides-os.dev" as i64);
+    r = smtp_command(sid, n, 0);
+    if r != 250 { ts_close(sid); return -1; }
+
+    // Credentials: AUTH PLAIN, the user and the password in base64
+    if p_mem_read8(SMTP_CFG) != 0 {
+        // The file buffer is free here: the identity, empty, then the user,
+        // then the password
+        var u: i64 = smtp_strlen(SMTP_CFG, 63);
+        var p: i64 = smtp_strlen(SMTP_CFG + 64, 63);
+        p_mem_write8(FILE_BUF, 0);
+        smtp_copy(FILE_BUF + 1, SMTP_CFG, u);
+        p_mem_write8(FILE_BUF + 1 + u, 0);
+        smtp_copy(FILE_BUF + 2 + u, SMTP_CFG + 64, p);
+        n = smtp_line_of("AUTH PLAIN " as i64);
+        n = smtp_line_add(n, FILE_BUF + 256, smtp_base64(FILE_BUF, 2 + u + p, FILE_BUF + 256));
+        r = smtp_command(sid, n, "AUTH PLAIN (the user and the password, in base64)" as i64);
+        if r != 235 { ts_close(sid); return -1; }
+    }
+
+    n = smtp_line_of("MAIL FROM:<" as i64);
+    n = smtp_line_add(n, smtp_sender(), smtp_strlen(smtp_sender(), 63));
+    n = smtp_line_add(n, ">" as i64, 1);
+    r = smtp_command(sid, n, 0);
+    if r != 250 { ts_close(sid); return -1; }
+
+    n = smtp_line_of("RCPT TO:<" as i64);
+    n = smtp_line_add(n, to, to_len);
+    n = smtp_line_add(n, ">" as i64, 1);
+    r = smtp_command(sid, n, 0);
+    if r != 250 && r != 251 { ts_close(sid); return -1; }
+
+    n = smtp_line_of("DATA" as i64);
+    r = smtp_command(sid, n, 0);
+    if r != 354 { ts_close(sid); return -1; }
+
+    r = message_send(sid, end);
+    if r != 250 { ts_close(sid); return -1; }
+
+    n = smtp_line_of("QUIT" as i64);
+    r = smtp_command(sid, n, 0);
+    ts_close(sid);
+    if r != 221 { return -1; }
+    return 0;
+}
+
+// ─── The commands ─────────────────────────────────────────────────────────
+
+// `smtp`: the relay, and how to reach it
+pub fn cmd_smtp(arg_addr: i64, arg_len: i64) -> void {
+    con_putc(10);
+    if arg_len == 0 {
+        con_puts("SMTP relay: ");
+        print_ip(relay_ip);
+        con_puts(" port ");
+        print_dec(relay_port);
+        con_putc(10);
+        con_puts("from: ");
+        con_putz(smtp_sender());
+        con_putc(10);
+        if p_mem_read8(SMTP_CFG) != 0 {
+            con_puts("authenticated as ");
+            con_putz(SMTP_CFG);
+        } else {
+            con_puts("no authentication");
+        }
+        con_putc(10);
+        con_puts("smtp <ip> [port]: another relay");
+        con_putc(10);
+        return;
+    }
+    var host_len: i64 = smtp_token_end(arg_addr, arg_len);
+    var ip: i64 = ts_parse_ip(arg_addr, host_len);
+    if ip < 0 {
+        con_puts("smtp <ip> [port]: an IPv4 address");
+        con_putc(10);
+        return;
+    }
+    var at: i64 = smtp_next(arg_addr, host_len, arg_len);
+    var port: i64 = 2525;
+    if at < arg_len {
+        port = smtp_parse_number(arg_addr + at, smtp_token_end(arg_addr + at, arg_len - at));
+        if port < 0 || port > 65535 {
+            con_puts("the port is not a number");
+            con_putc(10);
+            return;
+        }
+    }
+    relay_ip = ip;
+    relay_port = port;
+    con_puts("SMTP relay: ");
+    print_ip(relay_ip);
+    con_puts(" port ");
+    print_dec(relay_port);
+    con_putc(10);
+}
+
+// `mailfrom <address>`: who the mail is from
+pub fn cmd_mailfrom(arg_addr: i64, arg_len: i64) -> void {
+    con_putc(10);
+    if arg_len == 0 || arg_len > 63 {
+        con_puts("mailfrom <address>, up to 63 characters");
+        con_putc(10);
+        return;
+    }
+    smtp_copy(SMTP_CFG + 128, arg_addr, arg_len);
+    con_puts("mail is from ");
+    con_putz(SMTP_CFG + 128);
+    con_putc(10);
+}
+
+// `mailauth <user> <password>`, or `mailauth off`
+pub fn cmd_mailauth(arg_addr: i64, arg_len: i64) -> void {
+    con_putc(10);
+    if arg_len == 0 {
+        con_puts("mailauth <user> <password>, or mailauth off");
+        con_putc(10);
+        return;
+    }
+    var u_len: i64 = smtp_token_end(arg_addr, arg_len);
+    if u_len == 3 && p_mem_read8(arg_addr) == 111 && p_mem_read8(arg_addr + 1) == 102 &&
+       p_mem_read8(arg_addr + 2) == 102 {
+        p_mem_write8(SMTP_CFG, 0);
+        p_mem_write8(SMTP_CFG + 64, 0);
+        con_puts("no authentication");
+        con_putc(10);
+        return;
+    }
+    var at: i64 = smtp_next(arg_addr, u_len, arg_len);
+    var p_len: i64 = smtp_token_end(arg_addr + at, arg_len - at);
+    if u_len == 0 || u_len > 63 || at >= arg_len || p_len == 0 || p_len > 63 {
+        con_puts("mailauth <user> <password>");
+        con_putc(10);
+        return;
+    }
+    smtp_copy(SMTP_CFG, arg_addr, u_len);
+    smtp_copy(SMTP_CFG + 64, arg_addr + at, p_len);
+    con_puts("will authenticate as ");
+    con_putz(SMTP_CFG);
+    con_putc(10);
+}
+
+// A message of one line to `to`: what `mail` sends, and a user program's
+// call (user.fd). Returns 0, or -1.
+pub fn smtp_send_text(to: i64, to_len: i64, text: i64, text_len: i64) -> i64 {
+    var end: i64 = message_begin(to, to_len, "Mail from Fides OS" as i64, smtp_strlen("Mail from Fides OS" as i64, 63));
+    end = message_body_line(end, text, text_len);
+    return smtp_deliver(to, to_len, end);
+}
+
+// `mail <to> <text>`: a message whose body is the text
+pub fn cmd_mail(arg_addr: i64, arg_len: i64) -> void {
+    con_putc(10);
+    var to_len: i64 = smtp_token_end(arg_addr, arg_len);
+    var at: i64 = smtp_next(arg_addr, to_len, arg_len);
+    if to_len == 0 || at >= arg_len {
+        con_puts("mail <to> <text>");
+        con_putc(10);
+        return;
+    }
+    if smtp_send_text(arg_addr, to_len, arg_addr + at, arg_len - at) == 0 {
+        con_puts("mail sent to ");
+        con_putn(arg_addr, to_len);
+    } else {
+        con_puts("the mail was not sent (see the dialogue)");
+    }
+    con_putc(10);
+}
+
+// `mailf <file> <to> <subject>`: a message whose body is the file
+pub fn cmd_mailf(arg_addr: i64, arg_len: i64) -> void {
+    con_putc(10);
+    var f_len: i64 = smtp_token_end(arg_addr, arg_len);
+    var at: i64 = smtp_next(arg_addr, f_len, arg_len);
+    if f_len == 0 || at >= arg_len {
+        con_puts("mailf <file> <to> <subject>");
+        con_putc(10);
+        return;
+    }
+    var to: i64 = arg_addr + at;
+    var to_len: i64 = smtp_token_end(to, arg_len - at);
+    at = smtp_next(arg_addr, at + to_len, arg_len);
+    var body: i64 = FILE_BUF;
+    var got: i64 = fs_read(arg_addr, f_len, body, 8000);
+    if got <= 0 {
+        con_puts("no such file: ");
+        con_putn(arg_addr, f_len);
+        con_putc(10);
+        return;
+    }
+    var end: i64 = message_begin(to, to_len, arg_addr + at, arg_len - at);
+    // The file's lines, ended by newlines, go as lines of the wire
+    var line_at: i64 = 0;
+    while line_at < got {
+        var line_len: i64 = 0;
+        while line_at + line_len < got && p_mem_read8(body + line_at + line_len) != 10 { line_len = line_len + 1; }
+        var keep: i64 = line_len;
+        // A carriage return of the file is the wire's own
+        if keep > 0 && p_mem_read8(body + line_at + keep - 1) == 13 { keep = keep - 1; }
+        end = message_body_line(end, body + line_at, keep);
+        line_at = line_at + line_len + 1;
+    }
+    if smtp_deliver(to, to_len, end) == 0 {
+        con_puts("the file is sent as mail to ");
+        con_putn(to, to_len);
+    } else {
+        con_puts("the mail was not sent (see the dialogue)");
+    }
+    con_putc(10);
+}

@@ -1,123 +1,118 @@
-// kernel/mouse.fd — PS/2 mouse input
-// Mouse uses IRQ12 (vector 0x2C after PIC remap), port 0x60 data, 0x64 status.
-// The controller is programmed at boot (mouse_init), but IRQ12 stays
-// masked until the first `mouse` command lets it through.
-// Mouse state at LM_MOUSE_STATE: [dx:1][dy:1][buttons:1][packet byte:1][x sign:1][y sign:1]
+// kernel/mouse.fd — PS/2 mouse
+//
+// The controller is programmed at boot and the mouse's interrupt, IRQ12
+// (vector 0x2C), is let through at once: a moving mouse needs nothing typed.
+// The handler only keeps the pointer's position; the shell loop redraws the
+// pointer on the VGA text screen when it wakes (mouse_flush), since an
+// interrupt handler must stay short.
+//
+// The position is in a 640 × 480 picture of the 80 × 25 text screen: each
+// text cell is 8 × 19.2 of those units.
+//
+// Mouse state at LM_MOUSE_STATE:
+//   [dx:1][dy:1][buttons:1][packet byte:1][x sign:1][y sign:1][moved:1]
 
 module mouse;
 
 use layout;
-
 use console;
+use intr;
+use vga;
 use framebuffer;
+use xhci;
 
 pub const MOUSE_STATE: i64 = LM_MOUSE_STATE;
-// Absolute cursor position at 0x6B0 (x:4, y:4)
+// The pointer's position
 pub const MOUSE_CURSOR_X: i64 = LM_MOUSE_CURSOR_X;
 pub const MOUSE_CURSOR_Y: i64 = LM_MOUSE_CURSOR_Y;
-pub var mouse_irq_enabled: i64 = 0;
+pub const MOUSE_WIDTH: i64 = 640;
+pub const MOUSE_HEIGHT: i64 = 480;
+
+// ─── The PS/2 controller (8042) ─────────────────────────────────────────
+// Port 0x64 is status and command, port 0x60 data. Status bit 0: the
+// controller has a byte for us. Bit 1: it cannot take input right now.
+
+fn ctrl_has_output() -> i64 {
+    return p_inb(0x64) & 0x01;
+}
+
+// Wait until the controller can take a byte (a bounded wait)
+fn ctrl_wait_input() -> void {
+    var tries: i64 = 100000;
+    while tries > 0 && (p_inb(0x64) & 0x02) != 0 {
+        tries = tries - 1;
+    }
+}
+
+// Read a byte the controller has sent (a bounded wait for it)
+fn ctrl_read() -> i64 {
+    var tries: i64 = 100000;
+    while tries > 0 && ctrl_has_output() == 0 {
+        tries = tries - 1;
+    }
+    return p_inb(0x60);
+}
+
+// Throw away what the controller or its devices have already sent
+fn ctrl_flush() -> void {
+    var guard: i64 = 0;
+    while ctrl_has_output() != 0 && guard < 64 {
+        p_inb(0x60);
+        guard = guard + 1;
+    }
+}
+
+// Send a command to the controller itself
+fn ctrl_command(cmd: i64) -> void {
+    ctrl_wait_input();
+    p_outb(0x64, cmd);
+}
+
+// Send a byte to the mouse, through the controller's auxiliary port.
+// Returns the mouse's answer: 0xFA, acknowledge.
+fn mouse_send(byte: i64) -> i64 {
+    ctrl_command(0xD4);
+    ctrl_wait_input();
+    p_outb(0x60, byte);
+    return ctrl_read();
+}
+
+// ─── Initialisation ─────────────────────────────────────────────────────
 
 pub fn mouse_init() -> i64 {
-    // Enable auxiliary device (mouse) on PS/2 controller
-    // outb(0x64, 0xA8) — enable second port
-    p_outb(0x64, 0xA8);
+    var i: i64 = 0;
+    while i < 7 {
+        p_mem_write8(MOUSE_STATE + i, 0);
+        i = i + 1;
+    }
+    p_mem_write32(MOUSE_CURSOR_X, MOUSE_WIDTH / 2);
+    p_mem_write32(MOUSE_CURSOR_Y, MOUSE_HEIGHT / 2);
 
-    // Read current controller config
-    p_outb(0x64, 0x20);
-    var config: i64 = p_inb(0x60);
-    // Set bit 1 (enable IRQ12) and bit 5 (enable auxiliary clock)
-    config = config | 0x02 | 0x20;
-    p_outb(0x64, 0x60);
+    ctrl_flush();
+    // Enable the auxiliary port, the mouse's
+    ctrl_command(0xA8);
+
+    // The controller's configuration: read it (0x20), change it, write it
+    // back (0x60). Bit 1 lets IRQ12 through. Bits 4 and 5 would stop the
+    // keyboard's and the mouse's clocks, so they are cleared.
+    ctrl_command(0x20);
+    var config: i64 = ctrl_read();
+    config = (config | 0x02) & 0xEB;
+    ctrl_command(0x60);
+    ctrl_wait_input();
     p_outb(0x60, config);
 
-    // Set defaults on mouse
-    p_outb(0x64, 0xD4);  // send to mouse
-    p_outb(0x60, 0xF6);  // set defaults
-    var ack: i64 = p_inb(0x60);  // read ACK (0xFA)
+    // The mouse itself: its defaults (0xF6), then report movement (0xF4)
+    var ack1: i64 = mouse_send(0xF6);
+    var ack2: i64 = mouse_send(0xF4);
+    ctrl_flush();
 
-    // Enable data reporting
-    p_outb(0x64, 0xD4);
-    p_outb(0x60, 0xF4);  // enable reporting
-    ack = p_inb(0x60);  // read ACK
-
-    // Initialize state
-    p_mem_write8(MOUSE_STATE, 0);      // x
-    p_mem_write8(MOUSE_STATE + 1, 0);  // y
-    p_mem_write8(MOUSE_STATE + 2, 0);  // buttons
-    p_mem_write8(MOUSE_STATE + 3, 0);  // cycle
-    // Initialize cursor position (center of screen)
-    p_mem_write32(MOUSE_CURSOR_X, 320);
-    p_mem_write32(MOUSE_CURSOR_Y, 240);
-
+    // Let IRQ12 through the interrupt controllers
+    mouse_enable_irq();
+    if ack1 != 0xFA || ack2 != 0xFA {
+        return -1;  // no mouse answered
+    }
     return 0;
-}
-
-// IRQ12 mouse handler (vector 0x2C)
-@interrupt(0x2C) fn irq12_mouse_handler() -> void {
-    var data: i64 = p_inb(0x60);
-    var cycle: i64 = p_mem_read8(MOUSE_STATE + 3);
-
-    if cycle == 0 {
-        // Byte 1: buttons and sign bits
-        p_mem_write8(MOUSE_STATE + 2, data & 0x07);  // buttons
-        p_mem_write8(MOUSE_STATE + 4, (data >> 4) & 0x01);  // x sign
-        p_mem_write8(MOUSE_STATE + 5, (data >> 5) & 0x01);  // y sign
-        cycle = 1;
-    } else if cycle == 1 {
-        // Byte 2: x movement
-        p_mem_write8(MOUSE_STATE, data);
-        cycle = 2;
-    } else {
-        // Byte 3: y movement
-        p_mem_write8(MOUSE_STATE + 1, data);
-        // Update absolute cursor position
-        var dx: i64 = p_mem_read8(MOUSE_STATE);
-        var dy: i64 = p_mem_read8(MOUSE_STATE + 1);
-        var x_sign: i64 = p_mem_read8(MOUSE_STATE + 4);
-        var y_sign: i64 = p_mem_read8(MOUSE_STATE + 5);
-        // Apply sign
-        if x_sign == 1 { dx = dx - 256; }
-        if y_sign == 1 { dy = dy - 256; }
-        // Update cursor (y is inverted in screen coordinates)
-        var cur_x: i64 = p_mem_read32(MOUSE_CURSOR_X);
-        var cur_y: i64 = p_mem_read32(MOUSE_CURSOR_Y);
-        cur_x = cur_x + dx;
-        cur_y = cur_y - dy;  // mouse y is inverted
-        // Clamp to screen bounds
-        if cur_x < 0 { cur_x = 0; }
-        if cur_x > 639 { cur_x = 639; }
-        if cur_y < 0 { cur_y = 0; }
-        if cur_y > 479 { cur_y = 479; }
-        p_mem_write32(MOUSE_CURSOR_X, cur_x);
-        p_mem_write32(MOUSE_CURSOR_Y, cur_y);
-        cycle = 0;
-    }
-    p_mem_write8(MOUSE_STATE + 3, cycle);
-
-    // Send EOI to both PICs (IRQ12 is on slave)
-    p_outb(0xA0, 0x20);  // EOI to slave
-    p_outb(0x20, 0x20);  // EOI to master
-}
-
-pub fn cmd_mouse() -> void {
-    con_putc(10);
-    con_puts("Mouse: buttons ");
-    print_dec(p_mem_read8(MOUSE_STATE + 2));
-    con_puts("  dx ");
-    print_dec(p_mem_read8(MOUSE_STATE));
-    con_puts("  dy ");
-    print_dec(p_mem_read8(MOUSE_STATE + 1));
-    con_putc(10);
-    con_puts("cursor ");
-    print_dec(p_mem_read32(MOUSE_CURSOR_X));
-    con_putc(44);
-    print_dec(p_mem_read32(MOUSE_CURSOR_Y));
-    con_putc(10);
-    if mouse_irq_enabled == 0 {
-        // The first `mouse` lets the mouse interrupt through
-        mouse_enable_irq();
-        con_puts("IRQ12 enabled (it is masked at boot)\n");
-    }
 }
 
 // Let IRQ12 through. The boot code unmasks only IRQ0 and IRQ1: the slave
@@ -127,34 +122,151 @@ pub fn mouse_enable_irq() -> void {
     p_outb(0x21, master & 0xFB);   // bit 2: IRQ2, the cascade
     var slave: i64 = p_inb(0xA1);
     p_outb(0xA1, slave & 0xEF);    // bit 4: IRQ12
-    mouse_irq_enabled = 1;
 }
-// Draw a mouse cursor on the framebuffer (simple crosshair)
-pub fn mouse_draw_cursor() -> void {
-    var x: i64 = p_mem_read32(MOUSE_CURSOR_X);
-    var y: i64 = p_mem_read32(MOUSE_CURSOR_Y);
-    // Draw a 7x7 crosshair cursor
-    var i: i64 = -3;
-    while i <= 3 {
-        // Horizontal line
-        fb_putpixel(x + i, y, 0x00FFFFFF);
-        // Vertical line
-        fb_putpixel(x, y + i, 0x00FFFFFF);
-        i = i + 1;
+
+// ─── The interrupt ──────────────────────────────────────────────────────
+
+// Apply the packet just received to the pointer's position
+fn mouse_apply_packet() -> void {
+    var dx: i64 = p_mem_read8(MOUSE_STATE);
+    var dy: i64 = p_mem_read8(MOUSE_STATE + 1);
+    if p_mem_read8(MOUSE_STATE + 4) != 0 { dx = dx - 256; }
+    if p_mem_read8(MOUSE_STATE + 5) != 0 { dy = dy - 256; }
+    var x: i64 = p_mem_read32(MOUSE_CURSOR_X) + dx;
+    // The mouse's y grows downwards, the screen's upwards
+    var y: i64 = p_mem_read32(MOUSE_CURSOR_Y) - dy;
+    if x < 0 { x = 0; }
+    if x >= MOUSE_WIDTH { x = MOUSE_WIDTH - 1; }
+    if y < 0 { y = 0; }
+    if y >= MOUSE_HEIGHT { y = MOUSE_HEIGHT - 1; }
+    p_mem_write32(MOUSE_CURSOR_X, x);
+    p_mem_write32(MOUSE_CURSOR_Y, y);
+    p_mem_write8(MOUSE_STATE + 6, 1);
+}
+
+// IRQ12: one byte of a three-byte packet. The first byte is recognised by
+// its bit 3, which is always 1 in it; a byte that is not a first byte when
+// one is expected is dropped, so a lost byte costs one packet, not the sync.
+@interrupt(0x2C) fn irq12_mouse_handler() -> void {
+    var status: i64 = p_inb(0x64);
+    if (status & 0x21) == 0x21 {
+        // The controller has a byte from the mouse (bit 5: auxiliary)
+        var data: i64 = p_inb(0x60);
+        var cycle: i64 = p_mem_read8(MOUSE_STATE + 3);
+        if cycle == 0 {
+            if (data & 0x08) != 0 {
+                p_mem_write8(MOUSE_STATE + 2, data & 0x07);         // buttons
+                p_mem_write8(MOUSE_STATE + 4, (data >> 4) & 0x01);  // x sign
+                p_mem_write8(MOUSE_STATE + 5, (data >> 5) & 0x01);  // y sign
+                cycle = 1;
+            }
+        } else if cycle == 1 {
+            p_mem_write8(MOUSE_STATE, data);
+            cycle = 2;
+        } else {
+            p_mem_write8(MOUSE_STATE + 1, data);
+            cycle = 0;
+            mouse_apply_packet();
+        }
+        p_mem_write8(MOUSE_STATE + 3, cycle);
+    }
+    // The interrupt is over, for whichever controller raised it
+    intr_eoi();
+}
+
+// ─── USB ──────────────────────────────────────────────────────────────────
+
+// A mouse on a USB port (xhci.fd) has no interrupt here: whenever the
+// pointer is looked at, what the controller has is taken first. A boot
+// mouse's report is three bytes — the buttons, how far it moved right and
+// down — put here as the PS/2 packet it would have been.
+pub fn mouse_usb_step() -> void {
+    if xhci_ready == 0 { return; }
+    xhci_poll();
+    var r: i64 = xhci_take(2);
+    while r != 0 {
+        var dx: i64 = p_mem_read8(r + 1);
+        var dy: i64 = p_mem_read8(r + 2);
+        p_mem_write8(MOUSE_STATE, dx);
+        p_mem_write8(MOUSE_STATE + 1, dy);
+        p_mem_write8(MOUSE_STATE + 2, p_mem_read8(r) & 0x07);
+        p_mem_write8(MOUSE_STATE + 4, (dx >> 7) & 0x01);
+        p_mem_write8(MOUSE_STATE + 5, (dy >> 7) & 0x01);
+        mouse_apply_packet();
+        r = xhci_take(2);
     }
 }
 
-// Get cursor X position
+// Show the pointer where the mouse moved it. The shell loop calls this
+// whenever it wakes; until the mouse has moved once nothing is shown.
+pub fn mouse_flush() -> void {
+    mouse_usb_step();
+    if p_mem_read8(MOUSE_STATE + 6) == 0 { return; }
+    p_mem_write8(MOUSE_STATE + 6, 0);
+    var x: i64 = p_mem_read32(MOUSE_CURSOR_X);
+    var y: i64 = p_mem_read32(MOUSE_CURSOR_Y);
+    vga_set_pointer(x * VGA_COLS / MOUSE_WIDTH, y * VGA_ROWS / MOUSE_HEIGHT);
+}
+
+// The text cell the pointer is on: column + row × 256, or -1
+pub fn mouse_cell() -> i64 {
+    if ptr_col < 0 { return -1; }
+    return ptr_col | (ptr_row << 8);
+}
+
+// ─── Command and queries ────────────────────────────────────────────────
+
+pub fn cmd_mouse() -> void {
+    mouse_usb_step();
+    con_putc(10);
+    con_puts("Mouse: buttons ");
+    print_dec(p_mem_read8(MOUSE_STATE + 2));
+    con_puts("  dx ");
+    print_dec(p_mem_read8(MOUSE_STATE));
+    con_puts("  dy ");
+    print_dec(p_mem_read8(MOUSE_STATE + 1));
+    con_putc(10);
+    con_puts("pointer ");
+    print_dec(p_mem_read32(MOUSE_CURSOR_X));
+    con_putc(44);
+    print_dec(p_mem_read32(MOUSE_CURSOR_Y));
+    var c: i64 = mouse_cell();
+    if c >= 0 {
+        con_puts("  on text cell ");
+        print_dec(c & 0xFF);
+        con_putc(44);
+        print_dec(c >> 8);
+        con_puts(", shown there ");
+        print_hex(vga_peek(c & 0xFF, c >> 8));
+    } else {
+        con_puts("  off screen (the mouse has not moved)");
+    }
+    con_putc(10);
+}
+
 pub fn mouse_get_x() -> i64 {
+    mouse_usb_step();
     return p_mem_read32(MOUSE_CURSOR_X);
 }
 
-// Get cursor Y position
 pub fn mouse_get_y() -> i64 {
+    mouse_usb_step();
     return p_mem_read32(MOUSE_CURSOR_Y);
 }
 
-// Get mouse buttons
 pub fn mouse_get_buttons() -> i64 {
+    mouse_usb_step();
     return p_mem_read8(MOUSE_STATE + 2);
+}
+
+// Draw the pointer on a frame buffer: used once a boot loader provides one
+pub fn mouse_draw_cursor() -> void {
+    var x: i64 = p_mem_read32(MOUSE_CURSOR_X);
+    var y: i64 = p_mem_read32(MOUSE_CURSOR_Y);
+    var i: i64 = -3;
+    while i <= 3 {
+        fb_putpixel(x + i, y, 0x00FFFFFF);
+        fb_putpixel(x, y + i, 0x00FFFFFF);
+        i = i + 1;
+    }
 }

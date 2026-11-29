@@ -12,7 +12,14 @@
 #   without it), ARGS (extra QEMU arguments, e.g. ARGS="-smp 2"),
 #   BUILD=1 to compile kernel/shell.fd first (FID selects the compiler),
 #   BOOT (seconds to wait for the prompt, default 30),
-#   SETTLE (deciseconds of silence that end a command's output, default 15).
+#   SETTLE (deciseconds of silence that end a command's output, default 15),
+#   TOTAL (seconds before QEMU is closed, default 30),
+#   NETLAB=1 to start the test servers of scripts/netlab.sh (an HTTP server,
+#   an SMTP sink, an SMPP simulator) next to QEMU and to append what they
+#   saw to the log,
+#   WORK (where the kernel image and the logs go, default build; BIN, default
+#   WORK/kernel.bin). Another session may be building in build/ at the same
+#   time: give each its own WORK.
 #
 # The QEMU side is scripts/qemu-typer.sh, piped in as `sh -s` with carriage
 # returns stripped: nothing is passed as a quoted command string, which
@@ -20,6 +27,7 @@
 set -u
 cd "$(dirname "$0")/.." || exit 2
 
+WORK="${WORK:-build}"
 BUILD="${BUILD:-0}"
 if [ "$BUILD" = 1 ]; then
   FID="${FID:-}"
@@ -30,17 +38,28 @@ if [ "$BUILD" = 1 ]; then
     [ -z "$FID" ] && FID="$(command -v fid || true)"
   fi
   [ -n "$FID" ] || { echo "error: no fid (set FID)"; exit 2; }
-  "$FID" emit kernel/shell.fd --boot --load 0x1000000 -o build/kernel.bin > build/shell.build.log 2>&1 \
-    || { grep -v '^\[' build/shell.build.log | head -20; exit 1; }
-  echo "built kernel.bin ($(wc -c < build/kernel.bin) bytes)"
+  mkdir -p "$WORK"
+  "$FID" emit kernel/shell.fd --boot --load 0x1000000 -o "$WORK/kernel.bin" > "$WORK/shell.build.log" 2>&1 \
+    || { grep -v '^\[' "$WORK/shell.build.log" | head -20; exit 1; }
+  echo "built $WORK/kernel.bin ($(wc -c < "$WORK/kernel.bin") bytes)"
 fi
 
-BIN="${BIN:-build/kernel.bin}"
-LOG="build/try.serial.log"
-CMDS_FILE="build/try.cmds"
+BIN="${BIN:-$WORK/kernel.bin}"
+# UEFI=1: no kernel is handed to QEMU. Its UEFI firmware (OVMF, which
+# scripts/qemu-typer.sh puts in) boots what ARGS name — a USB stick image
+# from scripts/mkusb.sh:
+#   UEFI=1 ARGS="-drive file=fides-os-usb.img,format=raw,if=none,id=stick \
+#                -device usb-storage,drive=stick -netdev user,id=n0 \
+#                -device e1000,netdev=n0" bash scripts/qemu-try.sh "help"
+if [ "${UEFI:-0}" = 1 ]; then BIN=none; fi
+LOG="$WORK/try.serial.log"
+CMDS_FILE="$WORK/try.cmds"
 ARGS="${ARGS:-}"
 BOOT_Q=$(( ${BOOT:-30} * 4 ))
 SETTLE_Q=${SETTLE:-15}
+TOTAL_Q=$(( ${TOTAL:-30} * 4 ))
+# (Another make may be cleaning build/ while this runs: recreate it)
+mkdir -p "$WORK"
 rm -f "$LOG"
 
 # The commands, one per line, with Unix line endings
@@ -57,11 +76,43 @@ if [ "$HOST" = windows ] && ! command -v "$QEMU" > /dev/null 2>&1; then
   QPRE=(wsl ${WSL_DISTRO:+-d "$WSL_DISTRO"} -e)
 fi
 wslp() { local p d; p=$(cygpath -m -a "$1"); d=$(printf '%s' "${p:0:1}" | tr 'A-Z' 'a-z'); echo "/mnt/$d${p:2}"; }
-hostp() { if [ ${#QPRE[@]} -gt 0 ]; then wslp "$1"; else echo "$1"; fi; }
+hostp() { if [ "$1" = none ]; then echo none; elif [ ${#QPRE[@]} -gt 0 ]; then wslp "$1"; else echo "$1"; fi; }
 
-# shellcheck disable=SC2086
-tr -d '\r' < scripts/qemu-typer.sh | MSYS_NO_PATHCONV=1 "${QPRE[@]}" sh -s -- \
-  "$(hostp "$BIN")" "$(hostp "$LOG")" "$BOOT_Q" "$SETTLE_Q" "$(hostp "$CMDS_FILE")" $ARGS
+# One boot. In WSL the scripts go by their path (scripts/wsl-run.sh), not
+# over standard input: that relay ended a run half-way, with no log, every so
+# often. What comes out of the guest is in $LOG at the end.
+run_once() {
+  if [ "${NETLAB:-0}" = 1 ]; then
+    # With the test servers of scripts/netlab.sh on the host side of QEMU
+    case "$HOST" in
+      windows) LAB=(wsl ${WSL_DISTRO:+-d "$WSL_DISTRO"} -e bash "$(wslp scripts/netlab.sh)") ;;
+      *)       LAB=(bash scripts/netlab.sh) ;;
+    esac
+    # shellcheck disable=SC2086
+    MSYS_NO_PATHCONV=1 "${LAB[@]}" "$(hostp "$BIN")" "$(hostp "$LOG")" "$BOOT_Q" "$SETTLE_Q" \
+      "$(hostp "$CMDS_FILE")" "$TOTAL_Q" $ARGS
+  elif [ ${#QPRE[@]} -gt 0 ]; then
+    # shellcheck disable=SC2086
+    MSYS_NO_PATHCONV=1 "${QPRE[@]}" sh "$(wslp scripts/wsl-run.sh)" "$(wslp scripts/qemu-typer.sh)" \
+      "$(hostp "$BIN")" "$(hostp "$LOG")" "$BOOT_Q" "$SETTLE_Q" "$(hostp "$CMDS_FILE")" "$TOTAL_Q" $ARGS
+  else
+    # shellcheck disable=SC2086
+    tr -d '\r' < scripts/qemu-typer.sh | sh -s -- \
+      "$BIN" "$LOG" "$BOOT_Q" "$SETTLE_Q" "$CMDS_FILE" "$TOTAL_Q" $ARGS
+  fi
+}
+
+# The WSL side restarts itself when it is idle, and a boot right after that
+# can fail before anything is written: up to three tries for a log
+attempt=0
+while :; do
+  run_once
+  attempt=$((attempt + 1))
+  [ -s "$LOG" ] && break
+  [ $attempt -ge 3 ] && break
+  echo "qemu-try: no log from attempt $attempt; trying again" >&2
+  sleep 3
+done
 
 if [ "${RAW:-0}" = 1 ]; then
   tr -d '\r' < "$LOG" 2>/dev/null

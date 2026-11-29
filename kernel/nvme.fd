@@ -1,0 +1,327 @@
+// kernel/nvme.fd — NVMe solid-state disks
+//
+// An NVMe disk is a PCI device (class 01, subclass 08) with a register set
+// in its first memory BAR. Work is given to it through queues: a submission
+// queue of 64-byte commands and a completion queue of 16-byte answers, rung
+// by doorbells. Every disk has one pair at start, the admin queue, and it
+// takes only the commands that manage the disk; reads and writes go to an
+// I/O queue pair, which the driver creates first thing.
+//
+// This driver runs one command at a time and waits for its answer: not
+// fast, and simple — enough to read and write a disk, which is all the
+// kernel does with it. The block layer (block.fd) asks it.
+//
+// What works (in QEMU's NVMe device): the controller is found and started,
+// it answers "identify" with the namespace's size, and it reads and writes
+// blocks. On a real disk the answers may differ: `nvme` says the step and
+// the status it got.
+//
+// The disk's own memory (the queues, the data page) are pages of the
+// kernel's page pool: in the first 4 GB, whole and zeroed, which is what
+// the disk needs of them.
+
+module nvme;
+
+use layout;
+use console;
+use pci;
+use vm;
+
+// Registers (offsets from the BAR)
+const CAP: i64 = 0x00;           // capabilities
+const CC: i64 = 0x14;            // controller configuration
+const CSTS: i64 = 0x1C;          // controller status
+const AQA: i64 = 0x24;           // admin queue attributes
+const ASQ: i64 = 0x28;           // admin submission queue base
+const ACQ: i64 = 0x30;           // admin completion queue base
+const DOORBELLS: i64 = 0x1000;   // SQ0 then CQ0, 4 bytes apart
+// The admin queue: two entries each, one ring
+const QUEUE_ENTRIES: i64 = 2;
+const ADMIN: i64 = 0;            // the admin queue
+const IO: i64 = 1;               // the I/O queue pair this driver creates
+// Commands
+const CMD_CREATE_SQ: i64 = 0x01;
+const CMD_WRITE: i64 = 0x01;
+const CMD_READ: i64 = 0x02;
+const CMD_CREATE_CQ: i64 = 0x05;
+const CMD_IDENTIFY: i64 = 0x06;
+
+pub var nvme_ready: i64 = 0;
+pub var why: i64 = 0;            // the step where the start failed, for `nvme`
+pub var last_answer: i64 = 0;    // the last completion's last word, for `nvme`
+var regs: i64 = 0;
+var stride: i64 = 4;             // bytes from one doorbell to the next
+var asq: i64 = 0;                // the admin queue
+var acq: i64 = 0;
+var admin_tail: i64 = 0;
+var admin_head: i64 = 0;
+var admin_phase: i64 = 1;
+var io_sq: i64 = 0;              // the I/O queue pair
+var io_cq: i64 = 0;
+var io_tail: i64 = 0;
+var io_head: i64 = 0;
+var io_phase: i64 = 1;
+var data_page: i64 = 0;          // where a command's data goes
+var cmd_id: i64 = 0;
+var ns_blocks: i64 = 0;          // the first namespace's size in blocks
+var ns_block_size: i64 = 0;
+
+fn rd32(offset: i64) -> i64 { return p_mem_read32(regs + offset); }
+fn wr32(offset: i64, value: i64) -> void { p_mem_write32(regs + offset, value); }
+fn rd64(offset: i64) -> i64 { return p_mem_read64(regs + offset); }
+fn wr64(offset: i64, value: i64) -> void { p_mem_write64(regs + offset, value); }
+
+// ─── Commands ────────────────────────────────────────────────────────────
+
+// Give one of the queues a command and wait for its answer. Returns 0, or
+// -1 when the disk answers with an error or not at all.
+fn submit(queue: i64, opcode: i64, nsid: i64, prp: i64, cdw10: i64, cdw11: i64, cdw12: i64) -> i64 {
+    // Which ring, and where its doorbells are: queue 0 at the first, then
+    // each queue's submission and completion doorbells in turn
+    var sq: i64 = asq;
+    var cq: i64 = acq;
+    var tail: i64 = admin_tail;
+    var head: i64 = admin_head;
+    var phase: i64 = admin_phase;
+    var bell: i64 = regs + DOORBELLS;
+    if queue == IO {
+        sq = io_sq;
+        cq = io_cq;
+        tail = io_tail;
+        head = io_head;
+        phase = io_phase;
+        bell = regs + DOORBELLS + 2 * stride;
+    }
+    // A command is 64 bytes: opcode, flags and number (a word), the
+    // namespace, a reserved word, the metadata pointer (8 bytes, unused
+    // here), the two data pointers, then the command's own six words
+    var entry: i64 = sq + (tail & (QUEUE_ENTRIES - 1)) * 64;
+    p_mem_write32(entry, opcode | (cmd_id << 16));
+    p_mem_write32(entry + 4, nsid);
+    p_mem_write64(entry + 8, 0);
+    p_mem_write64(entry + 16, 0);
+    p_mem_write64(entry + 24, prp);
+    p_mem_write64(entry + 32, 0);
+    p_mem_write32(entry + 40, cdw10);
+    p_mem_write32(entry + 44, cdw11);
+    p_mem_write32(entry + 48, cdw12);
+    cmd_id = cmd_id + 1;
+    tail = (tail + 1) & (QUEUE_ENTRIES - 1);
+    p_mem_write32(bell, tail);
+
+    // The answer, a completion entry of 16 bytes: the result (a word), a
+    // reserved word, the queue's head and number (a half-word each), and
+    // the command's number (a half-word) under the status: the phase bit
+    // (bit 16), then the status code (bits 7:1), its type (bits 10:8) and
+    // a "do not retry" bit (bit 15), each counted from there. The entry is
+    // new when its phase bit is the queue's, and the queue's flips each
+    // time the ring is gone round.
+    var tries: i64 = 0;
+    var status: i64 = -1;
+    while tries < 50000000 {
+        var c: i64 = cq + (head & (QUEUE_ENTRIES - 1)) * 16;
+        var last: i64 = p_mem_read32(c + 12);
+        last_answer = last;
+        if ((last >> 16) & 1) == phase {
+            // The status as a whole: only a clean one is success
+            status = last & 0xFF7E0000;
+            head = (head + 1) & (QUEUE_ENTRIES - 1);
+            if head == 0 { phase = phase ^ 1; }
+            p_mem_write32(bell + stride, head);
+            tries = 50000000;
+        }
+        tries = tries + 1;
+    }
+    if queue == IO {
+        io_tail = tail;
+        io_head = head;
+        io_phase = phase;
+    }
+    if queue == ADMIN {
+        admin_tail = tail;
+        admin_head = head;
+        admin_phase = phase;
+    }
+    if status != 0 { return -1; }
+    return 0;
+}
+
+// ─── Start ───────────────────────────────────────────────────────────────
+
+// Find the disk, bring its controller up, and learn its first namespace.
+// Returns 0, or -1 (with `why` saying where).
+pub fn nvme_init() -> i64 {
+    nvme_ready = 0;
+    why = 0;
+    var found: i64 = -1;
+    var bus: i64 = 0;
+    // The disk: anywhere on bus 0 or the buses behind root ports
+    while bus < 256 && found < 0 {
+        var dev: i64 = 0;
+        while dev < 32 && found < 0 {
+            var func: i64 = 0;
+            while func < 8 && found < 0 {
+                if pci_get_vendor(bus, dev, func) != 0xFFFF {
+                    if pci_get_class(bus, dev, func) == 1 && pci_get_subclass(bus, dev, func) == 8 {
+                        found = bus * 2048 + dev * 8 + func;
+                    }
+                }
+                func = func + 1;
+            }
+            dev = dev + 1;
+        }
+        bus = bus + 1;
+    }
+    if found < 0 { why = 1; return -1; }
+    var b: i64 = found / 2048;
+    var d: i64 = (found / 8) % 32;
+    var f: i64 = found % 8;
+
+    // The registers: the first memory BAR (32 or 64 bits)
+    var bar: i64 = pci_config_read(b, d, f, 0x10);
+    if (bar & 1) != 0 { why = 2; return -1; }
+    regs = bar & 0xFFFFFFF0;
+    if (bar & 0xF) == 4 { regs = regs | (pci_config_read(b, d, f, 0x14) << 32); }
+    // Where they are, if the machine has put them above the first 4 GB
+    if vm_map_identity(regs, 0x10000) != 0 { why = 2; return -1; }
+
+    // Memory space and bus mastering on (without the second, what the disk
+    // transfers goes nowhere, and it still says it went well)
+    var command: i64 = pci_config_read(b, d, f, 0x04);
+    pci_config_write(b, d, f, 0x04, command | 0x6);
+
+    // What the disk can do: how many entries a queue may have (plus one),
+    // and how far apart its doorbells are (4 bytes, times one more)
+    var cap: i64 = rd64(CAP);
+    if (cap & 0xFFFF) + 1 < QUEUE_ENTRIES { why = 3; return -1; }
+    stride = 4 * ((cap >> 32) & 0xF) + 4;
+
+    // Leave the controller stopped and ready to be configured
+    if (rd32(CC) & 1) != 0 {
+        wr32(CC, rd32(CC) & 0xFFFFFFFE);
+        var tries: i64 = 0;
+        while (rd32(CSTS) & 1) != 0 && tries < 10000000 { tries = tries + 1; }
+    }
+
+    asq = vm_alloc_page();
+    acq = vm_alloc_page();
+    io_sq = vm_alloc_page();
+    io_cq = vm_alloc_page();
+    data_page = vm_alloc_page();
+    if asq == 0 || acq == 0 || io_sq == 0 || io_cq == 0 || data_page == 0 { why = 4; return -1; }
+
+    // The admin queue: 2 entries each. Then enable, with pages of 4 KB and
+    // the entry sizes every disk takes: 64-byte commands, 16-byte answers
+    wr32(AQA, ((QUEUE_ENTRIES - 1) << 16) | (QUEUE_ENTRIES - 1));
+    wr64(ASQ, asq);
+    wr64(ACQ, acq);
+    wr32(CC, (4 << 20) | (6 << 16) | 1);
+    var waited: i64 = 0;
+    while (rd32(CSTS) & 1) == 0 && waited < 50000000 { waited = waited + 1; }
+    if (rd32(CSTS) & 1) == 0 { why = 5; return -1; }
+    admin_tail = 0;
+    admin_head = 0;
+    admin_phase = 1;
+    cmd_id = 0;
+
+    // The first namespace: how many blocks, and how large. The block size
+    // is 512 bytes times a power of two (the low four bits of byte 26).
+    if submit(ADMIN, CMD_IDENTIFY, 1, data_page, 0, 0, 0) != 0 { why = 6; return -1; }
+    ns_blocks = p_mem_read64(data_page);
+    ns_block_size = 512 << (p_mem_read8(data_page + 26) & 0xF);
+    if ns_blocks == 0 || ns_block_size < 512 { why = 7; return -1; }
+
+    // The I/O queue pair, number 1: its completion queue first, since the
+    // submission queue is attached to it. In the first word of each, the
+    // queue's size (entries, less one) under its number; in the second, the
+    // flags: the lowest bit says the queue's memory is in one piece. The
+    // completion queue is made without interrupts, since the answers are
+    // waited for; the submission queue names the completion queue it
+    // answers on, in the second word's upper half.
+    var size: i64 = (IO << 16) | (QUEUE_ENTRIES - 1);
+    if submit(ADMIN, CMD_CREATE_CQ, 0, io_cq, size, 1, 0) != 0 { why = 8; return -1; }
+    if submit(ADMIN, CMD_CREATE_SQ, 0, io_sq, size, (IO << 16) | 1, 0) != 0 { why = 9; return -1; }
+    io_tail = 0;
+    io_head = 0;
+    io_phase = 1;
+
+    // The first block of the disk: the transfer itself, as the test
+    if submit(IO, CMD_READ, 1, data_page, 0, 0, 0) != 0 { why = 10; return -1; }
+
+    nvme_ready = 1;
+    return 0;
+}
+
+// ─── Blocks ──────────────────────────────────────────────────────────────
+
+// How many 512-byte units one of the disk's blocks holds
+fn block_ratio() -> i64 {
+    return ns_block_size / 512;
+}
+
+// How many 512-byte blocks the disk has
+pub fn nvme_blocks() -> i64 {
+    return ns_blocks * block_ratio();
+}
+
+// Read one of the disk's blocks (as the disk counts them, from its start)
+// into a page: 0, or -1
+fn read_block(disk_lba: i64, page: i64) -> i64 {
+    if submit(IO, CMD_READ, 1, page, disk_lba & 0xFFFFFFFF, disk_lba >> 32, block_ratio() - 1) != 0 { return -1; }
+    return 0;
+}
+
+// Read block `lba` (512 bytes) of the disk into buf: 0, or -1
+pub fn nvme_read_block(lba: i64, buf: i64) -> i64 {
+    if nvme_ready == 0 { return -1; }
+    var ratio: i64 = block_ratio();
+    var disk_lba: i64 = lba / ratio;
+    if disk_lba >= ns_blocks { return -1; }
+    if read_block(disk_lba, data_page) != 0 { return -1; }
+    var skip: i64 = (lba - disk_lba * ratio) * 512;
+    var i: i64 = 0;
+    while i < 512 {
+        p_mem_write8(buf + i, p_mem_read8(data_page + skip + i));
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Write block `lba` (512 bytes) of the disk from buf: 0, or -1
+pub fn nvme_write_block(lba: i64, buf: i64) -> i64 {
+    if nvme_ready == 0 { return -1; }
+    var ratio: i64 = block_ratio();
+    var disk_lba: i64 = lba / ratio;
+    if disk_lba >= ns_blocks { return -1; }
+    // A block of more than one unit: the one asked for in place, the rest
+    // of the disk's block as it is
+    var skip: i64 = (lba - disk_lba * ratio) * 512;
+    if ratio > 1 {
+        if read_block(disk_lba, data_page) != 0 { return -1; }
+    }
+    var i: i64 = 0;
+    while i < 512 {
+        p_mem_write8(data_page + skip + i, p_mem_read8(buf + i));
+        i = i + 1;
+    }
+    if submit(IO, CMD_WRITE, 1, data_page, disk_lba & 0xFFFFFFFF, disk_lba >> 32, ratio - 1) != 0 { return -1; }
+    return 0;
+}
+
+// `nvme`: the disk
+pub fn cmd_nvme() -> void {
+    con_putc(10);
+    if nvme_ready == 0 {
+        con_puts("NVMe: the disk did not come up (step ");
+        print_dec(why);
+        con_puts(", last answer ");
+        print_hex(last_answer);
+        con_puts(")\n");
+        return;
+    }
+    con_puts("NVMe disk: ");
+    print_dec(ns_blocks);
+    con_puts(" blocks of ");
+    print_dec(ns_block_size);
+    con_puts(" (disks says what is mounted of it)\n");
+}

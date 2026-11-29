@@ -1,0 +1,1141 @@
+// kernel/xhci.fd — USB 3 host controllers (xHCI): a keyboard, a mouse, and
+// USB sticks
+//
+// A USB 3 host controller is a PCI device (class 0C, subclass 03, program
+// interface 30) with its registers in the first memory BAR. Every transfer
+// is a chain of small entries (TRBs, 16 bytes) on a ring in memory; the
+// controller is told of new ones by a doorbell, and it tells of finished
+// ones by putting an entry on the event ring. A device is given a "slot",
+// and its state lives in "contexts" in memory that software writes and the
+// controller reads.
+//
+// This driver does what a keyboard, a mouse and a stick need, and no more:
+//   - the controller is reset and started, with one event ring;
+//   - each port with a device on it is reset, and the device is addressed,
+//     asked for its descriptors, configured, and given transfer rings for
+//     its endpoints;
+//   - a hub (class 9) is configured and each of its ports is looked at the
+//     same way, the device behind it addressed with the hub's ports in its
+//     route string (laptops hang their keyboards, cameras and Bluetooth
+//     on hubs more often than not);
+//   - a keyboard's or a mouse's reports are waited for on its interrupt
+//     endpoint; when one comes, it is copied and the next wait starts;
+//   - a stick's blocks are read and written one bulk transfer at a time
+//     (block.fd asks: the stick is a disk like any other).
+//
+// What works (in QEMU, on `qemu-xhci` with `usb-kbd`, `usb-mouse` and
+// `usb-storage`): all of it. On a real controller the answers may differ:
+// `usb` says the step and the status it got.
+//
+// It is polled, not interrupted: keyboard.fd and mouse.fd ask for what has
+// arrived whenever they are asked for a key or a move. Each command and
+// each control transfer is waited for in turn. That is slow by the
+// standards of the bus, and it is simple and safe.
+//
+// The devices are told apart by their interface class: class 3 (HID),
+// subclass 1 (boot), protocol 1 is a keyboard and protocol 2 a mouse; both
+// report in the boot layout (8 bytes of keys; 3 bytes of movement).
+//
+// The controller's memory (the rings, the contexts, the buffers) are pages
+// of the kernel's page pool: in the first 4 GB, whole and zeroed, and
+// aligned to 64 bytes, which is what the controller asks of them.
+
+module xhci;
+
+use layout;
+use console;
+use pci;
+use vm;
+
+// Offsets from the start of the registers
+const XHCI_CAPLEN: i64 = 0x00;       // where the operational registers begin
+const XHCI_HCSP1: i64 = 0x04;        // slots, interrupters, ports
+const XHCI_HCSP2: i64 = 0x08;        // scratchpad buffers
+const XHCI_DBOFF: i64 = 0x14;        // where the doorbells begin
+const XHCI_RTSOFF: i64 = 0x18;       // where the runtime registers begin
+// Offsets from the operational registers
+const XHCI_USBCMD: i64 = 0x00;
+const XHCI_USBSTS: i64 = 0x04;
+const XHCI_PAGESIZE: i64 = 0x08;
+const XHCI_CRCR: i64 = 0x18;
+const XHCI_CONFIG: i64 = 0x38;
+const XHCI_PORTSC: i64 = 0x400;      // then 16 bytes for each port: its
+                                     // status, and three registers of the
+                                     // port's protocols, unused here
+// Offsets from the runtime registers: the first interrupter
+const XHCI_ERSTSZ: i64 = 0x28;
+const XHCI_ERSTBA: i64 = 0x30;
+const XHCI_ERDP: i64 = 0x38;
+// Entries: the command ring, the event ring (a power of two, at least 64)
+const XHCI_EVENTS: i64 = 64;
+const XHCI_MAX_SLOTS: i64 = 8;      // a hub takes a slot, and so does each device behind it
+// A transfer ring: 64 entries, the last of them the way back to the first
+const XHCI_RING_ENTRIES: i64 = 64;
+// TRB types
+const TRB_NORMAL: i64 = 1;
+const TRB_SETUP: i64 = 2;
+const TRB_DATA: i64 = 3;
+const TRB_STATUS: i64 = 4;
+const TRB_LINK: i64 = 6;
+// Events (their own numbering)
+const EV_TRANSFER: i64 = 32;
+const EV_COMMAND: i64 = 33;
+// Commands
+const CR_ADDRESS: i64 = 11;
+const CR_CONFIGURE: i64 = 12;
+const CR_EVALUATE: i64 = 13;
+const CR_ENABLE_SLOT: i64 = 9;
+// An endpoint's kind, as its context says (control is 4)
+const EP_BULK_OUT: i64 = 2;
+const EP_CONTROL: i64 = 4;
+const EP_BULK_IN: i64 = 6;
+const EP_INTERRUPT_IN: i64 = 7;
+// Completion codes
+const CC_SUCCESS: i64 = 1;
+const CC_SHORT: i64 = 10;
+const CC_RING_UNDERRUN: i64 = 14;
+const CC_RING_OVERRUN: i64 = 15;
+// Port status bits
+const PORT_PED: i64 = 1 << 1;
+const PORT_PR: i64 = 1 << 4;
+const PORT_PP: i64 = 1 << 9;
+const PORT_PRC: i64 = 1 << 21;
+
+pub var xhci_ready: i64 = 0;
+var x_busy: i64 = 0;                // set while the event ring is being read
+                                    // or a report taken: the keyboard, the
+                                    // mouse and the timer's interrupt share
+                                    // both, and two must not be at it at once
+pub var x_why: i64 = 0;              // the step where the start failed, for `usb`
+pub var x_last: i64 = 0;             // the last answer's last word, for `usb`
+pub var x_where: i64 = 0;           // where the registers were found to be
+pub var xhci_keyboards: i64 = 0;
+pub var xhci_mice: i64 = 0;
+pub var xhci_storages: i64 = 0;     // USB sticks and disks on the controller
+pub var xhci_hubs: i64 = 0;         // hubs (and what hangs off them is counted too)
+pub var x_hub_note: i64 = 0;        // for `usb`: the last hub port's status before its reset
+pub var x_hub_after: i64 = 0;       // ... and after it
+pub var x_hub_child: i64 = 0;       // the slot given to the device behind it, or -1 if none was
+pub var x_dev_step: i64 = 0;        // for `usb`: where the last device brought up was given up (0: not)
+fn x_fail(step: i64) -> i64 {
+    x_dev_step = step;
+    return 0;
+}
+var x_bot: i64 = 0;                 // a page: the blocks a stick is spoken to in
+var x_tag: i64 = 0;                 // the number a stick's commands are told by
+var x_base: i64 = 0;
+var x_caplen: i64 = 0;
+var x_dboff: i64 = 0;
+var x_rtsoff: i64 = 0;
+var x_ports: i64 = 0;
+var x_cmd: i64 = 0;                  // the command ring
+var x_evt: i64 = 0;                  // the event ring
+var x_erst: i64 = 0;                 // its table
+var x_data: i64 = 0;                 // what a control transfer moves
+var x_tab: i64 = 0;                  // a page: of each slot, 128 bytes,
+                                     // and a copy of the last report
+var x_dcbaa: i64 = 0;                // the device context array
+var x_cmd_cycle: i64 = 1;
+var x_evt_index: i64 = 0;
+var x_evt_cycle: i64 = 1;
+// What the last answers said
+var x_answered: i64 = 0;
+var x_ev0: i64 = 0;
+var x_ev1: i64 = 0;
+var x_ev2: i64 = 0;
+var x_ev3: i64 = 0;
+var x_done: i64 = 0;
+var x_code: i64 = 0;
+
+fn x_op(offset: i64) -> i64 { return x_base + x_caplen + offset; }
+fn x_port(p: i64) -> i64 { return x_base + x_caplen + XHCI_PORTSC + p * 16; }
+// The doorbell of the command ring (0) or of a slot's endpoints
+fn x_bell(n: i64) -> i64 { return x_base + x_dboff + n * 4; }
+// A slot's record
+fn x_slot(s: i64) -> i64 { return x_tab + s * 128; }
+
+// One 16-byte entry: four words
+fn x_trb(addr: i64, a: i64, b: i64, c: i64, d: i64) -> void {
+    p_mem_write32(addr, a);
+    p_mem_write32(addr + 4, b);
+    p_mem_write32(addr + 8, c);
+    p_mem_write32(addr + 12, d);
+}
+
+// A page made blank
+fn x_clear(page: i64) -> void {
+    var i: i64 = 0;
+    while i < 4096 {
+        p_mem_write64(page + i, 0);
+        i = i + 8;
+    }
+}
+
+// A blank page, or 0 when there is none left
+fn x_page() -> i64 {
+    var p: i64 = vm_alloc_page();
+    if p != 0 { x_clear(p); }
+    return p;
+}
+
+// ─── What the controller says ────────────────────────────────────────────
+
+// Take what the controller has put on the event ring: the answers to
+// commands, and the ends of transfers. Each is remembered where the one
+// waiting for it looks. Called while waiting, and by whoever wants to know
+// of a key or a move.
+pub fn xhci_poll() -> void {
+    if xhci_ready == 0 { return; }
+    if x_busy == 1 { return; }
+    x_busy = 1;
+    var taken: i64 = 0;
+    var more: i64 = 1;
+    while taken < 256 && more == 1 {
+        var e: i64 = x_evt + x_evt_index * 16;
+        var d3: i64 = p_mem_read32(e + 12);
+        // An entry is new when its cycle bit (the lowest) is the ring's,
+        // which flips each time the ring is gone round
+        more = 0;
+        if (d3 & 1) == x_evt_cycle {
+            more = 1;
+        }
+        if more == 1 {
+            // An entry's words: what it carries, then (the length of what did
+            // not go, under its completion code), then (the endpoint and the
+            // slot it is about, under the entry's kind and the cycle bit)
+            var d2: i64 = p_mem_read32(e + 8);
+            var kind: i64 = (d3 >> 10) & 0x3F;
+            var slot: i64 = (d3 >> 24) & 0xFF;
+            var ep: i64 = (d3 >> 16) & 0x1F;
+            var code: i64 = (d2 >> 24) & 0xFF;
+            x_last = d3;
+            // A command's answer: which command, and how it went
+            if kind == EV_COMMAND {
+                x_ev0 = p_mem_read32(e);
+                x_ev1 = p_mem_read32(e + 4);
+                x_ev2 = d2;
+                x_ev3 = d3;
+                x_answered = 1;
+            }
+            if kind == EV_TRANSFER {
+                if slot >= 1 && slot <= XHCI_MAX_SLOTS {
+                    if ep == 1 {
+                        // The control endpoint: the transfer is over
+                        x_done = 1;
+                        x_code = code;
+                    }
+                    if ep >= 2 {
+                        // On a USB stick, the end of one of its transfers
+                        // (whatever endpoint it was on)
+                        // (A ring's underrun or overrun is told of with a
+                        // transfer event: not the end of anything)
+                        if p_mem_read64(x_slot(slot)) == 3 {
+                            if code != CC_RING_UNDERRUN && code != CC_RING_OVERRUN {
+                                x_done = 1;
+                                x_code = code;
+                            }
+                        }
+                    }
+                    if ep == 3 {
+                        // A keyboard's or a mouse's report
+                        if p_mem_read64(x_slot(slot)) != 3 {
+                            // Kept: that it came, how it went, and its length
+                            // (what was asked for, less what did not)
+                            var t: i64 = x_slot(slot);
+                            var wanted: i64 = p_mem_read64(t + 48);
+                            var left: i64 = p_mem_read32(e);
+                            var length: i64 = wanted - left;
+                            p_mem_write8(t + 4, 0);
+                            p_mem_write64(t + 56, 1 | (code << 8) | (length << 16));
+                        }
+                    }
+                }
+            }
+            x_evt_index = x_evt_index + 1;
+            if x_evt_index >= XHCI_EVENTS {
+                x_evt_index = 0;
+                x_evt_cycle = x_evt_cycle ^ 1;
+            }
+            taken = taken + 1;
+        }
+    }
+    // Told where the reading has come to, which says the entries are taken
+    if taken > 0 {
+        if taken > 256 { taken = 256; }
+        p_mem_write64(x_base + x_rtsoff + XHCI_ERDP, x_evt + x_evt_index * 16);
+    }
+    x_busy = 0;
+}
+
+// ─── Commands and control transfers ──────────────────────────────────────
+
+// Give the controller one command, about slot `slot` (0 for one that is
+// about none), and wait for its answer. Returns the completion code, or
+// 0xFF when none came. The answer itself is in the x_ev words: in the
+// last of them, above the entry's kind, the slot the answer is about (as
+// in the command's last word, where it is given).
+fn x_command(a: i64, b: i64, c: i64, kind: i64, slot: i64) -> i64 {
+    // The ring holds one command and the way back to its start, both
+    // written afresh each time with the cycle of the moment; the way back
+    // tells the controller to flip its own cycle as it passes
+    var k: i64 = x_cmd_cycle;
+    x_trb(x_cmd, a, b, c, k | (kind << 10) | (slot << 24));
+    x_trb(x_cmd + 16, x_cmd, 0, 0, k | 2 | (TRB_LINK << 10));
+    x_answered = 0;
+    p_mem_write32(x_bell(0), 0);
+    var tries: i64 = 0;
+    while x_answered == 0 && tries < 5000000 {
+        xhci_poll();
+        tries = tries + 1;
+    }
+    x_cmd_cycle = x_cmd_cycle ^ 1;
+    if x_answered == 0 { return 0xFF; }
+    return (x_ev2 >> 24) & 0xFF;
+}
+
+// Make room for `count` entries on a transfer ring (64 entries, the last
+// of them the way back to the first). If they would run past it, the way
+// back is written first, with the cycle of the lap that is ending; the
+// next lap starts at the first entry, with the other cycle. `state` is the
+// ring's record: its next free entry, and the cycle of its lap.
+//
+// The controller reads the way back only when it looks for the next
+// transfer, so it must be left as written until then: with the laps long,
+// it is written again long after it was read.
+fn x_ring_room(ring: i64, state: i64, count: i64) -> void {
+    var enq: i64 = p_mem_read64(state);
+    var c: i64 = p_mem_read64(state + 8);
+    if enq + count > XHCI_RING_ENTRIES - 1 {
+        x_trb(ring + (XHCI_RING_ENTRIES - 1) * 16, ring, 0, 0, c | 2 | (TRB_LINK << 10));
+        enq = 0;
+        c = c ^ 1;
+    }
+    p_mem_write64(state, enq);
+    p_mem_write64(state + 8, c);
+}
+
+// One control transfer to a device's control endpoint: the 8 bytes of the
+// request as two words, then a buffer and its length (0 for none) and
+// whether it is read from the device (1) or written to it. Returns the
+// completion code, or 0xFF when the end never came.
+fn x_control(slot: i64, s0: i64, s1: i64, buf: i64, len: i64, from_device: i64) -> i64 {
+    var t: i64 = x_slot(slot);
+    var ring: i64 = p_mem_read64(t + 24);
+    // The transfer is two or three entries on the ring, all of one cycle
+    var count: i64 = 2;
+    if len > 0 { count = 3; }
+    x_ring_room(ring, t + 64, count);
+    var setup: i64 = ring + p_mem_read64(t + 64) * 16;
+    var c: i64 = p_mem_read64(t + 72);
+    // The setup stage says which way the data will go. (Each entry's middle
+    // word says how much data it is about.)
+    var trt: i64 = 2;
+    if len > 0 { trt = 0; }
+    if len > 0 && from_device == 1 { trt = 3; }
+    // The first is chained to the next; the last says it is the end (its
+    // completion is the one waited for)
+    x_trb(setup, s0, s1, 8, c | (1 << 6) | (1 << 4) | (trt << 16) | (TRB_SETUP << 10));
+    var last: i64 = setup + 16;
+    if len > 0 {
+        x_trb(setup + 16, buf, 0, len, c | (from_device << 16) | (TRB_DATA << 10));
+        last = setup + 32;
+    }
+    // The status stage goes the other way from the data
+    var status_in: i64 = 1;
+    if len > 0 && from_device == 0 { status_in = 0; }
+    x_trb(last, 0, 0, 0, c | (status_in << 16) | (1 << 5) | (TRB_STATUS << 10));
+    p_mem_write64(t + 64, p_mem_read64(t + 64) + count);
+    x_done = 0;
+    // Rung by the endpoint's number: the control endpoint is 1
+    p_mem_write32(x_bell(slot), 1);
+    var tries: i64 = 0;
+    while x_done == 0 && tries < 5000000 {
+        xhci_poll();
+        tries = tries + 1;
+    }
+    if x_done == 0 { return 0xFF; }
+    return x_code;
+}
+
+// Wait for the next report of a slot's interrupt endpoint
+fn x_arm(slot: i64) -> void {
+    var t: i64 = x_slot(slot);
+    var ring: i64 = p_mem_read64(t + 32);
+    var buf: i64 = p_mem_read64(t + 40);
+    var mps: i64 = p_mem_read64(t + 48);
+    // One entry, for a packet at most, whose completion is asked for
+    x_ring_room(ring, t + 80, 1);
+    var at: i64 = p_mem_read64(t + 80) * 16;
+    var c: i64 = p_mem_read64(t + 88);
+    x_trb(ring + at, buf, 0, mps, c | (1 << 5) | (TRB_NORMAL << 10));
+    p_mem_write64(t + 80, p_mem_read64(t + 80) + 1);
+    p_mem_write8(t + 4, 1);
+    // Rung by the endpoint's number: endpoint 1 in is 3
+    p_mem_write32(x_bell(slot), 3);
+}
+
+// ─── One device ──────────────────────────────────────────────────────────
+
+// A note on a device found, for the counts
+fn x_count(role: i64) -> void {
+    if role == 1 { xhci_keyboards = xhci_keyboards + 1; }
+    if role == 2 { xhci_mice = xhci_mice + 1; }
+    if role == 4 { xhci_hubs = xhci_hubs + 1; }
+}
+
+// Bring up the device on root port `port` — directly, or behind hubs: then
+// `route` is the hub ports it sits behind, four bits each, and `tier` how
+// many there are; its speed was read from the hub then. What it is: 1 for a
+// keyboard, 2 for a mouse, 3 for a stick, 4 for a hub, or 0 for anything
+// else (or when it does not answer).
+fn x_device(port: i64, route: i64, tier: i64) -> i64 {
+    var role: i64 = 0;
+    var slot: i64 = 0;
+    var ps: i64 = x_port(port);
+    var speed: i64 = route >> 20 & 0xF;
+    if tier == 0 {
+        // Reset the port: asked for, then waited for (its "reset" bit drops
+        // and its "reset done" rises); the change is then acknowledged
+        p_mem_write32(ps, PORT_PP | PORT_PR);
+        var tries: i64 = 0;
+        var done: i64 = 0;
+        while tries < 5000000 {
+            var v: i64 = p_mem_read32(ps);
+            if (v & PORT_PRC) != 0 && (v & PORT_PED) != 0 { done = 1; tries = 5000000; }
+            tries = tries + 1;
+        }
+        p_mem_write32(ps, PORT_PP | PORT_PRC);
+        if done == 0 { return 0; }
+        speed = (p_mem_read32(ps) >> 10) & 0xF;
+        route = 0;
+    } else {
+        route = route & 0xFFFFF;
+    }
+
+    // A slot for it: its number is in the answer, above the entry's kind
+    x_command(0, 0, 0, CR_ENABLE_SLOT, 0);
+    slot = (x_ev3 >> 24) & 0xFF;
+    if slot < 1 || slot > XHCI_MAX_SLOTS { return x_fail(6); }
+
+    // Its record, and the pages it was given at the start: the context
+    // written for the controller, the one it writes for the device, and
+    // the rings (the control endpoint's, the interrupt endpoint's, then
+    // the buffer a report lands in)
+    var t: i64 = x_slot(slot);
+    var ctx: i64 = p_mem_read64(t + 8);
+    var dev: i64 = p_mem_read64(t + 16);
+    var ring0: i64 = p_mem_read64(t + 24);
+    var ring1: i64 = p_mem_read64(t + 32);
+    var buf: i64 = p_mem_read64(t + 40);
+    p_mem_write8(t, 0);
+    p_mem_write8(t + 3, 0);
+    p_mem_write8(t + 4, 0);
+    p_mem_write64(t + 48, 8);
+    p_mem_write64(t + 56, 0);
+
+    // Address the device. The context written for the controller is: its
+    // control (the endpoints to drop, then those to add), the slot's
+    // context, then an endpoint context for each, the control endpoint's
+    // first. The slot's: the speed, and one context (the control
+    // endpoint). The control endpoint's: its kind, three tries per
+    // transfer, the packet size every device takes before it is known (64
+    // bytes; 8 for a slow one), its ring, and a transfer's usual length
+    var mps0: i64 = 64;
+    if speed == 2 { mps0 = 8; }
+    x_clear(ctx);
+    p_mem_write32(ctx + 4, 3);
+    p_mem_write32(ctx + 32, (speed << 20) | route | (1 << 27));
+    p_mem_write32(ctx + 36, (port + 1) << 16);
+    p_mem_write32(ctx + 68, (3 << 1) | (EP_CONTROL << 3) | (mps0 << 16));
+    p_mem_write32(ctx + 72, ring0 | 1);
+    p_mem_write32(ctx + 80, 8);
+    if x_command(ctx, 0, 0, CR_ADDRESS, slot) != CC_SUCCESS { return x_fail(1); }
+
+    // The device's own description, the first 8 bytes: the packet size its
+    // control endpoint really takes. If it differs, the endpoint is told so
+    // (The second word is the index, then the length asked for: a length
+    // of 0 would bring nothing back, and the class byte with it)
+    if x_control(slot, 0x01000680, 0x00080000, x_data, 8, 1) != CC_SUCCESS { return x_fail(2); }
+    var mps: i64 = p_mem_read8(x_data + 7);
+    // The class of the whole device (9: a hub)
+    var devclass: i64 = p_mem_read8(x_data + 4);
+    if mps != mps0 && mps >= 1 && mps <= 64 {
+        x_clear(ctx);
+        p_mem_write32(ctx + 4, 2);
+        p_mem_write32(ctx + 68, (3 << 1) | (EP_CONTROL << 3) | (mps << 16));
+        p_mem_write32(ctx + 72, ring0 | 1);
+        p_mem_write32(ctx + 80, 8);
+        x_command(ctx, 0, 0, CR_EVALUATE, slot);
+    }
+
+    // The configuration: its length first, then all of it. In it: the
+    // interfaces, and under each its endpoints. Looked for: a boot
+    // keyboard or mouse, and its interrupt endpoint
+    if x_control(slot, 0x02000680, 0x00090000, x_data, 9, 1) != CC_SUCCESS { return x_fail(3); }
+    var total: i64 = p_mem_read8(x_data + 2) | (p_mem_read8(x_data + 3) << 8);
+    var cfg: i64 = p_mem_read8(x_data + 5);
+    if total < 18 || total > 2048 { return x_fail(4); }
+    if x_control(slot, 0x02000680, total << 16, x_data, total, 1) != CC_SUCCESS { return x_fail(5); }
+    var at: i64 = 0;
+    var cls: i64 = 0;
+    var sub: i64 = 0;
+    var proto: i64 = 0;
+    var iface: i64 = 0;
+    var ep_mps: i64 = 8;
+    var iv: i64 = 8;
+    // A USB stick: the bulk endpoints of its first interface (in and out)
+    var bulk_in: i64 = 0;
+    var bulk_out: i64 = 0;
+    var in_mps: i64 = 64;
+    var out_mps: i64 = 64;
+    var ring2: i64 = 0;
+    while at + 2 <= total && role == 0 {
+        var dlen: i64 = p_mem_read8(x_data + at);
+        var dtype: i64 = p_mem_read8(x_data + at + 1);
+        if dlen < 2 {
+            at = total;
+        } else {
+            if dtype == 2 && at + 9 <= total {
+                cfg = p_mem_read8(x_data + at + 5);
+            }
+            if dtype == 4 && at + 9 <= total {
+                cls = p_mem_read8(x_data + at + 5);
+                sub = p_mem_read8(x_data + at + 6);
+                proto = p_mem_read8(x_data + at + 7);
+                iface = p_mem_read8(x_data + at + 2);
+            }
+            var address: i64 = 0;
+            if dtype == 5 && at + 7 <= total {
+                address = p_mem_read8(x_data + at + 2);
+                var kind: i64 = p_mem_read8(x_data + at + 3) & 3;
+                var this_mps: i64 = p_mem_read8(x_data + at + 4) | (p_mem_read8(x_data + at + 5) << 8);
+                if cls == 3 && sub == 1 && (address & 0x80) != 0 && kind == 3 {
+                    if proto == 1 || proto == 2 {
+                        role = proto;
+                        ep_mps = this_mps;
+                        iv = p_mem_read8(x_data + at + 6);
+                    }
+                }
+                // Mass storage: a bulk endpoint in, and one out
+                if cls == 8 && kind == 2 {
+                    if (address & 0x80) != 0 {
+                        bulk_in = address;
+                        in_mps = this_mps;
+                    } else {
+                        bulk_out = address;
+                        out_mps = this_mps;
+                    }
+                    if bulk_in != 0 && bulk_out != 0 { role = 3; }
+                }
+            }
+            at = at + dlen;
+        }
+    }
+    if role != 0 {
+        // The configuration chosen, and a keyboard told to report in the
+        // boot layout. (A request's first word: its type, its request and
+        // its value, low bytes first)
+        if x_control(slot, 0x00000900 | (cfg << 16), 0, 0, 0, 0) != CC_SUCCESS { role = 0; }
+    }
+    if role == 1 {
+        if x_control(slot, 0x00000B21, iface, 0, 0, 0) != CC_SUCCESS { role = 0; }
+    }
+
+    if role == 3 {
+        // The stick's two bulk endpoints (the second and third contexts,
+        // after the control endpoint's): each with its kind, three tries
+        // per transfer, its packet size and its own ring
+        ring2 = x_page();
+        p_mem_write64(t + 96, ring2);
+        p_mem_write64(t + 104, 0);
+        p_mem_write64(t + 112, 1);
+        if ring2 == 0 { role = 0; }
+    }
+    if role == 3 {
+        // How the controller tells endpoints apart: by a number that is
+        // twice the endpoint's own, less one for an "out" one — the index
+        // of its context, after the control endpoint's (1)
+        var dci_out: i64 = 2 * (bulk_out & 0x0F);
+        var dci_in: i64 = 2 * (bulk_in & 0x0F) + 1;
+        var out_ctx: i64 = ctx + 32 + 32 * dci_out;
+        var in_ctx: i64 = ctx + 32 + 32 * dci_in;
+        p_mem_write8(t + 120, dci_out);
+        p_mem_write8(t + 121, dci_in);
+        x_clear(ctx);
+        var i: i64 = 0;
+        while i < 32 {
+            p_mem_write8(ctx + 32 + i, p_mem_read8(dev + i));
+            i = i + 1;
+        }
+        var entries: i64 = p_mem_read32(ctx + 32);
+        var most: i64 = dci_out;
+        if dci_in > most { most = dci_in; }
+        p_mem_write32(ctx + 32, (entries & 0xF8FFFFFF) | ((most + 1) << 27));
+        p_mem_write32(ctx + 4, 1 | (1 << dci_out) | (1 << dci_in));
+        // The bulk one out
+        p_mem_write32(out_ctx + 4, (3 << 1) | (EP_BULK_OUT << 3) | (out_mps << 16));
+        p_mem_write32(out_ctx + 8, ring2 | 1);
+        p_mem_write32(out_ctx + 16, 1024);
+        // The bulk one in
+        p_mem_write32(in_ctx + 4, (3 << 1) | (EP_BULK_IN << 3) | (in_mps << 16));
+        p_mem_write32(in_ctx + 8, ring1 | 1);
+        p_mem_write32(in_ctx + 16, 1024);
+        if x_command(ctx, 0, 0, CR_CONFIGURE, slot) != CC_SUCCESS { role = 0; }
+    }
+
+    if role != 0 {
+        if ep_mps < 1 || ep_mps > 1023 { ep_mps = 8; }
+        if speed == 2 { iv = iv + 3; }
+        if iv < 1 { iv = 1; }
+        if iv > 255 { iv = 255; }
+    }
+    if role == 1 || role == 2 {
+        // The interrupt endpoint: an "in" endpoint of the interrupt kind,
+        // with its ring, its packet size and how often to ask (its context
+        // is the third: after the control endpoint's and endpoint 1 out's).
+        // The slot context is the device's own (as the controller wrote
+        // it), with the number of contexts it now has
+        x_clear(ctx);
+        var i: i64 = 0;
+        while i < 32 {
+            p_mem_write8(ctx + 32 + i, p_mem_read8(dev + i));
+            i = i + 1;
+        }
+        var entries: i64 = p_mem_read32(ctx + 32);
+        p_mem_write32(ctx + 32, (entries & 0xF8FFFFFF) | (4 << 27));
+        p_mem_write32(ctx + 4, 1 | 8);
+        p_mem_write32(ctx + 128, iv << 16);
+        p_mem_write32(ctx + 132, (3 << 1) | (EP_INTERRUPT_IN << 3) | (ep_mps << 16));
+        p_mem_write32(ctx + 136, ring1 | 1);
+        p_mem_write32(ctx + 144, ep_mps);
+        if x_command(ctx, 0, 0, CR_CONFIGURE, slot) != CC_SUCCESS { role = 0; }
+    }
+
+    if role == 0 && devclass == 9 {
+        // A hub: configured, then each of its ports is looked at
+        if x_control(slot, 0x00000900 | (cfg << 16), 0, 0, 0, 0) == CC_SUCCESS {
+            role = 4;
+            x_hub(slot, port, route, tier);
+        }
+    }
+    if role == 3 {
+        // A disk, to the rest of the kernel — if it says how big it is
+        p_mem_write64(t, 3);
+        p_mem_write64(t + 48, usb_storage_capacity_slot(slot));
+        if p_mem_read64(t + 48) > 0 && xhci_storages < 4 {
+            p_mem_write64(x_tab + 2048 + xhci_storages * 8, slot);
+            xhci_storages = xhci_storages + 1;
+        } else {
+            role = 0;
+        }
+    }
+    if role == 1 || role == 2 {
+        p_mem_write64(t, role);
+        p_mem_write8(t + 3, iface);
+        p_mem_write64(t + 48, ep_mps);
+        x_arm(slot);
+    }
+    return role;
+}
+
+// ─── Hubs ────────────────────────────────────────────────────────────────
+// A hub (class 9) has ports of its own, each asked about through requests
+// of the hub class to "another" recipient (0x23 out, 0xA3 in), with the
+// port's number as the index: its status (four bytes: the status, then
+// what changed), and features set or cleared on it — connection, reset,
+// power, and the change bits that say a change was seen. A device behind
+// the hub is reset through these, then addressed with the hub's ports in
+// its route string (x_device). Resetting takes a moment: waited for by the
+// clock, with the status looked at again.
+
+const HUB_CONNECTION: i64 = 1;         // port status bits
+const HUB_ENABLE: i64 = 2;
+const HUB_RESET: i64 = 0x10;
+const HUB_LOW_SPEED: i64 = 0x200;
+const HUB_HIGH_SPEED: i64 = 0x400;
+const HUB_F_RESET: i64 = 4;            // feature selectors
+const HUB_F_POWER: i64 = 8;
+const HUB_C_CONNECTION: i64 = 16;
+const HUB_C_RESET: i64 = 20;
+
+// Some ticks of the clock, by the uptime (in the shell's context a thread's sleep would be nothing)
+fn x_wait_ticks(n: i64) -> void {
+    var start: i64 = p_mem_read32(LM_SCHED_STATE + 20);
+    while (p_mem_read32(LM_SCHED_STATE + 20) - start) < n {
+        p_hlt();
+    }
+}
+
+// The status of hub port `n` (from 1): the status word, or -1
+fn x_hub_status(slot: i64, n: i64) -> i64 {
+    if x_control(slot, 0xA3, n | (4 << 16), x_data, 4, 1) != CC_SUCCESS { return -1; }
+    return p_mem_read8(x_data) | (p_mem_read8(x_data + 1) << 8);
+}
+
+fn x_hub_feature(slot: i64, n: i64, feature: i64, set: i64) -> i64 {
+    var request: i64 = 1;                       // CLEAR_FEATURE
+    if set != 0 { request = 3; }                // SET_FEATURE
+    return x_control(slot, 0x23 | (request << 8) | (feature << 16), n, 0, 0, 0);
+}
+
+// The ports of the hub in `slot`, on root port `port`, itself behind
+// `route` (at `tier` hubs): each one with a device on it brings it up
+fn x_hub(slot: i64, port: i64, route: i64, tier: i64) -> void {
+    if tier >= 5 { return; }
+    // The hub's description: how many ports it has (its third byte)
+    if x_control(slot, 0x290006A0, 0x00090000, x_data, 9, 1) != CC_SUCCESS { return; }
+    var ports: i64 = p_mem_read8(x_data + 2);
+    if ports < 1 || ports > 15 { return; }
+    var n: i64 = 1;
+    while n <= ports {
+        // A change of connection is acknowledged before the port is looked at
+        var st: i64 = x_hub_status(slot, n);
+        if st >= 0 && (st & HUB_C_CONNECTION) != 0 {
+            x_hub_feature(slot, n, HUB_C_CONNECTION, 0);
+            st = x_hub_status(slot, n);
+        }
+        if st >= 0 && (st & HUB_CONNECTION) != 0 {
+            x_hub_feature(slot, n, HUB_F_POWER, 1);
+            x_hub_feature(slot, n, HUB_F_RESET, 1);
+            x_hub_note = st;
+            // The reset ends by itself: its bit drops, and the port is enabled
+            var tries: i64 = 0;
+            var ready: i64 = 0;
+            var seen: i64 = st;
+            while tries < 100 && ready == 0 {
+                x_wait_ticks(2);
+                seen = x_hub_status(slot, n);
+                if seen < 0 { tries = 100; }
+                else if (seen & HUB_RESET) == 0 && (seen & HUB_ENABLE) != 0 { ready = 1; }
+                tries = tries + 1;
+            }
+            if seen >= 0 && (seen & HUB_C_RESET) != 0 {
+                x_hub_feature(slot, n, HUB_C_RESET, 0);
+            }
+            if ready == 1 {
+                var speed: i64 = 1;                 // full
+                if (seen & HUB_LOW_SPEED) != 0 { speed = 2; }
+                if (seen & HUB_HIGH_SPEED) != 0 { speed = 3; }
+                // The device behind the hub: this port joins its route
+                x_hub_after = seen;
+                x_hub_child = x_device(port, (speed << 20) | route | (n << (4 * tier)), tier + 1);
+                x_count(x_hub_child);
+            }
+        }
+        n = n + 1;
+    }
+}
+
+// ─── USB sticks ──────────────────────────────────────────────────────────
+//
+// A stick or a USB disk speaks "bulk-only": a command to it is three bulk
+// transfers — the command wrapped in a 31-byte block, the data (one way
+// or the other), and a 13-byte block saying how it went. The commands are
+// SCSI's: ask the size, read blocks, write blocks.
+
+// One bulk transfer of at most 64 KB, waited for: to the device or from
+// it. Returns 0, or -1. `state` is the endpoint's ring record, `endpoint`
+// its number (2: endpoint 1 out; 3: endpoint 1 in).
+fn x_bulk(slot: i64, ring: i64, state: i64, endpoint: i64, buf: i64, len: i64, from_device: i64) -> i64 {
+    x_ring_room(ring, state, 1);
+    var at: i64 = p_mem_read64(state) * 16;
+    var c: i64 = p_mem_read64(state + 8);
+    x_trb(ring + at, buf, 0, len, c | (1 << 5) | (from_device << 16) | (TRB_NORMAL << 10));
+    p_mem_write64(state, p_mem_read64(state) + 1);
+    x_done = 0;
+    p_mem_write32(x_bell(slot), endpoint);
+    var tries: i64 = 0;
+    while x_done == 0 && tries < 5000000 {
+        xhci_poll();
+        tries = tries + 1;
+    }
+    if x_done == 0 { return -1; }
+    // A whole transfer, or a short one, went well
+    if x_code != CC_SUCCESS && x_code != CC_SHORT { return -1; }
+    return 0;
+}
+
+// The bulk transfer to one of the stick's endpoints. `which`: 0 out, 1 in.
+fn x_stor_bulk(slot: i64, which: i64, buf: i64, len: i64) -> i64 {
+    var t: i64 = x_slot(slot);
+    var ok: i64 = -1;
+    if which == 0 {
+        ok = x_bulk(slot, p_mem_read64(t + 96), t + 104, p_mem_read8(t + 120), buf, len, 0);
+    }
+    if which == 1 {
+        ok = x_bulk(slot, p_mem_read64(t + 32), t + 80, p_mem_read8(t + 121), buf, len, 1);
+    }
+    return ok;
+}
+
+// One SCSI command to a stick: `cmd_len` bytes of command at `cdb`, and
+// `len` bytes of data at `data` (from the stick, or to it). Returns 0, or
+// -1 if the stick says it did not go (its sense of why is not asked).
+fn x_scsi(slot: i64, cdb: i64, cmd_len: i64, data: i64, len: i64, from_device: i64) -> i64 {
+    // The command block: its mark, a number to tell its answer by, how much
+    // data, which way, to which unit, the command's length, the command
+    // itself to 16 bytes
+    var cbw: i64 = x_bot;
+    var csw: i64 = x_bot + 32;
+    var i: i64 = 0;
+    while i < 64 {
+        p_mem_write8(cbw + i, 0);
+        i = i + 1;
+    }
+    x_tag = x_tag + 1;
+    p_mem_write32(cbw, 0x43425355);
+    p_mem_write32(cbw + 4, x_tag);
+    p_mem_write32(cbw + 8, len);
+    p_mem_write8(cbw + 12, from_device << 7);
+    p_mem_write8(cbw + 14, cmd_len);
+    i = 0;
+    while i < cmd_len && i < 16 {
+        p_mem_write8(cbw + 15 + i, p_mem_read8(cdb + i));
+        i = i + 1;
+    }
+    if x_stor_bulk(slot, 0, cbw, 31) != 0 { return -1; }
+    if len > 0 {
+        if x_stor_bulk(slot, from_device, data, len) != 0 { return -1; }
+    }
+    if x_stor_bulk(slot, 1, csw, 13) != 0 { return -1; }
+    if p_mem_read32(csw) != 0x53425355 { return -1; }
+    if p_mem_read8(csw + 12) != 0 { return -1; }
+    return 0;
+}
+
+// How many 512-byte blocks a stick has: 0 if it does not say, or if its
+// blocks are not 512 bytes
+fn usb_storage_capacity_slot(slot: i64) -> i64 {
+    var cdb: i64 = x_bot + 64;
+    var data: i64 = x_bot + 96;
+    var i: i64 = 0;
+    while i < 16 {
+        p_mem_write8(cdb + i, 0);
+        i = i + 1;
+    }
+    // Read capacity: the last block's number, and the block size, each
+    // four bytes with the highest first
+    p_mem_write8(cdb, 0x25);
+    if x_scsi(slot, cdb, 10, data, 8, 1) != 0 { return 0; }
+    var last: i64 = 0;
+    var size: i64 = 0;
+    i = 0;
+    while i < 4 {
+        last = (last << 8) | p_mem_read8(data + i);
+        size = (size << 8) | p_mem_read8(data + 4 + i);
+        i = i + 1;
+    }
+    if size != 512 { return 0; }
+    return last + 1;
+}
+
+// ─── The sticks, to the block layer ──────────────────────────────────────
+
+pub fn usb_storage_count() -> i64 { return xhci_storages; }
+
+// The block layer's unit `unit` is one of the controller's slots
+fn x_stor_slot(unit: i64) -> i64 {
+    if unit < 0 || unit >= xhci_storages { return 0; }
+    return p_mem_read64(x_tab + 2048 + unit * 8);
+}
+
+pub fn usb_storage_blocks(unit: i64) -> i64 {
+    var slot: i64 = x_stor_slot(unit);
+    if slot == 0 { return 0; }
+    return p_mem_read64(x_slot(slot) + 48);
+}
+
+// Up to 64 blocks at a time (the most one transfer takes)
+fn x_stor_rw(unit: i64, lba: i64, count: i64, buf: i64, from_device: i64) -> i64 {
+    var slot: i64 = x_stor_slot(unit);
+    if slot == 0 { return -1; }
+    if lba < 0 || count < 1 || count > 64 { return -1; }
+    if lba + count > usb_storage_blocks(unit) { return -1; }
+    var cdb: i64 = x_bot + 64;
+    var i: i64 = 0;
+    while i < 16 {
+        p_mem_write8(cdb + i, 0);
+        i = i + 1;
+    }
+    p_mem_write8(cdb, 0x28);
+    if from_device == 0 { p_mem_write8(cdb, 0x2A); }
+    i = 0;
+    while i < 4 {
+        p_mem_write8(cdb + 2 + i, (lba >> (24 - i * 8)) & 0xFF);
+        i = i + 1;
+    }
+    p_mem_write8(cdb + 7, count & 0xFF);
+    return x_scsi(slot, cdb, 10, buf, count * 512, from_device);
+}
+
+pub fn usb_storage_read(unit: i64, lba: i64, buf: i64) -> i64 {
+    return x_stor_rw(unit, lba, 1, buf, 1);
+}
+
+pub fn usb_storage_read_many(unit: i64, lba: i64, count: i64, buf: i64) -> i64 {
+    if count < 1 || count > 64 { return -1; }
+    if x_stor_rw(unit, lba, count, buf, 1) != 0 { return -1; }
+    return count;
+}
+
+pub fn usb_storage_write(unit: i64, lba: i64, buf: i64) -> i64 {
+    return x_stor_rw(unit, lba, 1, buf, 0);
+}
+
+// ─── Start ───────────────────────────────────────────────────────────────
+
+// Find the controller, start it, and bring up what is on its ports.
+// Returns 0, or -1 (with `x_why` saying where).
+pub fn xhci_init() -> i64 {
+    xhci_ready = 0;
+    x_why = 0;
+    xhci_keyboards = 0;
+    xhci_mice = 0;
+    xhci_storages = 0;
+    xhci_hubs = 0;
+    var found: i64 = -1;
+    var bus: i64 = 0;
+    while bus < 256 && found < 0 {
+        var dev: i64 = 0;
+        while dev < 32 && found < 0 {
+            var func: i64 = 0;
+            while func < 8 && found < 0 {
+                if pci_get_vendor(bus, dev, func) != 0xFFFF {
+                    if pci_get_class(bus, dev, func) == 0x0C && pci_get_subclass(bus, dev, func) == 0x03 {
+                        found = bus * 2048 + dev * 8 + func;
+                    }
+                }
+                func = func + 1;
+            }
+            dev = dev + 1;
+        }
+        bus = bus + 1;
+    }
+    if found < 0 { x_why = 1; return -1; }
+    var b: i64 = found / 2048;
+    var d: i64 = (found / 8) % 32;
+    var f: i64 = found % 8;
+
+    var bar: i64 = pci_config_read(b, d, f, 0x10);
+    x_where = bar;
+    if (bar & 1) != 0 { x_why = 2; return -1; }
+    x_base = bar & 0xFFFFFFF0;
+    if (bar & 0xF) == 4 { x_base = x_base | (pci_config_read(b, d, f, 0x14) << 32); }
+    // Where they are, if the machine has put them above the first 4 GB
+    if vm_map_identity(x_base, 0x10000) != 0 { x_why = 2; return -1; }
+
+    // Memory space and bus mastering on
+    var command: i64 = pci_config_read(b, d, f, 0x04);
+    pci_config_write(b, d, f, 0x04, command | 0x6);
+
+    // What the controller has
+    x_caplen = p_mem_read8(x_base + XHCI_CAPLEN);
+    x_ports = p_mem_read32(x_base + XHCI_HCSP1) >> 24;
+    x_dboff = p_mem_read32(x_base + XHCI_DBOFF);
+    x_rtsoff = p_mem_read32(x_base + XHCI_RTSOFF);
+    var hcs2: i64 = p_mem_read32(x_base + XHCI_HCSP2);
+    var scratch: i64 = ((hcs2 >> 27) & 0x1F) * 4 + ((hcs2 >> 16) & 0x1F);
+    if x_ports < 1 || x_ports > 255 { x_why = 3; return -1; }
+
+    // Stop it, and reset it: waited for until it is not busy (bit 11) and
+    // has come to rest (bit 0)
+    p_mem_write32(x_op(XHCI_USBCMD), 0);
+    p_mem_write32(x_op(XHCI_USBCMD), 2);
+    var tries: i64 = 0;
+    var still: i64 = 1;
+    while tries < 5000000 {
+        var st: i64 = p_mem_read32(x_op(XHCI_USBSTS));
+        if (st & 0x801) == 1 { still = 0; tries = 5000000; }
+        tries = tries + 1;
+    }
+    if still == 1 { x_why = 5; return -1; }
+    // Pages of 4 KB
+    p_mem_write32(x_op(XHCI_PAGESIZE), 1);
+    if p_mem_read32(x_op(XHCI_PAGESIZE)) != 1 { x_why = 3; return -1; }
+
+    // Its memory
+    var dcbaa: i64 = x_page();
+    x_cmd = x_page();
+    x_evt = x_page();
+    x_erst = x_page();
+    x_data = x_page();
+    x_tab = x_page();
+    x_bot = x_page();
+    if dcbaa == 0 || x_cmd == 0 || x_evt == 0 || x_erst == 0 || x_data == 0 || x_tab == 0 || x_bot == 0 { x_why = 4; return -1; }
+    x_dcbaa = dcbaa;
+    // Each slot: the context written for the controller, the one it writes
+    // for the device (that is what the device context array points to),
+    // and one page for the rings and the report buffer
+    var s: i64 = 1;
+    while s <= XHCI_MAX_SLOTS {
+        var t: i64 = x_slot(s);
+        var ctx: i64 = x_page();
+        var dev: i64 = x_page();
+        var rings: i64 = x_page();
+        if ctx == 0 || dev == 0 || rings == 0 { x_why = 4; return -1; }
+        p_mem_write64(t + 8, ctx);
+        p_mem_write64(t + 16, dev);
+        p_mem_write64(t + 24, rings);
+        p_mem_write64(t + 32, rings + 1024);
+        p_mem_write64(t + 40, rings + 2048);
+        // Each ring's record: its next free entry, and the cycle of its lap
+        p_mem_write64(t + 64, 0);
+        p_mem_write64(t + 72, 1);
+        p_mem_write64(t + 80, 0);
+        p_mem_write64(t + 88, 1);
+        p_mem_write64(dcbaa + s * 8, dev);
+        s = s + 1;
+    }
+
+    // Some controllers want "scratchpad" buffers: a list of addresses in
+    // the first entry of their device context array, each to a page
+    if scratch > 0 {
+        var list: i64 = x_page();
+        if list != 0 {
+            var k: i64 = 0;
+            while k < scratch && k < 64 {
+                var spare: i64 = x_page();
+                p_mem_write64(list + k * 8, spare);
+                k = k + 1;
+            }
+            p_mem_write64(dcbaa, list);
+        }
+    }
+
+    // The event ring: one segment of 64 entries, described in its table
+    p_mem_write64(x_erst, x_evt);
+    p_mem_write64(x_erst + 8, XHCI_EVENTS);
+    p_mem_write32(x_base + x_rtsoff + XHCI_ERSTSZ, 1);
+    p_mem_write64(x_base + x_rtsoff + XHCI_ERSTBA, x_erst);
+    p_mem_write64(x_base + x_rtsoff + XHCI_ERDP, x_evt);
+    x_evt_index = 0;
+    x_evt_cycle = 1;
+    x_cmd_cycle = 1;
+    // The device context array, the command ring (its cycle bit starts at
+    // 1), and as many slots as there are pages for
+    p_mem_write64(x_op(0x30), dcbaa);
+    p_mem_write64(x_op(XHCI_CRCR), x_cmd | 1);
+    p_mem_write32(x_op(XHCI_CONFIG), XHCI_MAX_SLOTS);
+    // Go
+    p_mem_write32(x_op(XHCI_USBCMD), 1);
+    tries = 0;
+    still = 1;
+    while tries < 5000000 {
+        if (p_mem_read32(x_op(XHCI_USBSTS)) & 1) == 0 { still = 0; tries = 5000000; }
+        tries = tries + 1;
+    }
+    if still == 1 { x_why = 6; return -1; }
+    xhci_ready = 1;
+
+    // What is on the ports
+    var port: i64 = 0;
+    while port < x_ports {
+        if (p_mem_read32(x_port(port)) & 1) != 0 {
+            x_count(x_device(port, 0, 0));
+        }
+        port = port + 1;
+    }
+    return 0;
+}
+
+// ─── Reports ─────────────────────────────────────────────────────────────
+
+// The newest report of the keyboard (1) or the mouse (2): copied out of
+// the device's buffer, with the next one waited for from here. Its
+// address (16 bytes at most), or 0 when none came.
+pub fn xhci_take(role: i64) -> i64 {
+    if xhci_ready == 0 { return 0; }
+    if x_busy == 1 { return 0; }
+    x_busy = 1;
+    var slot: i64 = 1;
+    var out: i64 = 0;
+    while slot <= XHCI_MAX_SLOTS && out == 0 {
+        var t: i64 = x_slot(slot);
+        if p_mem_read64(t) == role {
+            var came: i64 = p_mem_read64(t + 56);
+            if (came & 1) == 1 {
+                // Only a whole report, or a short one, is kept
+                var code: i64 = (came >> 8) & 0xFF;
+                if code == CC_SUCCESS || code == CC_SHORT {
+                    var buf: i64 = p_mem_read64(t + 40);
+                    out = x_tab + 512 + role * 16;
+                    var i: i64 = 0;
+                    while i < 16 {
+                        p_mem_write8(out + i, p_mem_read8(buf + i));
+                        i = i + 1;
+                    }
+                }
+                p_mem_write64(t + 56, 0);
+                x_arm(slot);
+            }
+        }
+        slot = slot + 1;
+    }
+    x_busy = 0;
+    return out;
+}
+
+// `usb`: the controller, and what is on it
+pub fn cmd_xhci() -> void {
+    con_putc(10);
+    if xhci_ready == 0 {
+        con_puts("USB: the controller did not come up (step ");
+        print_dec(x_why);
+        con_puts(", last answer ");
+        print_hex(x_last);
+        if x_why == 2 {
+            con_puts("; its registers' BAR reads ");
+            print_hex(x_where);
+        }
+        con_puts(")\n");
+        return;
+    }
+    con_puts("USB (xHCI): ");
+    print_dec(x_ports);
+    con_puts(" ports;");
+    if x_dev_step != 0 {
+        con_puts(" (the last device brought up was given up at step ");
+        print_dec(x_dev_step);
+        con_putc(41);
+    }
+    var said: i64 = 0;
+    if xhci_keyboards > 0 {
+        con_puts(" a keyboard");
+        said = 1;
+    }
+    if xhci_mice > 0 {
+        if said == 1 { con_puts(" and"); }
+        con_puts(" a mouse");
+        said = 1;
+    }
+    if xhci_storages > 0 {
+        if said == 1 { con_puts(" and"); }
+        if xhci_storages == 1 {
+            con_puts(" a stick or disk");
+        } else {
+            con_puts(" ");
+            print_dec(xhci_storages);
+            con_puts(" sticks or disks");
+        }
+        said = 1;
+    }
+    if xhci_hubs > 0 {
+        if said == 1 { con_puts(" and"); }
+        con_puts(" ");
+        print_dec(xhci_hubs);
+        con_puts(" hubs (what hangs off them is counted above)");
+        said = 1;
+    }
+    if xhci_hubs > 0 || x_hub_note != 0 {
+        con_putc(10);
+        con_puts("  hub port before its reset ");
+        print_hex(x_hub_note);
+        con_puts(", after ");
+        print_hex(x_hub_after);
+        con_puts("; the device behind it came up as ");
+        if x_hub_child == 0 { con_puts("nothing known"); } else { print_dec(x_hub_child); }
+        con_putc(10);
+    }
+    if said == 0 { con_puts(" nothing this driver knows"); }
+    con_putc(10);
+}

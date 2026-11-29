@@ -1,0 +1,265 @@
+// kernel/ahci.fd — SATA disks (AHCI)
+//
+// Serial ATA disks hang off an AHCI controller (PCI class 01, subclass
+// 06), whose registers are in its last memory BAR. Each port of the
+// controller has a list of command slots (32 bytes of header each) and,
+// for each slot, a table holding the command to send to the disk and
+// where to move its data to or from. A command is given by setting its
+// bit in the port's "issue" register; it is done when the bit clears.
+//
+// One command at a time, polled, in slot 0. The disks are spoken to in
+// their native commands: identify, read and write, with 48-bit block
+// numbers.
+//
+// The controller's memory is pages of the kernel's page pool: for each
+// port that has a disk, one page holding the list (its first kilobyte),
+// the table of slot 0 (the next 128 bytes) and the area a command's
+// registers arrive in (256 bytes, from the page's 2048th byte).
+
+module ahci;
+
+use layout;
+use console;
+use pci;
+use vm;
+
+// The controller's registers
+const A_CAP: i64 = 0x00;            // what it has
+const A_GHC: i64 = 0x04;            // its enable bit (31), reset (0)
+const A_PI: i64 = 0x0C;             // which ports it has
+const A_BOHC: i64 = 0x28;           // who owns it: the firmware (bit 0)
+                                     // or the system (bit 1)
+const A_PORTS: i64 = 0x100;         // then 128 bytes for each port
+// A port's registers
+const A_PCLB: i64 = 0x00;           // where its list of commands is (64 bits)
+const A_PFB: i64 = 0x08;            // where the disk's registers arrive (64 bits)
+const A_PIS: i64 = 0x10;            // what happened (write 1s to clear)
+const A_PIE: i64 = 0x14;            // which of it raises an interrupt (none)
+const A_PCMD: i64 = 0x18;           // run (0), spin up (1), FIS receive (4)
+const A_PTFD: i64 = 0x20;           // the disk's task file: busy, ready for
+                                     // data, error (bits 15:8)
+const A_PSSTS: i64 = 0x28;          // the disk's presence (bits 3:0: 3 is
+                                     // there and talking)
+const A_PSIG: i64 = 0x24;           // what it is: a disk says 0x101, a
+                                     // drive for discs something else
+const A_PSERR: i64 = 0x30;          // errors (write 1s to clear)
+const A_PCI: i64 = 0x38;            // the issue register: a bit a slot
+
+pub var ahci_why: i64 = 0;          // the step where the start stopped
+var a_base: i64 = 0;
+var a_meta: i64 = 0;                // a page: of each port, its page (64
+                                     // bytes); of each disk, its port and
+                                     // its number of blocks
+var a_data: i64 = 0;                // a page: where a command's data goes
+var a_disks: i64 = 0;
+
+fn a_r32(offset: i64) -> i64 { return p_mem_read32(a_base + offset); }
+fn a_w32(offset: i64, value: i64) -> void { p_mem_write32(a_base + offset, value); }
+fn a_pr32(port: i64, offset: i64) -> i64 { return a_r32(A_PORTS + port * 128 + offset); }
+fn a_pw32(port: i64, offset: i64, value: i64) -> void { a_w32(A_PORTS + port * 128 + offset, value); }
+
+// Where a port's page is kept, and where a disk's
+fn a_port_page(port: i64) -> i64 { return a_meta + port * 8; }
+fn a_disk_port(unit: i64) -> i64 { return a_meta + 64 + unit * 16; }
+fn a_disk_blocks(unit: i64) -> i64 { return a_meta + 64 + unit * 16 + 8; }
+
+// ─── Commands ────────────────────────────────────────────────────────────
+
+// Give a disk one command in slot 0, with `count` blocks of data at
+// `buf` (512 bytes a block; `bytes` says how many in all), read from the
+// disk or written to it. Returns 0, or -1.
+fn a_cmd(port: i64, cmd: i64, lba: i64, count: i64, bytes: i64, buf: i64, to_disk: i64) -> i64 {
+    var page: i64 = p_mem_read64(a_port_page(port));
+    // Slot 0's table: the command (64 bytes), room for a packet command
+    // (up to 128), then the list of where the data is (16 bytes an entry)
+    var table: i64 = page + 1024;
+    var i: i64 = 0;
+    while i < 160 {
+        p_mem_write8(table + i, 0);
+        i = i + 1;
+    }
+    // The command as the disk takes it (20 bytes): to the disk, a command;
+    // the command; then the task file: feature, the block number in its
+    // seven bytes around the drive byte, the count
+    p_mem_write8(table, 0x27);
+    p_mem_write8(table + 1, 0x80);
+    p_mem_write8(table + 2, cmd);
+    p_mem_write8(table + 4, lba & 0xFF);
+    p_mem_write8(table + 5, (lba >> 8) & 0xFF);
+    p_mem_write8(table + 6, (lba >> 16) & 0xFF);
+    p_mem_write8(table + 7, 0x40);      // the drive byte: block numbers
+    p_mem_write8(table + 8, (lba >> 24) & 0xFF);
+    p_mem_write8(table + 9, (lba >> 32) & 0xFF);
+    p_mem_write8(table + 10, (lba >> 40) & 0xFF);
+    p_mem_write8(table + 12, count & 0xFF);
+    p_mem_write8(table + 13, (count >> 8) & 0xFF);
+    // Where the data is: one entry of 16 bytes at the table's 128th byte —
+    // the address, a reserved word, then the number of bytes less one (22
+    // bits at most, so 4 MB an entry) with the "interrupt at the end" bit
+    // (31)
+    p_mem_write64(table + 128, buf);
+    p_mem_write32(table + 136, 0);
+    p_mem_write32(table + 140, (bytes - 1) | 0x80000000);
+    // The slot's header (32 bytes): the command's length in doublewords
+    // (5), whether it writes (bit 6), one data entry (bits 21:16), and
+    // where its table is
+    p_mem_write32(page, 5 | (to_disk << 6) | (1 << 16));
+    p_mem_write64(page + 8, table);
+    a_pw32(port, A_PIS, 0xFFFFFFFF);
+    a_pw32(port, A_PCI, 1);
+    var tries: i64 = 0;
+    while (a_pr32(port, A_PCI) & 1) != 0 && tries < 5000000 {
+        tries = tries + 1;
+    }
+    if (a_pr32(port, A_PCI) & 1) != 0 { return -1; }
+    // The task file after it: no error, nothing still waiting for data
+    var tfd: i64 = a_pr32(port, A_PTFD);
+    if ((tfd >> 8) & 0xFF) != 0 { return -1; }
+    if (tfd & 0x08) != 0 { return -1; }
+    return 0;
+}
+
+// ─── Start ───────────────────────────────────────────────────────────────
+
+// Find the controller and start its ports; each port with a disk is one
+// of the driver's units. Returns the number of disks, or -1 (with
+// `ahci_why` saying where).
+pub fn ahci_init() -> i64 {
+    a_disks = 0;
+    ahci_why = 0;
+    var found: i64 = -1;
+    var bus: i64 = 0;
+    while bus < 256 && found < 0 {
+        var dev: i64 = 0;
+        while dev < 32 && found < 0 {
+            var func: i64 = 0;
+            while func < 8 && found < 0 {
+                if pci_get_vendor(bus, dev, func) != 0xFFFF {
+                    if pci_get_class(bus, dev, func) == 1 && pci_get_subclass(bus, dev, func) == 6 {
+                        found = bus * 2048 + dev * 8 + func;
+                    }
+                }
+                func = func + 1;
+            }
+            dev = dev + 1;
+        }
+        bus = bus + 1;
+    }
+    if found < 0 { ahci_why = 1; return -1; }
+    var b: i64 = found / 2048;
+    var d: i64 = (found / 8) % 32;
+    var f: i64 = found % 8;
+
+    // The registers: the fifth BAR, memory
+    var bar: i64 = pci_config_read(b, d, f, 0x24);
+    if (bar & 1) != 0 { ahci_why = 2; return -1; }
+    a_base = bar & 0xFFFFFFF0;
+    if vm_map_identity(a_base, 0x1000) != 0 { ahci_why = 2; return -1; }
+
+    // Memory space and bus mastering on
+    var command: i64 = pci_config_read(b, d, f, 0x04);
+    pci_config_write(b, d, f, 0x04, command | 0x6);
+
+    // Taken from the firmware if it still holds the controller: told so
+    // (bit 1), and waited for until it lets go (bit 0)
+    if (a_r32(A_BOHC) & 1) != 0 {
+        a_w32(A_BOHC, a_r32(A_BOHC) | 2);
+        var tries: i64 = 0;
+        while (a_r32(A_BOHC) & 1) != 0 && tries < 20000000 { tries = tries + 1; }
+    }
+    // AHCI itself on
+    a_w32(A_GHC, a_r32(A_GHC) | 0x80000000);
+
+    a_meta = vm_alloc_page();
+    a_data = vm_alloc_page();
+    if a_meta == 0 || a_data == 0 { ahci_why = 4; return -1; }
+
+    var ports: i64 = (a_r32(A_CAP) & 0x1F) + 1;
+    var have: i64 = a_r32(A_PI);
+    var port: i64 = 0;
+    while port < ports {
+        if ((have >> port) & 1) == 1 {
+            a_port_start(port);
+        }
+        port = port + 1;
+    }
+    return a_disks;
+}
+
+// Start one port; with a disk on it, make the disk a unit
+fn a_port_start(port: i64) -> void {
+    var page: i64 = vm_alloc_page();
+    p_mem_write64(a_port_page(port), page);
+    if page == 0 { return; }
+    // Stopped, then its memory given, then told to take the disk's
+    // registers and to run
+    var cmd: i64 = a_pr32(port, A_PCMD);
+    a_pw32(port, A_PCMD, cmd & 0xFFFFFFFE);
+    var tries: i64 = 0;
+    while (a_pr32(port, A_PCMD) & 1) != 0 && tries < 200000 { tries = tries + 1; }
+    // ... and its taking of the disk's registers (bit 4), waited for until
+    // it has stopped (bit 14)
+    a_pw32(port, A_PCMD, a_pr32(port, A_PCMD) & 0xFFFFFFEF);
+    tries = 0;
+    while (a_pr32(port, A_PCMD) & 0x4000) != 0 && tries < 200000 { tries = tries + 1; }
+    a_pw32(port, A_PCLB, page);
+    a_pw32(port, A_PCLB + 4, 0);
+    a_pw32(port, A_PFB, page + 2048);
+    a_pw32(port, A_PFB + 4, 0);
+    a_pw32(port, A_PIS, 0xFFFFFFFF);
+    a_pw32(port, A_PSERR, 0xFFFFFFFF);
+    a_pw32(port, A_PIE, 0);
+    a_pw32(port, A_PCMD, a_pr32(port, A_PCMD) | 0x11);
+    tries = 0;
+    while (a_pr32(port, A_PCMD) & 0x4000) == 0 && tries < 200000 { tries = tries + 1; }
+    // A disk there, and talking (asked a bounded number of times: a port
+    // with nothing on it answers nothing, and must not hold the start)
+    tries = 0;
+    while (a_pr32(port, A_PSSTS) & 0xF) != 3 && tries < 100000 { tries = tries + 1; }
+    if (a_pr32(port, A_PSSTS) & 0xF) != 3 { return; }
+    // Only disks: a drive for discs (which a PC often has, empty) speaks
+    // another language
+    if a_pr32(port, A_PSIG) != 0x101 { return; }
+    tries = 0;
+    while (a_pr32(port, A_PTFD) & 0x88) != 0 && tries < 500000 { tries = tries + 1; }
+    // Asked what it is: the answer's first block says, at its 200th byte,
+    // how many blocks it has (48-bit)
+    if a_cmd(port, 0xEC, 0, 0, 512, a_data, 0) != 0 { return; }
+    var blocks: i64 = p_mem_read64(a_data + 200);
+    if blocks < 16 { return; }
+    if a_disks < 8 {
+        p_mem_write64(a_disk_port(a_disks), port);
+        p_mem_write64(a_disk_blocks(a_disks), blocks);
+        a_disks = a_disks + 1;
+    }
+}
+
+// ─── Blocks ──────────────────────────────────────────────────────────────
+
+pub fn ahci_disks() -> i64 { return a_disks; }
+pub fn ahci_blocks(unit: i64) -> i64 {
+    if unit < 0 || unit >= a_disks { return 0; }
+    return p_mem_read64(a_disk_blocks(unit));
+}
+
+// One block of a disk into buf: 0, or -1
+pub fn ahci_read(unit: i64, lba: i64, buf: i64) -> i64 {
+    if ahci_read_many(unit, lba, 1, buf) != 1 { return -1; }
+    return 0;
+}
+
+// Several blocks of a disk into buf, at most 512 (256 KB: one entry's
+// length is four bytes short of 4 MB)
+pub fn ahci_read_many(unit: i64, lba: i64, count: i64, buf: i64) -> i64 {
+    if unit < 0 || unit >= a_disks || count < 1 || count > 2048 { return -1; }
+    var port: i64 = p_mem_read64(a_disk_port(unit));
+    if a_cmd(port, 0x25, lba, count, count * 512, buf, 0) != 0 { return -1; }
+    return count;
+}
+
+// One block of a disk, written: 0, or -1
+pub fn ahci_write(unit: i64, lba: i64, buf: i64) -> i64 {
+    if unit < 0 || unit >= a_disks { return -1; }
+    var port: i64 = p_mem_read64(a_disk_port(unit));
+    return a_cmd(port, 0x35, lba, 1, 512, buf, 1);
+}

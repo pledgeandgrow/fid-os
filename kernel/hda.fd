@@ -1,0 +1,570 @@
+// kernel/hda.fd — High definition audio: sound out of the codec
+//
+// "HD audio" is the bus a PC's sound chip speaks (PCI class 04, subclass
+// 03): a controller that moves samples by DMA, and on its other side one
+// or more codecs, which turn them into sound. Intel made it; AMD's chips
+// and the emulator's device speak it too. The codecs differ with the
+// machine (a Realtek one on the Lenovo): each is a set of "widgets"
+// (converters, mixers, pins) joined by connections, and the way from a
+// converter to the speaker has to be found in each of them.
+//
+// This driver plays sound, and does no recording:
+//   - the controller is reset and started, with a ring of commands to the
+//     codecs and a ring of their answers;
+//   - on the first codec, the widgets are walked: the speaker's pin is
+//     looked for, then the way back from it to a converter; everything on
+//     the way is switched on, unmuted, and pointed at the converter;
+//   - one output stream is given a list of buffers of 16-bit stereo
+//     samples at 48 kHz. A tone is written into them, the stream is
+//     started, and its end is waited for.
+//
+// What works (in QEMU's Intel HDA device with its "duplex" codec): all of
+// it, heard through the emulator's recording of what the codec plays. On a
+// real codec, the walk is the generic one (the speaker's pin, the first
+// connection of each widget on the way back): it should serve most
+// Realtek codecs, and it is not verified on the laptop.
+//
+// The controller's memory is pages of the kernel's page pool: in the
+// first 4 GB, whole and zeroed.
+
+module hda;
+
+use layout;
+use console;
+use pci;
+use vm;
+use isr;
+
+// Registers (offsets from the BAR)
+const HDA_GCAP: i64 = 0x00;         // what the controller has
+const HDA_GCTL: i64 = 0x08;         // its reset bit (bit 0)
+const HDA_STATESTS: i64 = 0x0E;     // which codecs answered
+const HDA_INTCTL: i64 = 0x20;       // interrupt enable (none are used)
+const HDA_CORBLBASE: i64 = 0x40;    // the ring of commands, and its pointers
+const HDA_CORBUBASE: i64 = 0x44;
+const HDA_CORBWP: i64 = 0x48;
+const HDA_CORBRP: i64 = 0x4A;
+const HDA_CORBCTL: i64 = 0x4C;
+const HDA_CORBSIZE: i64 = 0x4E;
+const HDA_RIRBLBASE: i64 = 0x50;    // the ring of answers, and its pointers
+const HDA_RIRBUBASE: i64 = 0x54;
+const HDA_RIRBWP: i64 = 0x58;
+const HDA_RINTCNT: i64 = 0x5A;
+const HDA_RIRBCTL: i64 = 0x5C;
+const HDA_RIRBSTS: i64 = 0x5D;
+const HDA_RIRBSIZE: i64 = 0x5E;
+const HDA_STREAMS: i64 = 0x80;      // then 32 bytes for each stream: the
+                                    // input ones first, then the output
+// A stream's registers (offsets from its 32 bytes)
+const SD_CTL: i64 = 0x00;           // reset (bit 0), run (bit 1)
+const SD_NUMBER: i64 = 0x02;        // its number, as the codecs know it, in
+                                    // the byte's high four bits
+const SD_STS: i64 = 0x03;           // bit 2: a buffer has been played
+const SD_LPIB: i64 = 0x04;
+const SD_CBL: i64 = 0x08;
+const SD_LVI: i64 = 0x0C;           // one byte
+const SD_FIFOW: i64 = 0x0E;
+const SD_FIFOSIZE: i64 = 0x10;
+const SD_FORMAT: i64 = 0x12;
+const SD_BDLPL: i64 = 0x18;
+const SD_BDLPU: i64 = 0x1C;
+// The sample format: 16 bits, two channels, 48 kHz (the multipliers are one
+// less than their factors: 0 is times one)
+const HDA_FORMAT: i64 = 0x0011;
+// The buffers: as many pages as this, of 1024 frames each (a frame is a
+// sample for each channel): 340 milliseconds of sound at most at a time.
+// After them, in the list, as many entries again of one blank page: a
+// controller stops the stream at the end of the tone, which is marked; the
+// emulator's goes on to what follows, so what follows is silence
+const HDA_PAGES: i64 = 16;
+const HDA_SILENT: i64 = 100;
+
+pub var hda_ready: i64 = 0;
+pub var h_why: i64 = 0;             // the step where the start failed, for `hda`
+pub var h_vendor: i64 = 0;          // the codec's maker and model
+var h_base: i64 = 0;
+var h_corb: i64 = 0;                // the command ring (256 entries)
+var h_rirb: i64 = 0;                // the answer ring (256 entries)
+var h_bdl: i64 = 0;                 // the list of buffers; then the pages' addresses
+                                    // and the blank page's
+var h_corb_wp: i64 = 0;
+var h_rirb_rp: i64 = 0;
+var h_cad: i64 = 0;                 // the codec spoken to
+var h_dac: i64 = 0;
+var h_pin: i64 = 0;
+var h_sd: i64 = 0;                  // the output stream's registers
+var h_number: i64 = 0;              // and its number
+
+fn h_r8(offset: i64) -> i64 { return p_mem_read8(h_base + offset); }
+fn h_w8(offset: i64, value: i64) -> void { p_mem_write8(h_base + offset, value); }
+fn h_r32(offset: i64) -> i64 { return p_mem_read32(h_base + offset); }
+fn h_w32(offset: i64, value: i64) -> void { p_mem_write32(h_base + offset, value); }
+// A 32-bit register in two bytes: where it begins, and the next byte
+fn h_w16(offset: i64, value: i64) -> void {
+    h_w8(offset, value & 0xFF);
+    h_w8(offset + 1, (value >> 8) & 0xFF);
+}
+
+// ─── Commands to the codecs ──────────────────────────────────────────────
+
+// Ask codec `cad` about widget `nid`: a verb and its 8-bit payload. Returns
+// the answer (32 bits), or -1 when none came.
+fn hda_cmd(cad: i64, nid: i64, verb: i64, payload: i64) -> i64 {
+    // The command ring's write pointer gives the last command: a new one
+    // goes after it. The answer ring's the same; an answer is waited for,
+    // and the controller is told it was read. (A codec may speak up
+    // unasked: such an answer is passed over.)
+    h_corb_wp = h_corb_wp + 1;
+    if h_corb_wp >= 256 { h_corb_wp = 0; }
+    p_mem_write32(h_corb + h_corb_wp * 4, (cad << 28) | (nid << 20) | (verb << 8) | payload);
+    h_w8(HDA_CORBWP, h_corb_wp);
+    var tries: i64 = 0;
+    var wp: i64 = h_rirb_rp;
+    var answer: i64 = -1;
+    var unasked: i64 = 1;
+    while unasked == 1 && tries < 2000000 {
+        wp = h_r8(HDA_RIRBWP);
+        if wp != h_rirb_rp {
+            h_rirb_rp = wp;
+            if (p_mem_read32(h_rirb + wp * 8 + 4) & 0x10) != 0 { h_w8(HDA_RIRBSTS, 1); } else {
+                answer = p_mem_read32(h_rirb + wp * 8);
+                h_w8(HDA_RIRBSTS, 1);
+                unasked = 0;
+            }
+        }
+        tries = tries + 1;
+    }
+    return answer;
+}
+
+// One of a widget's parameters
+fn hda_param(cad: i64, nid: i64, id: i64) -> i64 {
+    return hda_cmd(cad, nid, 0xF00, id);
+}
+
+// ─── The codec ───────────────────────────────────────────────────────────
+
+// The kind of a widget: 0 a converter out (digital to analog), 1 a
+// converter in, 2 a mixer, 3 a selector, 4 a pin (a jack or a speaker)
+fn hda_kind(cad: i64, nid: i64) -> i64 {
+    return (hda_param(cad, nid, 9) >> 20) & 0xF;
+}
+
+// The widget connected to a widget's first input: its first connection
+fn hda_source(cad: i64, nid: i64) -> i64 {
+    return hda_cmd(cad, nid, 0xF02, 0) & 0xFF;
+}
+
+// An amplifier of a widget, set: `input` 0 for its output one and 1 for
+// its input number `index`; `mute` 1 to silence it, 0 for full volume.
+// Only what the widget has is touched.
+fn hda_amp(cad: i64, nid: i64, caps: i64, input: i64, index: i64, mute: i64) -> void {
+    if caps == 0 { return; }
+    var value: i64 = (caps >> 8) & 0x7F;        // its top step
+    if mute == 1 { value = 0x80; }
+    var word: i64 = 0x3000 | (index & 0xF) | value;   // both channels
+    if input == 1 { word = word | 0x4000; }
+    if input == 0 { word = word | 0x8000; }
+    hda_cmd(cad, nid, 0x300, word);
+}
+
+// Bring a widget up: on (where it has a power state of its own), and out
+// of reset's mute
+fn hda_wake(cad: i64, nid: i64) -> void {
+    var caps: i64 = hda_param(cad, nid, 9);
+    // Bit 10: it has a power state
+    if (caps & 0x400) != 0 { hda_cmd(cad, nid, 0x705, 0); }
+}
+
+// Find the codec's way to its speaker and prepare it. Returns 0, or -1.
+fn hda_codec(cad: i64) -> i64 {
+    h_vendor = hda_param(cad, 0, 0);
+    // The root's children: the one that is an audio function group
+    var nodes: i64 = hda_param(cad, 0, 4);
+    var first: i64 = (nodes >> 16) & 0xFF;
+    var count: i64 = nodes & 0xFF;
+    var n: i64 = 0;
+    var group: i64 = 0;
+    while n < count {
+        var nid: i64 = first + n;
+        if (hda_param(cad, nid, 5) & 0xFF) == 1 { group = nid; }
+        n = n + 1;
+    }
+    if group == 0 { return -1; }
+    hda_wake(cad, group);
+
+    // Its widgets. A pin that can output is a way out; the speaker's is
+    // the one with no jack, made for a speaker (its "default
+    // configuration": the connection at bits 31:30, the device at 23:20)
+    nodes = hda_param(cad, group, 4);
+    first = (nodes >> 16) & 0xFF;
+    count = nodes & 0xFF;
+    var best: i64 = 0;
+    var best_score: i64 = 0;
+    n = 0;
+    while n < count {
+        var nid: i64 = first + n;
+        if hda_kind(cad, nid) == 4 {
+            if (hda_param(cad, nid, 0xC) & 0x10) != 0 {
+                var config: i64 = hda_cmd(cad, nid, 0xF1C, 0);
+                var score: i64 = 1;
+                if ((config >> 30) & 0x3) == 1 { score = score + 1; }
+                if ((config >> 20) & 0xF) == 1 { score = score + 2; }
+                if score > best_score {
+                    best_score = score;
+                    best = nid;
+                }
+            }
+        }
+        n = n + 1;
+    }
+    if best == 0 { return -1; }
+    h_pin = best;
+
+    // Back from the pin to a converter out: the first connection of each
+    // widget on the way (a mixer's or a selector's input, pointed there),
+    // up to four widgets away
+    var node: i64 = h_pin;
+    var depth: i64 = 0;
+    var found: i64 = 0;
+    while depth < 5 && found == 0 {
+        hda_wake(cad, node);
+        var caps: i64 = hda_param(cad, node, 9);
+        var kind: i64 = (caps >> 20) & 0xF;
+        var next: i64 = 0;
+        if (caps & 0x100) != 0 { next = hda_source(cad, node); }
+        if kind == 0 {
+            found = 1;
+        } else {
+            if next == 0 { depth = 5; }
+            // A mixer or a selector: its input 0 is where the sound comes
+            // from, and its other inputs are silenced
+            if kind == 2 || kind == 3 {
+                hda_cmd(cad, node, 0x701, 0);
+                var in_caps: i64 = hda_param(cad, node, 0xD);
+                var inputs: i64 = hda_param(cad, node, 0xE) & 0x7F;
+                if inputs > 8 { inputs = 8; }
+                var i: i64 = 0;
+                while i < inputs {
+                    hda_amp(cad, node, in_caps, 1, i, 1);
+                    i = i + 1;
+                }
+                hda_amp(cad, node, in_caps, 1, 0, 0);
+            }
+            // A pin: on, and its input from the widget before it open
+            if kind == 4 {
+                hda_cmd(cad, node, 0x707, 0x40);
+                if (hda_param(cad, node, 0xC) & 0x10000) != 0 { hda_cmd(cad, node, 0x70C, 1); }
+                var pin_in: i64 = hda_param(cad, node, 0xD);
+                hda_amp(cad, node, pin_in, 1, 0, 0);
+            }
+            // An amplifier after the widget: open
+            hda_amp(cad, node, hda_param(cad, node, 0x12), 0, 0, 0);
+            node = next;
+        }
+        depth = depth + 1;
+    }
+    if found == 0 { return -1; }
+    h_dac = node;
+    hda_amp(cad, node, hda_param(cad, node, 0x12), 0, 0, 0);
+    // The converter takes the stream, both its channels, in the sample
+    // format the buffers are written in
+    hda_cmd(cad, node, 0x706, h_number << 4);
+    hda_cmd(cad, node, 0x200, HDA_FORMAT);
+    return 0;
+}
+
+// ─── Start ───────────────────────────────────────────────────────────────
+
+// Find the controller, start it, and prepare its codec. Returns 0, or -1
+// (with `h_why` saying where).
+pub fn hda_init() -> i64 {
+    hda_ready = 0;
+    h_why = 0;
+    var found: i64 = -1;
+    var bus: i64 = 0;
+    while bus < 256 && found < 0 {
+        var dev: i64 = 0;
+        while dev < 32 && found < 0 {
+            var func: i64 = 0;
+            while func < 8 && found < 0 {
+                if pci_get_vendor(bus, dev, func) != 0xFFFF {
+                    if pci_get_class(bus, dev, func) == 4 && pci_get_subclass(bus, dev, func) == 3 {
+                        found = bus * 2048 + dev * 8 + func;
+                    }
+                }
+                func = func + 1;
+            }
+            dev = dev + 1;
+        }
+        bus = bus + 1;
+    }
+    if found < 0 { h_why = 1; return -1; }
+    var b: i64 = found / 2048;
+    var d: i64 = (found / 8) % 32;
+    var f: i64 = found % 8;
+
+    var bar: i64 = pci_config_read(b, d, f, 0x10);
+    if (bar & 1) != 0 { h_why = 2; return -1; }
+    h_base = bar & 0xFFFFFFF0;
+    if (bar & 0xF) == 4 { h_base = h_base | (pci_config_read(b, d, f, 0x14) << 32); }
+    // Where they are, if the machine has put them above the first 4 GB
+    if vm_map_identity(h_base, 0x10000) != 0 { h_why = 2; return -1; }
+
+    // Memory space and bus mastering on
+    var command: i64 = pci_config_read(b, d, f, 0x04);
+    pci_config_write(b, d, f, 0x04, command | 0x6);
+
+    // Reset the controller: off, then on
+    h_w8(HDA_GCTL, 0);
+    var tries: i64 = 0;
+    while tries < 1000 { tries = tries + 1; }
+    h_w8(HDA_GCTL, 1);
+
+    // Which stream: the first of the output ones, after as many input ones
+    // as the controller has (its number, to the codecs, is one more)
+    var gcap: i64 = h_r32(HDA_GCAP);
+    var inputs: i64 = (gcap >> 12) & 0xF;
+    h_sd = HDA_STREAMS + inputs * 32;
+    h_number = inputs + 1;
+
+    // Its memory
+    h_corb = vm_alloc_page();
+    h_rirb = vm_alloc_page();
+    h_bdl = vm_alloc_page();
+    if h_corb == 0 || h_rirb == 0 || h_bdl == 0 { h_why = 4; return -1; }
+    var i: i64 = 0;
+    while i < HDA_PAGES {
+        var page: i64 = vm_alloc_page();
+        p_mem_write64(h_bdl + 2048 + i * 8, page);
+        if page == 0 { h_why = 4; return -1; }
+        i = i + 1;
+    }
+    // The blank page (its address is kept after the tone pages')
+    p_mem_write64(h_bdl + 2176, vm_alloc_page());
+    if p_mem_read64(h_bdl + 2176) == 0 { h_why = 4; return -1; }
+
+    // The command ring, 256 entries: its read pointer is put back to the
+    // start (its highest bit, then 0), and it is started
+    h_w32(HDA_CORBLBASE, h_corb);
+    h_w32(HDA_CORBUBASE, 0);
+    h_w8(HDA_CORBSIZE, 0x42);
+    h_w8(HDA_CORBRP + 1, 0x80);
+    tries = 0;
+    while tries < 1000 {
+        if (h_r8(HDA_CORBRP + 1) & 0x80) == 0 { tries = 1000; }
+        tries = tries + 1;
+    }
+    h_w8(HDA_CORBRP, 0);
+    h_w8(HDA_CORBRP + 1, 0);
+    h_corb_wp = 0;
+    h_w8(HDA_CORBWP, 0);
+    // The answer ring: started, told to count answers (each is taken as it
+    // comes, and the count starts again)
+    h_w32(HDA_RIRBLBASE, h_rirb);
+    h_w32(HDA_RIRBUBASE, 0);
+    h_w8(HDA_RIRBSIZE, 0x42);
+    h_w8(HDA_RIRBWP + 1, 0x80);
+    h_rirb_rp = 0;
+    h_w16(HDA_RINTCNT, 0x40);
+    h_w8(HDA_RIRBCTL, 0x03);
+    h_w8(HDA_CORBCTL, 0x02);
+    h_w32(HDA_INTCTL, 0);
+
+    // A codec to speak to: the first that is there
+    var codecs: i64 = h_r32(HDA_STATESTS) & 0x7F;
+    if codecs == 0 { h_why = 5; return -1; }
+    h_cad = 0;
+    while (codecs & 1) == 0 {
+        codecs = codecs >> 1;
+        h_cad = h_cad + 1;
+    }
+    // (From here the commands may go out)
+    hda_ready = 1;
+    if hda_codec(h_cad) != 0 { hda_ready = 0; h_why = 6; return -1; }
+
+    // The stream: reset, then its list of buffers, its length, its format
+    h_w8(h_sd + SD_CTL, 1);
+    tries = 0;
+    while tries < 100000 {
+        if (h_r8(h_sd + SD_CTL) & 1) != 0 { tries = 100000; }
+        tries = tries + 1;
+    }
+    h_w8(h_sd + SD_CTL, 0);
+    tries = 0;
+    while tries < 100000 {
+        if (h_r8(h_sd + SD_CTL) & 1) == 0 { tries = 100000; }
+        tries = tries + 1;
+    }
+    h_w8(h_sd + SD_NUMBER, h_number << 4);
+    h_w8(h_sd + SD_FORMAT, HDA_FORMAT & 0xFF);
+    h_w8(h_sd + SD_FORMAT + 1, HDA_FORMAT >> 8);
+    h_w32(h_sd + SD_BDLPL, h_bdl);
+    h_w32(h_sd + SD_BDLPU, 0);
+    return 0;
+}
+
+// ─── Sound ───────────────────────────────────────────────────────────────
+
+// A half of a sine wave's shape: 32 steps, each 0 to 127
+fn hda_shape() -> i64 {
+    return "\x06\x13\x1f\x2b\x36\x41\x4c\x55\x5e\x66\x6d\x73\x78\x7c\x7f\x7f\x7f\x7e\x7b\x77\x73\x6d\x66\x5f\x56\x4d\x43\x38\x2d\x21\x15\x08" as i64;
+}
+
+// Play a tone of `freq` Hz for `ms` milliseconds (5 to 340). Returns 0, or
+// -1 when there is nothing to play it on.
+pub fn hda_tone(freq: i64, ms: i64) -> i64 {
+    if hda_ready == 0 { return -1; }
+    if freq < 20 { freq = 20; }
+    if freq > 8000 { freq = 8000; }
+    if ms < 5 { ms = 5; }
+    if ms > 340 { ms = 340; }
+    var frames: i64 = 48 * ms;          // 48 frames to a millisecond
+    // The tone: a sine wave at a quarter of the full volume, faded in and
+    // out over its first and last five milliseconds (so it does not click)
+    var step: i64 = (freq * 894785 + 5) / 10;   // the wave's advance per frame, in 32nds of a turn scaled
+    var phase: i64 = 0;
+    var f: i64 = 0;
+    while f < frames {
+        var shape: i64 = p_mem_read8(hda_shape() + ((phase >> 26) & 31));
+        if (phase >> 31) != 0 { shape = 0 - shape; }
+        var fade: i64 = f;
+        if fade > 240 { fade = 240; }
+        var left: i64 = frames - f;
+        if left < fade { fade = left; }
+        var sample: i64 = shape * fade;
+        sample = (sample & 0xFFFF) | ((sample & 0xFFFF) << 16);
+        var page: i64 = p_mem_read64(h_bdl + 2048 + (f >> 10) * 8);
+        p_mem_write32(page + (f & 1023) * 4, sample);
+        phase = (phase + step) & 0xFFFFFFFF;
+        f = f + 1;
+    }
+
+    // The list of buffers: whole pages, and what is left of the last; the
+    // end of that one is told of (bit 0 of its fourth word). Then the
+    // blank page, as many times as makes half a second of silence
+    var pages: i64 = (frames + 1023) >> 10;
+    var i: i64 = 0;
+    var silent: i64 = p_mem_read64(h_bdl + 2176);
+    while i < pages + HDA_SILENT {
+        var entry: i64 = h_bdl + i * 16;
+        var length: i64 = 4096;
+        var flags: i64 = 0;
+        p_mem_write64(entry, silent);
+        if i < pages {
+            p_mem_write64(entry, p_mem_read64(h_bdl + 2048 + i * 8));
+        }
+        if i + 1 == pages {
+            length = (frames - (pages - 1) * 1024) * 4;
+            flags = 1;
+        }
+        p_mem_write32(entry + 8, length);
+        p_mem_write32(entry + 12, flags);
+        i = i + 1;
+    }
+    h_w32(h_sd + SD_CBL, (pages - 1 + HDA_SILENT) * 4096 + (frames - (pages - 1) * 1024) * 4);
+    h_w8(h_sd + SD_LVI, pages + HDA_SILENT - 1);
+    h_w8(h_sd + SD_STS, 0x1C);
+    h_w8(h_sd + SD_CTL, 2);
+
+    // Waited for: the end of the tone reached (told of by bit 2 of the
+    // status); if it is not told of, by time (the timer's ticks are
+    // milliseconds, and the sound takes a few more than its length to be
+    // read). The controller is asked only when an interrupt wakes the
+    // processor: it is slow to ask, and asked constantly it would hold
+    // the machine
+    var start: i64 = timer_ticks32();
+    var done: i64 = 0;
+    while done == 0 {
+        if (h_r8(h_sd + SD_STS) & 4) != 0 { done = 1; }
+        if timer_ticks32() - start > ms + 50 { done = 1; }
+        if done == 0 { p_hlt(); }
+    }
+    // The controller has read the tone, not played it: the codec has its
+    // own buffers, which it is still playing from. It is given 350
+    // milliseconds to catch up (the emulator's takes longer: it reads the
+    // silence that follows meanwhile)
+    var drain: i64 = timer_ticks32();
+    while timer_ticks32() - drain < 350 {
+        p_hlt();
+    }
+    // Stopped, and left ready for the next
+    h_w8(h_sd + SD_CTL, 0);
+    h_w8(h_sd + SD_STS, 0x1C);
+    return 0;
+}
+
+// ─── The commands ────────────────────────────────────────────────────────
+
+// `hda`: the sound chip, and a few notes through it
+pub fn cmd_hda() -> void {
+    con_putc(10);
+    if hda_ready == 0 {
+        con_puts("Audio: the HD audio controller did not come up (step ");
+        print_dec(h_why);
+        con_puts(")\n");
+        return;
+    }
+    con_puts("Audio (HD audio): codec ");
+    print_dec(h_cad);
+    con_puts(" (maker and model ");
+    print_hex(h_vendor);
+    con_puts("): converter ");
+    print_hex(h_dac);
+    con_puts(" to pin ");
+    print_hex(h_pin);
+    con_puts(", stream ");
+    print_dec(h_number);
+    con_puts(" (controller ");
+    print_hex(h_r32(HDA_GCAP));
+    con_puts(", its stream register reads ");
+    print_hex(h_r32(h_sd));
+    con_puts(")");
+    con_putc(10);
+    // C, E, G, C: an arpeggio
+    con_puts("  playing C5 E5 G5 C6\n");
+    hda_tone(523, 160);
+    hda_tone(659, 160);
+    hda_tone(784, 160);
+    hda_tone(1047, 320);
+}
+
+// `sound hz ms`: a tone through the sound chip (250 milliseconds if no
+// length is given)
+pub fn cmd_sound(input_len: i64) -> void {
+    con_putc(10);
+    var hz: i64 = 0;
+    var ms: i64 = 250;
+    var at: i64 = 6;                  // after "sound "
+    var which: i64 = 0;
+    while at < input_len {
+        var c: i64 = input_get(at);
+        var digit: i64 = 0;
+        if c >= 48 && c <= 57 { digit = 1; }
+        if digit == 1 {
+            var value: i64 = c - 48;
+            if which == 0 { hz = hz * 10 + value; }
+            if which == 1 { ms = ms * 10 + value; }
+        }
+        // What is not a digit ends the first number
+        if digit == 0 {
+            if which == 0 {
+                which = 1;
+                ms = 0;
+            }
+        }
+        at = at + 1;
+    }
+    if hz == 0 { hz = 440; }
+    if ms == 0 { ms = 250; }
+    if hda_ready == 0 {
+        con_puts("No HD audio controller came up (hda tells where it stopped)\n");
+        return;
+    }
+    con_puts("Playing ");
+    print_dec(hz);
+    con_puts(" Hz for ");
+    print_dec(ms);
+    con_puts(" ms\n");
+    hda_tone(hz, ms);
+}

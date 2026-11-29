@@ -1,0 +1,242 @@
+// kernel/tcpstream.fd — TCP as a stream, for the kernel's clients
+//
+// net.fd makes the connection, sends, and hands over each segment as it
+// comes. A protocol conversation — lines of SMTP, PDUs of SMPP — needs more:
+// what the other side sends, in order, whatever segments it came in; lines
+// and exact lengths read off it; and a send that waits to be acknowledged
+// and goes again if it is not.
+//
+// One connection is spoken for at a time. Its stream buffer gathers what
+// net_poll brings in, and the caller stays in these functions until what it
+// asked for is there or the time is up. Time is in ticks, a millisecond
+// each.
+//
+// The state of socket sid is at LM_TS_STATE + 32 × sid: [0] the bytes its
+// buffer holds, [8] 1 once the other side ended the stream.
+
+module tcpstream;
+
+use layout;
+use console;
+use net;
+
+const TS_STATE: i64 = LM_TS_STATE;
+const TS_BUFS: i64 = LM_TS_BUF;
+const TS_BUF_SIZE: i64 = 16384;
+
+// The next local port to connect from: never the same twice in a row, or
+// the other side could take a new connection for the last one again
+var next_port: i64 = 40001;
+
+fn ts_state_of(sid: i64) -> i64 {
+    return TS_STATE + sid * 32;
+}
+
+fn ts_buf_of(sid: i64) -> i64 {
+    return TS_BUFS + sid * TS_BUF_SIZE;
+}
+
+fn ts_socket(sid: i64) -> i64 {
+    return TCP_SOCKET_TABLE + sid * TCP_SOCKET_SIZE;
+}
+
+fn ts_ticks() -> i64 {
+    return p_mem_read32(LM_SCHED_STATE + 20);
+}
+
+// "a.b.c.d" at `addr` (`len` characters) as a number, or -1
+pub fn ts_parse_ip(addr: i64, len: i64) -> i64 {
+    var ip: i64 = 0;
+    var part: i64 = 0;
+    var dots: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(addr + i);
+        if c == 46 {
+            if part > 255 { return -1; }
+            ip = (ip << 8) | part;
+            dots = dots + 1;
+            part = 0;
+        } else {
+            if c < 48 || c > 57 { return -1; }
+            part = part * 10 + (c - 48);
+        }
+        i = i + 1;
+    }
+    if dots != 3 || part > 255 { return -1; }
+    return (ip << 8) | part;
+}
+
+// Bring in what has arrived, and note the end of the stream (net.fd frees
+// the socket when the other side resets it or ends it)
+fn ts_poll(sid: i64) -> void {
+    net_poll();
+    if p_mem_read8(TCP_RECV_FLAG) == 1 {
+        var have: i64 = p_mem_read64(ts_state_of(sid));
+        var n: i64 = p_mem_read32(ts_socket(sid) + 32);
+        if n > TS_BUF_SIZE - have { n = TS_BUF_SIZE - have; }
+        var from: i64 = p_mem_read32(ts_socket(sid) + 28);
+        var i: i64 = 0;
+        while i < n {
+            p_mem_write8(ts_buf_of(sid) + have + i, p_mem_read8(from + i));
+            i = i + 1;
+        }
+        p_mem_write64(ts_state_of(sid), have + n);
+        p_mem_write8(TCP_RECV_FLAG, 0);
+    }
+    if p_mem_read32(ts_socket(sid)) == 0 {
+        p_mem_write8(ts_state_of(sid) + 8, 1);
+    }
+}
+
+// Whether the other side ended the stream
+pub fn ts_ended(sid: i64) -> i64 {
+    return p_mem_read8(ts_state_of(sid) + 8);
+}
+
+// Open a connection. Returns its socket, or -1: no card, no answer to the
+// address request, or no connection.
+pub fn ts_connect(ip: i64, port: i64) -> i64 {
+    if net_ready() != 0 { return -1; }
+    if net_resolve(ip) == 0 { return -1; }
+    var sid: i64 = tcp_socket_create(next_port);
+    if sid < 0 { return -1; }
+    next_port = next_port + 1;
+    p_mem_write64(ts_state_of(sid), 0);
+    p_mem_write8(ts_state_of(sid) + 8, 0);
+    p_mem_write8(TCP_RECV_FLAG, 0);
+    if tcp_connect(sid, ip, port) != 0 {
+        p_mem_write32(ts_socket(sid), 0);
+        return -1;
+    }
+    return sid;
+}
+
+// Send `len` bytes and wait until the other side acknowledges them. Returns
+// len, or -1: the stream ended, or it was not acknowledged (four sends).
+pub fn ts_send(sid: i64, data: i64, len: i64) -> i64 {
+    if ts_ended(sid) != 0 { return -1; }
+    var s: i64 = ts_socket(sid);
+    // The first send moves the socket's sequence number on; a repeat goes
+    // out under the number it had
+    var seq: i64 = p_mem_read32(s + 20);
+    var ip: i64 = p_mem_read32(s + 8);
+    var lport: i64 = p_mem_read32(s + 4);
+    var rport: i64 = p_mem_read32(s + 12);
+    var tries: i64 = 0;
+    while tries < 4 {
+        if tries == 0 {
+            if tcp_socket_send(sid, data, len) < 0 { return -1; }
+        } else {
+            tcp_send_checked(ip, lport, rport, seq, p_mem_read32(s + 24), TCP_PSH | TCP_ACK, data, len);
+        }
+        var start: i64 = ts_ticks();
+        while ts_ticks() - start < 300 {
+            ts_poll(sid);
+            // How much of what was sent the other side has taken
+            if ((p_mem_read32(s + 36) - seq) & 0xFFFFFFFF) >= len { return len; }
+            if ts_ended(sid) != 0 { return -1; }
+        }
+        tries = tries + 1;
+    }
+    return -1;
+}
+
+// Take up to `max` bytes off the stream, waiting up to the time given.
+// Returns what came: 0 nothing in time, or the stream ended.
+pub fn ts_read(sid: i64, out: i64, max: i64, timeout: i64) -> i64 {
+    var start: i64 = ts_ticks();
+    while p_mem_read64(ts_state_of(sid)) == 0 {
+        if ts_ended(sid) != 0 { return 0; }
+        if ts_ticks() - start >= timeout { return 0; }
+        ts_poll(sid);
+    }
+    var have: i64 = p_mem_read64(ts_state_of(sid));
+    var n: i64 = have;
+    if n > max { n = max; }
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(out + i, p_mem_read8(ts_buf_of(sid) + i));
+        i = i + 1;
+    }
+    // What is left moves to the front
+    i = 0;
+    while i < have - n {
+        p_mem_write8(ts_buf_of(sid) + i, p_mem_read8(ts_buf_of(sid) + n + i));
+        i = i + 1;
+    }
+    p_mem_write64(ts_state_of(sid), have - n);
+    return n;
+}
+
+// A line ended by CRLF (which is left out), as at most max - 1 characters
+// and a 0. Returns its length; 0 the stream ended first; -1 no line in time.
+pub fn ts_read_line(sid: i64, out: i64, max: i64, timeout: i64) -> i64 {
+    var start: i64 = ts_ticks();
+    while true {
+        var have: i64 = p_mem_read64(ts_state_of(sid));
+        var i: i64 = 0;
+        while i + 1 < have {
+            if p_mem_read8(ts_buf_of(sid) + i) == 13 && p_mem_read8(ts_buf_of(sid) + i + 1) == 10 {
+                var n: i64 = i;
+                if n > max - 1 { n = max - 1; }
+                var k: i64 = 0;
+                while k < n {
+                    p_mem_write8(out + k, p_mem_read8(ts_buf_of(sid) + k));
+                    k = k + 1;
+                }
+                p_mem_write8(out + n, 0);
+                // The rest, after the CRLF, moves to the front
+                var rest: i64 = have - i - 2;
+                k = 0;
+                while k < rest {
+                    p_mem_write8(ts_buf_of(sid) + k, p_mem_read8(ts_buf_of(sid) + i + 2 + k));
+                    k = k + 1;
+                }
+                p_mem_write64(ts_state_of(sid), rest);
+                return n;
+            }
+            i = i + 1;
+        }
+        if ts_ended(sid) != 0 { return 0; }
+        if ts_ticks() - start >= timeout { return -1; }
+        ts_poll(sid);
+    }
+}
+
+// Exactly n bytes. Returns n, or -1: fewer came in time, or the stream ended.
+pub fn ts_read_exact(sid: i64, out: i64, n: i64, timeout: i64) -> i64 {
+    var start: i64 = ts_ticks();
+    while p_mem_read64(ts_state_of(sid)) < n {
+        if ts_ended(sid) != 0 { return -1; }
+        if ts_ticks() - start >= timeout { return -1; }
+        ts_poll(sid);
+    }
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(out + i, p_mem_read8(ts_buf_of(sid) + i));
+        i = i + 1;
+    }
+    var rest: i64 = p_mem_read64(ts_state_of(sid)) - n;
+    i = 0;
+    while i < rest {
+        p_mem_write8(ts_buf_of(sid) + i, p_mem_read8(ts_buf_of(sid) + n + i));
+        i = i + 1;
+    }
+    p_mem_write64(ts_state_of(sid), rest);
+    return n;
+}
+
+// End the connection: FIN, a moment for the other side's last ACK, and the
+// socket is free again
+pub fn ts_close(sid: i64) -> void {
+    if ts_ended(sid) == 0 {
+        tcp_socket_close(sid);
+        var start: i64 = ts_ticks();
+        while ts_ticks() - start < 100 && ts_ended(sid) == 0 {
+            ts_poll(sid);
+        }
+    }
+    p_mem_write32(ts_socket(sid), 0);
+    p_mem_write8(TCP_RECV_FLAG, 0);
+}

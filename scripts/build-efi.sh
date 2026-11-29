@@ -1,0 +1,28 @@
+#!/bin/bash
+# build-efi.sh — build the UEFI boot loader (boot/efi/loader.c) into
+# build/efi/BOOTX64.EFI with the x86-64 gcc on the PATH (a Windows one:
+# MinGW, whose calling convention is UEFI's). Needs nothing installed beyond
+# gcc: no headers, no libraries, no downloads.
+#
+# The program is linked as a relocatable PE image of subsystem 10 (an EFI
+# application) with efi_main as its entry, and no run-time library: the two
+# functions gcc may call are in the source.
+set -e
+cd "$(dirname "$0")/.." || exit 2
+
+CC="${CC:-gcc}"
+OUT="${OUT:-build/efi}"
+mkdir -p "$OUT"
+
+CFLAGS="-std=c11 -O2 -Wall -Wextra -ffreestanding -fno-stack-protector -fno-stack-check -fno-builtin \
+  -mno-red-zone -maccumulate-outgoing-args -fshort-wchar -Iboot/efi"
+# -fshort-wchar: UEFI strings are UTF-16
+LDFLAGS="-nostdlib -Wl,-dll -shared -Wl,--subsystem,10 -Wl,--entry,efi_main -Wl,--image-base,0 \
+  -Wl,--exclude-all-symbols -Wl,--strip-all"
+
+# (No per-function sections and no --gc-sections: the linker cannot see what
+# the inline assembly refers to, and would throw it away)
+"$CC" $CFLAGS -c boot/efi/loader.c -o "$OUT/loader.obj"
+"$CC" $CFLAGS $LDFLAGS "$OUT/loader.obj" -o "$OUT/BOOTX64.EFI"
+
+echo "[efi] $OUT/BOOTX64.EFI: $(wc -c < "$OUT/BOOTX64.EFI") bytes"

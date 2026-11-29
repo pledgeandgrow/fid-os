@@ -1,0 +1,368 @@
+// kernel/smpp.fd — SMS by SMPP
+//
+// A client of the Short Message Peer-to-Peer protocol (SMPP v3.4, the
+// common denominator of the service centres): it binds as a transmitter,
+// submits one short message, and unbinds. The service centre then sends the
+// message on to the phone.
+//
+// Everything travels in PDUs: a header of four 32-bit words in network
+// order — the length, the command, the status, a sequence number — and
+// after it the body the command asks for. A reply has the command with its
+// top bit set, and the status of how it went.
+//
+// It speaks in the clear, as SMPP does on port 2775: an SMSC that wants
+// SMPP over TLS is not reached. It needs an account: the service centre
+// looks at the system id and the password before it takes anything.
+//
+//   smpp                       the service centre, and the account
+//   smpp <ip> [port]           (10.0.2.2, the host QEMU runs on; port 2775)
+//   smppbind <system id> <password>
+//   sms <from> <to> <text>     one message, up to 70 characters
+//
+// The text goes as UCS-2 (data_coding 8), which every phone shows as it
+// was written. scripts/netlab.sh starts a service centre to try it against
+// (scripts/tests/smpp_sim.py).
+
+module smpp;
+
+use layout;
+use console;
+use net;
+use tcpstream;
+
+const SMPP_PDU: i64 = LM_SMPP_PDU;
+const SMPP_PDU_SIZE: i64 = 512;
+const SMPP_CFG: i64 = LM_SMPP_CFG;       // [0] system id, [64] password
+
+pub var smsc_ip: i64 = 0x0A000202;
+pub var smsc_port: i64 = 2775;
+
+// Commands (the requests; a reply is the request with its top bit set)
+const BIND_TRANSMITTER: i64 = 0x00000001;
+const SUBMIT_SM: i64 = 0x00000004;
+const UNBIND: i64 = 0x00000006;
+
+var sequence: i64 = 0;                   // counts the PDUs sent
+
+// ─── Small things ────────────────────────────────────────────────────────
+
+fn smpp_strlen(addr: i64, max: i64) -> i64 {
+    var n: i64 = 0;
+    while n < max && p_mem_read8(addr + n) != 0 { n = n + 1; }
+    return n;
+}
+
+fn smpp_copy(dst: i64, src: i64, len: i64) -> void {
+    var i: i64 = 0;
+    while i < len {
+        p_mem_write8(dst + i, p_mem_read8(src + i));
+        i = i + 1;
+    }
+    p_mem_write8(dst + len, 0);
+}
+
+fn smpp_token_end(addr: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len && p_mem_read8(addr + i) != 32 { i = i + 1; }
+    return i;
+}
+
+fn smpp_next(addr: i64, at: i64, len: i64) -> i64 {
+    var i: i64 = at;
+    while i < len && p_mem_read8(addr + i) == 32 { i = i + 1; }
+    return i;
+}
+
+// ─── PDUs ─────────────────────────────────────────────────────────────────
+
+// A 32-bit word in network order
+fn smpp_put32(at: i64, v: i64) -> void {
+    p_mem_write8(at, (v >> 24) & 0xFF);
+    p_mem_write8(at + 1, (v >> 16) & 0xFF);
+    p_mem_write8(at + 2, (v >> 8) & 0xFF);
+    p_mem_write8(at + 3, v & 0xFF);
+}
+
+fn smpp_get32(at: i64) -> i64 {
+    return (p_mem_read8(at) << 24) | (p_mem_read8(at + 1) << 16) |
+           (p_mem_read8(at + 2) << 8) | p_mem_read8(at + 3);
+}
+
+// A C-Octet String: `len` characters (at most `max`), then a 0. Returns
+// where the next field starts.
+fn smpp_put_cstr(at: i64, text: i64, len: i64, max: i64) -> i64 {
+    if len > max { len = max; }
+    smpp_copy(SMPP_PDU + at, text, len);
+    return at + len + 1;
+}
+
+// The C-Octet String at `at` of the PDU: its length (it is left in place)
+fn smpp_cstr_len(at: i64) -> i64 {
+    return smpp_strlen(SMPP_PDU + at, SMPP_PDU_SIZE - at);
+}
+
+// Begin a request: the header, with its length still to come. Returns
+// where the body starts.
+fn smpp_begin(cmd: i64) -> i64 {
+    sequence = sequence + 1;
+    smpp_put32(SMPP_PDU, 0);
+    smpp_put32(SMPP_PDU + 4, cmd);
+    smpp_put32(SMPP_PDU + 8, 0);
+    smpp_put32(SMPP_PDU + 12, sequence);
+    return 16;
+}
+
+// The length in, and the PDU out
+fn smpp_send(sid: i64, len: i64) -> i64 {
+    smpp_put32(SMPP_PDU, len);
+    if ts_send(sid, SMPP_PDU, len) < 0 { return -1; }
+    return 0;
+}
+
+// Read a reply into the PDU buffer. Returns its command, or -1.
+fn smpp_read(sid: i64) -> i64 {
+    if ts_read_exact(sid, SMPP_PDU, 16, 5000) != 16 { return -1; }
+    var len: i64 = smpp_get32(SMPP_PDU);
+    if len < 16 || len > SMPP_PDU_SIZE { return -1; }
+    if ts_read_exact(sid, SMPP_PDU + 16, len - 16, 5000) != len - 16 { return -1; }
+    return smpp_get32(SMPP_PDU + 4);
+}
+
+// Say a reply: its name, and its status when it is not 0
+fn smpp_show_reply(name: i64) -> i64 {
+    con_puts("  S: ");
+    con_putz(name);
+    var status: i64 = smpp_get32(SMPP_PDU + 8);
+    if status != 0 {
+        con_puts(" (status 0x");
+        print_hex(status);
+        con_putc(41);
+    }
+    con_putc(10);
+    return status;
+}
+
+// Whether the address is a number (international: a + or digits only), or
+// something else, a name (alphanumeric)
+fn smpp_is_number(addr: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(addr + i);
+        if c == 43 && i == 0 { i = i + 1; } else {
+            if c < 48 || c > 57 { return 0; }
+            i = i + 1;
+        }
+    }
+    return 1;
+}
+
+// ─── A message ───────────────────────────────────────────────────────────
+
+// Send one short message. Returns 0, or -1: the dialogue says why.
+pub fn smpp_submit(from: i64, from_len: i64, to: i64, to_len: i64, text: i64, text_len: i64) -> i64 {
+    smpp_account();
+    con_puts("SMPP: ");
+    print_ip(smsc_ip);
+    con_putc(58);
+    print_dec(smsc_port);
+    con_putc(10);
+    var sid: i64 = ts_connect(smsc_ip, smsc_port);
+    if sid < 0 {
+        con_puts("no connection to the service centre");
+        con_putc(10);
+        return -1;
+    }
+
+    // bind_transmitter: who we are, and the dialect (3.4)
+    var at: i64 = smpp_begin(BIND_TRANSMITTER);
+    at = smpp_put_cstr(at, SMPP_CFG, smpp_strlen(SMPP_CFG, 63), 15);
+    at = smpp_put_cstr(at, SMPP_CFG + 64, smpp_strlen(SMPP_CFG + 64, 63), 8);
+    at = smpp_put_cstr(at, 0, 0, 12);                // system_type: none
+    p_mem_write8(SMPP_PDU + at, 0x34);               // interface_version
+    p_mem_write8(SMPP_PDU + at + 1, 0);              // addr_ton
+    p_mem_write8(SMPP_PDU + at + 2, 0);              // addr_npi
+    at = smpp_put_cstr(at + 3, 0, 0, 40);            // address_range: any
+    con_puts("  C: bind_transmitter as ");
+    con_putz(SMPP_CFG);
+    con_putc(10);
+    if smpp_send(sid, at) < 0 { ts_close(sid); return -1; }
+    if smpp_read(sid) != 0x80000001 { con_puts("  S: (not a bind_transmitter_resp)"); con_putc(10); ts_close(sid); return -1; }
+    if smpp_show_reply("bind_transmitter_resp" as i64) != 0 { ts_close(sid); return -1; }
+
+    // submit_sm
+    at = smpp_begin(SUBMIT_SM);
+    at = smpp_put_cstr(at, 0, 0, 5);                 // service_type: default
+    // The sender: a number as an international one, a name as alphanumeric
+    var from_len_use: i64 = from_len;
+    if from_len_use > 0 && p_mem_read8(from) == 43 { from = from + 1; from_len_use = from_len_use - 1; }
+    if smpp_is_number(from, from_len_use) == 1 {
+        p_mem_write8(SMPP_PDU + at, 1);
+        p_mem_write8(SMPP_PDU + at + 1, 1);
+    } else {
+        p_mem_write8(SMPP_PDU + at, 5);
+        p_mem_write8(SMPP_PDU + at + 1, 0);
+    }
+    at = smpp_put_cstr(at + 2, from, from_len_use, 20);
+    // The recipient: an international number
+    if to_len > 0 && p_mem_read8(to) == 43 { to = to + 1; to_len = to_len - 1; }
+    p_mem_write8(SMPP_PDU + at, 1);
+    p_mem_write8(SMPP_PDU + at + 1, 1);
+    at = smpp_put_cstr(at + 2, to, to_len, 20);
+    // esm_class, protocol_id, priority_flag: the defaults
+    p_mem_write8(SMPP_PDU + at, 0);
+    p_mem_write8(SMPP_PDU + at + 1, 0);
+    p_mem_write8(SMPP_PDU + at + 2, 0);
+    // schedule_delivery_time, validity_period: none
+    p_mem_write8(SMPP_PDU + at + 3, 0);
+    p_mem_write8(SMPP_PDU + at + 4, 0);
+    at = at + 5;
+    // registered_delivery: no receipt; replace_if_present_flag; data_coding: UCS-2;
+    // sm_default_msg_id: none
+    p_mem_write8(SMPP_PDU + at, 0);
+    p_mem_write8(SMPP_PDU + at + 1, 0);
+    p_mem_write8(SMPP_PDU + at + 2, 8);
+    p_mem_write8(SMPP_PDU + at + 3, 0);
+    // The text, as UCS-2: 140 octets at most, so 70 characters
+    var chars: i64 = text_len;
+    if chars > 70 { chars = 70; }
+    p_mem_write8(SMPP_PDU + at + 4, chars * 2);
+    at = at + 5;
+    var i: i64 = 0;
+    while i < chars {
+        var c: i64 = p_mem_read8(text + i);
+        // What is not plain text is asked for
+        if c < 32 || c > 126 { c = 63; }
+        p_mem_write8(SMPP_PDU + at + i * 2, 0);
+        p_mem_write8(SMPP_PDU + at + i * 2 + 1, c);
+        i = i + 1;
+    }
+    at = at + chars * 2;
+    con_puts("  C: submit_sm, from ");
+    con_putn(from, from_len_use);
+    con_puts(" to ");
+    con_putn(to, to_len);
+    con_puts(": ");
+    con_putn(text, chars);
+    con_puts(" (UCS-2, ");
+    print_dec(chars);
+    con_puts(" characters)");
+    con_putc(10);
+    if smpp_send(sid, at) < 0 { ts_close(sid); return -1; }
+    if smpp_read(sid) != 0x80000004 { con_puts("  S: (not a submit_sm_resp)"); con_putc(10); ts_close(sid); return -1; }
+    if smpp_show_reply("submit_sm_resp" as i64) != 0 { ts_close(sid); return -1; }
+    con_puts("  S: message id ");
+    con_putn(SMPP_PDU + 16, smpp_cstr_len(16));
+    con_putc(10);
+
+    // unbind
+    at = smpp_begin(UNBIND);
+    con_puts("  C: unbind");
+    con_putc(10);
+    if smpp_send(sid, at) < 0 { ts_close(sid); return -1; }
+    if smpp_read(sid) != 0x80000006 { con_puts("  S: (not an unbind_resp)"); con_putc(10); ts_close(sid); return -1; }
+    smpp_show_reply("unbind_resp" as i64);
+    ts_close(sid);
+    return 0;
+}
+
+// ─── The commands ─────────────────────────────────────────────────────────
+
+// `smpp`: the service centre, and how to reach it
+pub fn cmd_smpp(arg_addr: i64, arg_len: i64) -> void {
+    con_putc(10);
+    if arg_len == 0 {
+        smpp_account();
+        con_puts("SMPP service centre: ");
+        print_ip(smsc_ip);
+        con_puts(" port ");
+        print_dec(smsc_port);
+        con_putc(10);
+        con_puts("system id: ");
+        con_putz(SMPP_CFG);
+        con_putc(10);
+        con_puts("smpp <ip> [port]: another one");
+        con_putc(10);
+        return;
+    }
+    var host_len: i64 = smpp_token_end(arg_addr, arg_len);
+    var host: i64 = ts_parse_ip(arg_addr, host_len);
+    if host < 0 {
+        con_puts("smpp <ip> [port]: an IPv4 address");
+        con_putc(10);
+        return;
+    }
+    smsc_ip = host;
+    smsc_port = 2775;
+    var at: i64 = smpp_next(arg_addr, host_len, arg_len);
+    if at < arg_len {
+        var port: i64 = 0;
+        var i: i64 = at;
+        var bad: i64 = 0;
+        while i < arg_len {
+            var c: i64 = p_mem_read8(arg_addr + i);
+            if c < 48 || c > 57 { bad = 1; }
+            port = port * 10 + (c - 48);
+            i = i + 1;
+        }
+        if bad == 1 || port > 65535 {
+            con_puts("the port is not a number");
+            con_putc(10);
+            return;
+        }
+        smsc_port = port;
+    }
+    con_puts("SMPP service centre: ");
+    print_ip(smsc_ip);
+    con_puts(" port ");
+    print_dec(smsc_port);
+    con_putc(10);
+}
+
+// `smppbind <system id> <password>`
+pub fn cmd_smppbind(arg_addr: i64, arg_len: i64) -> void {
+    con_putc(10);
+    var u_len: i64 = smpp_token_end(arg_addr, arg_len);
+    var at: i64 = smpp_next(arg_addr, u_len, arg_len);
+    var p_len: i64 = smpp_token_end(arg_addr + at, arg_len - at);
+    if u_len == 0 || at >= arg_len || p_len == 0 {
+        con_puts("smppbind <system id> <password>: an account with the service centre");
+        con_putc(10);
+        return;
+    }
+    smpp_copy(SMPP_CFG, arg_addr, u_len);
+    smpp_copy(SMPP_CFG + 64, arg_addr + at, p_len);
+    con_puts("SMPP account: ");
+    con_putz(SMPP_CFG);
+    con_putc(10);
+}
+
+// The default account, the first time one is needed
+fn smpp_account() -> void {
+    if p_mem_read8(SMPP_CFG) == 0 {
+        smpp_copy(SMPP_CFG, "fides" as i64, 5);
+        smpp_copy(SMPP_CFG + 64, "fides" as i64, 5);
+    }
+}
+
+// `sms <from> <to> <text>`
+pub fn cmd_sms(arg_addr: i64, arg_len: i64) -> void {
+    con_putc(10);
+    var from_len: i64 = smpp_token_end(arg_addr, arg_len);
+    var at: i64 = smpp_next(arg_addr, from_len, arg_len);
+    var to: i64 = arg_addr + at;
+    var to_len: i64 = smpp_token_end(to, arg_len - at);
+    at = smpp_next(arg_addr, at + to_len, arg_len);
+    if from_len == 0 || to_len == 0 || at >= arg_len {
+        con_puts("sms <from> <to> <text>");
+        con_putc(10);
+        return;
+    }
+    smpp_account();
+    if smpp_submit(arg_addr, from_len, to, to_len, arg_addr + at, arg_len - at) == 0 {
+        con_puts("SMS submitted to ");
+        con_putn(to, to_len);
+    } else {
+        con_puts("the SMS was not submitted (see the dialogue)");
+    }
+    con_putc(10);
+}

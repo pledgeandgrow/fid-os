@@ -7,6 +7,9 @@ module isr;
 use layout;
 use console;
 use sched;
+use user;
+use keyboard;
+use intr;
 
 // The scheduler's names (SCHED_QUANTUM_ADDR, SCHED_CURRENT_ADDR, TICKS32,
 // KTHREAD_*) come from sched.fd, which this module imports: there is one
@@ -75,14 +78,22 @@ pub fn panic_stack_trace() -> void {
 
 // #DE Divide Error (vector 0x00)
 @interrupt(0) fn exc_divide_error() -> void {
-    panic_print("Divide error (#DE)");
-    panic_halt();
+    var hbp: i64 = 0;
+    unsafe { hbp = asm!("mov rax, rbp", out("rax") hbp); }
+    // A fault in a program — its ring 3, or the kernel's side of its
+    // call — ends the program, not the kernel
+    if user_frame(hbp) != 0 || user_in_call != 0 { user_fault(hbp, 0, 0); return; }
+    kernel_fault(hbp, 0, 0);
 }
 
 // #UD Invalid Opcode (vector 0x06)
 @interrupt(6) fn exc_invalid_opcode() -> void {
-    panic_print("Invalid opcode (#UD)");
-    panic_halt();
+    var hbp: i64 = 0;
+    unsafe { hbp = asm!("mov rax, rbp", out("rax") hbp); }
+    // A fault in a program — its ring 3, or the kernel's side of its
+    // call — ends the program, not the kernel
+    if user_frame(hbp) != 0 || user_in_call != 0 { user_fault(hbp, 6, 0); return; }
+    kernel_fault(hbp, 6, 0);
 }
 
 // #DF Double Fault (vector 0x08)
@@ -93,25 +104,70 @@ pub fn panic_stack_trace() -> void {
 
 // #GP General Protection Fault (vector 0x0D)
 @interrupt(13) fn exc_gpf() -> void {
-    var errcode: i64 = p_mem_read64(EXC_ERRCODE);
-    con_putc(10);
-    con_puts("[CRASH] General protection fault (#GP), error ");
-    print_hex(errcode);
-    con_putc(10);
-    panic_halt();
+    var hbp: i64 = 0;
+    unsafe { hbp = asm!("mov rax, rbp", out("rax") hbp); }
+    // A fault in a program — its ring 3, or the kernel's side of its
+    // call — ends the program, not the kernel
+    if user_frame(hbp) != 0 || user_in_call != 0 { user_fault(hbp, 13, 0); return; }
+    kernel_fault(hbp, 13, p_mem_read64(EXC_ERRCODE));
 }
 
 // #PF Page Fault (vector 0x0E)
 @interrupt(14) fn exc_page_fault() -> void {
-    var cr2: i64 = p_cr2_read();
-    var errcode: i64 = p_mem_read64(EXC_ERRCODE);
+    var hbp: i64 = 0;
+    unsafe { hbp = asm!("mov rax, rbp", out("rax") hbp); }
+    // A fault in a program — its ring 3, or the kernel's side of its
+    // call — ends the program, not the kernel
+    if user_frame(hbp) != 0 || user_in_call != 0 { user_fault(hbp, 14, p_cr2_read()); return; }
+    kernel_fault(hbp, 14, p_cr2_read());
+}
+
+// A fault in the kernel itself: in ring 0, outside any program's call. The
+// context that faulted is given up, not the machine: a kernel thread is
+// ended, the shell drops the command it was on and takes the next one.
+// (What the fault left behind may be a mess — a driver's command half done,
+// a lock held: this is a last chance, better than a halt. A fault inside
+// this is a double fault, and that still halts.)
+pub fn kernel_fault(hbp: i64, vector: i64, info: i64) -> void {
     con_putc(10);
-    con_puts("[CRASH] Page fault (#PF) at ");
-    print_hex(cr2);
-    con_puts(", error ");
-    print_hex(errcode);
+    con_puts("[kernel fault] ");
+    con_puts("at ip ");
+    print_hex(p_mem_read64(hbp + 120));
+    con_puts(" rsp ");
+    print_hex(p_mem_read64(hbp + 144) & 0xFFFFFFFFFFFF);
+    con_puts(": ");
+    if vector == 14 {
+        con_puts("page fault at ");
+        print_hex(info);
+        var err: i64 = p_mem_read64(EXC_ERRCODE);
+        con_puts(" (");
+        if (err & 1) == 0 { con_puts("no page mapped"); } else { con_puts("not allowed"); }
+        if (err & 2) != 0 { con_puts(", a write"); }
+        if (err & 16) != 0 { con_puts(", an instruction fetch"); }
+        con_putc(41);
+    }
+    if vector == 13 {
+        con_puts("general protection fault, error ");
+        print_hex(info);
+    }
+    if vector == 6 { con_puts("invalid instruction"); }
+    if vector == 0 { con_puts("divide error"); }
     con_putc(10);
-    panic_halt();
+    var cur: i64 = p_mem_read32(SCHED_CURRENT_ADDR);
+    if cur == 0xFFFFFFFF { cur = -1; }
+    if cur >= 0 {
+        con_puts("in a kernel thread: the thread is ended");
+        con_putc(10);
+        thread_fault_end(hbp, cur);
+        return;
+    }
+    con_puts("in a command: the command is dropped");
+    con_putc(10);
+    // The interrupt that was being served, if one was, is over; the next
+    // context starts with the timer's switch allowed again
+    intr_eoi();
+    p_mem_write8(IRQ0_IN_HANDLER, 0);
+    shell_fault_frame(hbp);
 }
 
 // ─── Timer Interrupt (IRQ0) ─────────────────────────────────────────────
@@ -126,10 +182,42 @@ pub fn panic_stack_trace() -> void {
     // Increment tick counters
     p_mem_write8(TIMER_TICKS, p_mem_read8(TIMER_TICKS) + 1);
     p_mem_write32(TICKS32, p_mem_read32(TICKS32) + 1);
-    // Send EOI to master PIC
-    p_outb(0x20, 0x20);
+    // The interrupt is over, for whichever controller raised it
+    intr_eoi();
     // A nested irq0 (re-entry while we switch) only counts the tick
     if p_mem_read8(IRQ0_IN_HANDLER) != 0 { return; }
+    // The kernel's side of a system call is not cut through by a switch to
+    // another context (user.fd)
+    if user_lock != 0 { return; }
+    // Esc ends a program that is running in ring 3; the shell, which is
+    // waiting for it, cannot. This frame is the program's, as any is. A
+    // USB keyboard's keys are taken first: a program that never asks for
+    // one would otherwise never be told of the Esc.
+    if user_active != 0 {
+        kbd_usb_step();
+        if kbd_take_esc() == 1 {
+            var khbp: i64 = 0;
+            unsafe { khbp = asm!("mov rax, rbp", out("rax") khbp); }
+            user_kill(khbp);
+            return;
+        }
+    }
+    // Esc ends a process the shell waits for too (elf): asked here, done at
+    // its next tick below
+    if proc_fg != 0 {
+        kbd_usb_step();
+        if kbd_take_esc() == 1 {
+            p_mem_write64(proc_fg + PR_KILL_ADDR, 1);
+        }
+    }
+    // A process asked to end (`end N`, or the Esc above) ends here, from
+    // the frame of its own interrupt
+    if proc_wants_end() != 0 {
+        var eb: i64 = 0;
+        unsafe { eb = asm!("mov rax, rbp", out("rax") eb); }
+        pr_exit(eb, -2, 2);
+        return;
+    }
     p_mem_write8(IRQ0_IN_HANDLER, 1);
     // Wake blocked kernel threads whose wake tick has passed (wrap-safe:
     // the difference is taken modulo 2^32)
@@ -181,6 +269,9 @@ pub fn panic_stack_trace() -> void {
             }
             p_mem_write32(SCHED_CURRENT_ADDR, next);
             target_rbp = sched_ctx_rbp(next);
+            // The tables of ring 3 and the kernel stack become the next
+            // context's (nothing changes when none of them is a process's)
+            pr_switch(current, next);
         }
     }
     p_mem_write8(IRQ0_IN_HANDLER, 0);
@@ -195,4 +286,23 @@ pub fn panic_stack_trace() -> void {
 // Get the current tick count.
 pub fn timer_get_ticks() -> i64 {
     return p_mem_read8(TIMER_TICKS);
+}
+
+// Get the 32-bit uptime in PIT ticks (at PIT_HZ after pit_init, 1 tick = 1 ms)
+pub fn timer_ticks32() -> i64 {
+    return p_mem_read32(TICKS32);
+}
+
+// ─── PIT frequency ───────────────────────────────────────────────────────
+// The firmware leaves the PIT at its 18.2 Hz default: a 55 ms granularity
+// that no game loop can use. pit_init raises channel 0 to 1000 Hz, so
+// TICKS32 is milliseconds. Everything timed in ticks (thread sleep, ping
+// round trips) gets shorter units, never wrong ones.
+pub const PIT_HZ: i64 = 1000;
+
+pub fn pit_init() {
+    var divisor: i64 = 1193182 / PIT_HZ;
+    p_outb(0x43, 0x36);            // channel 0, lobyte/hibyte, mode 3
+    p_outb(0x40, divisor & 0xFF);
+    p_outb(0x40, (divisor >> 8) & 0xFF);
 }

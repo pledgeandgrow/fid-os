@@ -1,0 +1,821 @@
+// kernel/netproto.fd — what a machine says on a network
+//
+// net.fd carries packets and keeps what comes in; the conversations are
+// held here:
+//   DHCP    an address of one's own, with the network's mask, its gateway
+//           and its name server (discover, offer, request, acknowledge);
+//   DNS     a name to an address, over UDP;
+//   servers a datagram answered (udpecho) and a page served (serve).
+//
+// Every wait is by the clock (timer ticks, a millisecond each) while the
+// card is polled, and what does not come in time is given up.
+//
+// The buffers are two pages of the page pool, taken when first needed:
+// np_pkt for a packet being sent (and, after it, a few words of state),
+// np_buf for what came.
+
+module netproto;
+
+use layout;
+use console;
+use vm;
+use net;
+use tcpstream;
+use keyboard;
+
+var np_pkt: i64 = 0;
+var np_buf: i64 = 0;
+
+// In np_pkt, after the packet: where a datagram came from (address, port),
+// as udp_take writes it
+const NP_SRC: i64 = 3000;
+const NP_SPORT: i64 = 3004;
+
+// The next transaction id, or the next port a question goes from: changed
+// by every call, so an old answer is never taken for a new question's
+var np_id: i64 = 0x6A3B2C1D;
+var np_port: i64 = 53001;
+
+fn np_pages() -> i64 {
+    if np_pkt == 0 {
+        np_pkt = vm_alloc_page();
+        np_buf = vm_alloc_page();
+        if np_pkt == 0 || np_buf == 0 { return -1; }
+    }
+    return 0;
+}
+
+fn np_zero(addr: i64, len: i64) -> void {
+    var i: i64 = 0;
+    while i < len {
+        p_mem_write8(addr + i, 0);
+        i = i + 1;
+    }
+}
+
+fn np_ticks() -> i64 {
+    return p_mem_read32(LM_SCHED_STATE + 20);
+}
+
+fn np_new_id() -> i64 {
+    np_id = (np_id + 0x9E3779B9 + np_ticks()) & 0xFFFFFFFF;
+    return np_id;
+}
+
+// Big-endian fields, as the protocols write them
+fn np_w16(addr: i64, v: i64) -> void {
+    p_mem_write8(addr, (v >> 8) & 0xFF);
+    p_mem_write8(addr + 1, v & 0xFF);
+}
+
+fn np_r16(addr: i64) -> i64 {
+    return (p_mem_read8(addr) << 8) | p_mem_read8(addr + 1);
+}
+
+fn np_w32(addr: i64, v: i64) -> void {
+    p_mem_write8(addr, (v >> 24) & 0xFF);
+    p_mem_write8(addr + 1, (v >> 16) & 0xFF);
+    p_mem_write8(addr + 2, (v >> 8) & 0xFF);
+    p_mem_write8(addr + 3, v & 0xFF);
+}
+
+fn np_r32(addr: i64) -> i64 {
+    return (p_mem_read8(addr) << 24) | (p_mem_read8(addr + 1) << 16) |
+           (p_mem_read8(addr + 2) << 8) | p_mem_read8(addr + 3);
+}
+
+// The number typed from offset `at` of the input line (spaces skipped
+// before it), or `fallback` when there is none
+fn np_number(at: i64, input_len: i64, fallback: i64) -> i64 {
+    while at < input_len && input_get(at) == 32 {
+        at = at + 1;
+    }
+    if at >= input_len {
+        return fallback;
+    }
+    if input_get(at) < 48 || input_get(at) > 57 {
+        return fallback;
+    }
+    var n: i64 = 0;
+    while at < input_len {
+        var c: i64 = input_get(at);
+        if c < 48 || c > 57 {
+            at = input_len;
+        } else {
+            n = n * 10 + (c - 48);
+            at = at + 1;
+        }
+    }
+    return n;
+}
+
+// An address, or "none" when it is zero
+fn np_show_ip(ip: i64) -> void {
+    if ip == 0 {
+        con_puts("none");
+    } else {
+        print_ip(ip);
+    }
+}
+
+// ─── DHCP ─────────────────────────────────────────────────────────────────
+// A BOOTP packet is 236 bytes of fixed fields, then the "magic cookie"
+// 63 82 53 63 that says options follow, then the options (code, length,
+// bytes) and the end mark 255. It goes out as a broadcast to the server
+// port (67) from the client port (68), from no address at all, 300 bytes
+// long (the least some servers take). The server's answer comes to port
+// 68: net.fd keeps it until udp_take hands it over.
+
+const NP_BCAST: i64 = 0xFFFFFFFF;
+
+// What the options of an answer said, each 0 (absent) until read
+// (offsets in np_pkt)
+const NP_O_MSG: i64 = 2048;       // 1 discover, 2 offer, 3 request, 5 acknowledge, 6 refuse
+const NP_O_MASK: i64 = 2056;
+const NP_O_ROUTER: i64 = 2064;
+const NP_O_DNS: i64 = 2072;
+const NP_O_SERVER: i64 = 2080;
+const NP_O_LEASE: i64 = 2088;
+
+// Build in np_pkt a DISCOVER (msg 1), or a REQUEST (msg 3) for want_ip from
+// the server server_ip. Returns the length to send.
+fn np_bootp(msg: i64, want_ip: i64, server_ip: i64, xid: i64) -> i64 {
+    var pkt: i64 = np_pkt;
+    np_zero(pkt, 300);
+    p_mem_write8(pkt, 1);          // a client's request
+    p_mem_write8(pkt + 1, 1);      // hardware type: Ethernet
+    p_mem_write8(pkt + 2, 6);      // the hardware address' length
+    np_w32(pkt + 4, xid);          // the transaction
+    np_w16(pkt + 10, 0x8000);      // flags: the answer as a broadcast
+    var i: i64 = 0;
+    while i < 6 {
+        p_mem_write8(pkt + 28 + i, p_mem_read8(E1000_MAC_ADDR + i));
+        i = i + 1;
+    }
+    p_mem_write8(pkt + 236, 0x63); p_mem_write8(pkt + 237, 0x82);
+    p_mem_write8(pkt + 238, 0x53); p_mem_write8(pkt + 239, 0x63);
+    var o: i64 = pkt + 240;
+    p_mem_write8(o, 53); p_mem_write8(o + 1, 1); p_mem_write8(o + 2, msg);
+    o = o + 3;
+    if msg == 3 {
+        p_mem_write8(o, 50); p_mem_write8(o + 1, 4); np_w32(o + 2, want_ip);
+        o = o + 6;
+        p_mem_write8(o, 54); p_mem_write8(o + 1, 4); np_w32(o + 2, server_ip);
+        o = o + 6;
+    }
+    // What the server should say besides the address: the network's mask,
+    // its gateway, its name server, how long the address is ours
+    p_mem_write8(o, 55); p_mem_write8(o + 1, 4);
+    p_mem_write8(o + 2, 1); p_mem_write8(o + 3, 3);
+    p_mem_write8(o + 4, 6); p_mem_write8(o + 5, 51);
+    o = o + 6;
+    p_mem_write8(o, 255);
+    return 300;
+}
+
+// Send the packet in np_pkt (len bytes) and wait up to ms for an answer to
+// the transaction: into np_buf, its length returned, or -1. While waiting,
+// the packet goes again every second.
+fn np_bootp_round(len: i64, xid: i64, ms: i64) -> i64 {
+    var start: i64 = np_ticks();
+    var last: i64 = start;
+    udp_send_from(0, NP_BCAST, 67, 68, np_pkt, len);
+    while np_ticks() - start < ms {
+        net_poll();
+        var n: i64 = udp_take(68, np_buf, 1024, np_pkt + NP_SRC, np_pkt + NP_SPORT);
+        if n >= 240 {
+            if p_mem_read8(np_buf) == 2 && np_r32(np_buf + 4) == xid {
+                return n;
+            }
+        }
+        if np_ticks() - last >= 1000 {
+            udp_send_from(0, NP_BCAST, 67, 68, np_pkt, len);
+            last = np_ticks();
+        }
+    }
+    return -1;
+}
+
+// Read the options of the answer in np_buf (n bytes) into the NP_O_ words
+fn np_bootp_options(n: i64) -> void {
+    p_mem_write64(np_pkt + NP_O_MSG, 0);
+    p_mem_write64(np_pkt + NP_O_MASK, 0);
+    p_mem_write64(np_pkt + NP_O_ROUTER, 0);
+    p_mem_write64(np_pkt + NP_O_DNS, 0);
+    p_mem_write64(np_pkt + NP_O_SERVER, 0);
+    p_mem_write64(np_pkt + NP_O_LEASE, 0);
+    if n < 242 {
+        return;
+    }
+    // Without the cookie it is plain BOOTP: the address, and nothing else
+    if p_mem_read8(np_buf + 236) != 0x63 || p_mem_read8(np_buf + 239) != 0x63 {
+        return;
+    }
+    var i: i64 = 240;
+    while i + 1 < n {
+        var code: i64 = p_mem_read8(np_buf + i);
+        if code == 0 {
+            i = i + 1;               // padding
+        } else if code == 255 {
+            i = n;                   // the end of the options
+        } else {
+            var l: i64 = p_mem_read8(np_buf + i + 1);
+            if i + 2 + l > n {
+                i = n;
+            } else {
+                var v: i64 = np_buf + i + 2;
+                if code == 53 && l >= 1 { p_mem_write64(np_pkt + NP_O_MSG, p_mem_read8(v)); }
+                if code == 1 && l >= 4 { p_mem_write64(np_pkt + NP_O_MASK, np_r32(v)); }
+                if code == 3 && l >= 4 { p_mem_write64(np_pkt + NP_O_ROUTER, np_r32(v)); }
+                if code == 6 && l >= 4 { p_mem_write64(np_pkt + NP_O_DNS, np_r32(v)); }
+                if code == 54 && l >= 4 { p_mem_write64(np_pkt + NP_O_SERVER, np_r32(v)); }
+                if code == 51 && l >= 4 { p_mem_write64(np_pkt + NP_O_LEASE, np_r32(v)); }
+                i = i + 2 + l;
+            }
+        }
+    }
+}
+
+// The whole exchange, said as it happens. Returns 0 once an address is
+// acknowledged (and the machine's address, mask, gateway and name server
+// are set), -1 when there was none (three attempts at most).
+pub fn np_dhcp() -> i64 {
+    var round: i64 = 0;
+    while round < 3 {
+        var xid: i64 = np_new_id();
+        var len: i64 = np_bootp(1, 0, 0, xid);
+        con_puts("DHCP DISCOVER broadcast\n");
+        var n: i64 = np_bootp_round(len, xid, 4000);
+        if n < 0 {
+            con_puts("DHCP: no offer came in four seconds\n");
+            return -1;
+        }
+        np_bootp_options(n);
+        if p_mem_read64(np_pkt + NP_O_MSG) == 2 {
+            var offer: i64 = np_r32(np_buf + 16);
+            var server: i64 = p_mem_read64(np_pkt + NP_O_SERVER);
+            if server == 0 {
+                server = np_r32(np_buf + 20);     // the server's address field
+            }
+            con_puts("DHCP OFFER ");
+            print_ip(offer);
+            con_puts(" from ");
+            print_ip(server);
+            con_putc(10);
+            xid = np_new_id();
+            len = np_bootp(3, offer, server, xid);
+            con_puts("DHCP REQUEST ");
+            print_ip(offer);
+            con_putc(10);
+            n = np_bootp_round(len, xid, 4000);
+            if n < 0 {
+                con_puts("DHCP: no acknowledgement came in four seconds\n");
+                return -1;
+            }
+            np_bootp_options(n);
+            var msg: i64 = p_mem_read64(np_pkt + NP_O_MSG);
+            if msg == 5 {
+                var mask: i64 = p_mem_read64(np_pkt + NP_O_MASK);
+                if mask == 0 {
+                    mask = NETMASK;
+                }
+                net_set_address(np_r32(np_buf + 16), mask, p_mem_read64(np_pkt + NP_O_ROUTER), p_mem_read64(np_pkt + NP_O_DNS));
+                con_puts("DHCP ACK ");
+                print_ip(OUR_IP);
+                con_putc(10);
+                con_puts("Mask ");
+                print_ip(NETMASK);
+                con_puts("  gateway ");
+                np_show_ip(GATEWAY_IP);
+                con_puts("  name server ");
+                np_show_ip(DNS_IP);
+                con_putc(10);
+                var lease: i64 = p_mem_read64(np_pkt + NP_O_LEASE);
+                if lease != 0 {
+                    con_puts("Lease ");
+                    if lease >= 86400 {
+                        print_dec(lease / 86400);
+                        con_puts(" days");
+                    } else if lease >= 3600 {
+                        print_dec(lease / 3600);
+                        con_puts(" hours");
+                    } else {
+                        print_dec(lease / 60);
+                        con_puts(" minutes");
+                    }
+                    con_putc(10);
+                }
+                return 0;
+            }
+            if msg == 6 {
+                con_puts("DHCP NAK: the address is refused; another is asked for\n");
+            } else {
+                con_puts("DHCP: not an acknowledgement\n");
+            }
+        } else {
+            con_puts("DHCP: not an offer\n");
+        }
+        round = round + 1;
+    }
+    return -1;
+}
+
+// `dhcp`: an address from whatever gives one
+pub fn np_cmd_dhcp() -> void {
+    con_putc(10);
+    if net_ready() != 0 {
+        con_puts("NET not initialized (no E1000)\n");
+        return;
+    }
+    if np_pages() != 0 {
+        con_puts("DHCP: no page for the packet\n");
+        return;
+    }
+    if np_dhcp() != 0 {
+        con_puts("The address stays ");
+        print_ip(OUR_IP);
+        con_putc(10);
+    }
+}
+
+// ─── DNS ──────────────────────────────────────────────────────────────────
+// A question is a header of 12 bytes (an id, flags, four counts), the name
+// — each label as its length and its letters, a zero at the end — then the
+// type wanted (1: an address) and the class (1: the Internet). The answer
+// repeats the question and adds records; a name in a record may be a
+// pointer into the packet instead of the labels (two bytes, the first with
+// its two top bits set).
+
+// The name (len characters, a dot between labels) into the packet at
+// `at`. Returns where the next field goes.
+fn np_dns_name(at: i64, name: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len {
+        // The label runs to the next dot
+        var j: i64 = i;
+        var stop: i64 = 0;
+        while stop == 0 {
+            if j >= len {
+                stop = 1;
+            } else {
+                var c: i64 = p_mem_read8(name + j);
+                if c == 46 {
+                    stop = 1;
+                } else {
+                    j = j + 1;
+                }
+            }
+        }
+        p_mem_write8(at, j - i);
+        at = at + 1;
+        var k: i64 = i;
+        while k < j {
+            p_mem_write8(at, p_mem_read8(name + k));
+            at = at + 1;
+            k = k + 1;
+        }
+        i = j + 1;
+    }
+    p_mem_write8(at, 0);
+    return at + 1;
+}
+
+// Past a name at offset i of the answer (labels, or a pointer): where the
+// field after it is
+fn np_dns_skip(i: i64, n: i64) -> i64 {
+    var done: i64 = 0;
+    while done == 0 {
+        if i >= n {
+            done = 1;
+        } else {
+            var l: i64 = p_mem_read8(np_buf + i);
+            if l == 0 {
+                i = i + 1;
+                done = 1;
+            } else if (l & 0xC0) == 0xC0 {
+                i = i + 2;
+                done = 1;
+            } else {
+                i = i + 1 + l;
+            }
+        }
+    }
+    return i;
+}
+
+// The answer in np_buf (n bytes) to our question: the first address in it.
+// Returns the address; -1 when there is none; -2 when the name server said
+// it does not know the name.
+fn np_dns_answer(n: i64) -> i64 {
+    if (p_mem_read8(np_buf + 3) & 0x0F) != 0 {
+        return -2;
+    }
+    var i: i64 = np_dns_skip(12, n);       // the name of the question
+    i = i + 4;                              // its type and class
+    var answers: i64 = np_r16(np_buf + 6);
+    var k: i64 = 0;
+    while k < answers {
+        i = np_dns_skip(i, n);              // the record's name
+        if i + 10 > n {
+            return -1;
+        }
+        var kind: i64 = np_r16(np_buf + i);
+        var rlen: i64 = np_r16(np_buf + i + 8);
+        if kind == 1 && rlen == 4 {
+            if i + 14 > n {
+                return -1;
+            }
+            return np_r32(np_buf + i + 10);
+        }
+        i = i + 10 + rlen;
+        k = k + 1;
+    }
+    return -1;
+}
+
+// A name (len characters) to an address by the name server. Returns the
+// address; -1 when there was no answer in time; -2 when the answer was that
+// there is none for it.
+pub fn np_resolve(name: i64, len: i64) -> i64 {
+    if net_ready() != 0 {
+        return -1;
+    }
+    if np_pages() != 0 || DNS_IP == 0 || len > 200 {
+        return -1;
+    }
+    // The name server's place on the network is asked for first: a send
+    // needs it, and would only ask and give up
+    if net_resolve(DNS_IP) == 0 {
+        return -1;
+    }
+    var pkt: i64 = np_pkt;
+    np_zero(pkt, 300);
+    var id: i64 = np_new_id() & 0xFFFF;
+    np_w16(pkt, id);
+    np_w16(pkt + 2, 0x0100);       // recursion wanted: the server asks on
+    np_w16(pkt + 4, 1);            // one question
+    var end: i64 = np_dns_name(pkt + 12, name, len);
+    np_w16(end, 1);                // an address
+    np_w16(end + 2, 1);            // on the Internet
+    var qlen: i64 = end + 4 - pkt;
+    np_port = np_port + 1;
+    if np_port > 53999 {
+        np_port = 53000;
+    }
+    var tries: i64 = 0;
+    while tries < 3 {
+        if udp_send(DNS_IP, 53, np_port, pkt, qlen) < 0 {
+            return -1;
+        }
+        var start: i64 = np_ticks();
+        var done: i64 = 0;
+        while done == 0 {
+            if np_ticks() - start >= 1500 {
+                done = 1;
+            } else {
+                net_poll();
+                var n: i64 = udp_take(np_port, np_buf, 1024, np_pkt + NP_SRC, np_pkt + NP_SPORT);
+                if n >= 12 {
+                    if np_r16(np_buf) == id && p_mem_read32(np_pkt + NP_SRC) == DNS_IP {
+                        return np_dns_answer(n);
+                    }
+                }
+            }
+        }
+        tries = tries + 1;
+    }
+    return -1;
+}
+
+// `resolve <name>`
+pub fn np_cmd_resolve(input_len: i64) -> void {
+    con_putc(10);
+    var at: i64 = 8;
+    while at < input_len && input_get(at) == 32 {
+        at = at + 1;
+    }
+    // The name ends before any space, and before a last dot (a full name
+    // is written with one)
+    var len: i64 = input_len - at;
+    var trimming: i64 = 1;
+    while trimming == 1 {
+        trimming = 0;
+        if len > 0 {
+            var c: i64 = input_get(at + len - 1);
+            if c == 32 || c == 46 {
+                len = len - 1;
+                trimming = 1;
+            }
+        }
+    }
+    if len == 0 {
+        con_puts("resolve <name>: a name to an address (resolve example.com)\n");
+        return;
+    }
+    con_putn(INPUT_BUF_ADDR + at, len);
+    con_puts(" is ");
+    var ip: i64 = np_resolve(INPUT_BUF_ADDR + at, len);
+    if ip == -1 {
+        con_puts("not found in time (no answer from the name server ");
+        print_ip(DNS_IP);
+        con_puts(")\n");
+    } else if ip == -2 {
+        con_puts("not known to the name server\n");
+    } else {
+        print_ip(ip);
+        con_putc(10);
+    }
+}
+
+// ─── A datagram answered ──────────────────────────────────────────────────
+
+// Whether the request in np_buf (n bytes) has the empty line that ends
+// its head
+fn np_request_done(n: i64) -> i64 {
+    var i: i64 = 0;
+    while i + 3 < n {
+        if p_mem_read8(np_buf + i) == 13 && p_mem_read8(np_buf + i + 1) == 10 &&
+           p_mem_read8(np_buf + i + 2) == 13 && p_mem_read8(np_buf + i + 3) == 10 {
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// `udpecho [port]`: wait (up to half a minute) for one datagram to the
+// port, say where it came from and what it held, and send the same bytes
+// back.
+pub fn np_cmd_udpecho(input_len: i64) -> void {
+    con_putc(10);
+    var port: i64 = np_number(8, input_len, 7000);
+    if net_ready() != 0 {
+        con_puts("NET not initialized (no E1000)\n");
+        return;
+    }
+    if np_pages() != 0 {
+        con_puts("No page for the buffers\n");
+        return;
+    }
+    con_puts("Waiting for a datagram on port ");
+    print_dec(port);
+    con_puts(" (half a minute)\n");
+    var start: i64 = np_ticks();
+    var n: i64 = -1;
+    var waiting: i64 = 1;
+    while waiting == 1 {
+        if np_ticks() - start >= 30000 {
+            waiting = 0;
+        } else {
+            net_poll();
+            n = udp_take(port, np_buf, 1024, np_pkt + NP_SRC, np_pkt + NP_SPORT);
+            if n >= 0 {
+                waiting = 0;
+            }
+        }
+    }
+    if n < 0 {
+        con_puts("None came\n");
+        return;
+    }
+    var from: i64 = p_mem_read32(np_pkt + NP_SRC);
+    var from_port: i64 = p_mem_read32(np_pkt + NP_SPORT);
+    con_puts("From ");
+    print_ip(from);
+    con_puts(" port ");
+    print_dec(from_port);
+    con_puts(", ");
+    print_dec(n);
+    con_puts(" bytes: ");
+    var shown: i64 = n;
+    if shown > 200 {
+        shown = 200;
+    }
+    con_putn(np_buf, shown);
+    con_putc(10);
+    if net_resolve(from) == 0 {
+        con_puts("Not answered: no reply to the address request\n");
+        return;
+    }
+    if udp_send(from, from_port, port, np_buf, n) < 0 {
+        con_puts("Not answered: the datagram could not be sent\n");
+    } else {
+        con_puts("Answered with the same bytes\n");
+    }
+}
+
+// ─── A page served ────────────────────────────────────────────────────────
+// `serve [port]`: one connection after another is taken on the port; the
+// first line of what was asked is said, and answered with a plain page over
+// HTTP/1.0; then the connection is closed. Esc ends it.
+
+// In np_pkt: the first line of the request being served (at most 511)
+const NP_LINE: i64 = 1024;
+
+// The state of socket sid's stream in tcpstream.fd: [0] the bytes gathered,
+// [8] whether the other side ended it
+fn np_ts_state(sid: i64) -> i64 {
+    return LM_TS_STATE + sid * 32;
+}
+
+// Where a page is being built, and how much of it is
+var np_out_at: i64 = 0;
+var np_out_len: i64 = 0;
+
+fn np_text(s: str) -> void {
+    var a: i64 = s as i64;
+    var c: i64 = p_mem_read8(a);
+    while c != 0 {
+        p_mem_write8(np_out_at + np_out_len, c);
+        np_out_len = np_out_len + 1;
+        a = a + 1;
+        c = p_mem_read8(a);
+    }
+}
+
+fn np_crlf() -> void {
+    p_mem_write8(np_out_at + np_out_len, 13);
+    np_out_len = np_out_len + 1;
+    p_mem_write8(np_out_at + np_out_len, 10);
+    np_out_len = np_out_len + 1;
+}
+
+// A number, in decimal
+fn np_dec(n: i64) -> void {
+    // The digits, built from the last one (scratch in np_pkt)
+    var tmp: i64 = np_pkt + 2600;
+    var l: i64 = 0;
+    var v: i64 = n;
+    while v > 0 {
+        p_mem_write8(tmp + l, 48 + (v % 10));
+        l = l + 1;
+        v = v / 10;
+    }
+    if l == 0 {
+        p_mem_write8(tmp, 48);
+        l = 1;
+    }
+    var i: i64 = l;
+    while i > 0 {
+        i = i - 1;
+        p_mem_write8(np_out_at + np_out_len, p_mem_read8(tmp + i));
+        np_out_len = np_out_len + 1;
+    }
+}
+
+// The page for a request whose first line (line_len characters) is at
+// NP_LINE, built into np_buf. Returns its length.
+fn np_page(line_len: i64) -> i64 {
+    // The body first, behind where the head goes
+    np_out_at = np_buf + 512;
+    np_out_len = 0;
+    np_text("Hello from Fides OS.\n");
+    np_text("This machine has been up ");
+    np_dec(np_ticks() / 1000);
+    np_text(" seconds, and was asked:\n");
+    var i: i64 = 0;
+    while i < line_len {
+        p_mem_write8(np_out_at + np_out_len, p_mem_read8(np_pkt + NP_LINE + i));
+        np_out_len = np_out_len + 1;
+        i = i + 1;
+    }
+    np_crlf();
+    var body_len: i64 = np_out_len;
+    // The head
+    np_out_at = np_buf;
+    np_out_len = 0;
+    np_text("HTTP/1.0 200 OK");
+    np_crlf();
+    np_text("Content-Type: text/plain; charset=utf-8");
+    np_crlf();
+    np_text("Content-Length: ");
+    np_dec(body_len);
+    np_crlf();
+    np_crlf();
+    var head_len: i64 = np_out_len;
+    // The body moves up behind the head
+    i = 0;
+    while i < body_len {
+        p_mem_write8(np_buf + head_len + i, p_mem_read8(np_buf + 512 + i));
+        i = i + 1;
+    }
+    return head_len + body_len;
+}
+
+// The length of the first line of the request in np_buf (have bytes): to
+// its first end-of-line mark, at most 511
+fn np_first_line(have: i64) -> i64 {
+    var n: i64 = 0;
+    var more: i64 = 1;
+    while more == 1 {
+        more = 0;
+        if n < have && n < 511 {
+            var c: i64 = p_mem_read8(np_buf + n);
+            if c != 13 && c != 10 {
+                n = n + 1;
+                more = 1;
+            }
+        }
+    }
+    return n;
+}
+
+// Take one connection on the port and answer it. Returns 0 when Esc ended
+// the serving, else 1.
+fn np_serve_one(port: i64) -> i64 {
+    var sid: i64 = tcp_socket_create(port);
+    if sid < 0 {
+        con_puts("No socket free\n");
+        return 0;
+    }
+    tcp_socket_listen(sid);
+    p_mem_write64(np_ts_state(sid), 0);
+    p_mem_write8(np_ts_state(sid) + 8, 0);
+    p_mem_write8(TCP_RECV_FLAG, 0);
+    // A connection, until Esc
+    var state: i64 = TCP_LISTEN;
+    while state == TCP_LISTEN || state == TCP_SYN_RCVD {
+        net_poll();
+        if kbd_take_esc() == 1 {
+            p_mem_write32(TCP_SOCKET_TABLE + sid * TCP_SOCKET_SIZE, 0);
+            return 0;
+        }
+        state = tcp_socket_state(sid);
+    }
+    if state != TCP_ESTABLISHED {
+        con_puts("A connection was reset before it opened\n");
+        return 1;
+    }
+    con_puts("Connected from ");
+    print_ip(p_mem_read32(TCP_SOCKET_TABLE + sid * TCP_SOCKET_SIZE + 8));
+    con_putc(10);
+    // The request: until its empty line, or five seconds, or 2 KB
+    var have: i64 = 0;
+    var start: i64 = np_ticks();
+    var done: i64 = 0;
+    while done == 0 {
+        var n: i64 = ts_read(sid, np_buf + have, 2048 - have, 100);
+        have = have + n;
+        if np_request_done(have) == 1 {
+            done = 1;
+        }
+        if ts_ended(sid) != 0 {
+            done = 1;
+        }
+        if np_ticks() - start >= 5000 {
+            done = 1;
+        }
+        if have >= 2048 {
+            done = 1;
+        }
+    }
+    // Its first line
+    var line_len: i64 = np_first_line(have);
+    var i: i64 = 0;
+    while i < line_len {
+        p_mem_write8(np_pkt + NP_LINE + i, p_mem_read8(np_buf + i));
+        i = i + 1;
+    }
+    con_puts("Asked: ");
+    con_putn(np_pkt + NP_LINE, line_len);
+    con_putc(10);
+    var total: i64 = np_page(line_len);
+    if ts_send(sid, np_buf, total) < 0 {
+        con_puts("The answer was not acknowledged\n");
+    } else {
+        con_puts("Answered ");
+        print_dec(total);
+        con_puts(" bytes\n");
+    }
+    ts_close(sid);
+    p_mem_write8(TCP_RECV_FLAG, 0);
+    return 1;
+}
+
+// `serve [port]`
+pub fn np_cmd_serve(input_len: i64) -> void {
+    con_putc(10);
+    var port: i64 = np_number(6, input_len, 8080);
+    if net_ready() != 0 {
+        con_puts("NET not initialized (no E1000)\n");
+        return;
+    }
+    if np_pages() != 0 {
+        con_puts("No page for the buffers\n");
+        return;
+    }
+    // Whoever connects speaks through the gateway or straight to us: both
+    // places are asked for first, so no answer is lost to a question of its
+    // own
+    if GATEWAY_IP != 0 {
+        net_resolve(GATEWAY_IP);
+    }
+    con_puts("Serving on port ");
+    print_dec(port);
+    con_puts(" (Esc ends)\n");
+    var again: i64 = 1;
+    while again == 1 {
+        again = np_serve_one(port);
+    }
+    con_puts("No longer serving\n");
+}

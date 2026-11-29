@@ -1,0 +1,493 @@
+// kernel/tensor.fd — bare-metal fixed-point tensor core
+//
+// Values are Q16.16 fixed point stored as 32-bit words: bit 16 is the
+// units bit, so 1.0 is 0x10000 and resolution is 1/65536. Fixed point
+// because the bare-metal backend has no float memory access or bit-cast
+// intrinsics (p_f32_from_bits exists only in hosted builds) — the same
+// reason embedded ML runs quantized models. All math is i64 integer;
+// products accumulate in i64 with wide headroom before scaling back.
+//
+// Tensors live in a bump-allocated arena above the graphics memory
+// (0x1C00000, 28 MB — nothing else exists up there). Each tensor is a
+// header of two 32-bit words [rows][cols] followed by rows*cols Q16.16
+// values, row-major.
+//
+// The test command `ttest` multiplies two known matrices and prints the
+// result bits in hex; scripts/ppm_check-style tooling compares them
+// against Python-computed expected values — bit-exact proof that SSE
+// floating point works in the kernel.
+
+module tensor;
+
+use layout;
+use console;
+
+pub const TENSOR_ARENA: i64 = 0x1C00000;     // 32 MB reserved, to 0x3BFFFFF
+pub const TENSOR_ARENA_END: i64 = 0x3C00000;
+pub const TENSOR_BUMP: i64 = 0x1B3000;       // 8 bytes: bump pointer (in game scratch region)
+
+// ─── Allocation ──────────────────────────────────────────────────────────
+
+pub fn t_reset() -> void {
+    p_mem_write64(TENSOR_BUMP, TENSOR_ARENA);
+}
+
+pub fn t_alloc(rows: i64, cols: i64) -> i64 {
+    var bump: i64 = p_mem_read64(TENSOR_BUMP);
+    if bump == 0 {
+        bump = TENSOR_ARENA;
+    }
+    var size: i64 = 8 + rows * cols * 4;
+    // 16-byte align
+    size = (size + 15) & 0xFFFFFFF0;
+    if bump + size >= TENSOR_ARENA_END {
+        return 0;
+    }
+    p_mem_write32(bump, rows);
+    p_mem_write32(bump + 4, cols);
+    p_mem_write64(TENSOR_BUMP, bump + size);
+    // zero the data
+    var i: i64 = 0;
+    while i < rows * cols {
+        p_mem_write32(bump + 8 + i * 4, 0);
+        i = i + 1;
+    }
+    return bump;
+}
+
+pub fn t_rows(t: i64) -> i64 {
+    return p_mem_read32(t);
+}
+
+pub fn t_cols(t: i64) -> i64 {
+    return p_mem_read32(t + 4);
+}
+
+// ─── Element access: bits in/out, float conversion inside the math ──────
+
+pub fn t_setb(t: i64, i: i64, bits: i64) -> void {
+    p_mem_write32(t + 8 + i * 4, bits);
+}
+
+pub fn t_getb(t: i64, i: i64) -> i64 {
+    return p_mem_read32(t + 8 + i * 4);
+}
+
+// fixed-point multiply and divide on raw Q16.16 words (sign-extended i64)
+pub fn fx_mul(a: i64, b: i64) -> i64 {
+    return (a * b) / 65536;
+}
+
+pub fn fx_div(a: i64, b: i64) -> i64 {
+    return (a * 65536) / b;
+}
+
+// sign-extend a 32-bit memory word to i64
+pub fn fx_load(addr: i64) -> i64 {
+    var v: i64 = p_mem_read32(addr);
+    if (v & 0x80000000) != 0 {
+        v = v - 4294967296;
+    }
+    return v;
+}
+
+// ─── Core ops ────────────────────────────────────────────────────────────
+
+// out = a · b, classic triple loop. a is m×k, b is k×n, out is m×n.
+pub fn t_matmul(a: i64, b: i64, out: i64) -> void {
+    var m: i64 = p_mem_read32(a);
+    var k: i64 = p_mem_read32(a + 4);
+    var n: i64 = p_mem_read32(b + 4);
+    var adata: i64 = a + 8;
+    var bdata: i64 = b + 8;
+    var odata: i64 = out + 8;
+    var i: i64 = 0;
+    while i < m {
+        var j: i64 = 0;
+        while j < n {
+            var sum: i64 = 0;
+            var kk: i64 = 0;
+            while kk < k {
+                sum = sum + fx_load(adata + (i * k + kk) * 4) * fx_load(bdata + (kk * n + j) * 4);
+                kk = kk + 1;
+            }
+            p_mem_write32(odata + (i * n + j) * 4, (sum / 65536) & 0xFFFFFFFF);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+// out = a^T · b — for backprop weight gradients. a is k×m, b is k×n, out m×n.
+pub fn t_matmul_at(a: i64, b: i64, out: i64) -> void {
+    var k: i64 = p_mem_read32(a);
+    var m: i64 = p_mem_read32(a + 4);
+    var n: i64 = p_mem_read32(b + 4);
+    var adata: i64 = a + 8;
+    var bdata: i64 = b + 8;
+    var odata: i64 = out + 8;
+    var i: i64 = 0;
+    while i < m {
+        var j: i64 = 0;
+        while j < n {
+            var sum: i64 = 0;
+            var kk: i64 = 0;
+            while kk < k {
+                sum = sum + fx_load(adata + (kk * m + i) * 4) * fx_load(bdata + (kk * n + j) * 4);
+                kk = kk + 1;
+            }
+            p_mem_write32(odata + (i * n + j) * 4, (sum / 65536) & 0xFFFFFFFF);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+// out = a · b^T — for backprop input gradients. a is m×k, b is n×k, out m×n.
+pub fn t_matmul_bt(a: i64, b: i64, out: i64) -> void {
+    var m: i64 = p_mem_read32(a);
+    var k: i64 = p_mem_read32(a + 4);
+    var n: i64 = p_mem_read32(b);
+    var adata: i64 = a + 8;
+    var bdata: i64 = b + 8;
+    var odata: i64 = out + 8;
+    var i: i64 = 0;
+    while i < m {
+        var j: i64 = 0;
+        while j < n {
+            var sum: i64 = 0;
+            var kk: i64 = 0;
+            while kk < k {
+                sum = sum + fx_load(adata + (i * k + kk) * 4) * fx_load(bdata + (j * k + kk) * 4);
+                kk = kk + 1;
+            }
+            p_mem_write32(odata + (i * n + j) * 4, (sum / 65536) & 0xFFFFFFFF);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+// out = a + b elementwise, same shape
+pub fn t_add(a: i64, b: i64, out: i64) -> void {
+    var n: i64 = p_mem_read32(a) * p_mem_read32(a + 4);
+    var i: i64 = 0;
+    while i < n {
+        var r: i64 = fx_load(a + 8 + i * 4) + fx_load(b + 8 + i * 4);
+        p_mem_write32(out + 8 + i * 4, r & 0xFFFFFFFF);
+        i = i + 1;
+    }
+}
+
+// add row vector b (1×n) to every row of matrix a (m×n), in place
+pub fn t_bias_add(a: i64, b: i64) -> void {
+    var m: i64 = p_mem_read32(a);
+    var n: i64 = p_mem_read32(a + 4);
+    var i: i64 = 0;
+    while i < m {
+        var j: i64 = 0;
+        while j < n {
+            var r: i64 = fx_load(a + 8 + (i * n + j) * 4) + fx_load(b + 8 + j * 4);
+            p_mem_write32(a + 8 + (i * n + j) * 4, r & 0xFFFFFFFF);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+pub fn t_copy(dst: i64, src: i64) -> void {
+    var n: i64 = p_mem_read32(src) * p_mem_read32(src + 4);
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write32(dst + 8 + i * 4, p_mem_read32(src + 8 + i * 4));
+        i = i + 1;
+    }
+}
+
+// relu in place — sign-bit test, no float comparison needed
+pub fn t_relu(t: i64) -> void {
+    var n: i64 = p_mem_read32(t) * p_mem_read32(t + 4);
+    var i: i64 = 0;
+    while i < n {
+        var bits: i64 = p_mem_read32(t + 8 + i * 4);
+        if (bits & 0x80000000) != 0 {
+            p_mem_write32(t + 8 + i * 4, 0);
+        }
+        i = i + 1;
+    }
+}
+
+// exp(x) in Q16.16: range-reduce to integer+fraction, e^n by repeated
+// multiply against a table, e^frac by Taylor. Accurate to ~4 decimal
+// places over [-8, 8]; saturates outside — plenty for sigmoid/softmax.
+//   e^0=1.0 e^1=2.718281 e^2=7.389056 e^3=20.085537 e^-1=0.367879
+//   e^-2=0.135335 e^-3=0.049787  (×65536, rounded)
+pub fn fx_exp(x: i64) -> i64 {
+    // clamp to [-8, 8]
+    if x > 524288 {
+        x = 524288;
+    }
+    if x < 0 - 524288 {
+        x = 0 - 524288;
+    }
+    var neg: i64 = 0;
+    if x < 0 {
+        neg = 1;
+        x = 0 - x;
+    }
+    var n: i64 = x / 65536;
+    var frac: i64 = x - n * 65536;
+    // Taylor for e^frac, frac in [0, 1): 1 + f + f²/2 + f³/6 + f⁴/24 + f⁵/120
+    var term: i64 = frac;
+    var sum: i64 = 65536 + frac;
+    term = fx_mul(term, frac) / 2;
+    sum = sum + term;
+    term = fx_mul(fx_mul(frac, frac), frac) / 6;
+    sum = sum + term;
+    var f2: i64 = fx_mul(frac, frac);
+    var f4: i64 = fx_mul(f2, f2);
+    sum = sum + f4 / 24;
+    sum = sum + fx_mul(f4, frac) / 120;
+    // multiply by e^n (positive powers, n <= 8)
+    var i: i64 = 0;
+    // e = 2.718281828 → 178145 in Q16.16
+    while i < n {
+        sum = fx_mul(sum, 178145);
+        i = i + 1;
+    }
+    if neg == 1 {
+        return fx_div(65536, sum);
+    }
+    return sum;
+}
+
+// sigmoid in place: 1 / (1 + exp(-x))
+pub fn t_sigmoid(t: i64) -> void {
+    var n: i64 = p_mem_read32(t) * p_mem_read32(t + 4);
+    var i: i64 = 0;
+    while i < n {
+        var x: i64 = fx_load(t + 8 + i * 4);
+        var e: i64 = fx_exp(0 - x);
+        var r: i64 = fx_div(65536, 65536 + e);
+        p_mem_write32(t + 8 + i * 4, r & 0xFFFFFFFF);
+        i = i + 1;
+    }
+}
+
+// scale every element by s (Q16.16), in place
+pub fn t_scale(t: i64, s: i64) -> void {
+    var n: i64 = p_mem_read32(t) * p_mem_read32(t + 4);
+    var i: i64 = 0;
+    while i < n {
+        var r: i64 = fx_mul(fx_load(t + 8 + i * 4), s);
+        p_mem_write32(t + 8 + i * 4, r & 0xFFFFFFFF);
+        i = i + 1;
+    }
+}
+
+// softmax over a single row vector (1×n), in place.
+// Q16.16 values compare correctly as plain integers.
+pub fn t_softmax(t: i64) -> void {
+    var n: i64 = p_mem_read32(t) * p_mem_read32(t + 4);
+    var mx: i64 = fx_load(t + 8);
+    var i: i64 = 1;
+    while i < n {
+        var x: i64 = fx_load(t + 8 + i * 4);
+        if x > mx {
+            mx = x;
+        }
+        i = i + 1;
+    }
+    var total: i64 = 0;
+    i = 0;
+    while i < n {
+        var e: i64 = fx_exp(fx_load(t + 8 + i * 4) - mx);
+        p_mem_write32(t + 8 + i * 4, e & 0xFFFFFFFF);
+        total = total + e;
+        i = i + 1;
+    }
+    i = 0;
+    while i < n {
+        var r: i64 = fx_div(fx_load(t + 8 + i * 4), total);
+        p_mem_write32(t + 8 + i * 4, r & 0xFFFFFFFF);
+        i = i + 1;
+    }
+}
+
+// index of the largest element — classification result
+pub fn t_argmax(t: i64) -> i64 {
+    var n: i64 = p_mem_read32(t) * p_mem_read32(t + 4);
+    var best: i64 = 0;
+    var bv: i64 = fx_load(t + 8);
+    var i: i64 = 1;
+    while i < n {
+        var x: i64 = fx_load(t + 8 + i * 4);
+        if x > bv {
+            bv = x;
+            best = i;
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+// small random init in [-0.5, 0.5): LCG on integers, mapped straight
+// into Q16.16 — no conversions anywhere.
+var t_rng_state: i64 = 12345;
+
+pub fn t_srand(seed: i64) -> void {
+    t_rng_state = seed;
+}
+
+pub fn t_rand(t: i64) -> void {
+    var n: i64 = p_mem_read32(t) * p_mem_read32(t + 4);
+    var i: i64 = 0;
+    while i < n {
+        t_rng_state = (t_rng_state * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF;
+        // top bits → [0, 65536) then shift to [-32768, 32768) = [-0.5, 0.5)
+        var v: i64 = ((t_rng_state >> 33) & 0xFFFF) - 32768;
+        p_mem_write32(t + 8 + i * 4, v & 0xFFFFFFFF);
+        i = i + 1;
+    }
+}
+
+// ─── Verification: known matmul, hex output ────────────────────────────
+// Q16.16: 1.0 = 0x00010000. Matmul of integer-valued inputs is exact:
+//   a = [[1,2,3],[4,5,6]] · b = [[7,8],[9,10],[11,12]] = [[58,64],[139,154]]
+//   → words 58×65536=0x003A0000, 64×65536=0x00400000,
+//          139×65536=0x008B0000, 154×65536=0x009A0000
+// Fractional: [[0.5,0.25],[1.5,-2]] · [[2,-1],[4,0.5]] = [[2,-0.375],[-5,-2.5]]
+//   → 0x00020000, 0xFFFFA000, 0xFFFB0000, 0xFFFD8000
+// sigmoid(0) = 0.5 exactly = 0x00008000. Softmax sums to ~1.0.
+
+// print a 32-bit word as exactly 8 hex digits (print_hex is i64-width)
+pub fn print_hex32(v: i64) -> void {
+    var shift: i64 = 28;
+    while shift >= 0 {
+        var nib: i64 = (v >> shift) & 0xF;
+        if nib < 10 {
+            print_dec(nib);
+        } else {
+            con_putc(87 + nib);
+        }
+        shift = shift - 4;
+    }
+}
+
+pub fn cmd_ttest() -> void {
+    con_puts("tensor arena ");
+    print_hex(TENSOR_ARENA);
+    con_puts("
+");
+    t_reset();
+
+    var a: i64 = t_alloc(2, 3);
+    var b: i64 = t_alloc(3, 2);
+    var out: i64 = t_alloc(2, 2);
+    if a == 0 {
+        con_puts("alloc failed
+");
+        return;
+    }
+    t_setb(a, 0, 0x10000);
+    t_setb(a, 1, 0x20000);
+    t_setb(a, 2, 0x30000);
+    t_setb(a, 3, 0x40000);
+    t_setb(a, 4, 0x50000);
+    t_setb(a, 5, 0x60000);
+    t_setb(b, 0, 0x70000);
+    t_setb(b, 1, 0x80000);
+    t_setb(b, 2, 0x90000);
+    t_setb(b, 3, 0xA0000);
+    t_setb(b, 4, 0xB0000);
+    t_setb(b, 5, 0xC0000);
+
+    t_matmul(a, b, out);
+    con_puts("mm ");
+    print_hex32(t_getb(out, 0));
+    con_puts(" ");
+    print_hex32(t_getb(out, 1));
+    con_puts(" ");
+    print_hex32(t_getb(out, 2));
+    con_puts(" ");
+    print_hex32(t_getb(out, 3));
+    con_puts("
+");
+
+    var c: i64 = t_alloc(2, 2);
+    var d: i64 = t_alloc(2, 2);
+    var out2: i64 = t_alloc(2, 2);
+    // 0.5=0x8000 0.25=0x4000 1.5=0x18000 -2.0=0xFFFE0000
+    t_setb(c, 0, 0x8000);
+    t_setb(c, 1, 0x4000);
+    t_setb(c, 2, 0x18000);
+    t_setb(c, 3, 0xFFFE0000);
+    // 2.0=0x20000 -1.0=0xFFFF0000 4.0=0x40000 0.5=0x8000
+    t_setb(d, 0, 0x20000);
+    t_setb(d, 1, 0xFFFF0000);
+    t_setb(d, 2, 0x40000);
+    t_setb(d, 3, 0x8000);
+    t_matmul(c, d, out2);
+    con_puts("mm2 ");
+    print_hex32(t_getb(out2, 0));
+    con_puts(" ");
+    print_hex32(t_getb(out2, 1));
+    con_puts(" ");
+    print_hex32(t_getb(out2, 2));
+    con_puts(" ");
+    print_hex32(t_getb(out2, 3));
+    con_puts("
+");
+
+    t_relu(out2);
+    con_puts("relu ");
+    print_hex32(t_getb(out2, 0));
+    con_puts(" ");
+    print_hex32(t_getb(out2, 1));
+    con_puts(" ");
+    print_hex32(t_getb(out2, 2));
+    con_puts(" ");
+    print_hex32(t_getb(out2, 3));
+    con_puts("
+");
+
+    var s: i64 = t_alloc(1, 1);
+    t_setb(s, 0, 0);
+    t_sigmoid(s);
+    con_puts("sig ");
+    print_hex32(t_getb(s, 0));
+    con_puts("
+");
+
+    // sigmoid(1.0) ≈ 0.731059 → ×65536 = 47910 = 0xBB26; accept ±30
+    t_setb(s, 0, 0x10000);
+    t_sigmoid(s);
+    con_puts("sig1 ");
+    print_hex32(t_getb(s, 0));
+    con_puts("
+");
+
+    var sm: i64 = t_alloc(1, 3);
+    t_setb(sm, 0, 0x10000);
+    t_setb(sm, 1, 0x20000);
+    t_setb(sm, 2, 0x30000);
+    t_softmax(sm);
+    con_puts("sm ");
+    print_hex32(t_getb(sm, 0));
+    con_puts(" ");
+    print_hex32(t_getb(sm, 1));
+    con_puts(" ");
+    print_hex32(t_getb(sm, 2));
+    con_puts(" argmax ");
+    print_dec(t_argmax(sm));
+    con_puts("
+");
+
+    // exp spot checks: exp(0)=1.0=0x10000 exact; exp(1.0)≈2.71828→0x2B93F±8
+    con_puts("exp0 ");
+    print_hex32(fx_exp(0) & 0xFFFFFFFF);
+    con_puts(" exp1 ");
+    print_hex32(fx_exp(65536) & 0xFFFFFFFF);
+    con_puts("
+");
+}

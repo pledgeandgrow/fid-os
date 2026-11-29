@@ -1,0 +1,483 @@
+// kernel/games.fd — games and graphics demos on the back buffer
+//
+// Input: raw scancodes from the keyboard ring (the shell is blocked inside
+// the command while a game runs, so nothing competes for them). Timing:
+// TICKS32 in milliseconds since pit_init. Sound: the PC speaker, started
+// and stopped from the frame loop so the game never blocks on a beep.
+//
+// Board geometry is computed from the mode size, so a different boot
+// framebuffer still works; written for 1024x768 x 32 bpp (BGA).
+
+module games;
+
+use layout;
+
+use console;
+use framebuffer;
+use keyboard;
+use isr;
+use audio;
+
+// ─── Game-key input ──────────────────────────────────────────────────────
+// gk_poll consumes one scancode and returns a game key:
+//   1 up, 2 down, 3 left, 4 right (arrows or their 0xE0 extended bytes)
+//   27 escape, 10 enter, 32 space
+//   ASCII for w/a/s/d/r (119/97/115/100/114)
+//   255 any other make code, 0 a break code or modifier, -1 ring empty
+var gk_ext: i64 = 0;
+
+pub fn gk_poll() -> i64 {
+    var result: i64 = 0;
+    var sc: i64 = kbd_poll_scancode();
+    if sc != -1 {
+        var is_ext: i64 = 0;
+        if sc == 0xE0 {
+            gk_ext = 1;
+        }
+        if sc != 0xE0 {
+            if gk_ext == 1 {
+                gk_ext = 0;
+                is_ext = 1;
+            }
+            if is_ext == 1 {
+                if sc == 0x48 { result = 1; }
+                if sc == 0x50 { result = 2; }
+                if sc == 0x4B { result = 3; }
+                if sc == 0x4D { result = 4; }
+            }
+            if is_ext == 0 {
+                if (sc & 0x80) == 0 {
+                    if sc == 0x01 { result = 27; }
+                    if sc == 0x1C { result = 10; }
+                    if sc == 0x39 { result = 32; }
+                    if sc == 0x11 { result = 119; }
+                    if sc == 0x1E { result = 97; }
+                    if sc == 0x1F { result = 115; }
+                    if sc == 0x20 { result = 100; }
+                    if sc == 0x13 { result = 114; }
+                    if result == 0 { result = 255; }
+                }
+            }
+        }
+    }
+    if sc == -1 { result = -1; }
+    return result;
+}
+
+// Drop everything the ring holds (stale keys must not reach the shell)
+pub fn gk_flush() {
+    var sc: i64 = kbd_poll_scancode();
+    while sc != -1 {
+        sc = kbd_poll_scancode();
+    }
+    gk_ext = 0;
+}
+
+// ─── Random numbers: a small LCG seeded from the clock ──────────────────
+var g_rng: i64 = 1;
+
+pub fn g_seed() {
+    g_rng = timer_ticks32() * 3 + 17;
+    if g_rng <= 0 { g_rng = 99; }
+}
+
+pub fn g_rand() -> i64 {
+    g_rng = (g_rng * 1103515245 + 12345) & 0x7FFFFFFF;
+    return g_rng;
+}
+
+// ─── Board geometry ──────────────────────────────────────────────────────
+pub const G_COLS: i64 = 40;
+pub const G_ROWS: i64 = 30;
+pub const G_CELL: i64 = 16;
+var g_ox: i64 = 0;   // board origin X in pixels
+var g_oy: i64 = 0;   // board origin Y in pixels
+
+pub fn g_compute_layout() {
+    var w: i64 = p_mem_read32(FB_WIDTH);
+    var h: i64 = p_mem_read32(FB_HEIGHT);
+    g_ox = (w - G_COLS * G_CELL) / 2;
+    g_oy = (h - G_ROWS * G_CELL) / 2;
+    if g_ox < 0 { g_ox = 0; }
+    if g_oy < 48 { g_oy = 48; }
+}
+
+fn g_cell(cx: i64, cy: i64, color: i64) {
+    bb_rect(g_ox + cx * G_CELL + 1, g_oy + cy * G_CELL + 1, G_CELL - 2, G_CELL - 2, color);
+}
+
+// ─── Snake ───────────────────────────────────────────────────────────────
+// Segment coordinates in scratch memory: X at +0, Y at +9600 (1200 slots
+// of 8 bytes each — a full board is 40 x 30 = 1200 segments)
+pub const SN_XS: i64 = LM_GAME_SCRATCH;
+pub const SN_YS: i64 = LM_GAME_SCRATCH + 9600;
+
+var sn_len: i64 = 0;
+var sn_dir: i64 = 1;    // 0 up, 1 right, 2 down, 3 left
+var sn_ndir: i64 = 1;   // queued direction, applied at the next step
+var sn_score: i64 = 0;
+var sn_alive: i64 = 0;
+var sn_fx: i64 = 0;
+var sn_fy: i64 = 0;
+var sn_speed: i64 = 130;
+var sn_lastmove: i64 = 0;
+var sn_tone_until: i64 = 0;
+
+fn sn_set_x(i: i64, v: i64) {
+    p_mem_write32(SN_XS + i * 8, v);
+}
+fn sn_get_x(i: i64) -> i64 {
+    return p_mem_read32(SN_XS + i * 8);
+}
+fn sn_set_y(i: i64, v: i64) {
+    p_mem_write32(SN_YS + i * 8, v);
+}
+fn sn_get_y(i: i64) -> i64 {
+    return p_mem_read32(SN_YS + i * 8);
+}
+
+pub fn snake_place_fruit() {
+    var placed: i64 = 0;
+    var tries: i64 = 0;
+    while placed == 0 {
+        var fx: i64 = g_rand() % G_COLS;
+        var fy: i64 = g_rand() % G_ROWS;
+        var onsnake: i64 = 0;
+        var i: i64 = 0;
+        while i < sn_len {
+            if sn_get_x(i) == fx {
+                if sn_get_y(i) == fy { onsnake = 1; }
+            }
+            i = i + 1;
+        }
+        if onsnake == 0 {
+            sn_fx = fx;
+            sn_fy = fy;
+            placed = 1;
+        }
+        tries = tries + 1;
+        if tries > 500 {
+            sn_fx = 3;
+            sn_fy = 3;
+            placed = 1;
+        }
+    }
+}
+
+pub fn snake_reset() {
+    sn_len = 3;
+    sn_dir = 1;
+    sn_ndir = 1;
+    sn_score = 0;
+    sn_alive = 1;
+    sn_speed = 130;
+    sn_tone_until = 0;
+    var cx: i64 = G_COLS / 2;
+    var cy: i64 = G_ROWS / 2;
+    sn_set_x(0, cx);
+    sn_set_y(0, cy);
+    sn_set_x(1, cx - 1);
+    sn_set_y(1, cy);
+    sn_set_x(2, cx - 2);
+    sn_set_y(2, cy);
+    snake_place_fruit();
+    gk_flush();
+}
+
+// Advance the snake one cell: direction, collisions, eating, growth
+pub fn snake_step() {
+    // Apply the queued direction unless it reverses the snake
+    var opposite: i64 = 0;
+    if sn_dir == 0 { if sn_ndir == 2 { opposite = 1; } }
+    if sn_dir == 2 { if sn_ndir == 0 { opposite = 1; } }
+    if sn_dir == 1 { if sn_ndir == 3 { opposite = 1; } }
+    if sn_dir == 3 { if sn_ndir == 1 { opposite = 1; } }
+    if opposite == 0 { sn_dir = sn_ndir; }
+
+    var hx: i64 = sn_get_x(0);
+    var hy: i64 = sn_get_y(0);
+    if sn_dir == 0 { hy = hy - 1; }
+    if sn_dir == 1 { hx = hx + 1; }
+    if sn_dir == 2 { hy = hy + 1; }
+    if sn_dir == 3 { hx = hx - 1; }
+
+    var eating: i64 = 0;
+    if hx == sn_fx {
+        if hy == sn_fy { eating = 1; }
+    }
+
+    var dead: i64 = 0;
+    if hx < 0 { dead = 1; }
+    if hy < 0 { dead = 1; }
+    if hx >= G_COLS { dead = 1; }
+    if hy >= G_ROWS { dead = 1; }
+    // Self collision. When not eating the tail tip vacates its cell this
+    // same step, so it is not checked.
+    var checklen: i64 = sn_len;
+    if eating == 0 { checklen = sn_len - 1; }
+    var i: i64 = 0;
+    while i < checklen {
+        if sn_get_x(i) == hx {
+            if sn_get_y(i) == hy { dead = 1; }
+        }
+        i = i + 1;
+    }
+
+    if dead == 1 {
+        sn_alive = 0;
+        play_tone(150);
+        sn_tone_until = timer_ticks32() + 300;
+    }
+    if dead == 0 {
+        if eating == 1 {
+            var j: i64 = sn_len;
+            while j > 0 {
+                sn_set_x(j, sn_get_x(j - 1));
+                sn_set_y(j, sn_get_y(j - 1));
+                j = j - 1;
+            }
+            sn_set_x(0, hx);
+            sn_set_y(0, hy);
+            sn_len = sn_len + 1;
+            sn_score = sn_score + 10;
+            play_tone(880);
+            sn_tone_until = timer_ticks32() + 60;
+            snake_place_fruit();
+            if sn_speed > 70 { sn_speed = sn_speed - 2; }
+        }
+        if eating == 0 {
+            var j2: i64 = sn_len - 1;
+            while j2 > 0 {
+                sn_set_x(j2, sn_get_x(j2 - 1));
+                sn_set_y(j2, sn_get_y(j2 - 1));
+                j2 = j2 - 1;
+            }
+            sn_set_x(0, hx);
+            sn_set_y(0, hy);
+        }
+    }
+}
+
+pub fn snake_render() {
+    bb_clear(0x00000000);
+    // board border
+    bb_rect(g_ox - 2, g_oy - 2, G_COLS * G_CELL + 4, 2, 0x00404040);
+    bb_rect(g_ox - 2, g_oy + G_ROWS * G_CELL, G_COLS * G_CELL + 4, 2, 0x00404040);
+    bb_rect(g_ox - 2, g_oy, 2, G_ROWS * G_CELL, 0x00404040);
+    bb_rect(g_ox + G_COLS * G_CELL, g_oy, 2, G_ROWS * G_CELL, 0x00404040);
+    // fruit
+    g_cell(sn_fx, sn_fy, 0x00CC2200);
+    // snake: bright head, darker body
+    var i: i64 = 0;
+    while i < sn_len {
+        var col: i64 = 0x00009900;
+        if i == 0 { col = 0x0000FF33; }
+        g_cell(sn_get_x(i), sn_get_y(i), col);
+        i = i + 1;
+    }
+    // HUD
+    bb_text(g_ox, 16, "SCORE", 0x00FFFFFF, 2);
+    bb_num(g_ox + 96, 16, sn_score, 0x00FFFFFF, 2);
+    bb_text(g_ox + 300, 16, "ARROWS OR WASD — ESC EXITS", 0x00808080, 1);
+    fb_present();
+}
+
+pub fn snake_gameover_render() {
+    var px: i64 = g_ox + 60;
+    var py: i64 = g_oy + 160;
+    bb_rect(px, py, 520, 150, 0x00181818);
+    bb_rect(px, py, 520, 2, 0x00CC2200);
+    bb_rect(px, py + 148, 520, 2, 0x00CC2200);
+    bb_text(px + 24, py + 20, "GAME OVER", 0x00FF3333, 3);
+    bb_text(px + 24, py + 90, "SCORE", 0x00FFFFFF, 2);
+    bb_num(px + 120, py + 90, sn_score, 0x00FFFFFF, 2);
+    bb_text(px + 24, py + 126, "R RESTART — ESC SHELL", 0x00808080, 1);
+    fb_present();
+}
+
+// The snake command: the whole game, blocking the shell until ESC
+pub fn cmd_snake() -> void {
+    if fb_active() == 0 {
+        con_puts("\nNo framebuffer — snake needs a graphics mode.\n");
+    }
+    if fb_active() == 1 {
+        p_mem_write8(FB_CONSOLE_FLAG, 0);
+        g_compute_layout();
+        g_seed();
+        snake_reset();
+        sn_lastmove = timer_ticks32();
+        snake_render();
+
+        var quit: i64 = 0;
+        while quit == 0 {
+            // input: consume everything pending
+            var k: i64 = gk_poll();
+            while k != -1 {
+                if k == 27 { quit = 1; }
+                if sn_alive == 1 {
+                    if k == 1 { sn_ndir = 0; }
+                    if k == 119 { sn_ndir = 0; }
+                    if k == 2 { sn_ndir = 2; }
+                    if k == 115 { sn_ndir = 2; }
+                    if k == 3 { sn_ndir = 3; }
+                    if k == 97 { sn_ndir = 3; }
+                    if k == 4 { sn_ndir = 1; }
+                    if k == 100 { sn_ndir = 1; }
+                }
+                if sn_alive == 0 {
+                    if k == 114 {
+                        snake_reset();
+                        sn_lastmove = timer_ticks32();
+                        snake_render();
+                    }
+                }
+                k = gk_poll();
+            }
+
+            var now: i64 = timer_ticks32();
+            if sn_alive == 1 {
+                if (now - sn_lastmove) >= sn_speed {
+                    snake_step();
+                    sn_lastmove = now;
+                    snake_render();
+                    if sn_alive == 0 {
+                        snake_gameover_render();
+                    }
+                }
+            }
+            if sn_tone_until != 0 {
+                if now >= sn_tone_until {
+                    play_mute();
+                    sn_tone_until = 0;
+                }
+            }
+            p_hlt();
+        }
+
+        // Back to the shell: speaker off, console mirror on, screen reset
+        play_mute();
+        fb_console_reset();
+        p_mem_write8(FB_CONSOLE_FLAG, 1);
+        gk_flush();
+        con_putc(10);
+    }
+}
+
+// ─── gfxtest: a static test pattern ──────────────────────────────────────
+pub fn cmd_gfxtest() -> void {
+    if fb_active() == 0 {
+        con_puts("\nNo framebuffer — no graphics mode active.\n");
+    }
+    if fb_active() == 1 {
+        p_mem_write8(FB_CONSOLE_FLAG, 0);
+        bb_clear(0x00000000);
+        // colour bars
+        bb_rect(0, 0, 128, 400, 0x00FFFFFF);
+        bb_rect(128, 0, 128, 400, 0x00FFFF00);
+        bb_rect(256, 0, 128, 400, 0x0000FFFF);
+        bb_rect(384, 0, 128, 400, 0x0000FF00);
+        bb_rect(512, 0, 128, 400, 0x00FF00FF);
+        bb_rect(640, 0, 128, 400, 0x00FF0000);
+        bb_rect(768, 0, 128, 400, 0x000000FF);
+        bb_rect(896, 0, 128, 400, 0x00404040);
+        // grey gradient
+        var x: i64 = 0;
+        while x < 1024 {
+            var shade: i64 = (x * 255) / 1024;
+            var col: i64 = (shade << 16) | (shade << 8) | shade;
+            bb_rect(x, 420, 1, 60, col);
+            x = x + 1;
+        }
+        bb_text(248, 520, "FIDES OS GRAPHICS", 0x00FFFFFF, 3);
+        bb_text(248, 590, "BGA LINEAR FRAMEBUFFER — BACK BUFFER PRESENTED", 0x0000FF00, 1);
+        bb_text(248, 620, "PRESS ANY KEY", 0x00808080, 1);
+        fb_present();
+
+        gk_flush();
+        var k: i64 = 0;
+        while k <= 0 {
+            p_hlt();
+            k = gk_poll();
+        }
+        fb_console_reset();
+        p_mem_write8(FB_CONSOLE_FLAG, 1);
+        gk_flush();
+        con_putc(10);
+    }
+}
+
+// ─── gfxdemo: bouncing balls until a keypress ────────────────────────────
+pub fn cmd_gfxdemo() -> void {
+    if fb_active() == 0 {
+        con_puts("\nNo framebuffer — no graphics mode active.\n");
+    }
+    if fb_active() == 1 {
+        p_mem_write8(FB_CONSOLE_FLAG, 0);
+        g_seed();
+        var w: i64 = p_mem_read32(FB_WIDTH);
+        var h: i64 = p_mem_read32(FB_HEIGHT);
+        var bx1: i64 = 100;
+        var by1: i64 = 100;
+        var vx1: i64 = 7;
+        var vy1: i64 = 4;
+        var bx2: i64 = 500;
+        var by2: i64 = 300;
+        var vx2: i64 = -5;
+        var vy2: i64 = 6;
+        var bx3: i64 = 300;
+        var by3: i64 = 600;
+        var vx3: i64 = 4;
+        var vy3: i64 = -7;
+        var size: i64 = 48;
+        var frames: i64 = 0;
+        var lastframe: i64 = timer_ticks32();
+
+        gk_flush();
+        var quit: i64 = 0;
+        while quit == 0 {
+            var k: i64 = gk_poll();
+            while k != -1 {
+                if k > 0 { quit = 1; }
+                k = gk_poll();
+            }
+            var now: i64 = timer_ticks32();
+            if (now - lastframe) >= 16 {
+                lastframe = now;
+                frames = frames + 1;
+                // move and bounce
+                bx1 = bx1 + vx1;
+                by1 = by1 + vy1;
+                if bx1 < 0 { bx1 = 0; vx1 = 0 - vx1; }
+                if by1 < 0 { by1 = 0; vy1 = 0 - vy1; }
+                if bx1 > w - size { bx1 = w - size; vx1 = 0 - vx1; }
+                if by1 > h - size { by1 = h - size; vy1 = 0 - vy1; }
+                bx2 = bx2 + vx2;
+                by2 = by2 + vy2;
+                if bx2 < 0 { bx2 = 0; vx2 = 0 - vx2; }
+                if by2 < 0 { by2 = 0; vy2 = 0 - vy2; }
+                if bx2 > w - size { bx2 = w - size; vx2 = 0 - vx2; }
+                if by2 > h - size { by2 = h - size; vy2 = 0 - vy2; }
+                bx3 = bx3 + vx3;
+                by3 = by3 + vy3;
+                if bx3 < 0 { bx3 = 0; vx3 = 0 - vx3; }
+                if by3 < 0 { by3 = 0; vy3 = 0 - vy3; }
+                if bx3 > w - size { bx3 = w - size; vx3 = 0 - vx3; }
+                if by3 > h - size { by3 = h - size; vy3 = 0 - vy3; }
+
+                bb_clear(0x00001018);
+                bb_rect(bx1, by1, size, size, 0x00FF3300);
+                bb_rect(bx2, by2, size, size, 0x0000FF33);
+                bb_rect(bx3, by3, size, size, 0x003333FF);
+                bb_text(24, 16, "FIDES OS GFXDEMO — ANY KEY EXITS", 0x00FFFFFF, 2);
+                bb_text(24, 60, "FRAMES", 0x00808080, 1);
+                bb_num(90, 60, frames, 0x00808080, 1);
+                fb_present();
+            }
+            p_hlt();
+        }
+        fb_console_reset();
+        p_mem_write8(FB_CONSOLE_FLAG, 1);
+        gk_flush();
+        con_putc(10);
+    }
+}

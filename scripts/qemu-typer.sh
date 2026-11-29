@@ -2,18 +2,99 @@
 # qemu-try.sh as `sh -s`; carriage returns are stripped before that).
 #
 # Usage (positional): <kernel.bin> <log> <boot quarter-seconds> <settle
-#   quarter-seconds> <file of commands, one per line> [QEMU arguments...]
+#   quarter-seconds> <file of commands, one per line> <quarter-seconds before
+#   QEMU is closed> [QEMU arguments...]
 # Boots the kernel with the serial port written to the log. QEMU's monitor,
 # on a FIFO, types each command line at the PS/2 keyboard once the shell's
 # prompt "> " is at the end of the log, and waits for the log to stop
 # growing before the next one.
-bin=$1; log=$2; bq=$3; sq=$4; cmds=$5
-shift 5
-rm -f "$log"
+#
+# A line of the command file is typed as a shell command, unless it starts
+# with "@" (it goes to QEMU's monitor as it is: mouse_move, mouse_button,
+# screendump ...; "@BUILD" in it names the directory of the log; "@sleep N"
+# waits N seconds; "@run PROGRAM" runs PROGRAM next to QEMU — a client of
+# something the kernel serves — with QEMU_LOG naming the live serial log,
+# and waits for it to end; what it prints joins the log at the end) or
+# with "!" (it is typed at what is running, a user program that reads the
+# keyboard: there is no prompt then, only the log to be still).
+bin=$1; hostlog=$2; bq=$3; sq=$4; cmds=$5; tq=$6
+shift 6
+# QEMU arguments that name files (a disk image: "file=disk.img") are relative
+# to the kernel's directory, the work directory of qemu-try.sh
+cd "$(dirname "$hostlog")" || exit 1
+if [ "$bin" != none ]; then cd "$(dirname "$bin")" || exit 1; fi
+# Everything QEMU reads or writes lives in WSL's own filesystem while it runs,
+# and goes to the host paths at the end. Through /mnt/c (9p) a file made on
+# the Windows side just now can still be "missing" when it is looked up by
+# name, and every byte of the log is a write over it. So the kernel and the
+# files the arguments name are copied here first.
+# (No argument holds spaces: the list goes through a file, one a line.)
+local_dir=$(mktemp -d) || exit 1
+# A file made on the Windows side just now can be "missing" by name for a
+# moment when it is looked up from this side: a few tries
+copy_in() {
+  try=0
+  while [ $try -lt 8 ]; do
+    if cp "$1" "$2" 2>/dev/null; then return 0; fi
+    sleep 1
+    try=$((try + 1))
+  done
+  return 1
+}
+if [ "$bin" != none ]; then
+  copy_in "$bin" "$local_dir/kernel.bin" || { echo "qemu-typer: cannot read $bin" >&2; exit 2; }
+  bin=$local_dir/kernel.bin
+fi
+argfile=$local_dir/args
+: > "$argfile"
+for arg in "$@"; do
+  case "$arg" in
+    file=*)
+      # The name ends at the first comma: the rest of the option follows it
+      path=${arg#file=}
+      rest=${path#*,}
+      path=${path%%,*}
+      case "$path" in
+        /*) ;;
+        *) if copy_in "$path" "$local_dir/"; then
+             arg="file=$local_dir/$(basename "$path")"
+             if [ "$rest" != "$path" ]; then arg="$arg,$rest"; fi
+           fi ;;
+      esac ;;
+  esac
+  printf '%s\n' "$arg" >> "$argfile"
+done
+set -- $(cat "$argfile")
+log=$(mktemp); qlog=$(mktemp)
+rm -f "$hostlog" "$hostlog.qemu" "$hostlog.clients"
 fifo=$(mktemp -u); mkfifo "$fifo" || exit 1
-qemu-system-x86_64 -kernel "$bin" -m 256 -display none -no-reboot \
-  -serial "file:$log" -device isa-debug-exit,iobase=0xf4,iosize=0x01 \
-  "$@" -monitor stdio < "$fifo" > "$log.qemu" 2>&1 &
+# QEMU gone (the guest reset with -no-reboot): writing to it must not end
+# this script before the log is copied out
+trap "" PIPE
+if [ "$bin" = none ]; then
+  # No kernel of ours is handed to QEMU: the firmware boots what the
+  # arguments name. That is UEFI (qemu-try.sh with UEFI=1), started from
+  # OVMF, QEMU's UEFI firmware, with a q35 machine and a copy of its
+  # variables that may be written.
+  vars=$local_dir/ovmf-vars.fd
+  if [ ! -f /usr/share/OVMF/OVMF_CODE_4M.fd ]; then
+    echo "qemu-typer: no UEFI firmware: /usr/share/OVMF/OVMF_CODE_4M.fd is missing" >&2
+    exit 2
+  fi
+  cp /usr/share/OVMF/OVMF_VARS_4M.fd "$vars"
+  # A q35 machine with a USB 3 controller, as a laptop has: the stick is
+  # read through it, by the firmware's own USB driver
+  qemu-system-x86_64 -machine q35 -device qemu-xhci \
+    -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+    -drive if=pflash,format=raw,file="$vars" \
+    -m 256 -display none -no-reboot \
+    -serial "file:$log" -device isa-debug-exit,iobase=0xf4,iosize=0x01 \
+    "$@" -monitor stdio < "$fifo" > "$qlog" 2>&1 &
+else
+  qemu-system-x86_64 -kernel "$bin" -m 256 -display none -no-reboot \
+    -serial "file:$log" -device isa-debug-exit,iobase=0xf4,iosize=0x01 \
+    "$@" -monitor stdio < "$fifo" > "$qlog" 2>&1 &
+fi
 p=$!
 
 size() { n=0; [ -f "$log" ] && n=$(wc -c < "$log"); echo $n; }
@@ -32,9 +113,14 @@ still() {
 }
 prompt() {
   i=0
+  # A prompt ends in "> " — the kernel shell's and the UEFI firmware's own
+  # shell's, which follows it with terminal control sequences (ESC [ ...),
+  # left out of the comparison
   while [ $i -lt $bq ]; do
     alive || return 1
-    [ -f "$log" ] && [ "$(tail -c 2 "$log")" = "> " ] && return 0
+    if [ -f "$log" ] && [ "$(tail -c 16 "$log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' | tail -c 2)" = "> " ]; then
+      return 0
+    fi
     sleep 0.25; i=$((i + 1))
   done
   return 1
@@ -54,26 +140,77 @@ key() {
     '[') echo bracket_left ;; ']') echo bracket_right ;;
     '{') echo shift-bracket_left ;; '}') echo shift-bracket_right ;;
     "$bslash") echo backslash ;;
+    [A-Z]) echo "shift-$(echo "$1" | tr 'A-Z' 'a-z')" ;;
     *) echo "$1" ;;
   esac
 }
+type_line() {
+  i=0
+  # Each key is held 40 ms and released before the next: with the default
+  # hold (100 ms) keys would overlap, and the UEFI firmware's shell drops
+  # keys that do
+  while [ $i -lt ${#line} ]; do
+    echo "sendkey $(key "$(printf '%s' "$line" | cut -c $((i + 1)))") 40"
+    sleep 0.05
+    i=$((i + 1))
+  done
+}
 {
   if prompt; then
+    # A prompt seen is not a prompt ready (the UEFI shell, for one, counts
+    # down before it takes a key): first the screen must go still
+    still $((sq * 2))
     while IFS= read -r line || [ -n "$line" ]; do
       [ -z "$line" ] && continue
-      i=0
-      while [ $i -lt ${#line} ]; do
-        echo "sendkey $(key "$(printf '%s' "$line" | cut -c $((i + 1)))")"
-        sleep 0.05
-        i=$((i + 1))
-      done
-      echo "sendkey ret"
-      still $bq || break
+      cmd=${line#@}
+      case "$cmd" in
+        *'@BUILD'*)
+          pre=${cmd%%@BUILD*}; post=${cmd#*@BUILD}
+          cmd="$pre$(dirname "$hostlog")$post" ;;
+      esac
+      case "$line" in
+        '@sleep '*) sleep "${line#@sleep }" ;;
+        '@run '*)
+          # A client of the kernel's servers, on this side of QEMU. The
+          # line after it waits until the program has ended (the kernel's
+          # answer is what it waits for)
+          QEMU_LOG=$log sh -c "${line#@run }" </dev/null >> "$hostlog.clients" 2>&1 &
+          cpid=$!
+          while alive && kill -0 $cpid 2>/dev/null; do sleep 0.25; done
+          still $sq ;;
+        '@'*) echo "$cmd"; sleep 0.5 ;;
+        '!'*)
+          # A program that keeps printing never lets the log go still: a
+          # short wait, then type
+          line=${line#!}
+          still $((sq * 4))
+          type_line; echo "sendkey ret"
+          still $((sq * 4)) ;;
+        *)
+          type_line; echo "sendkey ret"
+          still $bq
+          alive || break ;;
+      esac
     done < "$cmds"
   fi
-  echo quit
+  # (Only while QEMU is there to read it)
+  alive && echo quit
 } > "$fifo"
-j=0; while alive && [ $j -lt 120 ]; do sleep 0.25; j=$((j + 1)); done
+j=0; while alive && [ $j -lt "$tq" ]; do sleep 0.25; j=$((j + 1)); done
 kill $p 2>/dev/null; wait $p 2>/dev/null
 rm -f "$fifo"
+# The host reads the serial log (and, when QEMU itself misbehaves, its own
+# output) after this script ends
+cp "$log" "$hostlog" 2>/dev/null
+cp "$qlog" "$hostlog.qemu" 2>/dev/null
+if [ -f "$hostlog.clients" ]; then
+  {
+    echo
+    echo "===== this side of QEMU (the @run programs) ====="
+    cat "$hostlog.clients"
+  } >> "$hostlog"
+fi
+rm -f "$hostlog.clients"
+rm -rf "$local_dir"
+rm -f "$log" "$qlog"
 exit 0

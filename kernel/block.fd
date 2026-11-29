@@ -1,0 +1,527 @@
+// kernel/block.fd — the machine's disks
+//
+// Every disk the kernel has a driver for is the same thing from here up: a
+// number of 512-byte blocks that can be read and, unless they are mounted
+// read-only, written. The drivers — ata.fd (IDE), ahci.fd (SATA),
+// nvme.fd, xhci.fd (USB sticks) — are asked by this module; the file
+// system (vfs.fd), and nothing else, asks for blocks of what is mounted.
+//
+// What is on a disk: either a volume that starts at its first block, or a
+// partition table naming partitions, each a range of blocks. The old table
+// (MBR) has four entries at the end of the first block; the EFI one (GPT)
+// a header in the second block and a list of entries after it.
+//
+// One partition is mounted at a time, and read-only unless it is mounted
+// "rw" by hand (`mount`): a system that runs from a stick leaves no
+// trace on the disks it finds.
+//
+// The kernel's tables here are pages of the page pool.
+
+module block;
+
+use layout;
+use console;
+use vm;
+use ata;
+use nvme;
+use ahci;
+use xhci;
+
+const BLK_MAX: i64 = 8;             // disks
+const BLK_PARTS: i64 = 8;           // partitions of a disk that are kept
+
+pub const BLK_ATA: i64 = 1;
+pub const BLK_NVME: i64 = 2;
+pub const BLK_USB: i64 = 3;
+pub const BLK_SATA: i64 = 4;
+
+// Of a disk's 256 bytes: [0] kind, [8] unit (which one of its kind),
+// [16] blocks, [24] whether it can be written (1) — then its name (32
+// bytes from 32) and its partitions (8 × 24 bytes from 64: the first
+// block, the number of blocks, and 0 for none, 1 for one that may hold a
+// FAT volume, 2 for any other)
+pub var blk_tab: i64 = 0;
+var b_scratch: i64 = 0;             // a page: a block being looked at
+var b_disks: i64 = 0;
+var b_mounted: i64 = -1;
+var b_mount_start: i64 = 0;
+var b_mount_blocks: i64 = 0;
+var b_mount_rw: i64 = 0;
+
+fn b_disk(n: i64) -> i64 { return blk_tab + n * 256; }
+fn b_part(n: i64, p: i64) -> i64 { return b_disk(n) + 64 + p * 24; }
+
+fn b_pages() -> i64 {
+    if blk_tab == 0 {
+        blk_tab = vm_alloc_page();
+        b_scratch = vm_alloc_page();
+    }
+    if b_scratch == 0 { return -1; }
+    return 0;
+}
+
+// ─── Reading and writing ─────────────────────────────────────────────────
+
+// One block of a disk into buf (512 bytes): 0, or -1
+pub fn blk_read(disk: i64, lba: i64, buf: i64) -> i64 {
+    if disk < 0 || disk >= b_disks { return -1; }
+    var d: i64 = b_disk(disk);
+    var kind: i64 = p_mem_read64(d);
+    var unit: i64 = p_mem_read64(d + 8);
+    if kind == BLK_ATA { return ata_read_sector(lba, buf); }
+    if kind == BLK_NVME { return nvme_read_block(lba, buf); }
+    if kind == BLK_USB { return usb_storage_read(unit, lba, buf); }
+    if kind == BLK_SATA { return ahci_read(unit, lba, buf); }
+    return -1;
+}
+
+// Several blocks of a disk at once, into buf (which must be one run of
+// memory): the number read, or -1
+pub fn blk_read_many(disk: i64, lba: i64, count: i64, buf: i64) -> i64 {
+    if disk < 0 || disk >= b_disks { return -1; }
+    var d: i64 = b_disk(disk);
+    var kind: i64 = p_mem_read64(d);
+    var unit: i64 = p_mem_read64(d + 8);
+    // The drivers that cannot do several at once are asked once a block
+    if kind == BLK_USB { return usb_storage_read_many(unit, lba, count, buf); }
+    if kind == BLK_SATA { return ahci_read_many(unit, lba, count, buf); }
+    var i: i64 = 0;
+    while i < count {
+        if blk_read(disk, lba + i, buf + i * 512) != 0 { return i; }
+        i = i + 1;
+    }
+    return count;
+}
+
+// One block of a disk written from buf: 0, or -1
+pub fn blk_write(disk: i64, lba: i64, buf: i64) -> i64 {
+    if disk < 0 || disk >= b_disks { return -1; }
+    var d: i64 = b_disk(disk);
+    var kind: i64 = p_mem_read64(d);
+    var unit: i64 = p_mem_read64(d + 8);
+    if p_mem_read64(d + 24) != 1 { return -1; }
+    if kind == BLK_ATA { return ata_write_sector(lba, buf); }
+    if kind == BLK_NVME { return nvme_write_block(lba, buf); }
+    if kind == BLK_USB { return usb_storage_write(unit, lba, buf); }
+    if kind == BLK_SATA { return ahci_write(unit, lba, buf); }
+    return -1;
+}
+
+pub fn blk_count() -> i64 { return b_disks; }
+pub fn blk_blocks(disk: i64) -> i64 {
+    if disk < 0 || disk >= b_disks { return 0; }
+    return p_mem_read64(b_disk(disk) + 16);
+}
+pub fn blk_name(disk: i64) -> i64 { return b_disk(disk) + 32; }
+pub fn blk_kind(disk: i64) -> i64 { return p_mem_read64(b_disk(disk)); }
+
+// ─── The disks' names ────────────────────────────────────────────────────
+
+// The kind's name as text
+fn b_kind_name(kind: i64) -> i64 {
+    if kind == BLK_ATA { return "ata" as i64; }
+    if kind == BLK_NVME { return "nvme" as i64; }
+    if kind == BLK_USB { return "usb" as i64; }
+    return "sata" as i64;
+}
+
+// Copy text (to a 0) into dst, one byte at a time
+fn b_text(dst: i64, src: i64) -> void {
+    var i: i64 = 0;
+    while p_mem_read8(src + i) != 0 {
+        p_mem_write8(dst + i, p_mem_read8(src + i));
+        i = i + 1;
+    }
+    p_mem_write8(dst + i, 0);
+}
+
+// ─── Partition tables ────────────────────────────────────────────────────
+
+// Read the partition table of disk `n` into its record. With no table,
+// the whole disk is its partition 0 (and the only one).
+fn b_scan(n: i64) -> void {
+    var i: i64 = 0;
+    while i < BLK_PARTS {
+        p_mem_write64(b_part(n, i) + 16, 0);
+        i = i + 1;
+    }
+    var blocks: i64 = blk_blocks(n);
+    if blk_read(n, 0, b_scratch) != 0 { return; }
+    var at: i64 = 0;
+    var count: i64 = 1;
+    // The signature every partitioned disk (and every FAT volume) has
+    if p_mem_read8(b_scratch + 510) != 0x55 || p_mem_read8(b_scratch + 511) != 0xAA {
+        // Not FAT. An ext2/3/4 volume on the whole disk has no signature in
+        // its first block: its superblock is a kilobyte in (the third
+        // block), with its mark 56 bytes further
+        count = 0;
+        if blk_read(n, 2, b_scratch + 512) == 0 {
+            if p_mem_read8(b_scratch + 512 + 56) == 0x53 && p_mem_read8(b_scratch + 512 + 57) == 0xEF {
+                count = 1;
+            }
+        }
+    }
+    if p_mem_read8(b_scratch + 510) == 0x55 && p_mem_read8(b_scratch + 511) == 0xAA {
+        // The EFI table: "EFI PART" in the second block (kept in the second
+        // half of the page, the first still holding the first block)
+        if blk_read(n, 1, b_scratch + 512) == 0 {
+            if p_mem_read8(b_scratch + 512) == 0x45 && p_mem_read8(b_scratch + 513) == 0x46 &&
+               p_mem_read8(b_scratch + 514) == 0x49 && p_mem_read8(b_scratch + 515) == 0x20 &&
+               p_mem_read8(b_scratch + 516) == 0x50 && p_mem_read8(b_scratch + 517) == 0x41 &&
+               p_mem_read8(b_scratch + 518) == 0x52 && p_mem_read8(b_scratch + 519) == 0x54 {
+                count = b_scan_gpt(n);
+                at = -1;
+            }
+        }
+        if at == 0 {
+            // The old table: four entries, 16 bytes each, from 446
+            var k: i64 = 0;
+            var found: i64 = 0;
+            while k < 4 {
+                var e: i64 = b_scratch + 446 + k * 16;
+                // 0xEE is the EFI table's own placeholder
+                if p_mem_read8(e + 4) != 0 && p_mem_read8(e + 4) != 0xEE {
+                    p_mem_write64(b_part(n, found), p_mem_read32(e + 8));
+                    p_mem_write64(b_part(n, found) + 8, p_mem_read32(e + 12));
+                    var kind: i64 = 2;
+                    var t: i64 = p_mem_read8(e + 4);
+                    // FAT volumes, and Linux's (0x83: ext4 as a rule)
+                    if t == 0x0B || t == 0x0C || t == 0x0E || t == 0xEF || t == 0x83 { kind = 1; }
+                    p_mem_write64(b_part(n, found) + 16, kind);
+                    found = found + 1;
+                }
+                k = k + 1;
+            }
+            if found > 0 { count = found; at = -1; }
+        }
+    }
+    if at == 0 && count == 1 {
+        // One volume, the whole disk
+        p_mem_write64(b_part(n, 0), 0);
+        p_mem_write64(b_part(n, 0) + 8, blocks);
+        p_mem_write64(b_part(n, 0) + 16, 1);
+    }
+}
+
+// The EFI table's entries: where they are is in the header (the second
+// block of the page). Returns how many were kept.
+fn b_scan_gpt(n: i64) -> i64 {
+    var header: i64 = b_scratch + 512;
+    var first: i64 = p_mem_read64(header + 72);
+    var number: i64 = p_mem_read32(header + 80);
+    var size: i64 = p_mem_read32(header + 84);
+    if first < 2 || number < 1 || size < 128 || size > 512 { return 0; }
+    if number > BLK_PARTS { number = BLK_PARTS; }
+    var found: i64 = 0;
+    var i: i64 = 0;
+    while i < number {
+        var e: i64 = i * size;
+        // The entries may run over more than one block
+        if blk_read(n, first + e / 512, b_scratch + 512) != 0 { return found; }
+        e = b_scratch + 512 + (e % 512);
+        // A type of all zero ends the list
+        if p_mem_read32(e) == 0 && p_mem_read32(e + 4) == 0 &&
+           p_mem_read32(e + 8) == 0 && p_mem_read32(e + 12) == 0 {
+            return found;
+        }
+        var start: i64 = p_mem_read64(e + 32);
+        var end: i64 = p_mem_read64(e + 40);
+        var kind: i64 = 2;
+        // An EFI system partition, Microsoft's "basic data" (what a FAT32
+        // partition is called when a PC made it), or Linux's filesystem
+        // partition: may hold a volume this kernel reads
+        if (p_mem_read32(e) == 0xC12A7328 && p_mem_read32(e + 4) == 0x11D2F81F &&
+            p_mem_read32(e + 8) == 0xA0004BBA && p_mem_read8(e + 12) == 0xC9) ||
+           (p_mem_read32(e) == 0xEBD0A0A2 && p_mem_read32(e + 4) == 0x4433B9E5 &&
+            p_mem_read32(e + 8) == 0x6B6B87C0 && p_mem_read8(e + 12) == 0x99) ||
+           (p_mem_read32(e) == 0x0FC63DAF && p_mem_read32(e + 4) == 0x47728483 &&
+            p_mem_read32(e + 8) == 0x693D798E && p_mem_read8(e + 12) == 0xD8) {
+            kind = 1;
+        }
+        p_mem_write64(b_part(n, found), start);
+        p_mem_write64(b_part(n, found) + 8, end - start + 1);
+        p_mem_write64(b_part(n, found) + 16, kind);
+        found = found + 1;
+        i = i + 1;
+    }
+    return found;
+}
+
+// Whether a disk has a table (its partitions are then numbered from 1;
+// a disk that is one volume has the number 0)
+pub fn blk_partitioned(disk: i64) -> i64 {
+    if blk_parts(disk) == 1 && blk_part_start(disk, 0) == 0 { return 0; }
+    return 1;
+}
+
+// The number a partition is called by, from one table entry's number
+pub fn blk_part_number(disk: i64, p: i64) -> i64 {
+    if blk_partitioned(disk) == 1 { return p + 1; }
+    return 0;
+}
+
+// The table entry of the partition a number names, or -1
+pub fn blk_part_index(disk: i64, number: i64) -> i64 {
+    if blk_partitioned(disk) == 0 {
+        if number == 0 { return 0; }
+        return -1;
+    }
+    if number < 1 || number > blk_parts(disk) { return -1; }
+    return number - 1;
+}
+
+// How many partitions of a disk are kept (0: none, or a disk that is not
+// partitioned and holds one volume: then it is partition 0)
+pub fn blk_parts(disk: i64) -> i64 {
+    if disk < 0 || disk >= b_disks { return 0; }
+    var n: i64 = 0;
+    while n < BLK_PARTS {
+        if p_mem_read64(b_part(disk, n) + 16) == 0 { return n; }
+        n = n + 1;
+    }
+    return n;
+}
+
+// Whether partition `p` of a disk may hold a volume this kernel reads
+pub fn blk_part_kind(disk: i64, p: i64) -> i64 {
+    return p_mem_read64(b_part(disk, p) + 16);
+}
+
+pub fn blk_part_start(disk: i64, p: i64) -> i64 { return p_mem_read64(b_part(disk, p)); }
+pub fn blk_part_blocks(disk: i64, p: i64) -> i64 { return p_mem_read64(b_part(disk, p) + 8); }
+
+// ─── Disks ───────────────────────────────────────────────────────────────
+
+// A disk the kernel has a driver for: of `kind`, its driver's unit
+// `unit`, of `blocks` blocks, writable or not. Returns its number, or -1.
+pub fn blk_attach(kind: i64, unit: i64, blocks: i64, writable: i64) -> i64 {
+    if b_pages() != 0 { return -1; }
+    if b_disks >= BLK_MAX { return -1; }
+    var n: i64 = b_disks;
+    var d: i64 = b_disk(n);
+    p_mem_write64(d, kind);
+    p_mem_write64(d + 8, unit);
+    p_mem_write64(d + 16, blocks);
+    p_mem_write64(d + 24, writable);
+    b_text(d + 32, b_kind_name(kind));
+    // The unit's number follows the name
+    var i: i64 = 0;
+    while p_mem_read8(d + 32 + i) != 0 { i = i + 1; }
+    p_mem_write8(d + 32 + i, 48 + unit);
+    p_mem_write8(d + 32 + i + 1, 0);
+    b_disks = b_disks + 1;
+    b_scan(n);
+    return n;
+}
+
+// The disks the drivers found, each one disk here. Called once the
+// drivers are started; a disk with no answer is not attached.
+pub fn blk_attach_ata() -> i64 {
+    if b_pages() != 0 { return -1; }
+    if ata_identify(b_scratch) != 1 { return -1; }
+    var blocks: i64 = p_mem_read64(b_scratch + 200);
+    if blocks < 16 { blocks = p_mem_read32(b_scratch + 120); }
+    if blocks < 16 { return -1; }
+    return blk_attach(BLK_ATA, 0, blocks, 1);
+}
+
+pub fn blk_attach_nvme() -> i64 {
+    if nvme_ready == 0 { return -1; }
+    return blk_attach(BLK_NVME, 0, nvme_blocks(), 1);
+}
+
+pub fn blk_attach_ahci() -> void {
+    var unit: i64 = 0;
+    while unit < ahci_disks() {
+        blk_attach(BLK_SATA, unit, ahci_blocks(unit), 1);
+        unit = unit + 1;
+    }
+}
+
+pub fn blk_attach_usb() -> void {
+    var unit: i64 = 0;
+    while unit < usb_storage_count() {
+        blk_attach(BLK_USB, unit, usb_storage_blocks(unit), 1);
+        unit = unit + 1;
+    }
+}
+
+// ─── Mounting ────────────────────────────────────────────────────────────
+
+// Make a run of blocks of a disk "the disk" to the file system: from its
+// block `start`, `blocks` long, writable or not. Returns 0, or -1.
+pub fn blk_mount(disk: i64, start: i64, blocks: i64, rw: i64) -> i64 {
+    if disk < 0 || disk >= b_disks { return -1; }
+    if rw == 1 && p_mem_read64(b_disk(disk) + 24) != 1 { return -1; }
+    b_mounted = disk;
+    b_mount_start = start;
+    b_mount_blocks = blocks;
+    b_mount_rw = rw;
+    return 0;
+}
+
+pub fn blk_unmount() -> void {
+    b_mounted = -1;
+    b_mount_rw = 0;
+}
+
+pub fn blk_mounted() -> i64 { return b_mounted; }
+pub fn blk_mount_start_block() -> i64 { return b_mount_start; }
+pub fn blk_mount_blocks() -> i64 { return b_mount_blocks; }
+pub fn blk_mount_writable() -> i64 { return b_mount_rw; }
+
+// One block of what is mounted: 0, or -1
+pub fn blk_mounted_read(lba: i64, buf: i64) -> i64 {
+    if b_mounted < 0 { return -1; }
+    if lba < 0 || lba >= b_mount_blocks { return -1; }
+    return blk_read(b_mounted, b_mount_start + lba, buf);
+}
+
+// Several blocks of what is mounted
+pub fn blk_mounted_read_many(lba: i64, count: i64, buf: i64) -> i64 {
+    if b_mounted < 0 { return -1; }
+    if lba < 0 || lba + count > b_mount_blocks { return -1; }
+    return blk_read_many(b_mounted, b_mount_start + lba, count, buf);
+}
+
+// One block of what is mounted, written: refused unless mounted writable
+pub fn blk_mounted_write(lba: i64, buf: i64) -> i64 {
+    if b_mounted < 0 || b_mount_rw != 1 { return -1; }
+    if lba < 0 || lba >= b_mount_blocks { return -1; }
+    return blk_write(b_mounted, b_mount_start + lba, buf);
+}
+
+// ─── The commands ────────────────────────────────────────────────────────
+
+// A number of blocks as text: in GB if a GB or more, else in MB
+fn b_show_blocks(blocks: i64) -> void {
+    if blocks >= 2097152 {
+        print_dec(blocks / 2048 / 1024);
+        con_puts(" GB");
+    } else {
+        print_dec(blocks / 2048);
+        con_puts(" MB");
+    }
+}
+
+// `disks`: the disks, their partitions, and what is mounted
+pub fn cmd_disks() -> void {
+    con_putc(10);
+    if b_disks == 0 {
+        con_puts("No disk found\n");
+        return;
+    }
+    var n: i64 = 0;
+    while n < b_disks {
+        con_putc(32);
+        con_putc(32);
+        print_dec(n);
+        con_putc(32);
+        con_putz(blk_name(n));
+        con_puts(", ");
+        b_show_blocks(blk_blocks(n));
+        con_putc(10);
+        var parts: i64 = blk_parts(n);
+        var p: i64 = 0;
+        while p < parts {
+            con_puts("      ");
+            print_dec(blk_part_number(n, p));
+            con_puts(": ");
+            b_show_blocks(blk_part_blocks(n, p));
+            con_puts(", from block ");
+            print_dec(blk_part_start(n, p));
+            if blk_part_kind(n, p) == 1 { con_puts(", may hold a volume"); }
+            if b_mounted == n && b_mount_start == blk_part_start(n, p) { con_puts("  <- mounted"); }
+            con_putc(10);
+            p = p + 1;
+        }
+        n = n + 1;
+    }
+}
+
+// `mount` says what is mounted; `mount <disk> <partition> ro|rw` mounts
+// a partition of a disk, as `disks` numbers them (a disk that is one
+// volume is partition 0). The file system is restarted on it by the
+// shell. Returns 0 when something was mounted, -1 when not.
+pub fn cmd_mount(input_len: i64) -> i64 {
+    con_putc(10);
+    if b_disks == 0 {
+        con_puts("No disk found\n");
+        return -1;
+    }
+    // What is given: the disk's number, the partition's, then the mode
+    var disk: i64 = -1;
+    var part: i64 = -1;
+    var rw: i64 = 0;
+    var at: i64 = 5;
+    var which: i64 = 0;
+    while at < input_len {
+        var c: i64 = input_get(at);
+        if c >= 48 && c <= 57 {
+            var value: i64 = c - 48;
+            if which == 0 {
+                if disk < 0 { disk = 0; }
+                disk = disk * 10 + value;
+            }
+            if which == 1 {
+                if part < 0 { part = 0; }
+                part = part * 10 + value;
+            }
+        } else {
+            // A space after a number ends it
+            if c == 32 {
+                if which < 2 {
+                    if disk >= 0 && which == 0 { which = 1; }
+                    if part >= 0 && which == 1 { which = 2; }
+                }
+            }
+            if which == 2 {
+                if c == 119 || c == 87 { rw = 1; }
+            }
+        }
+        at = at + 1;
+    }
+    if disk < 0 {
+        // What is mounted
+        if b_mounted < 0 {
+            con_puts("Nothing is mounted. `mount <disk> <partition> ro|rw` mounts one (disks lists them)\n");
+        } else {
+            con_puts("Mounted: partition ");
+            print_dec(blk_mounted_partition());
+            con_puts(" of ");
+            con_putz(blk_name(b_mounted));
+            con_puts(", ");
+            if b_mount_rw == 1 { con_puts("writable"); } else { con_puts("read-only"); }
+            con_putc(10);
+        }
+        return -1;
+    }
+    if disk >= b_disks { con_puts("No such disk (disks lists them)\n"); return -1; }
+    if part < 0 { part = 0; }
+    var index: i64 = blk_part_index(disk, part);
+    if index < 0 { con_puts("No such partition (disks lists them)\n"); return -1; }
+    if rw == 1 && p_mem_read64(b_disk(disk) + 24) != 1 { con_puts("That disk cannot be written\n"); return -1; }
+    blk_mount(disk, blk_part_start(disk, index), blk_part_blocks(disk, index), rw);
+    return 0;
+}
+
+// Which partition of its disk is mounted (0 for a disk that is one volume)
+pub fn blk_mounted_partition() -> i64 {
+    var p: i64 = 0;
+    while p < blk_parts(b_mounted) {
+        if blk_part_start(b_mounted, p) == b_mount_start { return blk_part_number(b_mounted, p); }
+        p = p + 1;
+    }
+    return 0;
+}
+
+// The name a disk's partition is called by, as text at `out` (16 bytes):
+// the disk's name, a dot, the partition's number
+pub fn blk_part_name(disk: i64, part: i64, out: i64) -> void {
+    b_text(out, blk_name(disk));
+    var i: i64 = 0;
+    while p_mem_read8(out + i) != 0 { i = i + 1; }
+    p_mem_write8(out + i, 46);
+    p_mem_write8(out + i + 1, 48 + part);
+    p_mem_write8(out + i + 2, 0);
+}

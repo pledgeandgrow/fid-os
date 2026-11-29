@@ -17,6 +17,7 @@ module vm;
 
 use layout;
 use console;
+use boot;
 
 // The kernel's tables (fixed by the boot code)
 pub const KERNEL_PML4: i64 = 0x70000;
@@ -28,7 +29,7 @@ pub const PTE_WRITE: i64 = 0x02;
 pub const PTE_USER: i64 = 0x04;
 pub const PTE_PCD: i64 = 0x10;
 pub const PTE_HUGE: i64 = 0x80;
-pub const PTE_ADDR: i64 = 0xFFFFFFFFFFFFF000;      // a table's address
+pub const PTE_ADDR: i64 = 0x000FFFFFFFFFF000;      // an entry's address field: bits 12 to 51 (bit 63 is no-execute)
 pub const PTE_2MB_ADDR: i64 = 0xFFFFFFFFFFE00000;  // a 2 MB page's address
 
 // Address of the PD entry that maps vaddr in the tables whose PML4 is at
@@ -76,6 +77,16 @@ pub fn cmd_vm() -> void {
     con_putc(10);
     con_puts("PML4[0]: ");
     print_hex(p_mem_read64(KERNEL_PML4));
+    con_putc(10);
+    // What the processor is told: no-execute (NXE), SMEP, SMAP (CR4)
+    var cr4: i64 = p_cr4_read();
+    con_puts("CR4: ");
+    print_hex(cr4);
+    if (cr4 & (1 << 20)) != 0 { con_puts("  SMEP on"); } else { con_puts("  SMEP off"); }
+    if (cr4 & (1 << 21)) != 0 { con_puts(", SMAP on"); } else { con_puts(", SMAP off"); }
+    con_putc(10);
+    con_puts("CPUID leaf 7 ebx: ");
+    print_hex(vm_cpu_leaf7());
     con_putc(10);
 
     var alias: i64 = 0x80000000;
@@ -135,7 +146,16 @@ fn pt_alloc() -> i64 {
     if addr != 0 {
         pt_free_head = p_mem_read64(addr);
     } else {
-        if pt_pool_next >= PT_POOL_END { return 0; }
+        // Past any page the firmware still holds (boot.fd)
+        while pt_pool_next < PT_POOL_END && boot_keeps(pt_pool_next, 0x1000) != 0 {
+            pt_pool_next = pt_pool_next + 0x1000;
+        }
+        if pt_pool_next >= PT_POOL_END {
+            // Used up, or held by the firmware (a UEFI firmware keeps what it
+            // needs where this pool is on some machines): a page of the
+            // general pool serves. It is not given back (only the pool's are)
+            return vm_alloc_page();
+        }
         addr = pt_pool_next;
         pt_pool_next = pt_pool_next + 0x1000;
     }
@@ -283,10 +303,13 @@ pub fn cmd_vm_proc() -> void {
         return;
     }
 
-    // A user page at 0x40000000 backed by physical 0x500000
+    // A user page at 0x40000000 backed by physical 0xA00000: mappings are
+    // 2 MB pages, so the backing page must be 2 MB-aligned. Nothing else
+    // uses the memory between 9 MB and the kernel image.
     var user_page: i64 = 0x40000000;
-    var r: i64 = vm_map_user(pml4_2, user_page, 0x500000, 0);
-    con_puts("map 0x40000000 -> 0x500000 in slot 2: ");
+    var backing: i64 = 0xA00000;
+    var r: i64 = vm_map_user(pml4_2, user_page, backing, 0);
+    con_puts("map 0x40000000 -> 0xa00000 in slot 2: ");
     print_dec(r);
     con_putc(10);
 
@@ -307,11 +330,11 @@ pub fn cmd_vm_proc() -> void {
         p_mem_write64(user_page, 0x12345678);
         p_cr3_write(old_cr3);
         var seen: i64 = 0;
-        if p_mem_read64(0x500000) == 0x12345678 { seen = 1; }
-        con_puts("write in slot 2's space found at physical 0x500000: ");
+        if p_mem_read64(backing) == 0x12345678 { seen = 1; }
+        con_puts("write in slot 2's space found at physical 0xa00000: ");
         print_dec(seen);
         con_putc(10);
-        p_mem_write64(0x500000, 0);
+        p_mem_write64(backing, 0);
     }
 
     vm_destroy_address_space(2);
@@ -319,4 +342,423 @@ pub fn cmd_vm_proc() -> void {
     con_puts("slot 2 after destroy: ");
     print_hex(vm_get_pml4(2));
     con_putc(10);
+}
+
+// ─── Pages of 4 KB ──────────────────────────────────────────────────────
+// The boot code maps the first 4 GB in pages of 2 MB. To map single pages,
+// the PD entry of the 2 MB page that holds an address is replaced by a page
+// table mapping the same 2 MB as 512 pages of 4 KB (so nothing that was
+// mapped stops being), and the entry for that address is then set.
+
+// In the tables whose PML4 is at pml4, the page table of the 2 MB page
+// holding vaddr: an existing one, or a new one that replaces a 2 MB page.
+// 0 if a level above is missing, if the address is in a 1 GB page, or if
+// the pool of page-table pages is exhausted.
+fn pt_for(pml4: i64, vaddr: i64) -> i64 {
+    var pml4_idx: i64 = (vaddr >> 39) & 0x1FF;
+    var pdpt_idx: i64 = (vaddr >> 30) & 0x1FF;
+    var pd_idx: i64 = (vaddr >> 21) & 0x1FF;
+    var pdpt_entry: i64 = p_mem_read64(pml4 + pml4_idx * 8);
+    if (pdpt_entry & PTE_PRESENT) == 0 { return 0; }
+    var pdpt: i64 = pdpt_entry & PTE_ADDR;
+    var pd_entry: i64 = p_mem_read64(pdpt + pdpt_idx * 8);
+    if (pd_entry & PTE_HUGE) != 0 { return 0; }  // a 1 GB page
+    if (pd_entry & PTE_PRESENT) == 0 { return 0; }
+    var pt_slot: i64 = (pd_entry & PTE_ADDR) + pd_idx * 8;
+    var pt_entry: i64 = p_mem_read64(pt_slot);
+    if (pt_entry & PTE_HUGE) != 0 {
+        // One 2 MB page so far: a page table with the same mapping replaces it
+        var pt: i64 = pt_alloc();
+        if pt == 0 { return 0; }
+        var base: i64 = pt_entry & PTE_2MB_ADDR;
+        var i: i64 = 0;
+        while i < 512 {
+            p_mem_write64(pt + i * 8, (base + i * 0x1000) | PTE_PRESENT | PTE_WRITE);
+            i = i + 1;
+        }
+        p_mem_write64(pt_slot, pt | PTE_PRESENT | PTE_WRITE);
+        return pt;
+    }
+    if (pt_entry & PTE_PRESENT) == 0 { return 0; }
+    return pt_entry & PTE_ADDR;
+}
+
+// Map one page of 4 KB in the tables whose PML4 is at pml4: vaddr and paddr
+// are rounded down to a page. With `user`, ring 3 may use the page.
+// Returns 0, or -1 (see pt_for).
+pub fn vm_map_page(pml4: i64, vaddr: i64, paddr: i64, user: i64) -> i64 {
+    var pt: i64 = pt_for(pml4, vaddr);
+    if pt == 0 { return -1; }
+    var flags: i64 = PTE_PRESENT | PTE_WRITE;
+    if user != 0 { flags = flags | PTE_USER; }
+    p_mem_write64(pt + ((vaddr >> 12) & 0x1FF) * 8, (paddr & PTE_ADDR) | flags);
+    if p_cr3_read() == pml4 { p_invlpg(vaddr); }
+    return 0;
+}
+
+// Remove the mapping of the page holding vaddr
+pub fn vm_unmap_page(pml4: i64, vaddr: i64) -> i64 {
+    var pt: i64 = pt_for(pml4, vaddr);
+    if pt == 0 { return -1; }
+    p_mem_write64(pt + ((vaddr >> 12) & 0x1FF) * 8, 0);
+    if p_cr3_read() == pml4 { p_invlpg(vaddr); }
+    return 0;
+}
+
+// Whether vaddr's page is mapped in the tables whose PML4 is at pml4, and
+// for ring 3 if `user` is set
+pub fn vm_is_mapped(pml4: i64, vaddr: i64, user: i64) -> i64 {
+    var pml4_idx: i64 = (vaddr >> 39) & 0x1FF;
+    var pdpt_idx: i64 = (vaddr >> 30) & 0x1FF;
+    var pd_idx: i64 = (vaddr >> 21) & 0x1FF;
+    var e: i64 = p_mem_read64(pml4 + pml4_idx * 8);
+    if (e & PTE_PRESENT) == 0 { return 0; }
+    if user != 0 && (e & PTE_USER) == 0 { return 0; }
+    e = p_mem_read64((e & PTE_ADDR) + pdpt_idx * 8);
+    if (e & PTE_PRESENT) == 0 { return 0; }
+    if (e & PTE_HUGE) != 0 { return 0; }
+    if user != 0 && (e & PTE_USER) == 0 { return 0; }
+    e = p_mem_read64((e & PTE_ADDR) + pd_idx * 8);
+    if (e & PTE_HUGE) != 0 { return 0; }
+    if (e & PTE_PRESENT) == 0 { return 0; }
+    if user != 0 && (e & PTE_USER) == 0 { return 0; }
+    e = p_mem_read64((e & PTE_ADDR) + ((vaddr >> 12) & 0x1FF) * 8);
+    if (e & PTE_PRESENT) == 0 { return 0; }
+    if user != 0 && (e & PTE_USER) == 0 { return 0; }
+    return 1;
+}
+
+// ─── Pages of memory for mappings ───────────────────────────────────────
+// Memory that nothing else uses (LM_PAGE_POOL), handed out one page at a
+// time for mappings that need their own backing: a program's mmap.
+
+pub const PAGE_POOL_BASE: i64 = LM_PAGE_POOL;
+pub const PAGE_POOL_COUNT: i64 = 8192;           // 8192 × 4 KB = 32 MB
+pub const PAGE_POOL_BITMAP: i64 = LM_PAGE_POOL_BITMAP;
+pub var page_pool_ready: i64 = 0;
+
+// A zeroed page of memory: its physical address, or 0 when none is left
+pub fn vm_alloc_page() -> i64 {
+    if page_pool_ready == 0 {
+        var i: i64 = 0;
+        while i < PAGE_POOL_COUNT / 8 {
+            p_mem_write8(PAGE_POOL_BITMAP + i, 0);
+            i = i + 1;
+        }
+        // Pages the firmware still holds (boot.fd) are never given out:
+        // marked as in use from the start
+        i = 0;
+        while i < PAGE_POOL_COUNT {
+            if boot_keeps(PAGE_POOL_BASE + i * 0x1000, 0x1000) != 0 {
+                var b: i64 = p_mem_read8(PAGE_POOL_BITMAP + i / 8);
+                p_mem_write8(PAGE_POOL_BITMAP + i / 8, b | (1 << (i % 8)));
+            }
+            i = i + 1;
+        }
+        page_pool_ready = 1;
+    }
+    var i: i64 = 0;
+    while i < PAGE_POOL_COUNT {
+        var byte: i64 = p_mem_read8(PAGE_POOL_BITMAP + i / 8);
+        if (byte & (1 << (i % 8))) == 0 {
+            p_mem_write8(PAGE_POOL_BITMAP + i / 8, byte | (1 << (i % 8)));
+            var addr: i64 = PAGE_POOL_BASE + i * 0x1000;
+            var j: i64 = 0;
+            while j < 4096 {
+                p_mem_write8(addr + j, 0);
+                j = j + 1;
+            }
+            return addr;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Give a page back
+pub fn vm_free_page(addr: i64) -> void {
+    if addr < PAGE_POOL_BASE { return; }
+    var i: i64 = (addr - PAGE_POOL_BASE) / 0x1000;
+    if i >= PAGE_POOL_COUNT { return; }
+    var byte: i64 = p_mem_read8(PAGE_POOL_BITMAP + i / 8);
+    p_mem_write8(PAGE_POOL_BITMAP + i / 8, byte & ~(1 << (i % 8)));
+}
+
+// Pages of the pool that are free
+pub fn vm_free_pages() -> i64 {
+    var total: i64 = 0;
+    var i: i64 = 0;
+    while i < PAGE_POOL_COUNT {
+        var byte: i64 = p_mem_read8(PAGE_POOL_BITMAP + i / 8);
+        if (byte & (1 << (i % 8))) == 0 { total = total + 1; }
+        i = i + 1;
+    }
+    return total;
+}
+
+// The physical address a virtual address is mapped to in the tables whose
+// PML4 is at pml4, or -1 if it is not mapped
+pub fn vm_physical(pml4: i64, vaddr: i64) -> i64 {
+    var pml4_idx: i64 = (vaddr >> 39) & 0x1FF;
+    var pdpt_idx: i64 = (vaddr >> 30) & 0x1FF;
+    var pd_idx: i64 = (vaddr >> 21) & 0x1FF;
+    var e: i64 = p_mem_read64(pml4 + pml4_idx * 8);
+    if (e & PTE_PRESENT) == 0 { return -1; }
+    e = p_mem_read64((e & PTE_ADDR) + pdpt_idx * 8);
+    if (e & PTE_PRESENT) == 0 { return -1; }
+    if (e & PTE_HUGE) != 0 { return -2; }  // a 1 GB page
+    e = p_mem_read64((e & PTE_ADDR) + pd_idx * 8);
+    if (e & PTE_PRESENT) == 0 { return -1; }
+    if (e & PTE_HUGE) != 0 { return (e & PTE_2MB_ADDR) | (vaddr & 0x1FFFFF); }
+    e = p_mem_read64((e & PTE_ADDR) + ((vaddr >> 12) & 0x1FF) * 8);
+    if (e & PTE_PRESENT) == 0 { return -1; }
+    return (e & PTE_ADDR) | (vaddr & 0xFFF);
+}
+
+// ─── The user address space ─────────────────────────────────────────────
+// The compiler's boot code leaves a page-table set at 0x72000-0x75FFF for
+// ring 3 (p_enter_user_mode loads it), with two pages mapped in it. It is
+// rebuilt here as a user address space: the kernel's whole map, which ring 3
+// may not touch, and for the program, at the start of memory, pages of its
+// own (user.fd says which).
+
+pub const USER_PML4: i64 = 0x72000;
+pub const USER_PDPT: i64 = 0x73000;
+pub const USER_PD: i64 = 0x74000;
+pub const USER_PT: i64 = 0x75000;
+// The kernel's page directory of the first gigabyte, which the user tables copy
+pub const KERNEL_PD0: i64 = 0x76000;
+
+pub fn vm_setup_user_space() -> void {
+    // Above the first 2 MB of memory: the kernel's tables, as they are
+    var i: i64 = 1;
+    while i < 512 {
+        p_mem_write64(USER_PML4 + i * 8, p_mem_read64(KERNEL_PML4 + i * 8));
+        p_mem_write64(USER_PDPT + i * 8, p_mem_read64(KERNEL_PDPT + i * 8));
+        p_mem_write64(USER_PD + i * 8, p_mem_read64(KERNEL_PD0 + i * 8));
+        i = i + 1;
+    }
+    var user_table: i64 = PTE_PRESENT | PTE_WRITE | PTE_USER;
+    p_mem_write64(USER_PML4, USER_PDPT | user_table);
+    p_mem_write64(USER_PDPT, USER_PD | user_table);
+    p_mem_write64(USER_PD, USER_PT | user_table);
+    // The first 2 MB in pages of 4 KB: the kernel's low memory, among it
+    // the IDT and the TSS that an interrupt from ring 3 needs, for ring 0
+    // only. Page 0 is among them: the prologue the compiler gives the
+    // handlers of exceptions with an error code stores the code at 0x510
+    // before anything else runs, and a fault in a program must not fault
+    // again there. Ring 3 cannot read or write it, so a null pointer in a
+    // program still faults.
+    var i: i64 = 0;
+    while i < 512 {
+        p_mem_write64(USER_PT + i * 8, (i * 0x1000) | PTE_PRESENT | PTE_WRITE);
+        i = i + 1;
+    }
+}
+
+// Let ring 3 use the page at vaddr (in the first 2 MB), backed as it is
+pub fn vm_grant_user_page(vaddr: i64) -> void {
+    p_mem_write64(USER_PT + ((vaddr >> 12) & 0x1FF) * 8,
+                  (vaddr & PTE_ADDR) | PTE_PRESENT | PTE_WRITE | PTE_USER);
+    p_invlpg(vaddr);
+}
+
+// `mmap`: three pages of memory that nothing else uses, mapped in pages of
+// 4 KB at 192 MB, a place the kernel does not use; written, read, unmapped.
+pub fn cmd_mmap() -> void {
+    con_putc(10);
+    var area: i64 = 0xC000000;
+    var i: i64 = 0;
+    var ok: i64 = 1;
+    while i < 3 && ok == 1 {
+        var page: i64 = vm_alloc_page();
+        if page == 0 || vm_map_page(KERNEL_PML4, area + i * 0x1000, page, 0) != 0 {
+            ok = 0;
+        } else {
+            p_mem_write64(area + i * 0x1000, 0x1234500 + i);
+        }
+        i = i + 1;
+    }
+    if ok == 1 {
+        con_puts("mapped 3 pages at 0x");
+        print_hex(area);
+        con_putc(10);
+        i = 0;
+        while i < 3 {
+            con_puts("  page ");
+            print_dec(i);
+            con_puts(" -> physical 0x");
+            print_hex(vm_physical(KERNEL_PML4, area + i * 0x1000));
+            con_puts(", holds 0x");
+            print_hex(p_mem_read64(area + i * 0x1000));
+            con_putc(10);
+            i = i + 1;
+        }
+    } else {
+        con_puts("mmap failed\n");
+    }
+    i = 0;
+    while i < 3 {
+        var page: i64 = vm_physical(KERNEL_PML4, area + i * 0x1000);
+        vm_unmap_page(KERNEL_PML4, area + i * 0x1000);
+        if page >= PAGE_POOL_BASE { vm_free_page(page); }
+        i = i + 1;
+    }
+    con_puts("unmapped again\n");
+}
+
+// ─── Memory above the first 4 GB ─────────────────────────────────────────
+// The compiler's boot code maps the first 4 GB. A machine with more can
+// put something the kernel must reach up there: the display's framebuffer,
+// which the firmware places where it likes.
+
+// Map [addr, addr + len) at its own address in the kernel's tables, in
+// pages of 2 MB: ring 0 only. The page-table pages above them come from the
+// page-table pool. Returns 0, or -1 when the pool is empty.
+pub fn vm_map_identity(addr: i64, len: i64) -> i64 {
+    if addr + len <= 0x100000000 { return 0; }
+    var at: i64 = addr - (addr & 0x1FFFFF);     // whole pages of 2 MB
+    while at < addr + len {
+        var pml4_i: i64 = (at >> 39) & 0x1FF;
+        var pdpt_i: i64 = (at >> 30) & 0x1FF;
+        var pd_i: i64 = (at >> 21) & 0x1FF;
+        // The directory-pointer table for this 512 GB
+        var pdpt: i64 = p_mem_read64(KERNEL_PML4 + pml4_i * 8) & 0x000FFFFFFFFFF000;
+        if pdpt == 0 {
+            pdpt = pt_alloc();
+            if pdpt == 0 { return -1; }
+            p_mem_write64(KERNEL_PML4 + pml4_i * 8, pdpt | PTE_PRESENT | PTE_WRITE);
+        }
+        // The page directory for this 1 GB
+        var pd: i64 = p_mem_read64(pdpt + pdpt_i * 8) & 0x000FFFFFFFFFF000;
+        if pd == 0 {
+            pd = pt_alloc();
+            if pd == 0 { return -1; }
+            p_mem_write64(pdpt + pdpt_i * 8, pd | PTE_PRESENT | PTE_WRITE);
+        }
+        p_mem_write64(pd + pd_i * 8, at | PTE_PRESENT | PTE_WRITE | PTE_HUGE);
+        at = at + 0x200000;
+    }
+    // The tables changed under the processor: load them again
+    p_cr3_write(KERNEL_PML4);
+    return 0;
+}
+
+// ─── What a process needs of the memory ──────────────────────────────────
+// (user.fd: programs as processes)
+
+// n pages of the pool next to each other, zeroed: the address of the first,
+// or 0 when there are not that many next to each other
+pub fn vm_alloc_pages(n: i64) -> i64 {
+    if page_pool_ready == 0 {
+        var one: i64 = vm_alloc_page();
+        if one == 0 { return 0; }
+        vm_free_page(one);
+    }
+    var i: i64 = 0;
+    while i + n <= PAGE_POOL_COUNT {
+        // Whether the n pages from i are all free
+        var run: i64 = 0;
+        var free: i64 = 1;
+        while run < n {
+            var byte: i64 = p_mem_read8(PAGE_POOL_BITMAP + (i + run) / 8);
+            if (byte & (1 << ((i + run) % 8))) != 0 {
+                free = 0;
+                run = n;
+            } else {
+                run = run + 1;
+            }
+        }
+        if free == 1 {
+            var k: i64 = 0;
+            while k < n {
+                var bit: i64 = i + k;
+                var byte: i64 = p_mem_read8(PAGE_POOL_BITMAP + bit / 8);
+                p_mem_write8(PAGE_POOL_BITMAP + bit / 8, byte | (1 << (bit % 8)));
+                var addr: i64 = PAGE_POOL_BASE + bit * 0x1000;
+                var j: i64 = 0;
+                while j < 4096 {
+                    p_mem_write8(addr + j, 0);
+                    j = j + 1;
+                }
+                k = k + 1;
+            }
+            return PAGE_POOL_BASE + i * 0x1000;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// A zeroed page for a page table, from the pool of them (or the general
+// pool when that is used up); 0 when none is left. Given back with
+// vm_table_free.
+pub fn vm_table_alloc() -> i64 {
+    return pt_alloc();
+}
+
+pub fn vm_table_free(addr: i64) -> void {
+    pt_free(addr);
+}
+
+// What the processor can do: leaf 7 of CPUID, the ebx word (the SMEP and
+// SMAP bits are 7 and 20 of it)
+pub fn vm_cpu_leaf7() -> i64 {
+    // The inline assembler gives one result per call: rbx is moved into rax
+    // before it is put back (cpuid writes rbx, which callers keep things in)
+    var r: i64 = 0;
+    var leaf: i64 = 7;
+    unsafe { r = asm!("push rbx; push rdx; mov rax, rcx; mov ecx, 0; cpuid; mov rax, rbx; pop rdx; pop rbx", in("rcx") leaf, out("rax") r); }
+    return r;
+}
+
+pub var vm_smap_on: i64 = 0;        // SMAP is on: the kernel gets at a program's pages only between the two below
+
+// SMEP: ring 0 may not execute a page of ring 3. SMAP: it may not read or
+// write one, unless it asks (vm_user_access_begin). CR4 bits 20 and 21,
+// each only where the processor has it.
+pub fn vm_enable_smep_smap() -> void {
+    var b: i64 = vm_cpu_leaf7();
+    var want: i64 = 0;
+    if (b & (1 << 7)) != 0 { want = want | (1 << 20); }
+    if (b & (1 << 20)) != 0 { want = want | (1 << 21); }
+    if want == 0 { return; }
+    p_cr4_write(p_cr4_read() | want);
+    if (want & (1 << 21)) != 0 { vm_smap_on = 1; }
+}
+
+// Around each place the kernel reads or writes a program's memory (the
+// system call gate's side of a call): the AC flag, which says SMAP is not
+// to look, set and cleared through the flags word. (Without SMAP, nothing.)
+pub fn vm_user_access_begin() -> void {
+    if vm_smap_on == 0 { return; }
+    var f: i64 = 0;
+    unsafe { f = asm!("pushfq; pop rax", out("rax") f); }
+    f = f | 0x40000;                              // AC: SMAP looks the other way
+    unsafe { asm!("push rax; popfq", in("rax") f); }
+}
+
+pub fn vm_user_access_end() -> void {
+    if vm_smap_on == 0 { return; }
+    var f: i64 = 0;
+    unsafe { f = asm!("pushfq; pop rax", out("rax") f); }
+    f = f & 0xFFFFFFFFFFFBFFFF;
+    unsafe { asm!("push rax; popfq", in("rax") f); }
+}
+
+// Let the processor refuse to execute a page whose table entry has its top
+// bit set (EFER.NXE). Done once: the kernel's entries have the bit 0, so
+// nothing mapped before changes.
+pub fn vm_enable_nx() -> void {
+    // The register EFER (its number in ecx), read and written by rdmsr and
+    // wrmsr: its low word in eax, its high one in edx
+    var lo: i64 = 0;
+    var hi: i64 = 0;
+    var c: i64 = 0;
+    unsafe { asm!("mov ecx, 0xC0000080; rdmsr", out("rax") lo, out("rdx") hi, out("rcx") c); }
+    // Bit 11: no-execute enables the top bit of a table entry
+    lo = (lo & 0xFFFFFFFF) | 0x800;
+    hi = hi & 0xFFFFFFFF;
+    c = 0xC0000080;
+    unsafe { asm!("wrmsr", in("rax") lo, in("rdx") hi, in("rcx") c); }
 }
