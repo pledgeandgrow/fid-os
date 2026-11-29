@@ -142,6 +142,9 @@ elf HIGH.ELF
 spawn HELLO.BIN
 jobs
 ls
+spawn 14
+spawn 15
+jobs
 EOF
 }
 files_want() { cat <<'EOF'
@@ -160,6 +163,10 @@ has:elfhigh: wrote into its data segment
 has:page fault at 0x4
 has:the kernel ended it
 has:HELLO.BIN (3) exited with 0
+has:my copy ended with 42; my own marker is still 0
+has:my copy ended with 0
+has:Hello from user mode (ring 3)!
+has:  HELLO.BIN  exited with 0
 line:/ (read-only)
 line:PROG.ELF             215 B
 EOF
@@ -331,7 +338,6 @@ cat mid.txt
 cat many/file599.txt
 mkdir x
 run 9
-ls many
 EOF
 }
 ext4_want() { cat <<'EOF'
@@ -339,14 +345,15 @@ line:      0: 64 MB, from block 0, may hold a volume  <- mounted
 has:ext4 volume, read-only: blocks of 4096 bytes
 line:/ (ext4, read-only)
 line:README.TXT                  37 B
-line:docs                   <DIR>
+line:docs                        <DIR>
 line:/docs (ext4, read-only)
 line:deep                        <DIR>
-line:deep                   <DIR>
+line:deep                        <DIR>
 line:/docs
 line:/
 line:Fides OS test disk (ext4, read-only)
-line:nested
+line:nested.txt                  5 B
+line:deep
 line:long
 has:line 00299 of the middle file
 line:599
@@ -408,25 +415,26 @@ fi
 wslp() { local p d; p=$(cygpath -m -a "$1"); d=$(printf '%s' "${p:0:1}" | tr 'A-Z' 'a-z'); echo "/mnt/$d${p:2}"; }
 if [ ${#QPRE[@]} -gt 0 ]; then CLIENTS=$(wslp "$here/scripts/tests"); else CLIENTS="$here/scripts/tests"; fi
 
-# serial_ok <checks> <log> -> 0 if the log passes; the first check that fails is in MISS
+# serial_ok <checks> <log> -> 0 if the log passes; the checks that fail are
+# in MISS, one per line (all of them, so that one run tells all that is wrong)
 MISS=""
 serial_ok() {
-  local checks=$1 f=$2 one got
+  local checks=$1 f=$2 one got bad=""
   [ -f "$f" ] || { MISS="no log"; return 1; }
   got=$(tr -d '\r' < "$f")
   while IFS= read -r one; do
     [ -n "$one" ] || continue
-    MISS="$one"
     case "$one" in
-      has:*)  case "$got" in *"${one#has:}"*) ;; *) return 1 ;; esac ;;
-      nore:*) case "$got" in *"${one#nore:}"*) return 1 ;; esac ;;
-      line:*) printf '%s\n' "$got" | grep -qaxF -- "${one#line:}" || return 1 ;;
-      qemu:*) tr -d '\r' < "$f.qemu" 2>/dev/null | grep -qaF -- "${one#qemu:}" || return 1 ;;
-      *)      return 1 ;;
+      has:*)  case "$got" in *"${one#has:}"*) continue ;; esac ;;
+      nore:*) case "$got" in *"${one#nore:}"*) ;; *) continue ;; esac ;;
+      line:*) printf '%s\n' "$got" | grep -qaxF -- "${one#line:}" && continue ;;
+      qemu:*) tr -d '\r' < "$f.qemu" 2>/dev/null | grep -qaF -- "${one#qemu:}" && continue ;;
+      *) ;;
     esac
+    bad="$bad $one"
   done <<< "$checks"
-  MISS=""
-  return 0
+  MISS=${bad# }
+  [ -z "$bad" ]
 }
 
 build_kernel || exit 1
@@ -459,7 +467,7 @@ for c in "${CASES[@]}"; do
   # How long before QEMU is closed (seconds), at most: a case ends by itself
   # once its last command's output is still
   case "$c" in
-    core) total=100 ;; fuzz) total=130 ;; files) total=110 ;; smap) total=120 ;;
+    core) total=100 ;; fuzz) total=130 ;; files) total=150 ;; smap) total=120 ;;
     netclients) total=110 ;; netservers) total=120 ;; usb|hub) total=90 ;; ext4) total=150 ;; sata) total=70 ;;
     power|reset) total=50 ;; uefi) total=130 ;; *) total=120 ;;
   esac
@@ -470,7 +478,8 @@ for c in "${CASES[@]}"; do
   if serial_ok "$want" "$log"; then
     echo "ok       $c: $(printf '%s\n' "$want" | grep -c .) checks"
   else
-    echo "FAIL     $c: the log does not pass \"$MISS\""
+    echo "FAIL     $c: the log does not pass $(printf '%s\n' "$MISS" | grep -c .) of $(printf '%s\n' "$want" | grep -c .) checks:"
+    printf '%s\n' "$MISS" | sed 's/^/           /'
     echo "    --- COM1 (the last lines) ---"; tail -c 1200 "$log" 2>/dev/null | tr -d '\r' | sed 's/^/    /'
     fail=$((fail + 1))
   fi

@@ -24,8 +24,7 @@ python3 - "$d/mid.txt" <<'EOF'
 import sys
 with open(sys.argv[1], 'w') as f:
     for i in range(300):
-        f.write('line %05d of the middle file
-' % i)
+        f.write('line %05d of the middle file\n' % i)
 EOF
 # A long name, upper-case letters, and a dot in the middle
 printf 'long\n' > "$d/a-long-name-with-many-words.TXT"
