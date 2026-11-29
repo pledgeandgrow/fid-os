@@ -2,10 +2,12 @@
 # mkext4.sh — a test disk with an ext4 volume on it, as mkfs.ext4 makes it
 # with its defaults (a journal, extents, 64-bit feature, a hash index on
 # large directories), holding files that exercise the kernel's reader.
-# Usage (inside WSL): mkext4.sh <image> [size in MB]
+# Usage (inside WSL): mkext4.sh <image> [size in MB] [a feature for -O]
+#   (a feature the kernel's reader must refuse, such as inline_data)
 set -e
 img=$1
 size=${2:-64}
+feat=${3:-}
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 d=$root/vol
@@ -48,6 +50,6 @@ f.close()
 EOF
 rm -f "$img"
 truncate -s "$size"M "$img"
-mkfs.ext4 -q -F -L FIDES-EXT4 -d "$d" "$img"
+mkfs.ext4 -q -F -L FIDES-EXT4 ${feat:+-O "$feat"} -d "$d" "$img"
 echo "ext4 image: $img ($size MB)"
 dumpe2fs -h "$img" 2>/dev/null | grep -E "Block size|Inode size|Filesystem features|Filesystem state" | sed 's/^/  /'

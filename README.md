@@ -13,19 +13,29 @@ qemu-system-x86_64 -kernel build/kernel.bin -m 256 -serial stdio -no-reboot
 
 ## What it is
 
-- A kernel of 46 modules plus a memory map, about 22,000 lines, that boots
-  to an interactive shell with 98 commands on VGA text and the serial port.
+- A kernel of 50 modules (one of them the memory map), about 23,600 lines,
+  that boots to an interactive shell with 102 commands on VGA text and the
+  serial port.
 - Real paths to hardware, each exercised in QEMU: the PIT timer and PS/2
   keyboard through interrupts, preemptive kernel threads, ATA, SATA, NVMe
-  and USB disks with their partition tables, FAT32 with folders, USB
-  keyboards, mice and sticks, sound through HD audio, the PCI bus, the
-  I/O APIC, more than one processor, and the E1000 network card with a
-  stack that gets an address by DHCP, resolves names, and serves.
+  and USB disks with their partition tables, FAT32 with folders and ext4
+  read-only, USB keyboards, mice and sticks behind hubs too, sound through
+  HD audio, the PCI bus, the I/O APIC, more than one processor, and the
+  E1000 network card with a stack that gets an address by DHCP, resolves
+  names, and serves.
 - Programs in ring 3, one in the foreground or several beside the shell,
   each in an address space of its own where code is never writable and
   data never executable; a gate of system calls that checks what each was
-  granted: twelve built-in ones, flat files, and ELF files from a disk,
-  linked wherever they say.
+  granted: fifteen built-in ones, flat files, and ELF files from a disk,
+  linked wherever they say. A program beside the shell can start a
+  copy of itself (`fork`), put another program in its place (`exec`) and
+  wait for one to end (`wait`).
+- Hard against its programs: the processor's SMEP and SMAP are switched on
+  where it has them, every address a program hands the kernel is checked
+  page by page, a program's stack and mapped pages are somewhere else on
+  every run, and a fault in the kernel on a program's behalf ends the
+  program — a fault in a kernel thread or a shell command ends that
+  thread or command, and the kernel goes on.
 - A memory filesystem and a `/proc` beside FAT32, with names and folders
   under one root.
 - A design exercise: the "fractal kernel" tables (capabilities, messages,
@@ -36,7 +46,9 @@ qemu-system-x86_64 -kernel build/kernel.bin -m 256 -serial stdio -no-reboot
 
 State on November 29, 2026.
 
-- **Builds** with `fid` 1.0.0+dev into a 962 KB Multiboot 1 and 2 image.
+- **Builds** with `fid` 0.8.7-unstable (the self-hosted compiler of
+  November 28, 2026; `../p-lang/release`) into a Multiboot 1 and 2 image
+  of about 1 MB.
 - **Boots and was exercised in QEMU** (8.2.2), in two ways: started
   directly with `-kernel`, and from a USB stick image under real UEFI
   firmware (OVMF).
@@ -48,7 +60,14 @@ State on November 29, 2026.
 | Ring 3 programs, their system calls, capability grants at the gate | verified |
 | Programs beside the shell (`spawn`, `jobs`, `end`): several at once, each in its own address space, pre-empted by the timer | verified |
 | ELF programs linked away from 0x10000 (0x400000), code read-only, data not executable (`nxtest`), a fault ending the program only | verified |
+| `fork`, `exec`, `wait` for a program beside the shell (`forktest`, `exectest`), also with SMEP and SMAP on | verified |
+| SMEP and SMAP on (`-cpu max`): the kernel may not run a program's page, nor touch its memory unasked; `vm` says whether they are on | verified |
+| A kernel fault ends one thread (`fault thread`) or one shell command (`fault shell`); the kernel goes on | verified |
+| The system-call gate under 150,000 hostile calls in each memory layout (`fuzz`), with no fault inside the kernel | verified |
 | Memory filesystem, `/proc`, FAT32 over ATA, NVMe, SATA and USB, with folders and paths, read-only unless mounted `rw`; files still there after a reboot | verified |
+| ext4 volumes read-only (ext2/3/4 as `mkfs.ext4` makes them: whole disks, MBR and GPT partitions), `ls`, `cd`, `pwd`, `cat`, a program's `open`; writes refused | verified on a volume made in WSL; a 600-entry folder, a long name, a file with a hole |
+| USB hubs: a keyboard, a mouse and a stick behind one hub | verified by hand; the regression's `hub` case has the stick |
+| The regression as a script, 13 cases (`scripts/qemu-regress.sh`) | verified: 13 of 13 on November 29, 2026, 129 checks |
 | Disks: ATA, SATA (AHCI), NVMe, USB sticks; MBR and EFI partition tables | verified |
 | Network: DHCP (address, mask, gateway, name server), DNS, UDP received and answered, a TCP page served, connections refused at once when nobody has the port | verified, the servers from the host side of QEMU |
 | `poweroff` and `reboot` as the ACPI tables say them (FADT registers, the DSDT's S5) | verified on the `pc` and the `q35` machine |
@@ -56,7 +75,7 @@ State on November 29, 2026.
 | Interrupts through the I/O APIC | verified |
 | Boot from a USB stick image under UEFI; the firmware's memory map handed over | verified under OVMF |
 | NVMe disk (identify, queues, reads, mounting its EFI partition) | verified |
-| USB keyboard and mouse on an xHCI controller | verified |
+| USB keyboard and mouse on an xHCI controller, with or without a hub in between | verified |
 | Sound through an HD audio controller and codec | verified, by a recording of what the codec plays |
 | `ping`, a TCP fetch, mail by SMTP (with `AUTH PLAIN`), SMS by SMPP | verified against local test servers |
 | Realtek RTL8168 Ethernet | **not verified**: the emulator has no model of the chip |
@@ -94,7 +113,7 @@ simulator) next to QEMU. For the drivers:
 
 ```bash
 ARGS="-device qemu-xhci -device usb-kbd -device usb-mouse" bash scripts/qemu-try.sh "usb" "mouse"
-ARGS="-drive file=usb/fides-os-usb.img,format=raw,if=none,id=nvme0 -device nvme,drive=nvme0" \
+ARGS="-drive file=usb/fides-os-usb.img,format=raw,if=none,id=nvme0 -device nvme,drive=nvme0,serial=nvme0" \
     bash scripts/qemu-try.sh "nvme" "ls" "cat readme.txt"
 ARGS="-device intel-hda -device hda-duplex,audiodev=wav0 -audiodev wav,id=wav0,path=/tmp/out.wav" \
     bash scripts/qemu-try.sh "hda" "sound 440 300"
@@ -145,18 +164,48 @@ pieces of it are repeatable:
 - `python scripts/layout-check.py` checks that the memory map's regions
   do not overlap.
 
+Most of it is now one script, `scripts/qemu-regress.sh`: thirteen cases,
+each one boot in QEMU with its own devices, the commands typed at the
+shell and what the serial log must hold.
+
+```bash
+bash scripts/qemu-regress.sh           # every case: about 20 minutes on an idle machine
+bash scripts/qemu-regress.sh -l        # their names
+bash scripts/qemu-regress.sh ext4 hub  # some of them
+```
+
+| Case | What it holds |
+|------|---------------|
+| `core` | random numbers before and after a fault in a shell command and in a thread; four programs in the foreground; two counters beside the shell; `jobs`, `kt`, `vm` |
+| `fuzz` | `run 13` and `spawn 13`: 150,000 hostile system calls each, and none of the kernel's fault messages; `heap` and `files` after them |
+| `files` | a FAT32 disk mounted `rw`: a folder made, a file written, read and removed; two ELF programs; `fork`, `exec`, `wait` |
+| `smap` | the same kernel with `-cpu max` and the local test servers: SMEP and SMAP on (`vm`), an ELF program twice with a different stack each time, programs in the foreground and beside the shell, mail and SMS sent through the gate |
+| `netclients` | the kernel as a client of the local test servers: `dhcp`, `resolve`, `ping`, `tcp`, mail, SMS |
+| `netservers` | the kernel's own servers, with clients on the host side: `udpecho`, `serve`, a port refused |
+| `usb` | a USB keyboard, mouse and stick on `qemu-xhci`; a file written on the stick |
+| `hub` | the stick behind a USB hub, the same file written (a keyboard and a mouse behind a hub were tried by hand) |
+| `ext4` | an ext4 volume (made by `scripts/mkext4.sh` in WSL) mounted read-only: `ls`, `cd`, `pwd`, `cat`, a program's `open`, a write refused; a second volume with a feature the reader does not know is refused with its reason |
+| `sata` | a SATA disk on the `q35` machine: `disks`, `ls`, `cat` |
+| `power`, `reset` | `poweroff` and `reboot` as the ACPI tables say them |
+| `uefi` | the USB stick's image through OVMF, with a network card: the loader's hand-over (`boot`), `disks`, `ls`, `dhcp`, a program beside the shell |
+
+A case is three shell functions in the script — the QEMU arguments, the
+commands, and the checks (`has:`, `line:`, `nore:`, `qemu:`) — so adding
+one is a few lines. `WORK` is where the kernel, the images and one log per
+case go (`build/regress` by default).
+
 ## The shell
 
-98 commands; `help` lists them and Tab completes a name that begins with
+102 commands; `help` lists them and Tab completes a name that begins with
 what was typed.
 
 | Area | Commands |
 |------|----------|
-| General | `help` `clear` `echo` `info` `mem` `time` `date` `ticks` `reboot` `poweroff` `halt` |
+| General | `help` `clear` `echo` `info` `mem` `time` `date` `ticks` `vars` `random` `fault` `hwreport` `reboot` `poweroff` `halt` |
 | Memory | `malloc` `free` `heap` `buddy` `slab` `vm` `vmproc` `mmap` |
 | Threads and processes | `threads` `kt` `sched` `ps` `procs` `nice` `kill` `fork` |
 | Programs | `run` `programs` `elf` `grant` `spawn` `jobs` `end` |
-| Disk and files | `disk` `disks` `mount` `ls` `cd` `pwd` `mkdir` `rmdir` `cat` `touch` `rm` `write` `fs` `ils` `itree` `icat` |
+| Disk and files | `disk` `disks` `mount` `ls` `cd` `pwd` `mkdir` `rmdir` `cat` `touch` `rm` `write` `fs` `ext4` `ils` `itree` `icat` |
 | Devices | `pci` `apic` `acpi` `dma` `fb` `mouse` `smp` `boot` `nvme` `usb` `hda` `sound` `rtl` `beep` `audio` `music` |
 | Graphics and games | `gfxtest` `gfxdemo` `snake` |
 | Network | `net` `arp` `ping` `pstats` `dhcp` `resolve` `serve` `udpecho` `tcp` `mail` `mailf` `mailauth` `smtp` `sms` `smpp` `smppbind` |
@@ -203,6 +252,45 @@ or in the kernel's side of its system call (the kernel checks every
 pointer it is handed, page by page). The shell says what was tried, and
 goes on.
 
+Three of the processor's own protections are used where it has them (the
+emulator's default CPU has none: `-cpu max` has all three):
+
+- **No execute**: a page of data is not executable (above).
+- **SMEP and SMAP** (`vm_enable_smep_smap` in `vm.fd`): the kernel may not
+  execute a program's page, nor read or write the program's memory unless
+  it says so for the moment (`vm_user_access_begin` and `_end`, around
+  each copy to or from a program in `user.fd`). `vm` says whether they
+  are on.
+- **A place that is not the same twice**: the stack, the heap and the
+  `mmap` pages of an ELF program are placed by a random number on every
+  run, so that an address of the program has to be guessed. The code and
+  data stay where they were linked.
+
+The random source is `rng.fd`: xorshift128+, seeded from the processor's
+clock counter and the uptime. It is randomness against guessing, not a
+cryptographic one (the processor's own random instruction, `rdrand`, is
+not among those the compiler's inline assembler takes).
+`random` prints numbers from it, and system call 12 hands them to
+programs.
+
+A fault in the kernel itself no longer ends the machine. In a kernel
+thread the thread is ended; on the shell's stack (inside a command, or
+between two) the command is dropped and the shell's loop starts again,
+after a line saying where the fault was. `fault thread` and `fault shell`
+show it. Nothing of what the faulting code had done is undone ("what
+the fault left may be a mess", the shell says), and a fault before the
+shell's loop starts, or inside the fault handler itself, still ends the
+machine.
+
+`fork`, `exec` and `wait` (system calls 13, 14, 15) are for a program
+beside the shell; in the foreground there is one address space and they
+answer -1. `fork` copies the program's pages into a new process that goes
+on from where its parent is; `exec` loads a file of the disk into the
+place of the calling program, which keeps its number; `wait` sleeps until
+the program of that number has ended and answers its code. `forktest`
+(`spawn 14`) and `exectest` (`spawn 15`, with `HELLO.BIN` on the test
+disk) show the three.
+
 | `run` | Program |
 |-------|---------|
 | 1 | `hello`: one line, then exit |
@@ -217,8 +305,11 @@ goes on.
 | 10 | `notify`: a mail and an SMS through the gate |
 | 11 | `counter`: its number and a count, twelve times; `spawn 11` twice shows them taking turns |
 | 12 | `nxtest`: calls into a page of data; the processor refuses |
+| 13 | `fuzz`: the system-call gate under hostile arguments, 150,000 calls; the kernel must answer each and stay up |
+| 14 | `forktest`: `fork`; the copy goes on with memory of its own; the first `wait`s for it and learns its code |
+| 15 | `exectest`: `fork`, and the copy becomes `HELLO.BIN` by `exec` |
 
-The twelve are written in assembly (`user/`) and kept in the kernel as
+The fifteen are written in assembly (`user/`) and kept in the kernel as
 hexadecimal text (`kernel/user_programs.fd`, made by
 `scripts/gen-user-programs.py`). `scripts/mkdisk.sh` makes a test disk
 with three files on it: `PROG.ELF` (linked at 0x10000), `HIGH.ELF` (at
@@ -246,6 +337,23 @@ case) and by its long form where the file has one (a file made here gets
 a short name only). What is written with `rw` is still there after a
 reboot. `fs` says what the name space holds. The volume's sectors are
 512 bytes and a cluster at most 8 of them.
+
+**ext4, read-only** (`ext4.fd`): the file system of Linux, as
+`mkfs.ext4` makes it — ext2, ext3 and ext4 alike, with blocks of 1, 2 or
+4 KB, extents or the old block pointers, and large folders. It is known
+on a whole disk, on an MBR partition of type 0x83 and on a GPT partition
+of Linux's type; at boot the first volume the kernel reads is mounted
+read-only (USB sticks first, then NVMe, SATA and ATA disks), whichever of
+FAT32 and ext4 it is, and `mount <disk> <partition> ro` mounts another.
+`ls`, `cd`, `pwd`, `cat` and a program's `open` read it; a name is
+matched as written, then without regard to case; a symlink is listed,
+not followed. Nothing is written on it, and the journal is not replayed:
+a volume that was not unmounted cleanly shows the files as they were
+before the writes its journal still holds (`ext4` says so). A volume with
+a feature the reader does not know — data inside the inode, encryption,
+compression, blocks in clusters — is refused, and `ext4` says which. To
+make a test volume: `bash scripts/mkext4.sh ext4disk.img 64` (inside WSL,
+where `mkfs.ext4` is).
 
 ## Booting from a USB stick
 
@@ -305,13 +413,15 @@ machine.** Two things are known about the first such try:
 |--------|-----|-----|
 | `nvme.fd` | NVMe solid-state disks | one admin queue, one I/O queue pair, polled; read and write through `block.fd` |
 | `ahci.fd` | SATA disks | ports reset one by one, identify, DMA reads and writes; `ahci` says where it stopped |
-| `xhci.fd` | USB 3 host controllers | ports reset, each device addressed and described, a boot keyboard and a boot mouse armed on their interrupt endpoints, a mass-storage device with its bulk endpoints (SCSI over USB: capacity, read, write); polled whenever a key or a move is looked for. `keyboard.fd` and `mouse.fd` take USB input as if it were PS/2 |
+| `xhci.fd` | USB 3 host controllers | ports reset, each device addressed and described (through hubs: each port's route is in the slot's context, and a hub's ports are asked for a device, reset and given a feature by class requests); a boot keyboard and a boot mouse armed on their interrupt endpoints, a mass-storage device with its bulk endpoints (SCSI over USB: capacity, read, write); polled whenever a key or a move is looked for. `keyboard.fd` and `mouse.fd` take USB input as if it were PS/2 |
 | `block.fd` | the machine's disks | every disk the same from here up: a number of 512-byte blocks; partition tables (MBR, EFI) read; one volume mounted at a time, read-only unless `mount` says `rw` |
 | `hda.fd` | HD audio | a ring of commands to the codec and one of answers, the codec walked from the speaker's pin back to a converter, one output stream; `sound hz ms`, `hda` |
 | `rtl.fd` | Realtek RTL8168 | polled send and receive rings; used by the network stack when there is no E1000. **Untested** |
 | `boot.fd` | the loader's note | `boot_keeps`, `boot_rsdp`, the `boot` command |
 | `netproto.fd` | DHCP, DNS, servers | the whole DHCP exchange (address, mask, gateway, name server, lease), a name to an address by DNS (`resolve`), a datagram answered (`udpecho`) and a page served over TCP (`serve`); on a stack that now keeps what comes in over UDP, listens (`net.fd`) and is asked for frames while the shell waits |
 | `intr.fd` | the I/O APIC | routes the timer, keyboard and mouse through it when ACPI gives one; the 8259 stays as the way in otherwise |
+| `ext4.fd` | ext4 volumes, read-only | the superblock, the group descriptors, inodes, a file's blocks through extents or the old pointers, folders as lists of checked entries; `ls`, `cd`, `pwd`, `cat` on it and a program's `open`; `ext4` says what is mounted or why it was refused |
+| `rng.fd` | random numbers | xorshift128+ seeded from the clock counter and the uptime; places a program's stack, heap and mapped pages; `random`, and system call 12 |
 
 Each reports where it stopped if it does (`nvme`, `usb`, `hda`, `rtl`),
 which is the first thing to read on real hardware.
@@ -351,7 +461,8 @@ compiler-patch/  a compiler change the kernel's `use` lines rely on
 docs/             architecture, roadmap, fractal kernel vision
 initrd/           mkinitrd.c: a RAM-disk packer (its binary is not kept)
 iso/              the grub.cfg template
-scripts/          build, boot test and QEMU scripts; mkusb, mkdisk, netlab
+scripts/          build, boot test and QEMU scripts; mkusb, mkdisk, mkext4, netlab
+scripts/qemu-regress.sh   the regression: thirteen cases, one boot each
 scripts/tests/    the network test servers, and clients of the kernel's own
 Makefile
 ```
@@ -366,7 +477,9 @@ the disks, the USB controller, the sound controller and the network cards
 whenever something is asked of them); sleep states, the battery and the
 lid (they need a reader for ACPI's language); the Realtek Ethernet chip
 (`rtl.fd`, written for RTL8168, untested: the emulator has no model of
-it); the laptop's touchpad and Wi-Fi. Nothing has been tried on hardware other than QEMU.
+it); the laptop's touchpad and Wi-Fi; anything written on an ext4 volume;
+a cryptographic random source, or TLS. Nothing has been tried on hardware
+other than QEMU.
 
 ## Graphics and games
 
@@ -393,12 +506,11 @@ interface is the fallback.
 
 ## Booting with a disk
 
-Without a disk the FAT32 commands say so and the rest works. The kernel
-reads a FAT32 volume whose boot sector is sector 0 of the primary ATA
-disk (no partition table), with 512-byte sectors and at most 8 sectors per
-cluster, root directory only, 8.3 names. `scripts/mkdisk.sh` makes such an
-image with a README and two programs on it (`OUT=/tmp/disk.img` chooses
-where):
+Without a disk the commands for files say so and the rest works. With a
+disk, the first volume the kernel reads is mounted read-only at boot: a
+FAT32 volume (512-byte sectors, at most 8 per cluster) or an ext4 one.
+`scripts/mkdisk.sh` makes a FAT32 test image with a README and three
+programs on it (`OUT=/tmp/disk.img` chooses where):
 
 ```bash
 bash scripts/mkdisk.sh
@@ -406,9 +518,9 @@ qemu-system-x86_64 -kernel build/kernel.bin -drive format=raw,file=build/disk.im
     -m 256 -serial stdio
 ```
 
-`ls`, `cat README.TXT`, `touch new.txt`, `echo hi > new.txt`, `cat new.txt`,
-`rm new.txt`, `elf PROG.ELF` and `run HELLO.BIN` all answer as they should
-in QEMU.
+`ls`, `cat README.TXT`, `elf PROG.ELF`, `elf HIGH.ELF` and `run
+HELLO.BIN` answer as they should in QEMU, and after `mount ata0 0 rw` so
+do `touch new.txt`, `echo hi > new.txt`, `cat new.txt` and `rm new.txt`.
 
 ## License
 

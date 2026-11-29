@@ -307,6 +307,23 @@ returns. `vm_map_user` maps a user page into one, giving that address
 space private copies of the PDPT and PD it would otherwise share with the
 kernel, so the page exists there only.
 
+Three protections of the processor are used, each switched on once at the
+user layer's init where the processor has it (`user.fd`):
+
+- **No execute**: EFER.NXE (`vm_enable_nx`) lets a table entry's top bit
+  say that a page is not to be executed. `PTE_ADDR` leaves that bit out
+  when a frame's address is taken from an entry.
+- **SMEP and SMAP** (`vm_enable_smep_smap`: CPUID leaf 7's ebx, bits 7
+  and 20; CR4 bits 20 and 21): the kernel may not execute a page of ring
+  3, nor read or write one. Around each place the kernel does read or
+  write a program's memory, the AC flag says SMAP is not to look
+  (`vm_user_access_begin`, `vm_user_access_end`: the flags word pushed,
+  changed and popped). `vm` says whether they are on.
+- **A different place every run**: `rng.fd`'s `random64` (xorshift128+,
+  seeded from `rdtsc` and the uptime) moves an ELF program's stack by up
+  to 16 MB below 2 GB, the gap before its heap by up to 1 MB, and its
+  `mmap` area by up to 16 MB. It is not a cryptographic source.
+
 ## 7. User programs (`user.fd`, `user_programs.fd`, `elf.fd`)
 
 A program runs at privilege level 3 in an address space where the kernel
@@ -329,7 +346,8 @@ is mapped supervisor-only. Two ways:
   kernel's where the kernel has them. An ELF program's segments go where
   their addresses say (under 1.75 GB), its stack is 16 pages below 2 GB,
   its heap (16 MB, mapped as `brk` needs it) 16 MB after the program, its
-  `mmap` pages from 0x70000000. A flat binary keeps the foreground
+  `mmap` pages from 0x70000000 — each moved by a random number of pages
+  on every run (section 6). A flat binary keeps the foreground
   layout. `elf.fd` reads the headers and checks each segment against the
   file; `user.fd` places them.
 
@@ -358,6 +376,13 @@ once: a program's `read` and `sleep` need the timer). Its dispatcher
 | 9 | `close(fd)` |
 | 10 | `mail(to, text, len)` — if the network was granted |
 | 11 | `sms(from, to, text)` |
+| 12 | `random()` — the kernel's source (`rng.fd`), for a program's own seed |
+| 13 | `fork()` — a copy of the program beside the shell; 0 in the copy, its number in the parent |
+| 14 | `exec(name)` — the program in the file put in the place of this one, which keeps its number |
+| 15 | `wait(pid)` — sleeps until that program has ended; answers its code |
+
+The last three are for a program beside the shell: in the foreground
+there is one address space and no numbers, and they answer -1.
 
 Each process has its own descriptors, capabilities and break (one page of
 the pool per process, `PR_*` in `user.fd`); the foreground program keeps
@@ -377,12 +402,49 @@ contexts only outside it (a call that waits lets go of it). A process's
 pages and tables go back to the pool from the shell (`proc_reap`) once
 the scheduler has found its thread done.
 
-`run N` starts one of the twelve built-in programs (kept as hexadecimal
+A process is one page of the pool with its tables, its break, its open
+files, its capabilities, its name and the pages that are its own
+(`PR_*`); it is looked up by its number (`pr_by_pid`: running, ended, or
+ended and given back — not one that was exec'd away, whose record is
+"gone" once its memory is given back).
+
+`fork` (`pr_fork`) makes a new process and copies into it, page by page,
+everything the parent has in ring 3, with the same permissions; its open
+files are copied, its capabilities derived anew. The copy is a thread of
+the scheduler's whose first switch-in returns to ring 3 with the
+parent's registers, as they were in its interrupt frame (a copy of the
+frame, 160 bytes, at the top of the thread's stack), `rax` 0. `exec`
+(`pr_exec`) loads a file of the disk as `spawn` would — flat or ELF —
+into a fresh process that takes over the calling thread and its number
+and open files; the interrupt frame of the call is made to enter the new
+program from its first instruction, with the tables, the kernel stack in
+the TSS and CR3 changed meanwhile; the old record is given back from the
+shell. `wait` (`pr_wait`) lets go of `user_lock` and halts until the
+process is no longer running, then answers its exit code (a program the
+kernel ended answers -11).
+
+Surviving the kernel. A fault in the kernel's own code no longer halts
+the machine when there is a context to drop (`kernel_fault` in
+`isr.fd`): in a kernel thread the thread is ended (`thread_fault_end`);
+on the shell's stack — inside a command, or between two — the frame is
+made to return to the start of the shell's loop (`shell_fault_frame`,
+`shell_restart_addr`), and one line says where the fault was. Nothing of
+what the faulting code had done is undone. A fault before the shell has
+noted where to restart (it does so just before its loop starts), or
+inside the handler itself, ends the machine as before. `fault thread`
+and `fault shell` show the two.
+
+`run N` starts one of the fifteen built-in programs (kept as hexadecimal
 text, decoded into place). `spawn N` starts one beside the shell; `jobs`
 lists them with how each ended and the pages of the pool still free;
 `end N` stops one (from the timer's handler, at its next tick). `Esc`
 ends a foreground one. `grant console off` takes from the next programs
-started what it names; `run 8` shows the refusals.
+started what it names; `run 8` shows the refusals. `fuzz` (13) sends the
+gate 150,000 calls with arguments chosen to be refused — addresses of
+kernel memory, of nothing mapped, negative lengths, descriptors nobody
+opened — and some that should work; the kernel must answer each one and
+stay up. It found one hole on its first run (a `mmap` page not yet
+mapped passed a range check; `legacy_range_ok` now walks the tables).
 
 ## 8. Disk and files
 
@@ -391,14 +453,16 @@ started what it names; `run 8` shows the refusals.
   mounted read-only, written (`blk_read`, `blk_write`, up to 2048 at a
   time). The drivers are asked by kind: `ata.fd` (IDE), `ahci.fd` (SATA),
   `nvme.fd`, `xhci.fd` (USB sticks). What is on a disk is read from its
-  first block: a volume that starts there, or a partition table (MBR:
-  four entries at the end of the first block; EFI: a header in the second
+  first blocks: a volume that starts there (FAT32's boot sector, or
+  ext4's superblock a kilobyte in), or a partition table (MBR: four
+  entries at the end of the first block; EFI: a header in the second
   block and a list of entries after it). One partition is mounted at a
   time, read-only unless `mount <disk> <partition> rw` says otherwise;
-  `fat32_automount` mounts the first FAT volume it finds, read-only. The
-  tables are pages of the pool.
+  `fat32_automount` mounts the first volume `disk_fs_init` reads (FAT32,
+  or ext4), read-only. The tables are pages of the pool.
 - `ata.fd`: one sector at a time over the primary ATA channel in PIO mode
-  (LBA28), with polling timeouts; `ata_identify` for the disk's size.
+  (LBA28), its first drive only, with polling timeouts; `ata_identify`
+  for the disk's size.
 - `ahci.fd`: SATA disks behind an AHCI controller (class 01, subclass
   06): BAR5 for the registers, the controller put into AHCI mode (with
   the BIOS hand-over), each port with a device stopped, identified and
@@ -420,11 +484,32 @@ started what it names; `run 8` shows the refusals.
   buffer, so any read replaces what it holds. A file marked read-only on
   the disk is left alone, and nothing is written on a volume mounted
   read-only.
+- `ext4.fd`: ext2, ext3 and ext4 volumes, read-only. The superblock a
+  kilobyte into what is mounted gives the block size (1, 2 or 4 KB), the
+  inode size and where the group descriptors are; each descriptor names
+  its group's inode table. A file's blocks are found through its extents
+  (a tree of runs, any depth) or, without them, the old pointers (12
+  direct, then single, double and triple indirect). A directory is read
+  as a linear list of entries whatever its size — a large one is indexed
+  by a hash tree on the disk, but its leaf blocks are such lists — with
+  every entry checked (its length, its name) before it is believed; a
+  name is matched as written, then without regard to case. A symlink is
+  listed, not followed. Nine pages of the pool are the reader's buffers,
+  used one at a time: the shell's file commands hold `user_lock` while
+  they run, so that a program's `open` never finds them half-used.
+  Nothing is written, and the journal is not replayed: what is mounted
+  is shown as it was before the writes a journal still holds (`ext4`
+  says when the volume was not unmounted cleanly). Volumes with features
+  the reader does not know are refused (`ext4_init`: compression, meta
+  block groups, a file's data inside its inode, encryption, blocks in
+  clusters), and `ext4` says so.
 - `tmpfs.fd`: the memory filesystem: 64 files, each whole pages from the
   pool, up to 48 KB.
 - `fs.fd`: the name space. `/name` is a memory file, or one of
   `/proc/version`, `/proc/uptime`, `/proc/meminfo` (made when read); a
-  name with no slash is on the disk, relative to the current folder.
+  name with no slash is on the disk, relative to the current folder —
+  through `vfs.fd` for a FAT32 volume, through `ext4.fd` when an ext4
+  volume is the one mounted (`disk_fs_init` tells which it is).
   `write /file text` makes a memory file of one line.
 - `initrd.fd`: the RAM disk of `initrd/mkinitrd.c`, read from sector 10
   (one sector), listed by `ils` and `itree`, printed by `icat`.
@@ -443,7 +528,9 @@ started what it names; `run 8` shows the refusals.
   pid][nice]`. `fork` gives a child descriptor its own address space;
   `kill` marks it a zombie and destroys that; `wait` reaps it. `ps` and
   `procs` list the table; `nice` sets a level, which `proc_next_by_priority`
-  reads. These are bookkeeping beside the real user programs (section 7).
+  reads. These are bookkeeping beside the real user programs (section 7);
+  the `fork`, `exec` and `wait` a program can really use are system calls
+  13 to 15 (section 7).
 
 ## 10. Network (`net.fd`, `netproto.fd`, `tcpstream.fd`, `smtp.fd`, `smpp.fd`)
 
@@ -506,7 +593,14 @@ endpoints and speaks SCSI over USB only (the 31-byte command wrapper and
 its 13-byte status): capacity, reads and writes of up to 64 blocks, which
 `block.fd` asks for as for any disk. Commands and transfers are one at a
 time, polled; `xhci_poll` runs whenever a key or a move is looked for.
-`usb` says what is on the ports.
+A device of the hub class (9) is configured like any other and then
+asked, port by port, whether something is on it (`x_hub_status`: a class
+request to the hub itself); a device behind the hub has its port reset
+through the hub (`x_hub_feature`) and is then addressed as any device,
+with a *route string* in its slot's context that names the way to it —
+four bits per hub port — and is handled as if it were on a root port.
+Five hubs deep at most, eight devices at a time. `usb` says what is on
+the ports, behind hubs included.
 
 `hda.fd` (HD audio controllers, class 04 subclass 03): a ring of commands
 to the codecs and one of answers; on the first codec, the speaker's pin is
@@ -536,6 +630,18 @@ in `fractal-vision.md`.
   `shell` under QEMU and checks COM1; `shell-input` types at the shell,
   `shell-user` runs three ring-3 programs there, `shell-spawn` one beside
   it. The compiler repository runs the same script as its own test.
+- `scripts/qemu-regress.sh`: the regression, thirteen cases, each one boot
+  in QEMU with its own devices (a FAT32 disk or an ext4 one; a network
+  card, with the local test servers or with ports forwarded to the host;
+  a USB controller with and without a hub; `-cpu max` for SMEP and SMAP;
+  `-no-shutdown` and the monitor's answer for `poweroff` and `reboot`;
+  OVMF for the stick image). The commands are typed at the shell and its
+  serial log must hold what the case says (`has:`, `line:`, `nore:`,
+  `qemu:`); a failing case lists every check it failed. `fuzz` runs the
+  fuzzer in both memory layouts, `smap` the file, mail and SMS calls with
+  SMAP on. About 20 minutes for all thirteen on an idle machine (the
+  emulator's serial port is the limit), more on a busy one; `-l` lists
+  the cases, and names run only those.
 - `make check`: the sources in `extras/` type-check against the kernel.
 - The build itself: `fid emit kernel/shell.fd --boot --load 0x1000000`.
 - By hand, repeatable: `scripts/qemu-try.sh` boots the kernel, types the
@@ -550,15 +656,23 @@ in `fractal-vision.md`.
 
 What was run on November 28 and 29, 2026, all in QEMU 8.2.2: the commands
 of the tables on both boot paths (the direct one and the USB stick under
-OVMF); the ring-3 programs, each of the twelve, in the foreground and
-beside the shell; two taking turns; an ELF program linked at 0x400000; the
+OVMF); the ring-3 programs — the first twelve in the foreground and beside
+the shell, `fuzz` in both layouts, `forktest` and `exectest` beside the
+shell — and two taking turns; an ELF program linked at 0x400000; the
 files on ATA, SATA, NVMe and a USB stick, on whole disks and partitions
 of both tables, written and found again after a reboot (and by a reader of
 the image outside the kernel); DHCP, a name resolved, a datagram and a
 page answered to clients on the host side; `ping`, mail and SMS against
 the test servers; 2 and 4 processors; the USB keyboard and mouse on
-`qemu-xhci`; tones recorded from `hda-duplex` and measured; `poweroff` and
-`reboot` on the `pc` and the `q35` machine. Not run: anything on hardware
+`qemu-xhci`, with a hub in front of them and a stick behind one; an ext4
+volume mounted read-only (a folder of 600 entries, a file with a hole, a
+long name, a name in the other case, a volume with a feature the reader
+refuses); SMEP and SMAP under `-cpu max`; a kernel fault in a thread and
+in a shell command; tones recorded from `hda-duplex` and measured;
+`poweroff` and `reboot` on the `pc` and the `q35` machine. Since the
+afternoon of the 29th most of this is typed by `scripts/qemu-regress.sh`
+rather than by hand: all thirteen cases passed on November 29, 2026 (129
+checks, about 17 minutes on a host that was half busy). Not run: anything on hardware
 other than QEMU, and the Realtek chip (the emulator has no model of it).
 
 Two habits came out of that day and are worth keeping:
@@ -573,20 +687,27 @@ Two habits came out of that day and are worth keeping:
 
 ## 14. Limits
 
-- A fault in the kernel itself still ends in the dump and a halt (a fault
-  in a program, or on its behalf, ends the program). No interrupts for the
-  disks, the USB controller, the sound controller and the network cards:
-  each poll has a bounded count of tries (the network card is polled while
-  the shell waits).
-- Four programs beside the shell, each with a 16 MB heap and no keyboard;
-  no `fork` that runs, no demand paging (a process's heap and `mmap`
-  pages are mapped as `brk` and `mmap` ask, by the call); the kernel's
-  side of a system call is not pre-empted.
-- FAT32 only; the memory filesystem keeps 64 files and nothing across
+- A fault in the kernel ends a thread or a shell command, not the
+  machine — but nothing is undone of what the faulting code had done,
+  and a fault before the shell's loop starts, or in the handler itself,
+  is still the end. No interrupts for the disks, the USB controller, the
+  sound controller and the network cards: each poll has a bounded count
+  of tries (the network card is polled while the shell waits).
+- Four programs beside the shell, a forked copy included, each with a
+  16 MB heap and no keyboard. `fork` copies every page (nothing is
+  shared, nothing is copied on write); `exec` reads its file into the
+  one buffer every program is loaded from, 64 KB at most. No demand
+  paging (a process's heap and `mmap` pages are mapped as `brk` and
+  `mmap` ask, by the call); the kernel's side of a system call is not
+  pre-empted. The random source is not cryptographic, and only the
+  stack, the heap and the mapped pages of a program move between runs:
+  its code and data stay where they were linked.
+- FAT32, and ext4 read-only (no journal replay; a symlink is not
+  followed); the memory filesystem keeps 64 files and nothing across
   boots; what is on a disk can be written only once it is mounted `rw`.
 - The network stack is small: a 4-socket TCP table,
   retransmission for the first segment of a connection and for sends,
   pages of at most 16 MB served; no routing but through one gateway.
-- The sound controller plays only; the USB driver knows keyboards, mice
-  and sticks only.
+- The sound controller plays only; the USB driver knows keyboards, mice,
+  sticks and hubs only.
 - Nothing on hardware other than QEMU.

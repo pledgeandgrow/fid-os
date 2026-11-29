@@ -173,7 +173,10 @@ EOF
 }
 
 smap_prep() { disk_prep; }
-smap_args() { echo "-cpu max -drive file=progdisk.img,format=raw,if=ide"; }
+# The same kernel on a CPU with SMEP and SMAP (-cpu max), with the test
+# servers of NETLAB next to QEMU: so the calls that copy to and from a
+# program (files, mail, SMS) run with SMAP looking on
+smap_args() { echo "-cpu max -drive file=progdisk.img,format=raw,if=ide -netdev user,id=n0 -device e1000,netdev=n0"; }
 smap_cmds() { cat <<'EOF'
 vm
 elf HIGH.ELF
@@ -193,7 +196,10 @@ has:run: heap exited with 0
 has:made by a program in ring 3, through the gate
 has:run: files exited with 0
 has:(not allowed, an instruction fetch)
-has:notify (nore:inside the kernel's side of its call
+has:notify: mail(): SMTP: 10.0.2.2:2525
+has:notify: sms(): SMPP: 10.0.2.2:2775
+has:notify (5) exited with 0
+nore:inside the kernel's side of its call
 nore:[kernel fault]
 EOF
 }
@@ -218,7 +224,8 @@ has:DHCP ACK 10.0.2.15
 has:Mask 255.255.255.0  gateway 10.0.2.2  name server 10.0.2.3
 has:example.com is
 has:Reply from 10.0.2.2
-has:Recv: has:mail sent to a@b.c
+has:Recv:
+has:mail sent to a@b.c
 has:SMS submitted to 456
 has:notify (1) exited with 0
 EOF
@@ -310,16 +317,24 @@ line: behind a hub
 EOF
 }
 
-# The test disk with an ext4 volume (scripts/mkext4.sh, made in WSL where
-# mkfs.ext4 is; nothing else needs it)
+# The test disks with ext4 volumes (scripts/mkext4.sh, made in WSL where
+# mkfs.ext4 is; nothing else needs it): one as mkfs.ext4 makes it by
+# default, and a small one with a feature the kernel's reader must refuse
 ext4_prep() {
-  [ -f "$WORK/ext4disk.img" ] && return 0
-  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*)
-    MSYS_NO_PATHCONV=1 wsl ${WSL_DISTRO:+-d "$WSL_DISTRO"} -e sh "$(wslp "$here/scripts/mkext4.sh")" "$(wslp "$WORK/ext4disk.img")" 64 > "$WORK/mkext4.log" 2>&1       || { tail -5 "$WORK/mkext4.log"; return 1; } ;;
-    *) sh scripts/mkext4.sh "$WORK/ext4disk.img" 64 > "$WORK/mkext4.log" 2>&1 || { tail -5 "$WORK/mkext4.log"; return 1; } ;;
-  esac
+  [ -f "$WORK/ext4disk.img" ] && [ -f "$WORK/ext4inline.img" ] && return 0
+  # mk <image> <size in MB> [a feature for mkfs.ext4 -O]
+  mk() {
+    case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*)
+      MSYS_NO_PATHCONV=1 wsl ${WSL_DISTRO:+-d "$WSL_DISTRO"} -e sh "$(wslp "$here/scripts/mkext4.sh")" "$(wslp "$WORK/$1")" "$2" ${3:+"$3"} > "$WORK/mkext4.log" 2>&1 ;;
+    *) sh scripts/mkext4.sh "$WORK/$1" "$2" ${3:+"$3"} > "$WORK/mkext4.log" 2>&1 ;;
+    esac || { tail -5 "$WORK/mkext4.log"; return 1; }
+  }
+  mk ext4disk.img 64 || return 1
+  mk ext4inline.img 8 inline_data || return 1
 }
-ext4_args() { echo "-drive file=ext4disk.img,format=raw,if=ide"; }
+# (the ATA driver looks at the first drive of its channel only: the second
+# volume goes on NVMe, which the kernel numbers before it)
+ext4_args() { echo "-drive file=ext4disk.img,format=raw,if=ide -drive file=ext4inline.img,format=raw,if=none,id=nvme0 -device nvme,drive=nvme0,serial=inline0"; }
 ext4_cmds() { cat <<'EOF'
 disks
 ext4
@@ -334,13 +349,18 @@ cat README.TXT
 cat readme.txt
 cat docs/deep/nested.txt
 cat a-long-name-with-many-words.txt
-cat mid.txt
 cat many/file599.txt
 mkdir x
 run 9
+mount 0 0 ro
+ext4
+mount 1 0 ro
+ext4
+cat mid.txt
 EOF
 }
 ext4_want() { cat <<'EOF'
+line:  0 nvme0, 8 MB
 line:      0: 64 MB, from block 0, may hold a volume  <- mounted
 has:ext4 volume, read-only: blocks of 4096 bytes
 line:/ (ext4, read-only)
@@ -360,6 +380,9 @@ line:599
 has:The ext4 volume is read-only
 has:files: the disk's README.TXT, its first line:
 has:Fides OS test disk (ext4, read-only)
+has:Not a FAT32 or ext4 volume this kernel reads: nothing mounted (it uses features the ext4 reader does not know)
+has:ext4: nothing is mounted
+has:Mounted: partition 0 of ata0, ext4, read-only
 EOF
 }
 
@@ -431,9 +454,10 @@ serial_ok() {
       qemu:*) tr -d '\r' < "$f.qemu" 2>/dev/null | grep -qaF -- "${one#qemu:}" && continue ;;
       *) ;;
     esac
-    bad="$bad $one"
+    bad="$bad
+$one"
   done <<< "$checks"
-  MISS=${bad# }
+  MISS=${bad#?}
   [ -z "$bad" ]
 }
 
@@ -453,7 +477,7 @@ for c in "${CASES[@]}"; do
   uefi=0
   [ "$c" = uefi ] && uefi=1
   lab=0
-  [ "$c" = netclients ] && lab=1
+  case "$c" in netclients|smap) lab=1 ;; esac
   # One directory per case, holding what the boot names: the kernel, the
   # images, and the logs of this run
   log="$WORK/$c.serial.log"
@@ -462,14 +486,17 @@ for c in "${CASES[@]}"; do
   cp "$WORK/kernel.bin" "$WORK/$c/"
   [ -f "$WORK/progdisk.img" ] && cp "$WORK/progdisk.img" "$WORK/$c/"
   [ -f "$WORK/ext4disk.img" ] && cp "$WORK/ext4disk.img" "$WORK/$c/"
+  [ -f "$WORK/ext4inline.img" ] && cp "$WORK/ext4inline.img" "$WORK/$c/"
   if [ -d "$WORK/usb" ]; then mkdir -p "$WORK/$c/usb"; cp "$WORK/usb/fides-os-usb.img" "$WORK/$c/usb/"; fi
   mapfile -t cmds < <("${c}"_cmds)
   # How long before QEMU is closed (seconds), at most: a case ends by itself
-  # once its last command's output is still
+  # once its last command's output is still, so this only matters when the
+  # host is busy (the emulator's serial port is the limit: about 1 KB/s,
+  # less then). A case that prints much gets more.
   case "$c" in
-    core) total=100 ;; fuzz) total=130 ;; files) total=150 ;; smap) total=120 ;;
-    netclients) total=110 ;; netservers) total=120 ;; usb|hub) total=90 ;; ext4) total=150 ;; sata) total=70 ;;
-    power|reset) total=50 ;; uefi) total=130 ;; *) total=120 ;;
+    core) total=150 ;; fuzz) total=200 ;; files) total=220 ;; smap) total=220 ;;
+    netclients) total=170 ;; netservers) total=180 ;; usb|hub) total=140 ;; ext4) total=280 ;; sata) total=100 ;;
+    power|reset) total=70 ;; uefi) total=200 ;; *) total=180 ;;
   esac
   # shellcheck disable=SC2086
   WORK="$WORK/$c" BOOT="$BOOT" TOTAL=$total UEFI=$uefi NETLAB=$lab ARGS="$args" bash scripts/qemu-try.sh "${cmds[@]}" > "$WORK/$c.run.log" 2>&1
