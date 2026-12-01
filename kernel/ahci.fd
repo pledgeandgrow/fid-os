@@ -7,8 +7,10 @@
 // where to move its data to or from. A command is given by setting its
 // bit in the port's "issue" register; it is done when the bit clears.
 //
-// One command at a time, polled, in slot 0. The disks are spoken to in
-// their native commands: identify, read and write, with 48-bit block
+// One command at a time, in slot 0. The wait for it ends by interrupt: the
+// controller's message (MSI) to the processor, when it can send one — else
+// the timer's — and never past a deadline in time. The disks are spoken to
+// in their native commands: identify, read and write, with 48-bit block
 // numbers.
 //
 // The controller's memory is pages of the kernel's page pool: for each
@@ -22,10 +24,15 @@ use layout;
 use console;
 use pci;
 use vm;
+use wait;
+use intr;
 
 // The controller's registers
 const A_CAP: i64 = 0x00;            // what it has
-const A_GHC: i64 = 0x04;            // its enable bit (31), reset (0)
+const A_GHC: i64 = 0x04;            // its enable bit (31), its interrupts
+                                     // let through (1), reset (0)
+const A_GHC_IS: i64 = 0x08;         // which ports have something to say
+                                     // (write 1s to clear)
 const A_PI: i64 = 0x0C;             // which ports it has
 const A_BOHC: i64 = 0x28;           // who owns it: the firmware (bit 0)
                                      // or the system (bit 1)
@@ -34,7 +41,8 @@ const A_PORTS: i64 = 0x100;         // then 128 bytes for each port
 const A_PCLB: i64 = 0x00;           // where its list of commands is (64 bits)
 const A_PFB: i64 = 0x08;            // where the disk's registers arrive (64 bits)
 const A_PIS: i64 = 0x10;            // what happened (write 1s to clear)
-const A_PIE: i64 = 0x14;            // which of it raises an interrupt (none)
+const A_PIE: i64 = 0x14;            // which of it raises an interrupt
+                                     // (A_IRQS)
 const A_PCMD: i64 = 0x18;           // run (0), spin up (1), FIS receive (4)
 const A_PTFD: i64 = 0x20;           // the disk's task file: busy, ready for
                                      // data, error (bits 15:8)
@@ -59,16 +67,76 @@ fn a_pr32(port: i64, offset: i64) -> i64 { return a_r32(A_PORTS + port * 128 + o
 fn a_pw32(port: i64, offset: i64, value: i64) -> void { a_w32(A_PORTS + port * 128 + offset, value); }
 
 // Where a port's page is kept, and where a disk's
+// The controller's page: of each port (32 at most), its page (8 bytes an
+// entry); from its 256th byte, of each disk, its port and its number of
+// blocks (so a controller with more than eight ports steps on nothing)
 fn a_port_page(port: i64) -> i64 { return a_meta + port * 8; }
-fn a_disk_port(unit: i64) -> i64 { return a_meta + 64 + unit * 16; }
-fn a_disk_blocks(unit: i64) -> i64 { return a_meta + 64 + unit * 16 + 8; }
+fn a_disk_port(unit: i64) -> i64 { return a_meta + 256 + unit * 16; }
+fn a_disk_blocks(unit: i64) -> i64 { return a_meta + 256 + unit * 16 + 8; }
 
 // ─── Commands ────────────────────────────────────────────────────────────
 
-// Give a disk one command in slot 0, with `count` blocks of data at
-// `buf` (512 bytes a block; `bytes` says how many in all), read from the
-// disk or written to it. Returns 0, or -1.
-fn a_cmd(port: i64, cmd: i64, lba: i64, count: i64, bytes: i64, buf: i64, to_disk: i64) -> i64 {
+// How long a command is given before it is given up as never ending, as it
+// was counted once: reads of the issue register, a thousand to a
+// millisecond (so five seconds; an erase is given far more: disktool.fd
+// raises this)
+pub var ahci_wait_tries: i64 = 5000000;
+
+// The controller interrupts the processor when a command is over (vector
+// 0x31): with a message (MSI) where its list of capabilities has one, which
+// intr.fd sets up, else on its line, else not at all. A wait looks a few
+// times, then halts until an interrupt — the controller's own, or the
+// timer's — and looks again.
+var a_msi: i64 = 0;                 // how its interrupts come (0: none)
+pub var ahci_irqs: i64 = 0;         // how many came, for `sata`
+var a_ports: i64 = 0;               // how many ports the controller has
+// Which of what a port says happened raises an interrupt: a command's
+// answer (bits 0 to 2 and 5), whatever else arrived (4), and every error
+// (24 and 26 to 30)
+const A_IRQS: i64 = (1 << 30) | (1 << 29) | (1 << 28) | (1 << 27) | (1 << 26) | (1 << 24) | (1 << 5) | (1 << 4) | (1 << 2) | (1 << 1) | 1;
+// How long the start of a port is given, in milliseconds
+const A_PORT_MS: i64 = 500;
+
+// The controller's interrupt: what each port says happened is cleared here
+// (so it is not said again), and the one waiting for a command looks at it
+// once more
+@interrupt(0x31) fn ahci_irq_handler() -> void {
+    ahci_irqs = ahci_irqs + 1;
+    if a_base != 0 && a_meta != 0 {
+        var port: i64 = 0;
+        while port < a_ports && port < 32 {
+            var is: i64 = a_pr32(port, A_PIS);
+            if is != 0 { a_pw32(port, A_PIS, is); }
+            port = port + 1;
+        }
+        a_w32(A_GHC_IS, 0xFFFFFFFF);
+    }
+    intr_eoi();
+}
+
+// How long a command may take, in milliseconds
+fn a_wait_ms() -> i64 {
+    return ahci_wait_tries / 1000;
+}
+
+// A command that never ended is still in its port's slot: the port is
+// stopped (which drops what it did not hand the disk) and started again
+fn a_port_restart(port: i64) -> void {
+    a_pw32(port, A_PCMD, a_pr32(port, A_PCMD) & 0xFFFFFFFE);
+    var dl: i64 = wait_begin(A_PORT_MS);
+    while (a_pr32(port, A_PCMD) & 0x8000) != 0 && wait_step(dl) == 0 { }
+    a_pw32(port, A_PCMD, a_pr32(port, A_PCMD) | 1);
+}
+// The task file after the last command (its error byte, its status, and
+// what SMART and security answer in the two cylinder registers)
+pub var ahci_task_file: i64 = 0;
+// What the port says happened after the last command (its interrupt status)
+pub var ahci_port_is: i64 = 0;
+
+// Give a disk one command in slot 0, with a feature byte, with `count`
+// blocks of data at `buf` (512 bytes a block; `bytes` says how many in
+// all), read from the disk or written to it. Returns 0, or -1.
+fn a_cmd(port: i64, cmd: i64, feat: i64, lba: i64, count: i64, bytes: i64, buf: i64, to_disk: i64) -> i64 {
     var page: i64 = p_mem_read64(a_port_page(port));
     // Slot 0's table: the command (64 bytes), room for a packet command
     // (up to 128), then the list of where the data is (16 bytes an entry)
@@ -84,6 +152,7 @@ fn a_cmd(port: i64, cmd: i64, lba: i64, count: i64, bytes: i64, buf: i64, to_dis
     p_mem_write8(table, 0x27);
     p_mem_write8(table + 1, 0x80);
     p_mem_write8(table + 2, cmd);
+    p_mem_write8(table + 3, feat & 0xFF);   // the feature byte (its high half stays 0)
     p_mem_write8(table + 4, lba & 0xFF);
     p_mem_write8(table + 5, (lba >> 8) & 0xFF);
     p_mem_write8(table + 6, (lba >> 16) & 0xFF);
@@ -103,17 +172,45 @@ fn a_cmd(port: i64, cmd: i64, lba: i64, count: i64, bytes: i64, buf: i64, to_dis
     // The slot's header (32 bytes): the command's length in doublewords
     // (5), whether it writes (bit 6), one data entry (bits 21:16), and
     // where its table is
-    p_mem_write32(page, 5 | (to_disk << 6) | (1 << 16));
+    // A command that moves no data (SMART switched on, its verdict) has
+    // no entry saying where its data is
+    var entries: i64 = 1;
+    if bytes == 0 { entries = 0; }
+    p_mem_write32(page, 5 | (to_disk << 6) | (entries << 16));
     p_mem_write64(page + 8, table);
     a_pw32(port, A_PIS, 0xFFFFFFFF);
     a_pw32(port, A_PCI, 1);
-    var tries: i64 = 0;
-    while (a_pr32(port, A_PCI) & 1) != 0 && tries < 5000000 {
-        tries = tries + 1;
+    // Looked at a few times at once: most commands end in that time. Then
+    // the processor halts until an interrupt and looks again, never past
+    // the deadline
+    var dl: i64 = wait_begin(a_wait_ms());
+    var quick: i64 = 0;
+    var over: i64 = 0;
+    while (a_pr32(port, A_PCI) & 1) != 0 && over == 0 {
+        if quick < 24 {
+            wait_pause();
+            quick = quick + 1;
+        } else if wait_past(dl) != 0 {
+            over = 1;
+        } else if wait_interrupts_on() == 1 {
+            p_hlt();
+        } else {
+            wait_pause();
+        }
     }
-    if (a_pr32(port, A_PCI) & 1) != 0 { return -1; }
+    if over != 0 {
+        a_port_restart(port);
+        return -1;
+    }
     // The task file after it: no error, nothing still waiting for data
     var tfd: i64 = a_pr32(port, A_PTFD);
+    ahci_task_file = tfd;
+    // The registers the disk sent back last (its register FIS, at the
+    // 64th byte of where they arrive): its two cylinder registers, in
+    // the upper half (bits 16 to 31), which SMART and security answer in
+    var fis: i64 = p_mem_read64(a_port_page(port)) + 2048 + 64;
+    ahci_task_file = ahci_task_file | (p_mem_read8(fis + 5) << 16) | (p_mem_read8(fis + 6) << 24);
+    ahci_port_is = a_pr32(port, A_PIS);
     if ((tfd >> 8) & 0xFF) != 0 { return -1; }
     if (tfd & 0x08) != 0 { return -1; }
     return 0;
@@ -161,20 +258,28 @@ pub fn ahci_init() -> i64 {
     pci_config_write(b, d, f, 0x04, command | 0x6);
 
     // Taken from the firmware if it still holds the controller: told so
-    // (bit 1), and waited for until it lets go (bit 0)
+    // (bit 1), and waited for until it lets go (bit 0): two seconds at most
     if (a_r32(A_BOHC) & 1) != 0 {
         a_w32(A_BOHC, a_r32(A_BOHC) | 2);
-        var tries: i64 = 0;
-        while (a_r32(A_BOHC) & 1) != 0 && tries < 20000000 { tries = tries + 1; }
+        var dl: i64 = wait_begin(2000);
+        while (a_r32(A_BOHC) & 1) != 0 && wait_step(dl) == 0 { }
     }
-    // AHCI itself on
-    a_w32(A_GHC, a_r32(A_GHC) | 0x80000000);
+    // AHCI itself on, and its interrupts let through (bit 1)
+    a_w32(A_GHC, a_r32(A_GHC) | 0x80000002);
 
     a_meta = vm_alloc_page();
     a_data = vm_alloc_page();
     if a_meta == 0 || a_data == 0 { ahci_why = 4; return -1; }
+    a_ports = (a_r32(A_CAP) & 0x1F) + 1;
 
-    var ports: i64 = (a_r32(A_CAP) & 0x1F) + 1;
+    // How its interrupts will come: a message (MSI) when the controller can
+    // write one, else its line through the I/O APIC; neither — none, and
+    // the waits end on the timer's interrupt. Each port is told what raises
+    // one as it is started
+    a_msi = 0;
+    if intr_device_enable(b, d, f, INTR_VEC_AHCI) >= 0 { a_msi = 1; }
+
+    var ports: i64 = a_ports;
     var have: i64 = a_r32(A_PI);
     var port: i64 = 0;
     while port < ports {
@@ -192,39 +297,40 @@ fn a_port_start(port: i64) -> void {
     p_mem_write64(a_port_page(port), page);
     if page == 0 { return; }
     // Stopped, then its memory given, then told to take the disk's
-    // registers and to run
+    // registers and to run. Each wait is bounded in time: a port with
+    // nothing on it must not hold the start
     var cmd: i64 = a_pr32(port, A_PCMD);
     a_pw32(port, A_PCMD, cmd & 0xFFFFFFFE);
-    var tries: i64 = 0;
-    while (a_pr32(port, A_PCMD) & 1) != 0 && tries < 200000 { tries = tries + 1; }
+    var dl: i64 = wait_begin(A_PORT_MS);
+    while (a_pr32(port, A_PCMD) & 1) != 0 && wait_step(dl) == 0 { }
     // ... and its taking of the disk's registers (bit 4), waited for until
     // it has stopped (bit 14)
     a_pw32(port, A_PCMD, a_pr32(port, A_PCMD) & 0xFFFFFFEF);
-    tries = 0;
-    while (a_pr32(port, A_PCMD) & 0x4000) != 0 && tries < 200000 { tries = tries + 1; }
+    dl = wait_begin(A_PORT_MS);
+    while (a_pr32(port, A_PCMD) & 0x4000) != 0 && wait_step(dl) == 0 { }
     a_pw32(port, A_PCLB, page);
     a_pw32(port, A_PCLB + 4, 0);
     a_pw32(port, A_PFB, page + 2048);
     a_pw32(port, A_PFB + 4, 0);
     a_pw32(port, A_PIS, 0xFFFFFFFF);
     a_pw32(port, A_PSERR, 0xFFFFFFFF);
-    a_pw32(port, A_PIE, 0);
+    if a_msi == 1 { a_pw32(port, A_PIE, A_IRQS); } else { a_pw32(port, A_PIE, 0); }
     a_pw32(port, A_PCMD, a_pr32(port, A_PCMD) | 0x11);
-    tries = 0;
-    while (a_pr32(port, A_PCMD) & 0x4000) == 0 && tries < 200000 { tries = tries + 1; }
-    // A disk there, and talking (asked a bounded number of times: a port
-    // with nothing on it answers nothing, and must not hold the start)
-    tries = 0;
-    while (a_pr32(port, A_PSSTS) & 0xF) != 3 && tries < 100000 { tries = tries + 1; }
+    dl = wait_begin(A_PORT_MS);
+    while (a_pr32(port, A_PCMD) & 0x4000) == 0 && wait_step(dl) == 0 { }
+    // A disk there, and talking (a second at most: a port with nothing on
+    // it answers nothing, and must not hold the start)
+    dl = wait_begin(1000);
+    while (a_pr32(port, A_PSSTS) & 0xF) != 3 && wait_step(dl) == 0 { }
     if (a_pr32(port, A_PSSTS) & 0xF) != 3 { return; }
     // Only disks: a drive for discs (which a PC often has, empty) speaks
     // another language
     if a_pr32(port, A_PSIG) != 0x101 { return; }
-    tries = 0;
-    while (a_pr32(port, A_PTFD) & 0x88) != 0 && tries < 500000 { tries = tries + 1; }
+    dl = wait_begin(a_wait_ms());
+    while (a_pr32(port, A_PTFD) & 0x88) != 0 && wait_step(dl) == 0 { }
     // Asked what it is: the answer's first block says, at its 200th byte,
     // how many blocks it has (48-bit)
-    if a_cmd(port, 0xEC, 0, 0, 512, a_data, 0) != 0 { return; }
+    if a_cmd(port, 0xEC, 0, 0, 0, 512, a_data, 0) != 0 { return; }
     var blocks: i64 = p_mem_read64(a_data + 200);
     if blocks < 16 { return; }
     if a_disks < 8 {
@@ -253,7 +359,7 @@ pub fn ahci_read(unit: i64, lba: i64, buf: i64) -> i64 {
 pub fn ahci_read_many(unit: i64, lba: i64, count: i64, buf: i64) -> i64 {
     if unit < 0 || unit >= a_disks || count < 1 || count > 2048 { return -1; }
     var port: i64 = p_mem_read64(a_disk_port(unit));
-    if a_cmd(port, 0x25, lba, count, count * 512, buf, 0) != 0 { return -1; }
+    if a_cmd(port, 0x25, 0, lba, count, count * 512, buf, 0) != 0 { return -1; }
     return count;
 }
 
@@ -261,5 +367,53 @@ pub fn ahci_read_many(unit: i64, lba: i64, count: i64, buf: i64) -> i64 {
 pub fn ahci_write(unit: i64, lba: i64, buf: i64) -> i64 {
     if unit < 0 || unit >= a_disks { return -1; }
     var port: i64 = p_mem_read64(a_disk_port(unit));
-    return a_cmd(port, 0x35, lba, 1, 512, buf, 1);
+    return a_cmd(port, 0x35, 0, lba, 1, 512, buf, 1);
+}
+
+// Several blocks of a disk written from buf, at most 2048 (256 KB): 0, or -1
+pub fn ahci_write_many(unit: i64, lba: i64, count: i64, buf: i64) -> i64 {
+    if unit < 0 || unit >= a_disks || count < 1 || count > 2048 { return -1; }
+    var port: i64 = p_mem_read64(a_disk_port(unit));
+    return a_cmd(port, 0x35, 0, lba, count, count * 512, buf, 1);
+}
+
+// A command of the disk's own family, with a feature byte and a parameter
+// in the two cylinder registers (SMART's 4F C2; security's 01), and one
+// block of data at buf read (to_disk 0) or written (1); with no data at
+// all when bytes is 0. Returns 0, or -1. What the disk answers is then in
+// ahci_task_file. (disktool.fd)
+pub fn ahci_task(unit: i64, cmd: i64, feat: i64, params: i64, buf: i64, bytes: i64, to_disk: i64) -> i64 {
+    if unit < 0 || unit >= a_disks { return -1; }
+    var port: i64 = p_mem_read64(a_disk_port(unit));
+    // The parameter goes in the two cylinder registers: the FIS's 5th and
+    // 6th bytes, which a_cmd fills from bits 8 to 23 of its `lba`
+    var where: i64 = ((params & 0xFF) << 8) | (((params >> 8) & 0xFF) << 16);
+    return a_cmd(port, cmd, feat, where, 1, bytes, buf, to_disk);
+}
+
+// ─── The command ─────────────────────────────────────────────────────────
+
+// `sata`: the controller, its disks, and how its interrupts come
+pub fn cmd_sata() -> void {
+    con_putc(10);
+    if a_base == 0 || a_meta == 0 {
+        con_puts("SATA controller: none came up (step ");
+        print_dec(ahci_why);
+        con_puts(")\n");
+        return;
+    }
+    con_puts("SATA controller: ");
+    print_dec(a_disks);
+    con_puts(" disks on ");
+    print_dec(a_ports);
+    con_puts(" ports; interrupts: ");
+    if a_msi == 1 {
+        con_puts("the controller's own (a message, or its line) end the waits; ");
+        print_dec(ahci_irqs);
+        con_puts(" came so far\n");
+    } else {
+        con_puts("none from it (why ");
+        print_dec(msi_why);
+        con_puts("): the waits end on the timer's\n");
+    }
 }

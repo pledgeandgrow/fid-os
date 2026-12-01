@@ -9,17 +9,21 @@
 // the PIC alone otherwise.
 //
 // The vectors do not change: IRQ0 the timer is 0x20, IRQ1 the keyboard
-// 0x21, IRQ12 the mouse 0x2C. A handler ends its interrupt with intr_eoi,
-// which acknowledges both controllers, whichever raised it.
+// 0x21, IRQ12 the mouse 0x2C, IRQ14 the primary ATA disk 0x2E. A handler
+// ends its interrupt with intr_eoi, which acknowledges both controllers,
+// whichever raised it.
 //
 // For devices on PCI there is better still (intr.fd's msi_*): the device
-// writes the message itself, and no line is shared.
+// writes the message itself, and no line is shared. intr_msi_enable tells a
+// device to; the vectors are 0x30 and up (INTR_VEC_*), one a driver.
 
 module intr;
 
 use layout;
 use console;
 use acpi;
+use pci;
+use vm;
 
 // Local APIC registers (the processor's; smp.fd says more of it)
 const INTR_LAPIC_ID: i64 = 0xFEE00020;
@@ -103,11 +107,19 @@ pub fn intr_init() -> void {
     // spurious interrupts (which it raises now and then) harmless
     p_mem_write32(INTR_LAPIC_SIVR, (p_mem_read32(INTR_LAPIC_SIVR) & 0xFFFFFF00) | 0x100 | 0xFF);
     p_mem_write32(INTR_LAPIC_TPR, 0);
-    if ioapic == 0 { return; }
+    if ioapic == 0 {
+        // The 8259 stays the way in: the primary ATA disk's line is let
+        // through (IRQ14 is the slave's, which comes through the master's
+        // IRQ2; the boot code left all but the timer and the keyboard masked)
+        p_outb(0xA1, p_inb(0xA1) & 0xBF);
+        p_outb(0x21, p_inb(0x21) & 0xFB);
+        return;
+    }
 
     intr_route(isa_gsi(0), 0x20);            // the timer
     intr_route(isa_gsi(1), 0x21);            // the keyboard
     intr_route(isa_gsi(12), 0x2C);           // the mouse
+    intr_route(isa_gsi(14), 0x2E);           // the primary ATA disk (ata.fd)
     // The PIC's way into the processor is closed (LINT0 carried it), and
     // its lines are masked: nothing arrives twice
     p_mem_write32(INTR_LAPIC_LINT0, 0x10000);
@@ -138,4 +150,212 @@ pub fn intr_msi_address() -> i64 {
 // What it writes there, for a vector
 pub fn intr_msi_data(vector: i64) -> i64 {
     return vector;
+}
+
+// The vectors the devices' messages arrive as, one a device (and a handler
+// `@interrupt(vector)` in its driver)
+pub const INTR_VEC_NVME: i64 = 0x30;
+pub const INTR_VEC_AHCI: i64 = 0x31;
+pub const INTR_VEC_XHCI: i64 = 0x32;
+pub const INTR_VEC_HDA: i64 = 0x33;
+pub const INTR_VEC_NIC: i64 = 0x34;
+
+// Say what a device's list of capabilities holds (for a first boot: what a
+// device can do is read here)
+pub fn intr_caps_say(b: i64, d: i64, f: i64) -> void {
+    con_puts("  capabilities:");
+    var at: i64 = pci_config_read(b, d, f, 0x34) & 0xFF;
+    var steps: i64 = 0;
+    while at >= 0x40 && (at & 3) == 0 && steps < 48 {
+        var head: i64 = pci_config_read(b, d, f, at);
+        con_putc(32);
+        print_hex(at);
+        con_putc(61);
+        print_hex(head & 0xFF);
+        at = (head >> 8) & 0xFF;
+        steps = steps + 1;
+    }
+    con_putc(10);
+}
+
+// Whether the local APIC is this processor's way of taking interrupts (the
+// messages go to it: without it — no I/O APIC in the tables — they stay out)
+pub fn intr_lapic_on() -> i64 {
+    if ioapic == 0 { return 0; }
+    return 1;
+}
+
+// Tell the PCI device at `b`, `d`, `f` to raise `vector` as a message. Its
+// MSI capability (id 5) is found in the list the status register points to
+// (config offset 0x34); the message is addressed to this processor and
+// carries the vector; the capability is switched on with one vector; and the
+// device's line is switched off (bit 10 of the command register: a device
+// that raises a message is not to raise its line as well). Returns the
+// capability's offset, or -1: there is none, or no local APIC to write to.
+// (A device whose capability allows 64-bit addresses gets a 32-bit one all
+// the same: the local APIC is below 4 GB. A per-vector mask, when the
+// capability has one, is left clear: not masked.)
+//
+// msi_why, when it gives up: 1 no I/O APIC (no local APIC to write to);
+// 3 the device has no such capability.
+
+// Where a device cannot write messages: its line. The line is the number
+// the firmware left in the device's interrupt line register (config offset
+// 0x3C): the one it routed the device's pin to — below 16 an ISA line
+// (the MADT may move it), beyond that a global number. With none left, the
+// usual rule for where it sits (its slot and pin). Level-triggered, as a PCI
+// line is: the device holds it down until it is answered. Returns the
+// line's global number, or -1 (msi_why 1: no I/O APIC; 7: no such line).
+pub fn intr_line_enable(b: i64, d: i64, f: i64, vector: i64) -> i64 {
+    if ioapic == 0 { msi_why = 1; return -1; }
+    var word: i64 = pci_config_read(b, d, f, 0x3C);
+    var line: i64 = word & 0xFF;
+    var pin: i64 = (word >> 8) & 0xFF;
+    if line == 0 || line == 0xFF {
+        if pin < 1 || pin > 4 { pin = 1; }
+        line = (d + pin - 1) % 4;
+    }
+    var gsi: i64 = line;
+    if line < 16 { gsi = isa_gsi(line); }
+    if gsi < 0 || gsi > 239 { msi_why = 7; return -1; }
+    var dest: i64 = (p_mem_read32(INTR_LAPIC_ID) >> 24) & 0xFF;
+    // Fixed delivery, level, active high, not masked
+    ioapic_write(0x10 + 2 * gsi, vector);
+    ioapic_write(0x11 + 2 * gsi, (dest << 24) | (1 << 13));
+    return gsi;
+}
+
+// As the device can, for a controller with several sources that all end in
+// one handler (a SATA controller's ports, a USB controller's interrupters):
+// by MSI where it has both ways (one message for the whole device: a table
+// of MSI-X can send one entry a source, which only the source's own number
+// tells), else MSI-X, else its line. Returns 1 (MSI), 2 (MSI-X), 3 (the
+// line), or -1 (msi_why says why the last try gave up).
+pub fn intr_device_enable(b: i64, d: i64, f: i64, vector: i64) -> i64 {
+    if ioapic == 0 { msi_why = 1; return -1; }
+    if intr_msi_enable(b, d, f, vector) >= 0 { return 1; }
+    if intr_msix_enable(b, d, f, vector) >= 0 { return 2; }
+    if intr_line_enable(b, d, f, vector) >= 0 { return 3; }
+    return -1;
+}
+
+// The offset of a device's capability `id` in its list, or -1
+pub fn intr_cap_find(b: i64, d: i64, f: i64, id: i64) -> i64 {
+    var status: i64 = (pci_config_read(b, d, f, 0x04) >> 16) & 0xFFFF;
+    if (status & 0x10) == 0 { return -1; }        // no list of capabilities
+    var at: i64 = pci_config_read(b, d, f, 0x34) & 0xFF;
+    var steps: i64 = 0;
+    var found: i64 = -1;
+    while at >= 0x40 && (at & 3) == 0 && steps < 48 && found < 0 {
+        var head: i64 = pci_config_read(b, d, f, at);
+        if (head & 0xFF) == id { found = at; }
+        at = (head >> 8) & 0xFF;
+        steps = steps + 1;
+    }
+    return found;
+}
+
+// The address a BAR of the device is at (a memory BAR; a 64-bit one takes
+// the next dword too), or -1
+pub fn intr_bar_address(b: i64, d: i64, f: i64, bir: i64) -> i64 {
+    if bir < 0 || bir > 5 { return -1; }
+    var bar: i64 = pci_config_read(b, d, f, 0x10 + 4 * bir);
+    if (bar & 1) != 0 { return -1; }               // an I/O BAR
+    var addr: i64 = bar & 0xFFFFFFF0;
+    if (bar & 0xF) == 4 && bir < 5 { addr = addr | (pci_config_read(b, d, f, 0x14 + 4 * bir) << 32); }
+    return addr;
+}
+
+// Tell the PCI device to raise `vector` as a message, by MSI-X (capability
+// 0x11): the first of its table's messages is addressed to this processor
+// with the vector, unmasked; the capability is switched on (the function is
+// not masked as a whole); the line is switched off. The table lies in one
+// of the device's BARs, mapped at its own address for the kernel (2 MB at
+// least: what a table ever needs). Returns the table's address, or -1.
+pub fn intr_msix_enable(b: i64, d: i64, f: i64, vector: i64) -> i64 {
+    msi_why = 0;
+    if ioapic == 0 { msi_why = 1; return -1; }
+    var at: i64 = intr_cap_find(b, d, f, 0x11);
+    if at < 0 { msi_why = 3; return -1; }
+    var head: i64 = pci_config_read(b, d, f, at);
+    var entries: i64 = ((head >> 20) & 0x7FF) + 1;
+    if entries < 1 { msi_why = 4; return -1; }
+    var table: i64 = pci_config_read(b, d, f, at + 4);
+    var addr: i64 = intr_bar_address(b, d, f, table & 7);
+    if addr < 0 { msi_why = 5; return -1; }
+    addr = addr + (table & 0xFFFFFFF8);
+    if vm_map_identity(addr, 0x1000) != 0 { msi_why = 6; return -1; }
+    // The first message: where it is written, what, and that it is not masked
+    var message: i64 = intr_msi_address();
+    p_mem_write64(addr, message);
+    p_mem_write32(addr + 8, vector & 0xFFFFFFFF);
+    p_mem_write32(addr + 12, 0);
+    // On (bit 31 of the word; the function's mask, bit 30, stays off)
+    pci_config_write(b, d, f, at, head | 0x80000000);
+    // The line off: the command register is the low half of the word at 4
+    var command: i64 = pci_config_read(b, d, f, 0x04);
+    pci_config_write(b, d, f, 0x04, (command & 0xFFFF0000) | ((command & 0xFFFF) | 0x400));
+    return addr;
+}
+
+// Say where a device's MSI-X table is (for a first boot)
+pub fn intr_msix_say(b: i64, d: i64, f: i64) -> void {
+    var at: i64 = intr_cap_find(b, d, f, 0x11);
+    con_puts("  MSI-X: capability at ");
+    print_hex(at);
+    if at < 0 { con_putc(10); return; }
+    con_puts("; its words ");
+    print_hex(pci_config_read(b, d, f, at));
+    con_putc(32);
+    print_hex(pci_config_read(b, d, f, at + 4));
+    con_putc(32);
+    print_hex(pci_config_read(b, d, f, at + 8));
+    con_putc(10);
+    var bir: i64 = 0;
+    while bir < 6 {
+        con_puts("  BAR ");
+        print_dec(bir);
+        con_putc(32);
+        print_hex(intr_bar_address(b, d, f, bir));
+        con_putc(10);
+        bir = bir + 1;
+    }
+}
+
+// Either way, as the device can: MSI-X if its list has it, else MSI.
+// Returns what the one used gives (a table's address, or a capability's
+// offset), or -1 (msi_why says why the last try gave up).
+pub fn intr_message_enable(b: i64, d: i64, f: i64, vector: i64) -> i64 {
+    if ioapic == 0 { msi_why = 1; return -1; }
+    var r: i64 = intr_msix_enable(b, d, f, vector);
+    if r >= 0 { return r; }
+    return intr_msi_enable(b, d, f, vector);
+}
+
+pub var msi_why: i64 = 0;          // why the last intr_msi_enable gave up, for a driver's report
+
+pub fn intr_msi_enable(b: i64, d: i64, f: i64, vector: i64) -> i64 {
+    msi_why = 0;
+    if ioapic == 0 { msi_why = 1; return -1; }
+    var found: i64 = intr_cap_find(b, d, f, 5);
+    if found < 0 { msi_why = 3; return -1; }
+    var head: i64 = pci_config_read(b, d, f, found);
+    var control: i64 = (head >> 16) & 0xFFFF;
+    var wide: i64 = (control >> 7) & 1;
+    var address: i64 = intr_msi_address();
+    pci_config_write(b, d, f, found + 4, address & 0xFFFFFFFF);
+    var data_at: i64 = found + 8;
+    if wide == 1 {
+        pci_config_write(b, d, f, found + 8, (address >> 32) & 0xFFFFFFFF);
+        data_at = found + 12;
+    }
+    // The data as a half-word in a whole word (the word's other half is a
+    // per-vector mask, if there is one: clear)
+    pci_config_write(b, d, f, data_at, vector & 0xFFFF);
+    // On, with one vector (the low half of the word is kept: id and next)
+    pci_config_write(b, d, f, found, (head & 0xFFFF) | ((control | 1) << 16));
+    // The line off: the command register is the low half of the word at 4
+    var command: i64 = pci_config_read(b, d, f, 0x04);
+    pci_config_write(b, d, f, 0x04, (command & 0xFFFF0000) | ((command & 0xFFFF) | 0x400));
+    return found;
 }

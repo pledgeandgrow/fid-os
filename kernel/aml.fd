@@ -1,0 +1,4720 @@
+// kernel/aml.fd — a reader for AML, the language ACPI's tables are written in.
+//
+// The state a laptop reports through its firmware — the battery, the AC
+// adapter, the lid, the thermal zones, the sleep states — is described in AML
+// inside the DSDT and the SSDTs. This reader loads those tables into one
+// namespace and evaluates one object of it at a time: aml_eval() runs a
+// control method, or reads a Name, and hands back an integer, a string, a
+// buffer or a package. It performs no system action of its own: Notify, the
+// mutexes and events, Load, Unload and Fatal are skipped and counted.
+//
+// Three machines, none of them recursive and none trusting a table:
+//
+//   The namespace: a tree of nodes of 64 bytes (pages of the page pool), each
+//   with its four characters, its kind, the table and the offset it was
+//   defined at and, for a region or a field, what an access needs. A name is
+//   found by walking the text of its path from the scope of the code, then
+//   again from each of its parents.
+//
+//   The walker (aml_wrun): a stack of frames that steps over terms. In LOAD
+//   mode it is the loader's first phase, which skips the bodies of methods
+//   by their length; in SKIP mode it steps over a term, a branch or a whole
+//   body exactly (to count the opcodes, to pass over an Else). A name in
+//   operand position is a call when it names a method, and its arguments
+//   follow it: that is why bodies are only read once every table is loaded
+//   (the External declarations of a table are not always right about it).
+//
+//   The evaluator (aml_run): values of 16 bytes on a stack, continuations on
+//   another ("evaluate the term there", "apply this opcode", "this method's
+//   frame"), and call frames holding Arg0-6, Local0-7 and a stack of the
+//   blocks (If, While, Scope) being run. Every stack, depth, step count and
+//   wait is bounded, every read is bounded by its table and every sum by a
+//   check: a fault in here would be a fault of the kernel.
+//
+// What the firmware's own tables taught, each handled where it is met:
+//   - the lead byte of a PkgLength holds the LOW four bits of the value
+//     (4C 07 is 0x7C), and each further byte the next eight;
+//   - a String has no length: it ends at its NUL;
+//   - Field, IndexField and BankField have ONE access byte (the type in bits
+//     0-3, the lock rule in bit 4, the update rule in bits 5-6), and an
+//     offset is tag 0x00: in bytes from iASL, in BITS from Microsoft's
+//     compiler (creator id "ACPI"), which also leaves the PkgLength out of
+//     CreateField and writes Acquire's and Wait's flags as two raw bytes;
+//   - 0x99 is ToInteger, 0x9D ToDecimalString, 0x9E Mid, 0x9F ToHexString;
+//   - a PowerResource's body starts three bytes after its name;
+//   - a call may pass fewer arguments than its method takes, a comparison
+//     may lack an operand, and a block's length may be short: what cannot
+//     begin an operand is not one, and the terms say where a block ends.
+
+module aml;
+
+use layout;
+use wait;
+use vm;
+use acpi;
+use fs;
+use console;
+
+// ─── codes ───────────────────────────────────────────────────────────────
+pub const AML_OK: i64 = 0;
+pub const AML_E_TABLE: i64 = -1;      // not a DSDT or an SSDT, too short, no room for it
+pub const AML_E_MEMORY: i64 = -2;     // no page, node or room in an arena
+pub const AML_E_NOT_FOUND: i64 = -3;  // no such name in the namespace
+pub const AML_E_TYPE: i64 = -4;       // not a method where a method was asked for
+pub const AML_E_ARGS: i64 = -5;       // not the number of arguments the method takes
+pub const AML_E_MALFORMED: i64 = -6;  // the table cannot be read as AML there
+pub const AML_E_OPCODE: i64 = -7;     // an opcode the reader does not execute
+pub const AML_E_MATH: i64 = -8;       // a division by zero, a bad BCD value
+pub const AML_E_OPERAND: i64 = -9;    // an operand of a kind the operation does not take
+pub const AML_E_DEPTH: i64 = -10;     // calls, operands or blocks nested too deep
+pub const AML_E_STEPS: i64 = -11;     // more steps than one evaluation may take
+pub const AML_E_SPACE: i64 = -12;     // an operation region of a space the reader does not read
+pub const AML_E_REGION: i64 = -13;    // the region did not answer (no embedded controller), or the address is out of it
+pub const AML_E_RANGE: i64 = -14;     // an index past the end of a package, a string or a buffer
+pub const AML_E_ARENA: i64 = -15;     // no room for what the evaluation made
+pub const AML_E_BUSY: i64 = -16;      // an evaluation is already running
+pub const AML_E_MODULE: i64 = -18;    // the tables' own top-level code did not run to its end
+
+// ─── the reader's memory (kernel/layout.fd: LM_AML, 128 KB) ──────────────
+const aml_TAB: i64 = LM_AML + 0x0000;      // 16 tables: [base:8][length:8]  (bit 56 of length: Microsoft's compiler)
+const aml_TMP: i64 = LM_AML + 0x0100;      // 8 slots of 16 bytes: the operands of an opcode
+const aml_T1: i64 = LM_AML + 0x0180;       // four slots of 16 bytes of scratch
+const aml_T2: i64 = LM_AML + 0x0190;
+const aml_T3: i64 = LM_AML + 0x01A0;
+const aml_T4: i64 = LM_AML + 0x01B0;       // what a frame hands back
+const aml_RINT: i64 = LM_AML + 0x01C0;     // 64 bytes: the result of aml_eval_int
+const aml_CENS: i64 = LM_AML + 0x0200;     // 512 counts of 4 bytes: opcodes skipped as no-ops
+const aml_CNT: i64 = LM_AML + 0x0A00;      // 64 counters of 8 bytes: 0-23 the kinds, then the rest
+const aml_CHUNK: i64 = LM_AML + 0x0C00;    // 16 chunks of nodes: their addresses
+const aml_CPOS: i64 = LM_AML + 0x0C80;     // 256 × 16: where an opcode's first and last name operand stand
+const aml_WST: i64 = LM_AML + 0x2000;      // the walker: 64 frames of 72 bytes
+const aml_VS: i64 = LM_AML + 0x3400;       // 1024 values of 16 bytes
+const aml_CS: i64 = LM_AML + 0x7400;       // 256 continuations of 64 bytes
+const aml_FR: i64 = LM_AML + 0xB400;       // 32 call frames of 576 bytes
+const aml_RES: i64 = LM_AML + 0x10000;     // 12 KB: what the last evaluation returned
+const aml_PATH: i64 = LM_AML + 0x13000;    // 512 bytes: a path the caller builds character by character
+const aml_NAME: i64 = LM_AML + 0x13200;    // 512 bytes: the name string being read or looked up
+const aml_DSTK: i64 = LM_AML + 0x13400;    // 256 × 24: the namespace walk of amldump
+const aml_DPATH: i64 = LM_AML + 0x14C00;   // 1 KB: the path being printed
+const aml_HEX: i64 = LM_AML + 0x15000;     // 256 bytes of text
+const aml_ARGS: i64 = LM_AML + 0x15100;    // 64 bytes: [count:8][7 values]
+
+const aml_M32: i64 = 0xFFFFFFFF;
+const aml_MAXN: i64 = 16384;               // nodes
+const aml_CHUNKN: i64 = 2048;              // nodes in a chunk of 32 pages
+
+// kinds of namespace objects
+const aml_KNONE: i64 = 0;
+const aml_KSCOPE: i64 = 1;
+const aml_KDEV: i64 = 2;
+const aml_KPROC: i64 = 3;
+const aml_KTHRM: i64 = 4;
+const aml_KPOWR: i64 = 5;
+const aml_KMETH: i64 = 6;
+const aml_KNAME: i64 = 7;
+const aml_KALIAS: i64 = 8;
+const aml_KMUTEX: i64 = 9;
+const aml_KEVENT: i64 = 10;
+const aml_KREG: i64 = 11;
+const aml_KFIELD: i64 = 12;
+const aml_KIDXF: i64 = 13;
+const aml_KBANK: i64 = 14;
+const aml_KBUF: i64 = 15;
+const aml_KEXT: i64 = 16;
+const aml_KDREG: i64 = 17;
+
+// kinds of values (the first word of a slot of 16 bytes: kind, length, value)
+const aml_VINT: i64 = 0;
+const aml_VSTR: i64 = 1;
+const aml_VBUF: i64 = 2;
+const aml_VPKG: i64 = 3;
+const aml_VREF: i64 = 4;
+const aml_VUNIT: i64 = 255;                // an argument or a local nothing was stored in
+// kinds of references (the length word of a VREF)
+const aml_RNODE: i64 = 1;                  // a node of the namespace
+const aml_RSLOT: i64 = 2;                  // an Arg or a Local of the running method
+const aml_RPTR: i64 = 3;                   // a slot holding a value (a package's element)
+const aml_RCONST: i64 = 4;                 // Zero, One or Ones as a target: a store to it is dropped
+const aml_RDEBUG: i64 = 5;                 // the Debug object
+const aml_RBYTE: i64 = 6;                  // a byte of a buffer (Index on a buffer)
+const aml_RSTRB: i64 = 7;                  // a character of a string: it may be read, not written
+
+// operand kinds of an opcode's shape, three bits each
+const aml_KT: i64 = 1;                     // a TermArg: a value
+const aml_KG: i64 = 2;                     // a Target or SuperName: a reference
+const aml_KN: i64 = 3;                     // a NameString (never a call)
+const aml_KM: i64 = 4;                     // a match opcode: one byte
+const aml_KB: i64 = 5;                     // one byte
+const aml_KW: i64 = 6;                     // two bytes
+
+// kinds of continuations
+const aml_KEVAL: i64 = 1;
+const aml_KOP: i64 = 2;
+const aml_KFRAME: i64 = 3;
+const aml_KCALL: i64 = 4;
+const aml_KIF: i64 = 5;
+const aml_KWHILE: i64 = 6;
+const aml_KRET: i64 = 7;
+const aml_KPKG: i64 = 8;
+const aml_KBUFV: i64 = 9;
+const aml_KNAMEV: i64 = 10;
+
+// modes of an evaluation (the A field of a KEVAL)
+const aml_MVALUE: i64 = 0;                 // a value
+const aml_MTARGET: i64 = 1;                // a reference to store into
+const aml_MRAW: i64 = 2;                   // what the term is, reference or not (for DeRefOf)
+const aml_MSOFT: i64 = 4;                  // a reference if the name is there, 0 if not (CondRefOf)
+
+// kinds of blocks on a frame's block stack
+const aml_BIF: i64 = 1;
+const aml_BWHILE: i64 = 2;
+const aml_BELSE: i64 = 3;
+const aml_BSCOPE: i64 = 4;
+
+// ─── the reader's state ──────────────────────────────────────────────────
+var aml_ntab: i64 = 0;            // tables loaded
+var aml_err: i64 = 0;             // why the operation running stopped (0: it did not)
+var aml_nnodes: i64 = 0;          // nodes made (0: nothing was made yet)
+var aml_nmethods: i64 = 0;
+var aml_busy: i64 = 0;
+var aml_pending: i64 = 0;         // something was loaded since the last aml_prepare
+var aml_censed: i64 = 0;          // a bit per table: its method bodies were counted
+var aml_missing: i64 = 0;         // operands the tables left out
+var aml_badlen: i64 = 0;          // blocks whose length disagreed with their terms
+var aml_mc_errors: i64 = 0;       // tables whose top-level code did not run to its end
+var aml_lazy_errors: i64 = 0;     // names, banks and regions whose value could not be made
+var aml_ec_state: i64 = 0;        // the embedded controller: 0 not asked yet, 1 there, -1 not there
+var aml_ec_ops: i64 = 0;          // bytes asked of it
+pub var aml_module_code: i64 = 1; // 1: the tables' own top-level code is run once they are loaded
+pub var aml_offset_unit: i64 = 0; // what a field offset (tag 0x00) counts: 0 as the table's compiler wrote it, 1 bits, 8 bytes
+
+// the arenas: `q` is emptied at the start of every evaluation, `p` never
+var aml_pa: i64 = 0;
+var aml_psize: i64 = 0;
+var aml_pused: i64 = 0;
+var aml_qa: i64 = 0;
+var aml_qsize: i64 = 0;
+var aml_qused: i64 = 0;
+
+// the evaluator
+var aml_sp: i64 = 0;              // values on the stack
+var aml_csp: i64 = 0;             // continuations
+var aml_nframes: i64 = 0;         // call frames
+var aml_steps: i64 = 0;
+
+// the walker
+var aml_wn: i64 = 0;
+var aml_wbase: i64 = 0;
+var aml_wmode: i64 = 0;           // 0: skip, 1: load
+var aml_wpc: i64 = 0;             // where the skipped term ended
+var aml_census: i64 = 0;          // 1: the walker counts the opcodes it meets
+
+// what a name scan says of the name it read
+var aml_name_len: i64 = 0;
+var aml_nabs: i64 = 0;            // 1: the path began with a backslash
+var aml_nups: i64 = 0;            // the carets
+var aml_npos: i64 = 0;            // where the first segment begins in aml_NAME
+var aml_pkg_n: i64 = 1;           // the bytes of the last PkgLength read
+
+var aml_res_out: i64 = 0;
+var aml_res_used: i64 = 0;
+
+// ─── arithmetic on 64-bit patterns ───────────────────────────────────────
+// +, - and * of Fid stop the machine on overflow: AML's integers wrap.
+fn aml_shr(v: i64, n: i64) -> i64 {
+    if n <= 0 { return v; }
+    if n >= 64 { return 0; }
+    if v >= 0 { return v >> n; }
+    return ((v >> 1) & 0x7FFFFFFFFFFFFFFF) >> (n - 1);
+}
+
+fn aml_shl(v: i64, n: i64) -> i64 {
+    if n >= 64 { return 0; }
+    return v << n;
+}
+
+fn aml_wadd(a: i64, b: i64) -> i64 {
+    var lo: i64 = (a & aml_M32) + (b & aml_M32);
+    var c: i64 = lo >> 32;
+    lo = lo & aml_M32;
+    var hi: i64 = (aml_shr(a, 32) + aml_shr(b, 32) + c) & aml_M32;
+    return (hi << 32) | lo;
+}
+
+fn aml_wneg(a: i64) -> i64 {
+    return aml_wadd(~a, 1);
+}
+
+fn aml_wsub(a: i64, b: i64) -> i64 {
+    return aml_wadd(a, aml_wneg(b));
+}
+
+fn aml_wmul(a: i64, b: i64) -> i64 {
+    var a0: i64 = a & 0xFFFF;
+    var a1: i64 = (a >> 16) & 0xFFFF;
+    var a2: i64 = aml_shr(a, 32) & 0xFFFF;
+    var a3: i64 = aml_shr(a, 48) & 0xFFFF;
+    var b0: i64 = b & 0xFFFF;
+    var b1: i64 = (b >> 16) & 0xFFFF;
+    var b2: i64 = aml_shr(b, 32) & 0xFFFF;
+    var b3: i64 = aml_shr(b, 48) & 0xFFFF;
+    var p0: i64 = a0 * b0;
+    var p1: i64 = a0 * b1 + a1 * b0;
+    var p2: i64 = (a0 * b2 + a1 * b1 + a2 * b0) & 0xFFFF;
+    var p3: i64 = (a1 * b2 + a2 * b1 + a3 * b0 + a0 * b3) & 0xFFFF;
+    var m1: i64 = ((p0 >> 16) + p1) & 0xFFFF;
+    var m2: i64 = ((p1 >> 16) + p2) & 0xFFFF;
+    return (p3 << 48) | (m2 << 32) | (m1 << 16) | (p0 & 0xFFFF);
+}
+
+// a >= b, both read as unsigned 64-bit numbers
+fn aml_uge(a: i64, b: i64) -> i64 {
+    if (a < 0) == (b < 0) {
+        if a >= b { return 1; }
+        return 0;
+    }
+    if a < 0 { return 1; }
+    return 0;
+}
+
+// x / y and x % y read as unsigned; the quotient goes to aml_T2, the remainder to aml_T3
+fn aml_udivmod(x: i64, y: i64) -> i64 {
+    if y == 0 { return -8; }
+    if x >= 0 && y > 0 {
+        aml_vset(aml_T2, aml_VINT, 8, x / y);
+        aml_vset(aml_T3, aml_VINT, 8, x % y);
+        return 0;
+    }
+    var q: i64 = 0;
+    var r: i64 = 0;
+    var i: i64 = 64;
+    while i > 0 {
+        i = i - 1;
+        r = (r << 1) | (aml_shr(x, i) & 1);
+        if r < 0 || aml_uge(r, y) == 1 {
+            if r < 0 { r = aml_wsub(r, y); } else { r = r - y; }
+            q = q | aml_shl(1, i);
+        }
+    }
+    aml_vset(aml_T2, aml_VINT, 8, q);
+    aml_vset(aml_T3, aml_VINT, 8, r);
+    return 0;
+}
+
+// The low `n` bits set (n = 64 gives them all)
+fn aml_mask(n: i64) -> i64 {
+    if n >= 64 { return -1; }
+    return aml_shl(1, n) - 1;
+}
+
+fn aml_fail(code: i64) -> i64 {
+    if aml_err == 0 {
+        aml_err = code;
+        if code == -6 {
+            // where the walker or the evaluator stands
+            aml_fail_table = -1;
+            aml_fail_off = -1;
+            if aml_wn > 0 { aml_fail_table = p_mem_read64(aml_WST + (aml_wn - 1) * aml_WF + 8); aml_fail_off = p_mem_read64(aml_WST + (aml_wn - 1) * aml_WF + 16); }
+            if aml_csp > 0 { aml_fail_table = p_mem_read64(aml_ctop() + 8); aml_fail_off = p_mem_read64(aml_ctop() + 16); }
+        }
+    }
+    return code;
+}
+
+// ─── values: slots of 16 bytes ───────────────────────────────────────────
+// [0] the kind (four bytes), [4] the length (four bytes), [8] the value
+fn aml_vk(s: i64) -> i64 { return p_mem_read32(s); }
+fn aml_vl(s: i64) -> i64 { return p_mem_read32(s + 4); }
+fn aml_vv(s: i64) -> i64 { return p_mem_read64(s + 8); }
+
+fn aml_vset(s: i64, k: i64, l: i64, v: i64) -> void {
+    p_mem_write32(s, k);
+    p_mem_write32(s + 4, l);
+    p_mem_write64(s + 8, v);
+}
+
+fn aml_vcopy(d: i64, s: i64) -> void {
+    p_mem_write64(d, p_mem_read64(s));
+    p_mem_write64(d + 8, p_mem_read64(s + 8));
+}
+
+// ─── tables ──────────────────────────────────────────────────────────────
+// Every read of a table goes through here and stops at its end.
+fn aml_tab_base(t: i64) -> i64 { return p_mem_read64(aml_TAB + t * 16); }
+fn aml_tab_len(t: i64) -> i64 { return p_mem_read64(aml_TAB + t * 16 + 8) & aml_M32; }
+fn aml_tab_ms(t: i64) -> i64 { return p_mem_read64(aml_TAB + t * 16 + 8) >> 56; }
+
+fn aml_t8(t: i64, off: i64) -> i64 {
+    if t < 0 || t >= aml_ntab || off < 36 || off >= aml_tab_len(t) {
+        if aml_err == 0 {
+            aml_fail_table = t;
+            aml_fail_off = off;
+        }
+        aml_fail(-6);
+        return 0;
+    }
+    return p_mem_read8(aml_tab_base(t) + off);
+}
+
+fn aml_t16(t: i64, off: i64) -> i64 {
+    aml_t8(t, off + 1);
+    if aml_err != 0 { return 0; }
+    return aml_t8(t, off) | (p_mem_read8(aml_tab_base(t) + off + 1) << 8);
+}
+
+fn aml_t32(t: i64, off: i64) -> i64 {
+    var i: i64 = 3;
+    while i >= 1 {
+        aml_t8(t, off + i);
+        if aml_err != 0 { return 0; }
+        i = i - 1;
+    }
+    return p_mem_read32(aml_tab_base(t) + off);
+}
+
+fn aml_t64(t: i64, off: i64) -> i64 {
+    var i: i64 = 7;
+    while i >= 1 {
+        aml_t8(t, off + i);
+        if aml_err != 0 { return 0; }
+        i = i - 1;
+    }
+    return p_mem_read64(aml_tab_base(t) + off);
+}
+
+// The PkgLength at `off`: its value (it counts from its own first byte);
+// aml_pkg_n says how many bytes it took.
+fn aml_pkg(t: i64, off: i64) -> i64 {
+    var b: i64 = aml_t8(t, off);
+    if aml_err != 0 { return 0; }
+    var v: i64 = b & 0x0F;
+    if (b & 0xC0) == 0 { aml_pkg_n = 1; return b & 0x3F; }
+    if (b & 0xC0) == 0x40 {
+        aml_pkg_n = 2;
+        return (aml_t8(t, off + 1) << 4) | v;
+    }
+    if (b & 0xC0) == 0x80 {
+        aml_pkg_n = 3;
+        return (aml_t8(t, off + 2) << 12) | (aml_t8(t, off + 1) << 4) | v;
+    }
+    aml_pkg_n = 4;
+    return (aml_t8(t, off + 3) << 20) | (aml_t8(t, off + 2) << 12) | (aml_t8(t, off + 1) << 4) | v;
+}
+
+fn aml_pkg_end(t: i64, off: i64) -> i64 {
+    var v: i64 = aml_pkg(t, off);
+    if aml_err != 0 { return 0; }
+    if v < aml_pkg_n { return off + aml_pkg_n; }
+    if off + v > aml_tab_len(t) { return aml_fail(-6); }
+    return off + v;
+}
+
+// Is `c` a character of a name? May it be the first one?
+fn aml_nchar(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return 1; }
+    if c >= 48 && c <= 57 { return 1; }
+    if c == 95 { return 1; }
+    return 0;
+}
+
+// One name segment of the table, appended to aml_NAME
+fn aml_seg(t: i64, off: i64) -> i64 {
+    var c: i64 = aml_t8(t, off);
+    if aml_err != 0 { return 0; }
+    if aml_nchar(c) == 0 || (c >= 48 && c <= 57) { return aml_fail(-6); }
+    var i: i64 = 0;
+    while i < 4 {
+        c = aml_t8(t, off + i);
+        if aml_err != 0 { return 0; }
+        if aml_nchar(c) == 0 { return aml_fail(-6); }
+        if aml_name_len < 480 {
+            p_mem_write8(aml_NAME + aml_name_len, c);
+            aml_name_len = aml_name_len + 1;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn aml_name_dot() -> void {
+    if aml_name_len > 0 {
+        var c: i64 = p_mem_read8(aml_NAME + aml_name_len - 1);
+        if c != 92 && c != 94 {
+            if aml_name_len < 480 {
+                p_mem_write8(aml_NAME + aml_name_len, 46);
+                aml_name_len = aml_name_len + 1;
+            }
+        }
+    }
+}
+
+// The NameString at `off`, as text into aml_NAME: a leading backslash, the
+// carets, then segments of four characters joined by dots. Returns where it
+// ends; aml_nabs, aml_nups and aml_npos say how the path begins.
+fn aml_name_scan(t: i64, off: i64) -> i64 {
+    aml_name_len = 0;
+    aml_nabs = 0;
+    aml_nups = 0;
+    var o: i64 = off;
+    var c: i64 = aml_t8(t, o);
+    if aml_err != 0 { return 0; }
+    if c == 92 {
+        p_mem_write8(aml_NAME, 92);
+        aml_name_len = 1;
+        aml_nabs = 1;
+        o = o + 1;
+        c = aml_t8(t, o);
+    }
+    while c == 94 && aml_nups < 40 {
+        if aml_err != 0 { return 0; }
+        if aml_name_len < 480 {
+            p_mem_write8(aml_NAME + aml_name_len, 94);
+            aml_name_len = aml_name_len + 1;
+        }
+        aml_nups = aml_nups + 1;
+        o = o + 1;
+        c = aml_t8(t, o);
+    }
+    if aml_err != 0 { return 0; }
+    aml_npos = aml_name_len;
+    if c == 0 { return o + 1; }                       // a NullName: the root, or the parent
+    if c == 46 {
+        aml_seg(t, o + 1);
+        aml_name_dot();
+        aml_seg(t, o + 5);
+        return o + 9;
+    }
+    if c == 47 {
+        var n: i64 = aml_t8(t, o + 1);
+        if aml_err != 0 { return 0; }
+        if n == 0 { return aml_fail(-6); }
+        o = o + 2;
+        while n > 0 {
+            aml_seg(t, o);
+            if aml_err != 0 { return 0; }
+            o = o + 4;
+            n = n - 1;
+            aml_name_dot();
+        }
+        return o;
+    }
+    aml_seg(t, o);
+    if aml_err != 0 { return 0; }
+    return o + 4;
+}
+
+// Where the reader stopped in the tables: for whoever asks
+pub var aml_fail_table: i64 = 0;
+pub var aml_fail_off: i64 = 0;
+
+// The end of the String at `off` (after its NUL)
+fn aml_string_end(t: i64, off: i64) -> i64 {
+    var o: i64 = off + 1;
+    while aml_t8(t, o) != 0 {
+        if aml_err != 0 { return 0; }
+        o = o + 1;
+    }
+    if aml_err != 0 { return 0; }
+    return o + 1;
+}
+
+// An integer constant at `off` (Zero, One, Ones, a byte, a word, a doubleword, a
+// quadruple): written to `dst`, its end returned; -1 when it is none of these
+fn aml_konst(t: i64, off: i64, dst: i64) -> i64 {
+    var op: i64 = aml_t8(t, off);
+    if aml_err != 0 { return -1; }
+    var v: i64 = 0;
+    if op == 0x00 { v = 0; } else if op == 0x01 { v = 1; } else if op == 0xFF { v = -1; } else {
+        if op == 0x0A {
+            v = aml_t8(t, off + 1);
+            aml_vset(dst, aml_VINT, 8, v);
+            return off + 2;
+        }
+        if op == 0x0B {
+            v = aml_t16(t, off + 1);
+            aml_vset(dst, aml_VINT, 8, v);
+            return off + 3;
+        }
+        if op == 0x0C {
+            v = aml_t32(t, off + 1);
+            aml_vset(dst, aml_VINT, 8, v);
+            return off + 5;
+        }
+        if op == 0x0E {
+            v = aml_t64(t, off + 1);
+            aml_vset(dst, aml_VINT, 8, v);
+            return off + 9;
+        }
+        return -1;
+    }
+    aml_vset(dst, aml_VINT, 8, v);
+    return off + 1;
+}
+
+// Can a term begin at `off`? (An If, a Return, a named object: no.)
+fn aml_starts(t: i64, off: i64) -> i64 {
+    var op: i64 = aml_t8(t, off);
+    if aml_err != 0 { return 0; }
+    if op == 0x00 || op == 0x01 || op == 0xFF { return 1; }
+    if op >= 0x0A && op <= 0x0E { return 1; }
+    if op >= 0x11 && op <= 0x13 { return 1; }
+    if op == 0x5B {
+        if aml_t8(t, off + 1) < 0x80 { return 1; }
+        return 0;
+    }
+    if op == 0x5C || op == 0x5E || op == 0x2E || op == 0x2F { return 1; }
+    if op >= 0x60 && op <= 0x6E { return 1; }
+    if op >= 0x70 && op <= 0x99 { return 1; }
+    if op >= 0x9D && op <= 0x9F { return 1; }
+    if (op >= 0x41 && op <= 0x5A) || op == 0x5F { return 1; }
+    return 0;
+}
+
+fn aml_is_name(op: i64) -> i64 {
+    if op == 0x5C || op == 0x5E || op == 0x2E || op == 0x2F { return 1; }
+    if op >= 0x41 && op <= 0x5A { return 1; }
+    if op == 0x5F { return 1; }
+    return 0;
+}
+
+// ─── shapes: the operands an opcode takes ────────────────────────────────
+fn aml_sh3(a: i64, b: i64, c: i64) -> i64 { return a | (b << 3) | (c << 6); }
+fn aml_sh4(a: i64, b: i64, c: i64, d: i64) -> i64 { return aml_sh3(a, b, c) | (d << 9); }
+fn aml_sh5(a: i64, b: i64, c: i64, d: i64, e: i64) -> i64 { return aml_sh4(a, b, c, d) | (e << 12); }
+fn aml_sh7(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64) -> i64 {
+    return aml_sh5(a, b, c, d, e) | (f << 15) | (g << 18);
+}
+
+// The shape of a plain opcode; -1 when it is none
+fn aml_shape(op: i64) -> i64 {
+    if op == 0x70 || op == 0x96 || op == 0x98 || op == 0x99 || op == 0x9D || op == 0x9F { return aml_sh3(aml_KT, aml_KG, 0); }
+    if op == 0x71 || op == 0x75 || op == 0x76 || op == 0x87 || op == 0x8E { return aml_sh3(aml_KG, 0, 0); }
+    if op == 0x80 || op == 0x81 || op == 0x82 { return aml_sh3(aml_KT, aml_KG, 0); }
+    if op == 0x72 || op == 0x73 || op == 0x74 || op == 0x77 || op == 0x79 || op == 0x7A { return aml_sh3(aml_KT, aml_KT, aml_KG); }
+    if op == 0x7B || op == 0x7C || op == 0x7D || op == 0x7E || op == 0x7F || op == 0x84 || op == 0x88 || op == 0x97 {
+        return aml_sh3(aml_KT, aml_KT, aml_KG);
+    }
+    if op == 0x78 { return aml_sh4(aml_KT, aml_KT, aml_KG, aml_KG); }      // Divide: quotient, remainder
+    if op == 0x85 { return aml_sh3(aml_KT, aml_KT, aml_KG); }             // Modulo: the remainder only
+    if op == 0x83 || op == 0xA4 { return aml_sh3(aml_KT, 0, 0); }
+    if op == 0x86 || op == 0x90 || op == 0x91 || op == 0x93 || op == 0x94 || op == 0x95 { return aml_sh3(aml_KT, aml_KT, 0); }
+    if op == 0x8A || op == 0x8B || op == 0x8C || op == 0x8D || op == 0x8F { return aml_sh3(aml_KT, aml_KT, aml_KN); }
+    if op == 0x89 { return aml_sh7(aml_KT, aml_KM, aml_KT, aml_KM, aml_KT, aml_KT, aml_KG); }
+    if op == 0x9E { return aml_sh4(aml_KT, aml_KT, aml_KT, aml_KG); }
+    if op == 0x92 { return aml_sh3(aml_KT, 0, 0); }
+    if op == 0xA3 || op == 0xA5 || op == 0x9A || op == 0xCC { return 0; }
+    return -1;
+}
+
+// The shape of an opcode under the prefix 5B (those that yield a value or
+// are statements; the named objects, 0x80 and up, are aml_w_named's, and
+// so are Mutex 0x01 and Event 0x02, which have no PkgLength)
+fn aml_shape_x(sub: i64) -> i64 {
+    if sub == 0x12 { return aml_sh3(aml_KG, aml_KG, 0); }
+    if sub == 0x13 { return aml_sh4(aml_KT, aml_KT, aml_KT, aml_KN); }
+    if sub == 0x20 { return aml_sh3(aml_KT, aml_KG, 0); }         // Load: a handle, where to put it
+    if sub == 0x21 || sub == 0x22 || sub == 0x2A { return aml_sh3(aml_KT, 0, 0); }
+    if sub == 0x23 || sub == 0x24 { return aml_sh3(aml_KN, aml_KW, 0); }
+    if sub == 0x25 || sub == 0x26 || sub == 0x27 { return aml_sh3(aml_KN, 0, 0); }
+    if sub == 0x28 || sub == 0x29 { return aml_sh3(aml_KT, aml_KG, 0); }
+    if sub == 0x30 || sub == 0x31 { return 0; }
+    // Fatal: a type as a plain byte, a code, an argument
+    if sub == 0x32 { return aml_sh3(aml_KB, aml_KT, aml_KT); }
+    if sub == 0x33 { return 0; }                                  // Timer: nothing follows
+    return -1;
+}
+
+// A shape of `n` operands of one kind
+fn aml_shape_n(kind: i64, n: i64) -> i64 {
+    var s: i64 = 0;
+    var i: i64 = 0;
+    while i < n && i < 7 {
+        s = s | (kind << (i * 3));
+        i = i + 1;
+    }
+    return s;
+}
+
+fn aml_nops(sh: i64) -> i64 {
+    var n: i64 = 0;
+    while n < 7 {
+        if ((sh >> (n * 3)) & 7) == 0 { return n; }
+        n = n + 1;
+    }
+    return n;
+}
+
+// Where an opcode's operands begin when it comes from Microsoft's compiler
+// (which leaves the PkgLength out of CreateField): t, the offset after 5B 13
+fn aml_after_pkg(t: i64, off: i64) -> i64 {
+    if aml_tab_ms(t) == 1 { return off; }
+    aml_pkg(t, off);
+    if aml_err != 0 { return off; }
+    return off + aml_pkg_n;
+}
+
+// ─── the namespace ───────────────────────────────────────────────────────
+// A node: [0] four characters, [4] kind, [5] flags, [6] table, [7] state,
+// [8] parent, [12] first child, [16] next sibling, [20] definition offset,
+// [24] a, [32] b, [40] c, [48] the value of a Name (a slot)
+const aml_NODE: i64 = 64;
+
+fn aml_np(n: i64) -> i64 {
+    return p_mem_read64(aml_CHUNK + (n / aml_CHUNKN) * 8) + (n % aml_CHUNKN) * aml_NODE;
+}
+
+fn aml_nkind(n: i64) -> i64 { return p_mem_read8(aml_np(n) + 4); }
+fn aml_nflags(n: i64) -> i64 { return p_mem_read8(aml_np(n) + 5); }
+fn aml_ntbl(n: i64) -> i64 { return p_mem_read8(aml_np(n) + 6); }
+fn aml_nstate(n: i64) -> i64 { return p_mem_read8(aml_np(n) + 7); }
+fn aml_npar(n: i64) -> i64 { return p_mem_read32(aml_np(n) + 8); }
+fn aml_ndef(n: i64) -> i64 { return p_mem_read32(aml_np(n) + 20); }
+fn aml_na(n: i64) -> i64 { return p_mem_read64(aml_np(n) + 24); }
+fn aml_nb(n: i64) -> i64 { return p_mem_read64(aml_np(n) + 32); }
+fn aml_nc(n: i64) -> i64 { return p_mem_read64(aml_np(n) + 40); }
+fn aml_nval(n: i64) -> i64 { return aml_np(n) + 48; }
+
+fn aml_nset_kind(n: i64, k: i64) -> void {
+    p_mem_write8(aml_np(n) + 4, k);
+    var c: i64 = aml_CNT + k * 8;
+    p_mem_write64(c, p_mem_read64(c) + 1);
+}
+
+fn aml_nalloc() -> i64 {
+    if aml_nnodes >= aml_MAXN { return aml_fail(-2); }
+    if (aml_nnodes % aml_CHUNKN) == 0 {
+        var p: i64 = vm_alloc_pages(32);
+        if p == 0 { return aml_fail(-2); }
+        p_mem_write64(aml_CHUNK + (aml_nnodes / aml_CHUNKN) * 8, p);
+    }
+    var n: i64 = aml_nnodes;
+    aml_nnodes = aml_nnodes + 1;
+    return n;
+}
+
+fn aml_same4(np: i64, p: i64) -> i64 {
+    var i: i64 = 0;
+    while i < 4 {
+        if p_mem_read8(np + i) != p_mem_read8(p + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn aml_child(node: i64, p: i64) -> i64 {
+    var c: i64 = p_mem_read32(aml_np(node) + 12);
+    while c != 0 {
+        if aml_same4(aml_np(c), p) == 1 { return c; }
+        c = p_mem_read32(aml_np(c) + 16);
+    }
+    return -1;
+}
+
+// The node the segments of aml_NAME from `pos` (an offset into it) name
+// under `base`, each a child of the one before
+fn aml_descend(base: i64, pos: i64) -> i64 {
+    var n: i64 = base;
+    var p: i64 = pos;
+    while p < aml_name_len {
+        n = aml_child(n, aml_NAME + p);
+        if n < 0 { return -1; }
+        p = p + 4;
+        if p < aml_name_len {
+            if p_mem_read8(aml_NAME + p) != 46 { return -1; }
+            p = p + 1;
+        }
+    }
+    return n;
+}
+
+// The node the path in aml_NAME names from the scope `scope`: tried there,
+// then in each of its parents
+fn aml_find(scope: i64, pos: i64, ups: i64) -> i64 {
+    if aml_nabs == 1 { return aml_descend(0, pos); }
+    var s: i64 = scope;
+    while true {
+        var b: i64 = s;
+        var u: i64 = 0;
+        while u < ups {
+            b = aml_npar(b);
+            u = u + 1;
+            if b == 0 && u < ups { b = -1; u = ups; }
+        }
+        if b >= 0 {
+            var n: i64 = aml_descend(b, pos);
+            if n >= 0 { return n; }
+        }
+        if s == 0 || ups > 0 { return -1; }
+        s = aml_npar(s);
+    }
+}
+
+// A new node under `parent` with the segment at `p`
+fn aml_new(parent: i64, p: i64) -> i64 {
+    var n: i64 = aml_nalloc();
+    if n < 0 { return -1; }
+    var np: i64 = aml_np(n);
+    var i: i64 = 0;
+    while i < 4 {
+        p_mem_write8(np + i, p_mem_read8(p + i));
+        i = i + 1;
+    }
+    p_mem_write32(np + 8, parent);
+    p_mem_write32(np + 12, 0);
+    p_mem_write32(np + 16, p_mem_read32(aml_np(parent) + 12));
+    p_mem_write32(aml_np(parent) + 12, n);
+    return n;
+}
+
+// The node the path in aml_NAME names from `scope`, made where it is not: the
+// parents of an absolute path become nodes of no kind, which a later
+// definition fills; a relative path is placed under its scope, the carets
+// applied. The new node, when there is one, has kind 0.
+fn aml_place(scope: i64) -> i64 {
+    var n: i64 = 0;
+    var p: i64 = aml_npos;
+    if aml_nabs == 0 {
+        n = scope;
+        var u: i64 = 0;
+        while u < aml_nups && n != 0 {
+            n = aml_npar(n);
+            u = u + 1;
+        }
+    }
+    while p < aml_name_len {
+        var c: i64 = aml_child(n, aml_NAME + p);
+        if c < 0 {
+            c = aml_new(n, aml_NAME + p);
+            if c < 0 { return -1; }
+        }
+        n = c;
+        p = p + 4;
+        if p < aml_name_len { p = p + 1; }
+    }
+    return n;
+}
+
+// Where the path in aml_NAME is from `scope`, made if it is not there
+fn aml_lookup(scope: i64) -> i64 {
+    var n: i64 = aml_find(scope, aml_npos, aml_nups);
+    if n < 0 { n = aml_place(scope); }
+    return n;
+}
+
+// The arguments the method a name calls for, when the name is one: else 0
+fn aml_argc_at(scope: i64) -> i64 {
+    var n: i64 = aml_find(scope, aml_npos, aml_nups);
+    if n < 0 { return 0; }
+    if aml_nkind(n) != aml_KMETH { return 0; }
+    return aml_nflags(n) & 7;
+}
+
+// ─── the walker ──────────────────────────────────────────────────────────
+// The walker's frames, 72 bytes: [0] kind, [8] table, [16] pc, [24] end,
+// [32] scope, [40] shape (or state), [48] operand index, [56] aux, [64] aux2.
+// Kinds: 1 a term list, 2 the operands of an opcode, 3 If/While (a condition,
+// then a body), 4 BankField (a bank value, then its field list).
+const aml_WF: i64 = 72;
+
+fn aml_wpush(kind: i64, t: i64, pc: i64, end: i64, scope: i64, shape: i64) -> i64 {
+    if aml_wn >= 64 { aml_fail(-10); return 0; }
+    var f: i64 = aml_WST + aml_wn * aml_WF;
+    aml_wn = aml_wn + 1;
+    p_mem_write64(f, kind);
+    p_mem_write64(f + 8, t);
+    p_mem_write64(f + 16, pc);
+    p_mem_write64(f + 24, end);
+    p_mem_write64(f + 32, scope);
+    p_mem_write64(f + 40, shape);
+    p_mem_write64(f + 48, 0);
+    p_mem_write64(f + 56, 0);
+    p_mem_write64(f + 64, 0);
+    return f;
+}
+
+// A frame leaves: its parent goes on where it ended
+fn aml_wpop(f: i64) -> void {
+    aml_wn = aml_wn - 1;
+    if aml_wn > aml_wbase {
+        p_mem_write64(f - aml_WF + 16, p_mem_read64(f + 16));
+    } else {
+        aml_wpc = p_mem_read64(f + 16);
+    }
+}
+
+fn aml_wrun() -> i64 {
+    while aml_wn > aml_wbase {
+        if aml_err != 0 { aml_wn = aml_wbase; return aml_err; }
+        var f: i64 = aml_WST + (aml_wn - 1) * aml_WF;
+        var k: i64 = p_mem_read64(f);
+        if k == 1 { aml_w_list(f); } else if k == 2 { aml_w_ops(f); } else if k == 3 { aml_w_block(f); } else { aml_w_flist(f); }
+    }
+    return 0;
+}
+
+// The count of an opcode that was met and only skipped
+fn aml_count(t: i64, pc: i64, op: i64) -> i64 {
+    var id: i64 = op;
+    if op == 0x5B {
+        id = 0x100 | aml_t8(t, pc + 1);
+    } else if op == 0x92 {
+        var sub: i64 = aml_t8(t, pc + 1);
+        if sub >= 0x93 && sub <= 0x95 { id = 0x100 | sub; }
+    }
+    if aml_nop(id) == 0 { return id; }
+    var a: i64 = aml_CENS + id * 4;
+    p_mem_write32(a, p_mem_read32(a) + 1);
+    return id;
+}
+
+// Is the opcode one the reader skips as a no-op?
+fn aml_nop(id: i64) -> i64 {
+    if id == 0x86 { return 1; }              // Notify
+    if id == 0x101 { return 1; }             // Mutex (a declaration: nothing to run)
+    if id == 0x11F { return 1; }             // LoadTable
+    if id == 0x12A { return 1; }             // Unload
+    if id == 0x132 { return 1; }             // Fatal
+    if id >= 0x123 && id <= 0x127 { return 1; }  // Acquire, Wait, Signal, Reset, Release
+    return 0;
+}
+
+// Step over a term list
+fn aml_w_list(f: i64) -> void {
+    var t: i64 = p_mem_read64(f + 8);
+    var pc: i64 = p_mem_read64(f + 16);
+    if pc >= p_mem_read64(f + 24) { aml_wpop(f); return; }
+    var op: i64 = aml_t8(t, pc);
+    if aml_err != 0 { return; }
+    var scope: i64 = p_mem_read64(f + 32);
+    if aml_census == 1 { aml_count(t, pc, op); }
+    if op == 0x5B {
+        var sub: i64 = aml_t8(t, pc + 1);
+        if aml_err != 0 { return; }
+        // The named objects: those from 0x80 up, and Mutex and Event (0x01,
+        // 0x02), which have no length of a package about them
+        if sub >= 0x80 || sub == 0x01 || sub == 0x02 { aml_w_named(f, pc, 0x100 | sub); return; }
+        var sh: i64 = aml_shape_x(sub);
+        if sh == -1 { p_mem_write64(f + 16, aml_pkg_end(t, pc + 2)); return; }
+        if sub == 0x13 {
+            aml_wpush(2, t, aml_after_pkg(t, pc + 2), 0, scope, sh);
+            return;
+        }
+        aml_wpush(2, t, pc + 2, 0, scope, sh);
+        return;
+    }
+    if op == 0x10 || op == 0x06 || op == 0x08 || op == 0x14 || op == 0x15 { aml_w_named(f, pc, op); return; }
+    if op == 0xA0 || op == 0xA2 {
+        var e: i64 = aml_pkg(t, pc + 1);
+        if aml_err != 0 { return; }
+        var real: i64 = pc + 1 + e;
+        aml_wpush(3, t, pc + 1 + aml_pkg_n, real, scope, 0);
+        return;
+    }
+    if op == 0xA1 {
+        var e2: i64 = aml_pkg(t, pc + 1);
+        if aml_err != 0 { return; }
+        aml_wpush(1, t, pc + 1 + aml_pkg_n, pc + 1 + e2, scope, 0);
+        return;
+    }
+    // The statements that are not the operands of anything: Return with the
+    // one value it hands back, and those that stand alone
+    if op == 0xA4 { aml_wpush(2, t, pc + 1, 0, scope, aml_sh3(aml_KT, 0, 0)); return; }
+    if op == 0xA3 || op == 0xA5 || op == 0x9A || op == 0xCC {
+        p_mem_write64(f + 16, pc + 1);
+        return;
+    }
+    aml_wpush(2, t, pc, 0, scope, aml_KT);
+}
+
+// If or While: its condition, then its body
+fn aml_w_block(f: i64) -> void {
+    var st: i64 = p_mem_read64(f + 40);
+    var t: i64 = p_mem_read64(f + 8);
+    if st == 0 {
+        p_mem_write64(f + 40, 1);
+        aml_wpush(2, t, p_mem_read64(f + 16), 0, p_mem_read64(f + 32), aml_KT);
+        return;
+    }
+    if st == 1 {
+        p_mem_write64(f + 40, 2);
+        aml_wpush(1, t, p_mem_read64(f + 16), p_mem_read64(f + 24), p_mem_read64(f + 32), 0);
+        return;
+    }
+    aml_wpop(f);
+}
+
+// BankField: its bank value, then the access byte and the field list
+fn aml_w_flist(f: i64) -> void {
+    var st: i64 = p_mem_read64(f + 40);
+    var t: i64 = p_mem_read64(f + 8);
+    if st == 0 {
+        p_mem_write64(f + 40, 1);
+        aml_wpush(2, t, p_mem_read64(f + 16), 0, p_mem_read64(f + 32), aml_KT);
+        return;
+    }
+    var pc: i64 = p_mem_read64(f + 16);
+    var fl: i64 = aml_t8(t, pc);
+    if aml_err != 0 { return; }
+    aml_field_list(t, pc + 1, p_mem_read64(f + 24), p_mem_read64(f + 32), 0x187, p_mem_read64(f + 56), p_mem_read64(f + 64), fl);
+    aml_wpop(f);
+}
+
+// Step over the operands of the frame's opcode
+fn aml_w_ops(f: i64) -> void {
+    var sh: i64 = p_mem_read64(f + 40);
+    var t: i64 = p_mem_read64(f + 8);
+    var scope: i64 = p_mem_read64(f + 32);
+    var pc: i64 = p_mem_read64(f + 16);
+    var idx: i64 = p_mem_read64(f + 48);
+    var n: i64 = aml_nops(sh);
+    while idx < n {
+        var k: i64 = (sh >> (idx * 3)) & 7;
+        if k == aml_KM || k == aml_KB {
+            aml_t8(t, pc);
+            if aml_err != 0 { return; }
+            pc = pc + 1;
+            idx = idx + 1;
+            continue;
+        }
+        if k == aml_KW {
+            aml_t8(t, pc + 1);
+            if aml_err != 0 { return; }
+            pc = pc + 2;
+            idx = idx + 1;
+            continue;
+        }
+        var op: i64 = aml_t8(t, pc);
+        if aml_err != 0 { return; }
+        if aml_starts(t, pc) == 0 {
+            // the table left the operand out (a call with fewer arguments, a comparison with one)
+            aml_missing = aml_missing + 1;
+            idx = idx + 1;
+            continue;
+        }
+        if aml_census == 1 { aml_count(t, pc, op); }
+        if aml_is_name(op) == 1 {
+            var e: i64 = aml_name_scan(t, pc);
+            if aml_err != 0 { return; }
+            if k == aml_KT {
+                var argc: i64 = aml_argc_at(scope);
+                if argc > 0 {
+                    p_mem_write64(f + 16, e);
+                    p_mem_write64(f + 48, idx + 1);
+                    aml_wpush(2, t, e, 0, scope, aml_shape_n(aml_KT, argc));
+                    return;
+                }
+            }
+            pc = e;
+            idx = idx + 1;
+            continue;
+        }
+        // an opcode that yields a value
+        var r: i64 = aml_w_operand(f, pc, op);
+        if r == -1 {
+            p_mem_write64(f + 48, idx + 1);
+            return;
+        }
+        if r < -1 { return; }
+        pc = r;
+        idx = idx + 1;
+    }
+    // The operands are stepped over: the frame leaves, and the one under it
+    // goes on where this one came to (aml_wpop reads it from here)
+    p_mem_write64(f + 16, pc);
+    p_mem_write64(f + 48, idx);
+    aml_wpop(f);
+}
+
+// The operand at `pc` (the pc aml_w_ops has come to, which is ahead of the
+// frame's own as long as the frame runs) when it begins with the opcode
+// `op`: its end, -1 when a frame was pushed for it, -2 on an opcode that is
+// no operand
+fn aml_w_operand(f: i64, pc: i64, op: i64) -> i64 {
+    var t: i64 = p_mem_read64(f + 8);
+    var scope: i64 = p_mem_read64(f + 32);
+    if op == 0x00 || op == 0x01 || op == 0xFF { return pc + 1; }
+    if op == 0x0A { return pc + 2; }
+    if op == 0x0B { return pc + 3; }
+    if op == 0x0C { return pc + 5; }
+    if op == 0x0E { return pc + 9; }
+    if op == 0x0D { return aml_string_end(t, pc); }
+    if op == 0x11 || op == 0x12 || op == 0x13 {
+        return aml_pkg_end(t, pc + 1);
+    }
+    if op >= 0x60 && op <= 0x6E { return pc + 1; }
+    if op == 0x5B {
+        var sub: i64 = aml_t8(t, pc + 1);
+        if aml_err != 0 { return -2; }
+        if sub == 0x30 || sub == 0x31 || sub == 0x33 { return pc + 2; }
+        if sub == 0x13 {
+            var shc: i64 = aml_shape_x(sub);
+            aml_wpush(2, t, aml_after_pkg(t, pc + 2), 0, scope, shc);
+            return -1;
+        }
+        var sh: i64 = aml_shape_x(sub);
+        if sh == -1 { return aml_pkg_end(t, pc + 2); }
+        aml_wpush(2, t, pc + 2, 0, scope, sh);
+        return -1;
+    }
+    if op == 0x92 {
+        var sub2: i64 = aml_t8(t, pc + 1);
+        if aml_err != 0 { return -2; }
+        if sub2 >= 0x93 && sub2 <= 0x95 {
+            aml_wpush(2, t, pc + 2, 0, scope, aml_sh3(aml_KT, aml_KT, 0));
+        } else {
+            aml_wpush(2, t, pc + 1, 0, scope, aml_sh3(aml_KT, 0, 0));
+        }
+        return -1;
+    }
+    var sh3: i64 = aml_shape(op);
+    if sh3 == -1 { return aml_fail(-7); }
+    aml_wpush(2, t, pc + 1, 0, scope, sh3);
+    return -1;
+}
+
+// ─── the loader: the named objects ───────────────────────────────────────
+// A named object at `pc` (after its opcode; `code` is the opcode, or 0x100
+// with the byte after 5B)
+fn aml_w_named(f: i64, pc: i64, code: i64) -> void {
+    var t: i64 = p_mem_read64(f + 8);
+    var hdr: i64 = 1;
+    if code > 0xFF { hdr = 2; }
+    if aml_wmode == 0 { aml_w_skip(f, pc, code, hdr); return; }
+    if code == 0x14 { aml_ld_method(f, pc); return; }
+    if code == 0x10 || code == 0x182 || code == 0x183 || code == 0x184 || code == 0x185 { aml_ld_scope(f, pc, code, hdr); return; }
+    if code == 0x181 || code == 0x186 { aml_ld_field(f, pc, code, hdr); return; }
+    if code == 0x187 { aml_ld_bank(f, pc, hdr); return; }
+    if code == 0x180 { aml_ld_region(f, pc, hdr); return; }
+    if code == 0x08 { aml_ld_name(f, pc); return; }
+    if code == 0x06 { aml_ld_alias(f, pc); return; }
+    if code == 0x15 { aml_ld_external(f, pc); return; }
+    if code == 0x101 || code == 0x102 || code == 0x188 { aml_ld_simple(f, pc, code, hdr); return; }
+    p_mem_write64(f + 16, aml_pkg_end(t, pc + hdr));
+}
+
+// In SKIP mode a named object is only stepped over
+fn aml_w_skip(f: i64, pc: i64, code: i64, hdr: i64) -> void {
+    var t: i64 = p_mem_read64(f + 8);
+    var scope: i64 = p_mem_read64(f + 32);
+    if code == 0x10 || code == 0x14 || (code >= 0x181 && code <= 0x188) {
+        p_mem_write64(f + 16, aml_pkg_end(t, pc + hdr));
+        return;
+    }
+    if code == 0x180 {
+        // OperationRegion: a name, the space, two terms
+        var e: i64 = aml_name_scan(t, pc + hdr);
+        if aml_err != 0 { return; }
+        aml_t8(t, e);
+        if aml_err != 0 { return; }
+        aml_wpush(2, t, e + 1, 0, scope, aml_sh3(aml_KT, aml_KT, 0));
+        return;
+    }
+    var n: i64 = 1;
+    if code == 0x06 { n = 2; }
+    var e2: i64 = pc + hdr;
+    while n > 0 {
+        e2 = aml_name_scan(t, e2);
+        if aml_err != 0 { return; }
+        n = n - 1;
+    }
+    // External: a type and an argument count; Mutex: its flags, a byte
+    if code == 0x15 { e2 = e2 + 2; }
+    if code == 0x101 { e2 = e2 + 1; }
+    p_mem_write64(f + 16, e2);
+}
+
+// Scope, Device, Processor, ThermalZone, PowerResource: the node, then its
+// body as a new list
+fn aml_ld_scope(f: i64, pc: i64, code: i64, hdr: i64) -> void {
+    var t: i64 = p_mem_read64(f + 8);
+    var e: i64 = aml_pkg(t, pc + hdr);
+    if aml_err != 0 { return; }
+    var l: i64 = aml_pkg_n;
+    var ne: i64 = aml_name_scan(t, pc + hdr + l);
+    if aml_err != 0 { return; }
+    var node: i64 = aml_lookup(p_mem_read64(f + 32));
+    if node < 0 { return; }
+    var old: i64 = aml_nkind(node);
+    var k: i64 = aml_KSCOPE;
+    if code == 0x182 { k = aml_KDEV; }
+    if code == 0x183 { k = aml_KPROC; }
+    if code == 0x184 { k = aml_KPOWR; }
+    if code == 0x185 { k = aml_KTHRM; }
+    // a Scope only names what is there (or was not defined yet); the others give their kind
+    if code != 0x10 || old == aml_KNONE || old == aml_KSCOPE || old == aml_KEXT {
+        aml_nset_kind(node, k);
+    }
+    var body: i64 = ne;
+    // A PowerResource's: its level, a byte, and its order, a word. A
+    // Processor's: its number, a byte, its block's address, four, and the
+    // block's length, a byte
+    if code == 0x183 { body = ne + 6; }
+    if code == 0x184 { body = ne + 3; }
+    aml_wpush(1, t, body, pc + hdr + e, node, 0);
+}
+
+// Method: its flags, where its body begins and ends; the body is not read here
+fn aml_ld_method(f: i64, pc: i64) -> void {
+    var t: i64 = p_mem_read64(f + 8);
+    var e: i64 = aml_pkg(t, pc + 1);
+    if aml_err != 0 { return; }
+    var l: i64 = aml_pkg_n;
+    var ne: i64 = aml_name_scan(t, pc + 1 + l);
+    if aml_err != 0 { return; }
+    var node: i64 = aml_lookup(p_mem_read64(f + 32));
+    if node < 0 { return; }
+    aml_nset_kind(node, aml_KMETH);
+    var np: i64 = aml_np(node);
+    p_mem_write8(np + 5, p_mem_read8(aml_tab_base(t) + ne));
+    p_mem_write8(np + 6, t);
+    p_mem_write32(np + 20, ne);
+    p_mem_write64(np + 40, pc + 1 + e);
+    aml_nmethods = aml_nmethods + 1;
+    p_mem_write64(f + 16, pc + 1 + e);
+}
+
+// Name: a plain constant is taken at once, anything else when it is first read
+fn aml_ld_name(f: i64, pc: i64) -> void {
+    var t: i64 = p_mem_read64(f + 8);
+    var scope: i64 = p_mem_read64(f + 32);
+    var ne: i64 = aml_name_scan(t, pc + 1);
+    if aml_err != 0 { return; }
+    var node: i64 = aml_lookup(scope);
+    if node < 0 { return; }
+    aml_nset_kind(node, aml_KNAME);
+    var np: i64 = aml_np(node);
+    p_mem_write32(np + 20, ne);
+    p_mem_write8(np + 7, 0);
+    p_mem_write64(np + 24, 0);
+    p_mem_write64(np + 32, 0);
+    p_mem_write64(np + 40, 0);
+    var c: i64 = aml_t8(t, ne);
+    if aml_err != 0 { return; }
+    if c == 0x0D {
+        var b: i64 = ne + 1;
+        var q: i64 = aml_string_end(t, ne);
+        if aml_err == 0 {
+            aml_vset(np + 48, aml_VSTR, q - b - 1, aml_tab_base(t) + b);
+            p_mem_write8(np + 7, 1);
+        }
+    } else if aml_konst(t, ne, np + 48) >= 0 {
+        if aml_err == 0 { p_mem_write8(np + 7, 1); }
+    }
+    if aml_err != 0 { return; }
+    aml_wpush(2, t, ne, 0, scope, aml_KT);
+}
+
+// Alias: the node is said at once when it is there, else read again when used
+fn aml_ld_alias(f: i64, pc: i64) -> void {
+    var t: i64 = p_mem_read64(f + 8);
+    var scope: i64 = p_mem_read64(f + 32);
+    var se: i64 = aml_name_scan(t, pc + 1);
+    if aml_err != 0 { return; }
+    var src: i64 = aml_find(scope, aml_npos, aml_nups);
+    var de: i64 = aml_name_scan(t, se);
+    if aml_err != 0 { return; }
+    var node: i64 = aml_lookup(scope);
+    if node < 0 { return; }
+    aml_nset_kind(node, aml_KALIAS);
+    p_mem_write32(aml_np(node) + 20, pc + 1);
+    if src < 0 { src = 0; }
+    p_mem_write64(aml_np(node) + 24, src);
+    p_mem_write64(f + 16, de);
+}
+
+// External: a name declared, defined in a table loaded elsewhere (or never)
+fn aml_ld_external(f: i64, pc: i64) -> void {
+    var t: i64 = p_mem_read64(f + 8);
+    var scope: i64 = p_mem_read64(f + 32);
+    var ne: i64 = aml_name_scan(t, pc + 1);
+    if aml_err != 0 { return; }
+    var n: i64 = aml_find(scope, aml_npos, aml_nups);
+    if n < 0 {
+        n = aml_lookup(scope);
+        if n < 0 { return; }
+        aml_nset_kind(n, aml_KEXT);
+        var ty: i64 = aml_t8(t, ne);
+        var ac: i64 = aml_t8(t, ne + 1);
+        p_mem_write64(aml_np(n) + 24, ty);
+        p_mem_write64(aml_np(n) + 32, ac);
+    }
+    p_mem_write64(f + 16, ne + 2);
+}
+
+// OperationRegion: the space at once, the base and the length when they are
+// constants, else when the region is first read (flags bit 0 says which)
+fn aml_ld_region(f: i64, pc: i64, hdr: i64) -> void {
+    var t: i64 = p_mem_read64(f + 8);
+    var scope: i64 = p_mem_read64(f + 32);
+    var ne: i64 = aml_name_scan(t, pc + hdr);
+    if aml_err != 0 { return; }
+    var node: i64 = aml_lookup(scope);
+    if node < 0 { return; }
+    aml_nset_kind(node, aml_KREG);
+    var np: i64 = aml_np(node);
+    p_mem_write8(np + 5, 0);
+    p_mem_write8(np + 6, t);
+    p_mem_write64(np + 24, 0);
+    p_mem_write64(np + 32, 0);
+    p_mem_write64(np + 40, aml_t8(t, ne));
+    if aml_err != 0 { return; }
+    p_mem_write32(np + 20, ne + 1);
+    var q: i64 = aml_konst(t, ne + 1, aml_T1);
+    if q >= 0 {
+        var base: i64 = aml_vv(aml_T1);
+        var r: i64 = aml_konst(t, q, aml_T1);
+        if r >= 0 {
+            p_mem_write64(np + 24, base);
+            p_mem_write64(np + 32, aml_vv(aml_T1));
+            p_mem_write8(np + 5, 1);
+            p_mem_write64(f + 16, r);
+            return;
+        }
+    }
+    if aml_err != 0 { return; }
+    aml_wpush(2, t, ne + 1, 0, scope, aml_sh3(aml_KT, aml_KT, 0));
+}
+
+// Field and IndexField: the access byte, then the list of units
+fn aml_ld_field(f: i64, pc: i64, code: i64, hdr: i64) -> void {
+    var t: i64 = p_mem_read64(f + 8);
+    var scope: i64 = p_mem_read64(f + 32);
+    var e: i64 = aml_pkg(t, pc + hdr);
+    if aml_err != 0 { return; }
+    var l: i64 = aml_pkg_n;
+    var n1e: i64 = aml_name_scan(t, pc + hdr + l);
+    if aml_err != 0 { return; }
+    var n1: i64 = aml_lookup(scope);
+    if n1 < 0 { return; }
+    var n2: i64 = 0;
+    var q: i64 = n1e;
+    if code == 0x186 {
+        var n2e: i64 = aml_name_scan(t, n1e);
+        if aml_err != 0 { return; }
+        n2 = aml_lookup(scope);
+        if n2 < 0 { return; }
+        q = n2e;
+    }
+    var fl: i64 = aml_t8(t, q);
+    if aml_err != 0 { return; }
+    aml_field_list(t, q + 1, pc + hdr + e, scope, code, n1, n2, fl);
+    p_mem_write64(f + 16, pc + hdr + e);
+}
+
+// BankField: the region and the bank, then a value that may be anything
+fn aml_ld_bank(f: i64, pc: i64, hdr: i64) -> void {
+    var t: i64 = p_mem_read64(f + 8);
+    var scope: i64 = p_mem_read64(f + 32);
+    var e: i64 = aml_pkg(t, pc + hdr);
+    if aml_err != 0 { return; }
+    var l: i64 = aml_pkg_n;
+    var n1e: i64 = aml_name_scan(t, pc + hdr + l);
+    if aml_err != 0 { return; }
+    var n1: i64 = aml_lookup(scope);
+    if n1 < 0 { return; }
+    var n2e: i64 = aml_name_scan(t, n1e);
+    if aml_err != 0 { return; }
+    var n2: i64 = aml_lookup(scope);
+    if n2 < 0 { return; }
+    var w: i64 = aml_wpush(4, t, n2e, pc + hdr + e, scope, 0);
+    p_mem_write64(w + 56, n1);
+    p_mem_write64(w + 64, n2);
+}
+
+// Mutex, Event, DataRegion: a node of a kind, little kept of it.
+// 0x101 Mutex (a name, a flags byte), 0x102 Event (a name), 0x188 DataRegion
+// (a package: a name, three bytes, then a term list)
+fn aml_ld_simple(f: i64, pc: i64, code: i64, hdr: i64) -> void {
+    var t: i64 = p_mem_read64(f + 8);
+    var scope: i64 = p_mem_read64(f + 32);
+    if code == 0x188 {
+        // DataRegion: the length of the package comes first
+        var e: i64 = aml_pkg(t, pc + hdr);
+        if aml_err != 0 { return; }
+        var l: i64 = aml_pkg_n;
+        aml_name_scan(t, pc + hdr + l);
+        if aml_err != 0 { return; }
+        var end: i64 = pc + hdr + e;
+        if pc + hdr + l + 3 > end { aml_fail(-6); return; }
+        var node2: i64 = aml_lookup(scope);
+        if node2 < 0 { return; }
+        aml_nset_kind(node2, aml_KDREG);
+        aml_wpush(1, t, pc + hdr + l + 3, end, node2, 0);
+        return;
+    }
+    var ne: i64 = aml_name_scan(t, pc + hdr);
+    if aml_err != 0 { return; }
+    var node: i64 = aml_lookup(scope);
+    if node < 0 { return; }
+    if code == 0x102 {
+        aml_nset_kind(node, aml_KEVENT);
+        p_mem_write64(f + 16, ne);
+        return;
+    }
+    aml_nset_kind(node, aml_KMUTEX);
+    p_mem_write64(f + 16, ne + 1);
+}
+
+// The units of a field list from `pc` to `end`: offsets (tag 0x00, tag 0x03),
+// AccessAs (tag 0x01), Connection (tag 0x02), and names with a bit count.
+// `code` says which: 0x181 a Field over the region n1, 0x186 an IndexField
+// over the index n1 and the data n2, 0x187 a BankField over the region n1
+// with the bank n2. The bit offset of an IndexField's unit is its index.
+fn aml_field_list(t: i64, pc: i64, end: i64, scope: i64, code: i64, n1: i64, n2: i64, fl: i64) -> void {
+    var bit: i64 = 0;
+    var acc: i64 = fl & 0xF;
+    var lk: i64 = (fl >> 4) & 1;
+    var up: i64 = (fl >> 5) & 3;
+    var unit: i64 = aml_KFIELD;
+    if code == 0x186 { unit = aml_KIDXF; }
+    if code == 0x187 { unit = aml_KBANK; }
+    // what an offset of tag 0x00 counts in this table
+    var bits: i64 = aml_offset_unit;
+    if bits == 0 {
+        if aml_tab_ms(t) == 1 { bits = 1; } else { bits = 8; }
+    }
+    while pc < end {
+        var tag: i64 = aml_t8(t, pc);
+        if aml_err != 0 { return; }
+        if tag == 0x00 || tag == 0x03 {
+            var v: i64 = aml_pkg(t, pc + 1);
+            if aml_err != 0 { return; }
+            pc = pc + 1 + aml_pkg_n;
+            if v < 0 { aml_fail(-6); return; }
+            bit = (bit + 7) & -8;
+            if tag == 0x03 || bits == 8 { bit = bit + v * 8; } else { bit = bit + v; }
+        } else if tag == 0x01 {
+            acc = aml_t8(t, pc + 1) & 0xF;
+            pc = pc + 3;
+        } else if tag == 0x02 {
+            if aml_t8(t, pc + 1) == 0x11 {
+                pc = aml_pkg_end(t, pc + 2);
+            } else {
+                pc = aml_name_scan(t, pc + 1);
+            }
+            if aml_err != 0 { return; }
+        } else {
+            aml_name_len = 0;
+            aml_seg(t, pc);
+            if aml_err != 0 { return; }
+            pc = pc + 4;
+            var w: i64 = aml_pkg(t, pc);
+            if aml_err != 0 { return; }
+            if w < 0 { aml_fail(-6); return; }
+            pc = pc + aml_pkg_n;
+            aml_npos = 0;
+            aml_nabs = 0;
+            aml_nups = 0;
+            var node: i64 = aml_lookup(scope);
+            if node < 0 { return; }
+            aml_nset_kind(node, unit);
+            var np: i64 = aml_np(node);
+            p_mem_write64(np + 24, n1 | (n2 << 20));
+            if code == 0x186 {
+                p_mem_write64(np + 32, bit / 8);
+            } else {
+                p_mem_write64(np + 32, bit);
+            }
+            p_mem_write64(np + 40, w | (acc << 16) | (lk << 20) | (up << 21));
+            p_mem_write8(np + 7, 1);
+            bit = bit + w;
+        }
+    }
+}
+
+// Step over the terms from `pc` to `end` (SKIP mode): where they really end,
+// which is past `end` when the table's length was short. A term the walker
+// cannot read makes this give the length's end and count it.
+fn aml_skip_list(t: i64, pc: i64, end: i64, scope: i64) -> i64 {
+    var save: i64 = aml_wn;
+    var smode: i64 = aml_wmode;
+    var scens: i64 = aml_census;
+    aml_wbase = aml_wn;
+    aml_wmode = 0;
+    aml_census = 0;
+    if aml_wpush(1, t, pc, end, scope, 0) != 0 { aml_wrun(); }
+    var r: i64 = aml_wpc;
+    aml_wn = save;
+    aml_wmode = smode;
+    aml_census = scens;
+    if aml_err != 0 {
+        aml_err = 0;
+        aml_badlen = aml_badlen + 1;
+        return end;
+    }
+    if r != end { aml_badlen = aml_badlen + 1; }
+    return r;
+}
+
+// Where one term at `pc` ends (SKIP mode); -6 when it cannot be read. A
+// term that is an operand of something is stepped over as one; a named
+// object or a block (which the list walker knows) by one step of the list
+// walker
+fn aml_term_end(t: i64, pc: i64, scope: i64) -> i64 {
+    var save: i64 = aml_wn;
+    var smode: i64 = aml_wmode;
+    var scens: i64 = aml_census;
+    aml_wbase = aml_wn;
+    aml_wmode = 0;
+    aml_census = 0;
+    var kind: i64 = aml_starts(t, pc);
+    if aml_err != 0 { kind = 1; }
+    if kind == 1 {
+        if aml_wpush(2, t, pc, 0, scope, aml_KT) != 0 { aml_wrun(); }
+    } else {
+        // One term of a list whose end is right after where it begins
+        var f: i64 = aml_wpush(1, t, pc, pc + 1, scope, 0);
+        if f != 0 {
+            aml_w_list(f);
+            if aml_wn > save + 1 { aml_wrun(); }
+        }
+    }
+    var r: i64 = aml_wpc;
+    if kind != 1 && aml_wn > save { r = p_mem_read64(aml_WST + save * aml_WF + 16); }
+    aml_wn = save;
+    aml_wmode = smode;
+    aml_census = scens;
+    if aml_err != 0 { aml_err = 0; return -6; }
+    return r;
+}
+
+// ─── tables ──────────────────────────────────────────────────────────────
+// The first chunk of nodes, the arenas and the names every interpreter offers
+fn aml_ready() -> i64 {
+    if aml_nnodes > 0 { return 0; }
+    var p: i64 = vm_alloc_pages(32);
+    if p == 0 { return -2; }
+    p_mem_write64(aml_CHUNK, p);
+    aml_nnodes = 1;
+    p_mem_write8(p + 4, aml_KSCOPE);
+    aml_pa = vm_alloc_pages(32);
+    aml_psize = 0;
+    if aml_pa != 0 { aml_psize = 32 * 4096; }
+    aml_qa = vm_alloc_pages(32);
+    aml_qsize = 0;
+    if aml_qa != 0 { aml_qsize = 32 * 4096; }
+    // \_OSI (a method of the interpreter: flags bit 6, one argument), \_OS_, \_REV_
+    aml_predef(95, 79, 83, 73, aml_KMETH);
+    var osi: i64 = aml_np(aml_child(0, aml_NAME + 1));
+    p_mem_write8(osi + 5, 0x41);
+    p_mem_write32(osi + 20, 1);
+    aml_predef(95, 79, 83, 95, aml_KNAME);
+    var osn: i64 = aml_np(aml_child(0, aml_NAME + 1));
+    var txt: i64 = "Windows 2015" as i64;
+    var n: i64 = 0;
+    while p_mem_read8(txt + n) != 0 { n = n + 1; }
+    aml_vset(osn + 48, aml_VSTR, n, txt);
+    p_mem_write8(osn + 7, 1);
+    aml_predef(95, 82, 69, 86, aml_KNAME);
+    var rev: i64 = aml_np(aml_child(0, aml_NAME + 1));
+    aml_vset(rev + 48, aml_VINT, 8, 2);
+    p_mem_write8(rev + 7, 1);
+    return 0;
+}
+
+// A name of four characters under the root
+fn aml_predef(c0: i64, c1: i64, c2: i64, c3: i64, kind: i64) -> void {
+    p_mem_write8(aml_NAME, 92);
+    p_mem_write8(aml_NAME + 1, c0);
+    p_mem_write8(aml_NAME + 2, c1);
+    p_mem_write8(aml_NAME + 3, c2);
+    p_mem_write8(aml_NAME + 4, c3);
+    aml_name_len = 5;
+    aml_nabs = 1;
+    aml_nups = 0;
+    aml_npos = 1;
+    var n: i64 = aml_place(0);
+    if n >= 0 { aml_nset_kind(n, kind); }
+}
+
+// Room for one more table: its number
+fn aml_tab_add(addr: i64, len: i64, ms: i64) -> i64 {
+    var t: i64 = 0;
+    while t < 16 {
+        if p_mem_read64(aml_TAB + t * 16) == 0 {
+            p_mem_write64(aml_TAB + t * 16, addr);
+            p_mem_write64(aml_TAB + t * 16 + 8, len | (ms << 56));
+            if t >= aml_ntab { aml_ntab = t + 1; }
+            return t;
+        }
+        t = t + 1;
+    }
+    return -1;
+}
+
+// Load a table (a DSDT or an SSDT) at `addr`: its named objects join the
+// namespace. The bodies of its methods are read at the first evaluation, when
+// every table is there. Returns 0 or a negative code; what was read before a
+// code stays in the namespace.
+pub fn aml_load(table: i64) -> i64 {
+    if table <= 0 || table >= 0x100000000 { return AML_E_TABLE; }
+    var s0: i64 = p_mem_read8(table);
+    var s1: i64 = p_mem_read8(table + 1);
+    var s2: i64 = p_mem_read8(table + 2);
+    var s3: i64 = p_mem_read8(table + 3);
+    var ok: i64 = 0;
+    // "DSDT" or "SSDT"
+    if s0 == 68 && s1 == 83 && s2 == 68 && s3 == 84 { ok = 1; }
+    if s0 == 83 && s1 == 83 && s2 == 68 && s3 == 84 { ok = 1; }
+    if ok == 0 { return AML_E_TABLE; }
+    var len: i64 = p_mem_read32(table + 4);
+    if len < 36 || len > 0x400000 || table + len > 0x100000000 { return AML_E_TABLE; }
+    if aml_ready() != 0 { return AML_E_MEMORY; }
+    // Microsoft's compiler (creator id "ACPI" at offset 28) has its dialect
+    var ms: i64 = 0;
+    if p_mem_read8(table + 28) == 65 && p_mem_read8(table + 29) == 67 && p_mem_read8(table + 30) == 80 && p_mem_read8(table + 31) == 73 { ms = 1; }
+    var t: i64 = aml_tab_add(table, len, ms);
+    if t < 0 { return AML_E_TABLE; }
+    aml_last_table = t;
+    aml_err = 0;
+    aml_wmode = 1;
+    aml_census = 0;
+    aml_wbase = 0;
+    aml_wn = 0;
+    var before: i64 = aml_nnodes;
+    aml_wpush(1, t, 36, len, 0, 0);
+    var r: i64 = aml_wrun();
+    aml_wmode = 0;
+    aml_wn = 0;
+    aml_pending = 1;
+    aml_last_names = aml_nnodes - before;
+    if r != 0 { return r; }
+    return 0;
+}
+
+pub var aml_last_names: i64 = 0;      // names the last aml_load made
+pub var aml_last_table: i64 = 0;      // the number aml_load gave the table it loaded last
+
+// ─── once every table is there ───────────────────────────────────────────
+// Read the bodies of the methods of the tables loaded since the last time
+// (the census of the opcodes skipped), run the tables' own top-level code,
+// then make the values that were not constants. Called before the first
+// evaluation after a load, and by amldump.
+fn aml_prepare() -> void {
+    if aml_pending == 0 { return; }
+    aml_pending = 0;
+    aml_census_all();
+    if aml_module_code == 1 { aml_module_run(); }
+    aml_fixup();
+}
+
+fn aml_census_all() -> void {
+    var t: i64 = 0;
+    while t < aml_ntab {
+        if t < 60 && ((aml_censed >> t) & 1) == 0 {
+            var n: i64 = 1;
+            while n < aml_nnodes {
+                if aml_nkind(n) == aml_KMETH && aml_ntbl(n) == t {
+                    if (aml_nflags(n) & 0x40) == 0 {
+                        aml_census = 1;
+                        aml_skip_list(t, aml_ndef(n) + 1, aml_nc(n), aml_npar(n));
+                        aml_census = 0;
+                    }
+                }
+                n = n + 1;
+            }
+            aml_censed = aml_censed | aml_shl(1, t);
+        }
+        t = t + 1;
+    }
+}
+
+// The values that were not constants: lazy Names, the banks of BankFields, the
+// base and length of regions written with names. One that fails is tried
+// again after the next load.
+fn aml_fixup() -> void {
+    var n: i64 = 1;
+    while n < aml_nnodes {
+        var k: i64 = aml_nkind(n);
+        if k == aml_KNAME && aml_nstate(n) != 1 {
+            if aml_eval_name_node(n) != 0 { aml_lazy_errors = aml_lazy_errors + 1; }
+        }
+        if k == aml_KBANK && aml_nstate(n) == 0 {
+            if aml_eval_term(aml_ntbl(n), aml_ndef(n), aml_npar(n), aml_nval(n)) == 0 {
+                aml_persist(aml_nval(n), 0);
+                p_mem_write8(aml_np(n) + 7, 1);
+            } else {
+                aml_lazy_errors = aml_lazy_errors + 1;
+            }
+        }
+        if k == aml_KREG && (aml_nflags(n) & 1) == 0 {
+            aml_region_resolve(n);
+        }
+        n = n + 1;
+    }
+}
+
+// The base and the length of a region whose were not constants
+fn aml_region_resolve(n: i64) -> void {
+    var t: i64 = aml_ntbl(n);
+    var d: i64 = aml_ndef(n);
+    if aml_eval_term(t, d, aml_npar(n), aml_T1) != 0 { aml_lazy_errors = aml_lazy_errors + 1; return; }
+    if aml_vk(aml_T1) != aml_VINT { aml_lazy_errors = aml_lazy_errors + 1; return; }
+    var e: i64 = aml_term_end(t, d, aml_npar(n));
+    if e < 0 { aml_lazy_errors = aml_lazy_errors + 1; return; }
+    if aml_eval_term(t, e, aml_npar(n), aml_T2) != 0 { aml_lazy_errors = aml_lazy_errors + 1; return; }
+    if aml_vk(aml_T2) != aml_VINT { aml_lazy_errors = aml_lazy_errors + 1; return; }
+    p_mem_write64(aml_np(n) + 24, aml_vv(aml_T1));
+    p_mem_write64(aml_np(n) + 32, aml_vv(aml_T2));
+    p_mem_write8(aml_np(n) + 5, 1);
+}
+
+// ─── the evaluator: stacks and arenas ────────────────────────────────────
+fn aml_push(k: i64, l: i64, v: i64) -> i64 {
+    if aml_sp >= 1024 { aml_fail(-10); return aml_T1; }
+    var s: i64 = aml_VS + aml_sp * 16;
+    aml_sp = aml_sp + 1;
+    aml_vset(s, k, l, v);
+    return s;
+}
+
+fn aml_pushi(v: i64) -> i64 { return aml_push(aml_VINT, 8, v); }
+
+fn aml_pushc(src: i64) -> i64 { return aml_push(aml_vk(src), aml_vl(src), aml_vv(src)); }
+
+fn aml_pop() -> i64 {
+    if aml_sp <= 0 { aml_fail(-9); return aml_T1; }
+    aml_sp = aml_sp - 1;
+    return aml_VS + aml_sp * 16;
+}
+
+fn aml_top() -> i64 { return aml_VS + (aml_sp - 1) * 16; }
+
+// A continuation of 64 bytes: [0] kind, [8] table, [16] pc, [24] a, [32] b,
+// [40] c, [48] d
+fn aml_cpush(k: i64, t: i64, pc: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
+    if aml_csp >= 256 { aml_fail(-10); return aml_T1; }
+    var x: i64 = aml_CS + aml_csp * 64;
+    aml_csp = aml_csp + 1;
+    p_mem_write64(x, k);
+    p_mem_write64(x + 8, t);
+    p_mem_write64(x + 16, pc);
+    p_mem_write64(x + 24, a);
+    p_mem_write64(x + 32, b);
+    p_mem_write64(x + 40, c);
+    p_mem_write64(x + 48, d);
+    return x;
+}
+
+// The top continuation leaves; the one under it goes on where it ended
+fn aml_cpop() -> void {
+    aml_csp = aml_csp - 1;
+    if aml_csp > 0 {
+        p_mem_write64(aml_CS + (aml_csp - 1) * 64 + 16, p_mem_read64(aml_CS + aml_csp * 64 + 16));
+    }
+}
+
+fn aml_ctop() -> i64 { return aml_CS + (aml_csp - 1) * 64; }
+
+// Room in the arena of the evaluation, zeroed
+fn aml_alloc(n: i64) -> i64 {
+    var m: i64 = (n + 15) & -16;
+    if m <= 0 { return 0; }
+    if aml_qused + m > aml_qsize { aml_fail(-15); return 0; }
+    var p: i64 = aml_qa + aml_qused;
+    aml_qused = aml_qused + m;
+    aml_zero(p, m);
+    return p;
+}
+
+// Room in the arena that stays
+fn aml_palloc(n: i64) -> i64 {
+    var m: i64 = (n + 15) & -16;
+    if m <= 0 { return 0; }
+    if aml_pused + m > aml_psize { aml_fail(-2); return 0; }
+    var p: i64 = aml_pa + aml_pused;
+    aml_pused = aml_pused + m;
+    aml_zero(p, m);
+    return p;
+}
+
+fn aml_zero(p: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(p + i, 0);
+        i = i + 1;
+    }
+}
+
+fn aml_copy(d: i64, s: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(d + i, p_mem_read8(s + i));
+        i = i + 1;
+    }
+}
+
+fn aml_in_q(p: i64) -> i64 {
+    if p >= aml_qa && p < aml_qa + aml_qsize { return 1; }
+    return 0;
+}
+
+// Move what a value points to out of the arena of the evaluation and into
+// the arena that stays: what is kept in a Name, a buffer field or a result
+fn aml_persist(s: i64, depth: i64) -> void {
+    var k: i64 = aml_vk(s);
+    if k == aml_VSTR || k == aml_VBUF {
+        var p: i64 = aml_vv(s);
+        var l: i64 = aml_vl(s);
+        if aml_in_q(p) == 0 { return; }
+        if l < 0 || l > 0x100000 { aml_fail(-15); return; }
+        var q: i64 = aml_palloc(l + 1);
+        if q == 0 { return; }
+        aml_copy(q, p, l);
+        p_mem_write64(s + 8, q);
+        return;
+    }
+    if k == aml_VPKG {
+        var pa: i64 = aml_vv(s);
+        var n: i64 = aml_vl(s);
+        if n < 0 || n > 0x10000 { aml_fail(-15); return; }
+        if aml_in_q(pa) == 0 {
+            if depth < 6 { aml_persist_elems(pa, n, depth); }
+            return;
+        }
+        var qa: i64 = aml_palloc(n * 16);
+        if qa == 0 { return; }
+        aml_copy(qa, pa, n * 16);
+        p_mem_write64(s + 8, qa);
+        if depth < 6 { aml_persist_elems(qa, n, depth); }
+    }
+}
+
+fn aml_persist_elems(arr: i64, n: i64, depth: i64) -> void {
+    var i: i64 = 0;
+    while i < n && aml_err == 0 {
+        aml_persist(arr + i * 16, depth + 1);
+        i = i + 1;
+    }
+}
+
+// ─── the evaluator: call frames ──────────────────────────────────────────
+// A frame of 576 bytes: [0] table, [8] pc, [16] end, [24] scope, [32] the
+// stack as it was, [40] flags (1: one term only, 2: the table's own top-level
+// code), [48] blocks, then 8 blocks of 32 bytes ([0] end, [8] kind, [16] the
+// scope node or the body's start, [24] the condition), then Arg0-6 at 320
+// and Local0-7 at 432.
+const aml_FSZ: i64 = 576;
+
+fn aml_frame_new() -> i64 {
+    if aml_nframes >= 32 { aml_fail(-10); return -1; }
+    var f: i64 = aml_FR + aml_nframes * aml_FSZ;
+    aml_nframes = aml_nframes + 1;
+    aml_zero(f, aml_FSZ);
+    var i: i64 = 0;
+    while i < 15 {
+        aml_vset(f + 320 + i * 16, aml_VUNIT, 0, 0);
+        i = i + 1;
+    }
+    return aml_nframes - 1;
+}
+
+fn aml_fcur() -> i64 { return aml_FR + (aml_nframes - 1) * aml_FSZ; }
+
+fn aml_cur_scope() -> i64 { return p_mem_read64(aml_fcur() + 24); }
+
+// The slot of an Arg or a Local (the opcodes 60 to 6E) in the running method
+fn aml_slot_addr(op: i64) -> i64 {
+    if aml_nframes <= 0 { aml_fail(-9); return aml_T1; }
+    var f: i64 = aml_fcur();
+    if op <= 0x67 { return f + 432 + (op - 0x60) * 16; }
+    return f + 320 + (op - 0x68) * 16;
+}
+
+fn aml_block_push(end: i64, kind: i64, aux: i64) -> void {
+    var f: i64 = aml_fcur();
+    var nb: i64 = p_mem_read64(f + 48);
+    if nb >= 8 { aml_fail(-10); return; }
+    var b: i64 = f + 64 + nb * 32;
+    p_mem_write64(b, end);
+    p_mem_write64(b + 8, kind);
+    p_mem_write64(b + 16, aux);
+    p_mem_write64(b + 24, 0);
+    p_mem_write64(f + 48, nb + 1);
+}
+
+fn aml_reset() -> void {
+    aml_sp = 0;
+    aml_csp = 0;
+    aml_nframes = 0;
+    aml_steps = 0;
+    aml_qused = 0;
+    aml_err = 0;
+    aml_vset(aml_T4, aml_VINT, 8, 0);
+}
+
+// A frame hands `v` back: its caller gets it, or it is the result
+// A frame hands `v` back: it is the result (T4), and it goes onto the stack
+// for whoever waits for it there (a Name being made, a statement; the next
+// evaluation begins with an empty stack, so the last one leaves it tidy)
+fn aml_leave(v: i64) -> void {
+    var f: i64 = aml_fcur();
+    aml_vcopy(aml_T4, v);
+    aml_csp = aml_csp - 1;
+    aml_nframes = aml_nframes - 1;
+    aml_sp = p_mem_read64(f + 32);
+    aml_pushc(aml_T4);
+}
+
+// ─── the evaluator: the loop ─────────────────────────────────────────────
+fn aml_run() -> i64 {
+    while true {
+        aml_steps = aml_steps + 1;
+        if aml_steps > 1500000 { return aml_fail(-11); }
+        if aml_err != 0 { return aml_err; }
+        if aml_csp == 0 { return 0; }
+        var c: i64 = aml_ctop();
+        var k: i64 = p_mem_read64(c);
+        if k == aml_KFRAME { aml_frame_step(); }
+        else if k == aml_KEVAL { aml_eval_step(c); }
+        else if k == aml_KOP { aml_op_step(c); }
+        else if k == aml_KCALL { aml_call_step(c); }
+        else if k == aml_KIF { aml_if_step(c); }
+        else if k == aml_KWHILE { aml_while_step(c); }
+        else if k == aml_KRET { aml_ret_step(c); }
+        else if k == aml_KPKG { aml_pkg_step(c); }
+        else if k == aml_KBUFV { aml_buf_step(c); }
+        else if k == aml_KNAMEV { aml_name_step(c); }
+        else { return aml_fail(-9); }
+    }
+}
+
+// The running frame's next statement, or the end of one of its blocks
+fn aml_frame_step() -> void {
+    var c: i64 = aml_ctop();
+    var fi: i64 = p_mem_read64(c + 24);
+    var f: i64 = aml_FR + fi * aml_FSZ;
+    var t: i64 = p_mem_read64(f);
+    var flags: i64 = p_mem_read64(f + 40);
+    var pc: i64 = p_mem_read64(c + 16);
+    if (flags & 1) == 1 {
+        // a frame made to evaluate one term
+        if (flags & 2) == 0 {
+            p_mem_write64(f + 40, 3);
+            aml_cpush(aml_KEVAL, t, pc, aml_MVALUE, 0, 0, p_mem_read64(f + 24));
+            return;
+        }
+        if aml_sp > 0 { aml_leave(aml_top()); } else { aml_leave(aml_T4); }
+        return;
+    }
+    var nb: i64 = p_mem_read64(f + 48);
+    while nb > 0 {
+        var b: i64 = f + 64 + (nb - 1) * 32;
+        if pc < p_mem_read64(b) { break; }
+        var kind: i64 = p_mem_read64(b + 8);
+        if kind == aml_BWHILE {
+            // the body ran up to its end: the condition is tried again
+            aml_cpush(aml_KWHILE, t, p_mem_read64(b + 24), 2, p_mem_read64(b), p_mem_read64(b + 24), 0);
+            return;
+        }
+        if kind == aml_BSCOPE { p_mem_write64(f + 24, aml_npar(p_mem_read64(b + 16))); }
+        nb = nb - 1;
+        p_mem_write64(f + 48, nb);
+        if kind == aml_BIF {
+            // after an If an Else may follow
+            var nx: i64 = aml_t8(t, pc);
+            if aml_err != 0 { return; }
+            if nx == 0xA1 {
+                var e: i64 = aml_pkg(t, pc + 1);
+                if aml_err != 0 { return; }
+                var l: i64 = aml_pkg_n;
+                var real: i64 = aml_skip_list(t, pc + 1 + l, pc + 1 + e, p_mem_read64(f + 24));
+                aml_block_push(real, aml_BELSE, 0);
+                p_mem_write64(c + 16, pc + 1 + l);
+                return;
+            }
+        }
+    }
+    if nb == 0 && pc >= p_mem_read64(f + 16) {
+        // the end of the body without a Return: what the last statement left, or 0
+        if aml_sp > p_mem_read64(f + 32) { aml_leave(aml_top()); } else { aml_leave(aml_T4); }
+        return;
+    }
+    aml_sp = p_mem_read64(f + 32);        // what the last statement left behind is dropped
+    aml_stmt(f, c, pc);
+}
+
+// One statement of the running frame
+fn aml_stmt(f: i64, c: i64, pc: i64) -> void {
+    var t: i64 = p_mem_read64(f);
+    var scope: i64 = p_mem_read64(f + 24);
+    var op: i64 = aml_t8(t, pc);
+    if aml_err != 0 { return; }
+    if op == 0xA0 || op == 0xA2 {
+        var e: i64 = aml_pkg(t, pc + 1);
+        if aml_err != 0 { return; }
+        var pred: i64 = pc + 1 + aml_pkg_n;
+        // where the block really ends: its length may be short (the terms say)
+        var real: i64 = aml_skip_list(t, pred, pc + 1 + e, scope);
+        var k: i64 = aml_KIF;
+        if op == 0xA2 { k = aml_KWHILE; }
+        aml_cpush(k, t, pred, 0, real, pred, 0);
+        return;
+    }
+    if op == 0xA1 {
+        var e2: i64 = aml_pkg(t, pc + 1);
+        if aml_err != 0 { return; }
+        p_mem_write64(c + 16, aml_skip_list(t, pc + 1 + aml_pkg_n, pc + 1 + e2, scope));
+        return;
+    }
+    if op == 0xA4 {
+        aml_cpush(aml_KRET, t, 0, p_mem_read64(c + 24), 0, 0, 0);
+        aml_cpush(aml_KEVAL, t, pc + 1, aml_MVALUE, 0, 0, scope);
+        return;
+    }
+    if op == 0xA5 || op == 0x9A { aml_break_continue(f, c, op); return; }
+    if op == 0xA3 || op == 0xCC {
+        p_mem_write64(c + 16, pc + 1);
+        return;
+    }
+    if (p_mem_read64(f + 40) & 2) == 2 { aml_top_stmt(f, c, pc, op); return; }
+    aml_cpush(aml_KEVAL, t, pc, aml_MVALUE, 0, 0, scope);
+}
+
+fn aml_break_continue(f: i64, c: i64, op: i64) -> void {
+    var nb: i64 = p_mem_read64(f + 48);
+    var i: i64 = nb;
+    while i > 0 {
+        if p_mem_read64(f + 64 + (i - 1) * 32 + 8) == aml_BWHILE { break; }
+        i = i - 1;
+    }
+    if i == 0 { aml_fail(-6); return; }
+    var e: i64 = p_mem_read64(f + 64 + (i - 1) * 32);
+    if op == 0xA5 {
+        p_mem_write64(f + 48, i - 1);     // the loop and what is inside it are left
+    } else {
+        p_mem_write64(f + 48, i);         // the loop stays: its condition is tried again
+    }
+    p_mem_write64(c + 16, e);
+}
+
+// In the tables' own top-level code a named object is not defined again
+// (the loader did): a Scope, a Device, a ThermalZone or a PowerResource is
+// entered, a Name gets its value, the rest is stepped over.
+fn aml_top_stmt(f: i64, c: i64, pc: i64, op: i64) -> void {
+    var t: i64 = p_mem_read64(f);
+    var scope: i64 = p_mem_read64(f + 24);
+    if op == 0x5B {
+        var sub: i64 = aml_t8(t, pc + 1);
+        if aml_err != 0 { return; }
+        if sub == 0x82 || sub == 0x85 || sub == 0x84 { aml_top_scope(f, c, pc, 2, sub); return; }
+        if sub == 0x80 || sub == 0x89 || sub == 0x8A {
+            p_mem_write64(c + 16, aml_term_end(t, pc, scope));
+            return;
+        }
+        p_mem_write64(c + 16, aml_pkg_end(t, pc + 2));
+        return;
+    }
+    if op == 0x10 { aml_top_scope(f, c, pc, 1, 0x10); return; }
+    if op == 0x14 {
+        p_mem_write64(c + 16, aml_pkg_end(t, pc + 1));
+        return;
+    }
+    if op == 0x08 {
+        var ne: i64 = aml_name_scan(t, pc + 1);
+        if aml_err != 0 { return; }
+        var node: i64 = aml_lookup(scope);
+        if node < 0 { return; }
+        if aml_nkind(node) == aml_KNONE || aml_nkind(node) == aml_KEXT { aml_nset_kind(node, aml_KNAME); }
+        p_mem_write32(aml_np(node) + 20, ne);
+        p_mem_write8(aml_np(node) + 7, 0);
+        aml_cpush(aml_KNAMEV, t, ne, node, 0, 0, 0);
+        aml_cpush(aml_KEVAL, t, ne, aml_MVALUE, 0, 0, scope);
+        return;
+    }
+    if op == 0x06 || op == 0x15 {
+        p_mem_write64(c + 16, aml_term_end(t, pc, scope));
+        return;
+    }
+    aml_cpush(aml_KEVAL, t, pc, aml_MVALUE, 0, 0, scope);
+}
+
+fn aml_top_scope(f: i64, c: i64, pc: i64, hdr: i64, code: i64) -> void {
+    var t: i64 = p_mem_read64(f);
+    var e: i64 = aml_pkg(t, pc + hdr);
+    if aml_err != 0 { return; }
+    var l: i64 = aml_pkg_n;
+    var ne: i64 = aml_name_scan(t, pc + hdr + l);
+    if aml_err != 0 { return; }
+    var node: i64 = aml_find(p_mem_read64(f + 24), aml_npos, aml_nups);
+    var body: i64 = ne;
+    if code == 0x84 { body = ne + 3; }
+    if node < 0 || aml_nkind(node) == aml_KNONE {
+        p_mem_write64(c + 16, pc + hdr + e);
+        return;
+    }
+    var real: i64 = aml_skip_list(t, body, pc + hdr + e, node);
+    aml_block_push(real, aml_BSCOPE, node);
+    p_mem_write64(f + 24, node);
+    p_mem_write64(c + 16, body);
+}
+
+// If: a = 0 the condition is to be evaluated, 1 it is on the stack; b is
+// where the block really ends
+fn aml_if_step(c: i64) -> void {
+    var st: i64 = p_mem_read64(c + 24);
+    if st == 0 {
+        p_mem_write64(c + 24, 1);
+        aml_cpush(aml_KEVAL, p_mem_read64(c + 8), p_mem_read64(c + 16), aml_MVALUE, 0, 0, aml_cur_scope());
+        return;
+    }
+    var v: i64 = aml_pop();
+    var x: i64 = 0;
+    if aml_vk(v) == aml_VINT { x = aml_vv(v); }
+    var f: i64 = aml_fcur();
+    var t: i64 = p_mem_read64(c + 8);
+    var pcw: i64 = p_mem_read64(c + 32);
+    if x != 0 {
+        aml_block_push(pcw, aml_BIF, 0);
+        pcw = p_mem_read64(c + 16);
+    } else {
+        // After the block an Else may follow: its body is the way on then
+        var nx: i64 = aml_t8(t, pcw);
+        if aml_err != 0 { return; }
+        if nx == 0xA1 {
+            var e: i64 = aml_pkg(t, pcw + 1);
+            if aml_err != 0 { return; }
+            pcw = pcw + 1 + e;
+        }
+    }
+    aml_cpop();
+    // The frame goes on where this says: at the body, or after the block
+    // (the continuation under this one keeps where it is at +16)
+    p_mem_write64(f + 8, pcw);
+    p_mem_write64(aml_ctop() + 16, pcw);
+}
+
+// While: a = 0 the first condition is to be evaluated, 1 it is on the stack;
+// 2 and 3 the same for a later turn of the loop (the block is there then)
+fn aml_while_step(c: i64) -> void {
+    var st: i64 = p_mem_read64(c + 24);
+    if st == 0 || st == 2 {
+        p_mem_write64(c + 24, st + 1);
+        aml_cpush(aml_KEVAL, p_mem_read64(c + 8), p_mem_read64(c + 16), aml_MVALUE, 0, 0, aml_cur_scope());
+        return;
+    }
+    var v: i64 = aml_pop();
+    var x: i64 = 0;
+    if aml_vk(v) == aml_VINT { x = aml_vv(v); }
+    var f: i64 = aml_fcur();
+    var pcw: i64 = p_mem_read64(c + 32);
+    if st == 1 {
+        if x != 0 {
+            aml_block_push(p_mem_read64(c + 32), aml_BWHILE, p_mem_read64(c + 16));
+            // and where the condition begins, to be tried again when the
+            // body has run to its end
+            var nb2: i64 = p_mem_read64(f + 48);
+            p_mem_write64(f + 64 + (nb2 - 1) * 32 + 24, p_mem_read64(c + 40));
+            pcw = p_mem_read64(c + 16);
+        }
+    } else {
+        var nb: i64 = p_mem_read64(f + 48);
+        var b: i64 = f + 64 + (nb - 1) * 32;
+        if x != 0 {
+            pcw = p_mem_read64(b + 16);
+        } else {
+            p_mem_write64(f + 48, nb - 1);
+        }
+    }
+    aml_cpop();
+    p_mem_write64(aml_ctop() + 16, pcw);
+}
+
+fn aml_ret_step(c: i64) -> void {
+    var fi: i64 = p_mem_read64(c + 24);
+    var f: i64 = aml_FR + fi * aml_FSZ;
+    var v: i64 = aml_pop();
+    aml_vcopy(aml_T4, v);
+    aml_csp = aml_csp - 2;
+    aml_nframes = aml_nframes - 1;
+    aml_sp = p_mem_read64(f + 32);
+    aml_pushc(aml_T4);
+}
+
+// ─── the evaluator: one term ─────────────────────────────────────────────
+fn aml_eval_step(c: i64) -> void {
+    var t: i64 = p_mem_read64(c + 8);
+    var pc: i64 = p_mem_read64(c + 16);
+    var mode: i64 = p_mem_read64(c + 24);
+    var scope: i64 = p_mem_read64(c + 48);
+    var e: i64 = aml_konst(t, pc, aml_T1);
+    if aml_err != 0 { return; }
+    if e >= 0 {
+        if mode == aml_MTARGET || mode == aml_MSOFT {
+            aml_push(aml_VREF, aml_RCONST, aml_vv(aml_T1));
+        } else {
+            aml_pushc(aml_T1);
+        }
+        p_mem_write64(c + 16, e);
+        aml_cpop();
+        return;
+    }
+    var op: i64 = aml_t8(t, pc);
+    if aml_err != 0 { return; }
+    if op == 0x0D {
+        var b: i64 = pc + 1;
+        var q: i64 = aml_string_end(t, pc);
+        if aml_err != 0 { return; }
+        aml_push(aml_VSTR, q - b - 1, aml_tab_base(t) + b);
+        p_mem_write64(c + 16, q);
+        aml_cpop();
+        return;
+    }
+    if op >= 0x60 && op <= 0x6E {
+        var s: i64 = aml_slot_addr(op);
+        if aml_err != 0 { return; }
+        if mode == aml_MVALUE { aml_deref_push(s); } else { aml_push(aml_VREF, aml_RSLOT, s); }
+        if aml_err != 0 { return; }
+        p_mem_write64(c + 16, pc + 1);
+        aml_cpop();
+        return;
+    }
+    if op == 0x11 || op == 0x12 || op == 0x13 {
+        aml_pkg_begin(c, t, pc, op);
+        return;
+    }
+    if op == 0x5B {
+        var sub: i64 = aml_t8(t, pc + 1);
+        if aml_err != 0 { return; }
+        if sub == 0x30 || sub == 0x31 {
+            if sub == 0x30 { aml_pushi(2); } else { aml_push(aml_VREF, aml_RDEBUG, 0); }
+            p_mem_write64(c + 16, pc + 2);
+            aml_cpop();
+            return;
+        }
+        var p2: i64 = pc + 2;
+        if sub == 0x13 { p2 = aml_after_pkg(t, p2); }
+        aml_become_op(c, t, p2, 0x100 | sub, aml_shape_x(sub), mode);
+        return;
+    }
+    if op == 0x92 {
+        var sub2: i64 = aml_t8(t, pc + 1);
+        if aml_err != 0 { return; }
+        if sub2 >= 0x93 && sub2 <= 0x95 {
+            aml_become_op(c, t, pc + 2, 0x100 | sub2, aml_sh3(aml_KT, aml_KT, 0), mode);
+            return;
+        }
+        aml_become_op(c, t, pc + 1, 0x92, aml_sh3(aml_KT, 0, 0), mode);
+        return;
+    }
+    if aml_is_name(op) == 1 {
+        aml_eval_name(c, t, pc, mode, scope);
+        return;
+    }
+    var sh: i64 = aml_shape(op);
+    aml_become_op(c, t, pc + 1, op, sh, mode);
+}
+
+// The term at c is an opcode: c becomes the driver of its operands
+fn aml_become_op(c: i64, t: i64, pc: i64, op: i64, sh: i64, mode: i64) -> void {
+    if sh < 0 { aml_fail(-7); return; }
+    var m: i64 = mode;
+    if m == aml_MSOFT && op != 0x112 { m = aml_MVALUE; }
+    if m == aml_MRAW && op != 0x83 { m = aml_MVALUE; }
+    p_mem_write64(c, aml_KOP);
+    p_mem_write64(c + 16, pc);
+    p_mem_write64(c + 24, op);
+    p_mem_write64(c + 32, 0);
+    p_mem_write64(c + 40, sh | (m << 24));
+    p_mem_write64(c + 48, aml_sp);
+    var cp: i64 = aml_CPOS + (aml_csp - 1) * 16;
+    p_mem_write64(cp, pc);
+    p_mem_write64(cp + 8, 0);
+}
+
+// The term at c is a name
+fn aml_eval_name(c: i64, t: i64, pc: i64, mode: i64, scope: i64) -> void {
+    var e: i64 = aml_name_scan(t, pc);
+    if aml_err != 0 { return; }
+    var node: i64 = aml_find(scope, aml_npos, aml_nups);
+    p_mem_write64(c + 16, e);
+    var k: i64 = -1;
+    if node >= 0 { k = aml_nkind(node); }
+    if node < 0 || k == aml_KEXT || k == aml_KNONE {
+        if mode == aml_MSOFT {
+            aml_pushi(0);
+            aml_cpop();
+            return;
+        }
+        aml_fail(-3);
+        return;
+    }
+    if k == aml_KMETH {
+        if (aml_nflags(node) & 0x40) != 0 { aml_builtin(c, t, node, e, mode, scope); return; }
+        if mode == aml_MTARGET || mode == aml_MSOFT {
+            aml_push(aml_VREF, aml_RNODE, node);
+            aml_cpop();
+            return;
+        }
+        p_mem_write64(c, aml_KCALL);
+        p_mem_write64(c + 24, node);
+        p_mem_write64(c + 32, 0);
+        p_mem_write64(c + 40, aml_nflags(node) & 7);
+        p_mem_write64(c + 48, aml_sp);
+        return;
+    }
+    if mode != aml_MVALUE {
+        aml_push(aml_VREF, aml_RNODE, node);
+        aml_cpop();
+        return;
+    }
+    aml_node_value(c, node);
+}
+
+// \_OSI: the interpreter's own method. Its arguments are stepped over, and
+// it says yes to every string (the tables then take their newest path).
+fn aml_builtin(c: i64, t: i64, node: i64, e: i64, mode: i64, scope: i64) -> void {
+    if mode == aml_MTARGET || mode == aml_MSOFT {
+        aml_push(aml_VREF, aml_RNODE, node);
+        aml_cpop();
+        return;
+    }
+    var q: i64 = e;
+    var i: i64 = 0;
+    while i < (aml_nflags(node) & 7) {
+        q = aml_term_end(t, q, scope);
+        if q < 0 { aml_fail(-6); return; }
+        i = i + 1;
+    }
+    aml_pushi(-1);
+    p_mem_write64(c + 16, q);
+    aml_cpop();
+}
+
+// Where an alias points (its source is read again when it was not there yet)
+fn aml_alias_target(n: i64) -> i64 {
+    var a: i64 = aml_na(n);
+    if a == 0 {
+        aml_name_scan(aml_ntbl(n), aml_ndef(n));
+        if aml_err != 0 { return -1; }
+        a = aml_find(aml_npar(n), aml_npos, aml_nups);
+        if a < 0 { return -1; }
+        p_mem_write64(aml_np(n) + 24, a);
+    }
+    return a;
+}
+
+// The node of what a name really names, the aliases followed (at most eight)
+fn aml_follow(n: i64) -> i64 {
+    var x: i64 = n;
+    var hops: i64 = 0;
+    while aml_nkind(x) == aml_KALIAS && hops < 8 {
+        x = aml_alias_target(x);
+        if x < 0 { return -1; }
+        hops = hops + 1;
+    }
+    return x;
+}
+
+// The value of the object `node` names, for a term in the mode VALUE
+fn aml_node_value(c: i64, node: i64) -> void {
+    var n: i64 = aml_follow(node);
+    if n < 0 { aml_fail(-3); return; }
+    var k: i64 = aml_nkind(n);
+    if k == aml_KNAME {
+        var st: i64 = aml_nstate(n);
+        if st == 1 {
+            aml_pushc(aml_nval(n));
+            aml_cpop();
+            return;
+        }
+        if st == 2 { aml_fail(-11); return; }
+        // not made yet: a frame evaluates the one term of its definition
+        p_mem_write8(aml_np(n) + 7, 2);
+        if aml_expr_frame(n) != 0 { return; }
+        p_mem_write64(c, aml_KNAMEV);
+        p_mem_write64(c + 24, n);
+        return;
+    }
+    if k == aml_KFIELD || k == aml_KIDXF || k == aml_KBANK || k == aml_KBUF {
+        var r: i64 = aml_field_read(n);
+        if r < 0 { aml_fail(r); return; }
+        aml_pushc(aml_T1);
+        aml_cpop();
+        return;
+    }
+    if k == aml_KNONE || k == aml_KEXT { aml_fail(-3); return; }
+    aml_push(aml_VREF, aml_RNODE, n);
+    aml_cpop();
+}
+
+// A frame that evaluates the one term at a Name's definition
+fn aml_expr_frame(n: i64) -> i64 {
+    var fi: i64 = aml_frame_new();
+    if fi < 0 { return -1; }
+    var f: i64 = aml_FR + fi * aml_FSZ;
+    p_mem_write64(f, aml_ntbl(n));
+    p_mem_write64(f + 8, aml_ndef(n));
+    p_mem_write64(f + 24, aml_npar(n));
+    p_mem_write64(f + 32, aml_sp);
+    p_mem_write64(f + 40, 1);
+    aml_cpush(aml_KFRAME, aml_ntbl(n), aml_ndef(n), fi, 0, 0, 0);
+    return 0;
+}
+
+// A Name's value is on the stack: it is kept in the node
+fn aml_name_step(c: i64) -> void {
+    var n: i64 = p_mem_read64(c + 24);
+    var v: i64 = aml_top();
+    if aml_err == 0 {
+        aml_persist(v, 0);
+        if aml_err == 0 {
+            aml_vcopy(aml_nval(n), v);
+            p_mem_write8(aml_np(n) + 7, 1);
+        } else {
+            p_mem_write8(aml_np(n) + 7, 3);
+        }
+    }
+    aml_cpop();
+}
+
+// A method call: its arguments are evaluated one by one, then the frame is made
+fn aml_call_step(c: i64) -> void {
+    var t: i64 = p_mem_read64(c + 8);
+    var node: i64 = p_mem_read64(c + 24);
+    var done: i64 = p_mem_read64(c + 32);
+    var argc: i64 = p_mem_read64(c + 40);
+    if done < argc {
+        var pc: i64 = p_mem_read64(c + 16);
+        var ok: i64 = aml_starts(t, pc);
+        if aml_err != 0 { return; }
+        if ok == 0 {
+            // fewer arguments than the method takes: the rest stay unset
+            aml_missing = aml_missing + 1;
+            p_mem_write64(c + 32, argc);
+        } else {
+            aml_cpush(aml_KEVAL, t, pc, aml_MVALUE, 0, 0, aml_cur_scope());
+            p_mem_write64(c + 32, done + 1);
+            return;
+        }
+    }
+    var base: i64 = p_mem_read64(c + 48);
+    var fi: i64 = aml_frame_new();
+    if fi < 0 { return; }
+    var f: i64 = aml_FR + fi * aml_FSZ;
+    var i: i64 = argc - 1;
+    while i >= 0 {
+        if aml_sp > base { aml_vcopy(f + 320 + i * 16, aml_pop()); }
+        i = i - 1;
+    }
+    p_mem_write64(f, aml_ntbl(node));
+    p_mem_write64(f + 16, aml_nc(node));
+    p_mem_write64(f + 24, aml_npar(node));
+    p_mem_write64(f + 32, base);
+    p_mem_write64(c, aml_KFRAME);
+    p_mem_write64(c + 16, aml_ndef(node) + 1);
+    p_mem_write64(c + 24, fi);
+    p_mem_write64(c + 32, 0);
+    p_mem_write64(c + 40, 0);
+    p_mem_write64(c + 48, 0);
+}
+
+// ─── references and stores ───────────────────────────────────────────────
+// What a slot holds, references followed (at most eight deep), into `dst`:
+// 0 or a negative code
+fn aml_deref_to(s: i64, dst: i64) -> i64 {
+    var cur: i64 = s;
+    var hops: i64 = 0;
+    while aml_vk(cur) == aml_VREF && hops < 8 {
+        var sub: i64 = aml_vl(cur);
+        if sub == aml_RCONST { aml_vset(dst, aml_VINT, 8, aml_vv(cur)); return 0; }
+        if sub == aml_RDEBUG { aml_vset(dst, aml_VUNIT, 0, 0); return 0; }
+        if sub == aml_RBYTE || sub == aml_RSTRB {
+            aml_vset(dst, aml_VINT, 8, p_mem_read8(aml_vv(cur)));
+            return 0;
+        }
+        if sub == aml_RSLOT || sub == aml_RPTR {
+            cur = aml_vv(cur);
+            hops = hops + 1;
+            continue;
+        }
+        if sub != aml_RNODE { return -9; }
+        var n: i64 = aml_follow(aml_vv(cur));
+        if n < 0 { return -3; }
+        var k: i64 = aml_nkind(n);
+        if k == aml_KNAME {
+            if aml_nstate(n) == 1 {
+                cur = aml_nval(n);
+                hops = hops + 1;
+                continue;
+            }
+            return -3;
+        }
+        if k == aml_KFIELD || k == aml_KIDXF || k == aml_KBANK || k == aml_KBUF {
+            var r: i64 = aml_field_read(n);
+            if r < 0 { return r; }
+            aml_vcopy(dst, aml_T1);
+            return 0;
+        }
+        if k == aml_KNONE || k == aml_KEXT { return -3; }
+        aml_vcopy(dst, cur);              // a device, a scope: the reference itself
+        return 0;
+    }
+    aml_vcopy(dst, cur);
+    return 0;
+}
+
+fn aml_deref_push(s: i64) -> void {
+    if aml_deref_to(s, aml_T1) < 0 { aml_fail(aml_err); return; }
+    aml_pushc(aml_T1);
+}
+
+// One step of a reference only: what it names (DeRefOf)
+fn aml_deref_once(s: i64, dst: i64) -> i64 {
+    if aml_vk(s) != aml_VREF { return -9; }
+    var sub: i64 = aml_vl(s);
+    if sub == aml_RSLOT || sub == aml_RPTR || sub == aml_RNODE {
+        aml_vcopy(dst, s);
+        if sub != aml_RNODE { aml_vcopy(dst, aml_vv(s)); }
+        return 0;
+    }
+    if sub == aml_RCONST { aml_vset(dst, aml_VINT, 8, aml_vv(s)); return 0; }
+    if sub == aml_RDEBUG { aml_vset(dst, aml_VUNIT, 0, 0); return 0; }
+    if sub == aml_RBYTE || sub == aml_RSTRB {
+        aml_vset(dst, aml_VINT, 8, p_mem_read8(aml_vv(s)));
+        return 0;
+    }
+    return -9;
+}
+
+// Store a value where a reference points
+fn aml_store(v: i64, r: i64) -> void {
+    if aml_vk(r) != aml_VREF { aml_fail(-9); return; }
+    var sub: i64 = aml_vl(r);
+    if sub == aml_RCONST || sub == aml_RDEBUG { return; }
+    if sub == aml_RSLOT || sub == aml_RPTR {
+        aml_vcopy(aml_vv(r), v);
+        return;
+    }
+    if sub == aml_RBYTE {
+        if aml_toint(v, aml_T2) < 0 { return; }
+        p_mem_write8(aml_vv(r), aml_vv(aml_T2) & 0xFF);
+        return;
+    }
+    if sub == aml_RSTRB { aml_fail(-9); return; }
+    if sub != aml_RNODE { aml_fail(-9); return; }
+    var n: i64 = aml_follow(aml_vv(r));
+    if n < 0 { aml_fail(-3); return; }
+    var k: i64 = aml_nkind(n);
+    if k == aml_KNAME {
+        aml_persist(v, 0);
+        if aml_err != 0 { return; }
+        aml_vcopy(aml_nval(n), v);
+        p_mem_write8(aml_np(n) + 7, 1);
+        return;
+    }
+    if k == aml_KFIELD || k == aml_KIDXF || k == aml_KBANK || k == aml_KBUF {
+        if aml_toint(v, aml_T2) < 0 { return; }
+        var w: i64 = aml_field_write(n, aml_T2);
+        if w < 0 { aml_fail(w); }
+        return;
+    }
+    aml_fail(-9);
+}
+
+// The reference Index names: a package's element, a byte of a buffer, a
+// character of a string
+fn aml_index_ref(src: i64, idx: i64, dst: i64) -> i64 {
+    if aml_toint(idx, aml_T3) < 0 { return -9; }
+    var i: i64 = aml_vv(aml_T3);
+    var k: i64 = aml_vk(src);
+    if k == aml_VPKG {
+        if i < 0 || i >= aml_vl(src) { return -14; }
+        aml_vset(dst, aml_VREF, aml_RPTR, aml_vv(src) + i * 16);
+        return 0;
+    }
+    if k == aml_VBUF {
+        if i < 0 || i >= aml_vl(src) { return -14; }
+        aml_vset(dst, aml_VREF, aml_RBYTE, aml_vv(src) + i);
+        return 0;
+    }
+    if k == aml_VSTR {
+        if i < 0 || i >= aml_vl(src) + 1 { return -14; }
+        aml_vset(dst, aml_VREF, aml_RSTRB, aml_vv(src) + i);
+        return 0;
+    }
+    return -9;
+}
+
+// ─── the evaluator: the operands of an opcode ────────────────────────────
+fn aml_op_step(c: i64) -> void {
+    var t: i64 = p_mem_read64(c + 8);
+    var pc: i64 = p_mem_read64(c + 16);
+    var op: i64 = p_mem_read64(c + 24);
+    var done: i64 = p_mem_read64(c + 32);
+    var sh: i64 = p_mem_read64(c + 40) & 0xFFFFFF;
+    var n: i64 = aml_nops(sh);
+    var cp: i64 = aml_CPOS + (aml_csp - 1) * 16;
+    while done < n {
+        var k: i64 = (sh >> (done * 3)) & 7;
+        if k == aml_KM || k == aml_KB {
+            var b: i64 = aml_t8(t, pc);
+            if aml_err != 0 { return; }
+            if k == aml_KM {
+                p_mem_write64(cp + 8, p_mem_read64(cp + 8) | (b << (8 * (done / 2))));
+            } else {
+                p_mem_write64(cp + 8, b);
+            }
+            pc = pc + 1;
+            done = done + 1;
+            continue;
+        }
+        if k == aml_KW {
+            aml_t8(t, pc + 1);
+            if aml_err != 0 { return; }
+            pc = pc + 2;
+            done = done + 1;
+            continue;
+        }
+        if k == aml_KN {
+            p_mem_write64(cp + 8, pc);
+            pc = aml_name_scan(t, pc);
+            if aml_err != 0 { return; }
+            done = done + 1;
+            continue;
+        }
+        var ok: i64 = aml_starts(t, pc);
+        if aml_err != 0 { return; }
+        if ok == 0 {
+            // the table left the operand out: an unset one stands in
+            aml_missing = aml_missing + 1;
+            aml_push(aml_VUNIT, 0, 0);
+            done = done + 1;
+            p_mem_write64(c + 32, done);
+            continue;
+        }
+        var mode: i64 = aml_MVALUE;
+        if k == aml_KG { mode = aml_MTARGET; }
+        if op == 0x83 { mode = aml_MRAW; }
+        if op == 0x112 && done == 0 { mode = aml_MSOFT; }
+        p_mem_write64(c + 16, pc);
+        p_mem_write64(c + 32, done + 1);
+        aml_cpush(aml_KEVAL, t, pc, mode, 0, 0, aml_cur_scope());
+        return;
+    }
+    p_mem_write64(c + 16, pc);
+    p_mem_write64(c + 32, done);
+    aml_op_exec(c);
+}
+
+// The operands come off the stack into aml_TMP, the first one first
+fn aml_take(c: i64) -> i64 {
+    var sh: i64 = p_mem_read64(c + 40) & 0xFFFFFF;
+    var n: i64 = aml_nops(sh);
+    var base: i64 = p_mem_read64(c + 48);
+    var i: i64 = n - 1;
+    while i >= 0 {
+        if aml_sp > base {
+            aml_vcopy(aml_TMP + i * 16, aml_pop());
+        } else {
+            aml_vset(aml_TMP + i * 16, aml_VUNIT, 0, 0);
+        }
+        i = i - 1;
+    }
+    return n;
+}
+
+// What an opcode with a Target does with its result: into the target, or,
+// when the target is Zero, One or Ones, onto the stack (the term's value)
+fn aml_put(c: i64, src: i64) -> void {
+    var sh: i64 = p_mem_read64(c + 40) & 0xFFFFFF;
+    var n: i64 = aml_nops(sh);
+    var k: i64 = (sh >> ((n - 1) * 3)) & 7;
+    if k == aml_KG {
+        var tg: i64 = aml_TMP + (n - 1) * 16;
+        if aml_vk(tg) == aml_VREF {
+            var sub: i64 = aml_vl(tg);
+            if sub == aml_RCONST { aml_pushc(src); return; }
+            if sub == aml_RDEBUG { return; }
+        }
+        aml_store(src, tg);
+        return;
+    }
+    aml_pushc(src);
+}
+
+// ─── the evaluator: packages and buffers ─────────────────────────────────
+fn aml_pkg_begin(c: i64, t: i64, pc: i64, op: i64) -> void {
+    var e: i64 = aml_pkg(t, pc + 1);
+    if aml_err != 0 { return; }
+    var end: i64 = pc + 1 + e;
+    if op == 0x11 {
+        // Buffer (size) { bytes }: the size is a term
+        p_mem_write64(c, aml_KBUFV);
+        p_mem_write64(c + 16, pc + 1 + aml_pkg_n);
+        p_mem_write64(c + 24, end);
+        p_mem_write64(c + 32, 1);
+        p_mem_write64(c + 48, aml_sp);
+        aml_cpush(aml_KEVAL, t, pc + 1 + aml_pkg_n, aml_MVALUE, 0, 0, aml_cur_scope());
+        return;
+    }
+    if op == 0x12 {
+        var cnt: i64 = aml_t8(t, pc + 1 + aml_pkg_n);
+        p_mem_write64(c, aml_KPKG);
+        p_mem_write64(c + 16, pc + 2 + aml_pkg_n);
+        p_mem_write64(c + 24, end);
+        p_mem_write64(c + 32, cnt);
+        p_mem_write64(c + 40, 0);
+        p_mem_write64(c + 48, aml_sp);
+        return;
+    }
+    // VarPackage (size) { elements }: the size is a term
+    p_mem_write64(c, aml_KPKG);
+    p_mem_write64(c + 16, pc + 1 + aml_pkg_n);
+    p_mem_write64(c + 24, end);
+    p_mem_write64(c + 32, -1);
+    p_mem_write64(c + 40, -2);
+    p_mem_write64(c + 48, aml_sp);
+}
+
+// a = where the elements end, b = the count (-1: a term gives it), c = how
+// many elements were begun (-2, -1: the size term)
+fn aml_pkg_step(c: i64) -> void {
+    var t: i64 = p_mem_read64(c + 8);
+    var pc: i64 = p_mem_read64(c + 16);
+    var end: i64 = p_mem_read64(c + 24);
+    var st: i64 = p_mem_read64(c + 40);
+    if st == -2 {
+        p_mem_write64(c + 40, -1);
+        aml_cpush(aml_KEVAL, t, pc, aml_MVALUE, 0, 0, aml_cur_scope());
+        return;
+    }
+    if st == -1 {
+        var v: i64 = aml_pop();
+        var cnt: i64 = 0;
+        if aml_vk(v) == aml_VINT { cnt = aml_vv(v); }
+        if cnt < 0 || cnt > 0x10000 { aml_fail(-15); return; }
+        p_mem_write64(c + 32, cnt);
+        p_mem_write64(c + 40, 0);
+        return;
+    }
+    if pc < end {
+        p_mem_write64(c + 40, st + 1);
+        aml_cpush(aml_KEVAL, t, pc, aml_MVALUE, 0, 0, aml_cur_scope());
+        return;
+    }
+    var k: i64 = st;
+    var n: i64 = p_mem_read64(c + 32);
+    if k > n { n = k; }
+    // A package of nothing has room nowhere: it says so with the scratch
+    var arr: i64 = aml_TMP;
+    if n > 0 {
+        arr = aml_alloc(n * 16);
+        if arr == 0 { return; }
+    }
+    var base: i64 = p_mem_read64(c + 48);
+    var i: i64 = k - 1;
+    while i >= 0 {
+        if aml_sp > base { aml_vcopy(arr + i * 16, aml_pop()); }
+        i = i - 1;
+    }
+    aml_push(aml_VPKG, n, arr);
+    p_mem_write64(c + 16, end);
+    aml_cpop();
+}
+
+fn aml_buf_step(c: i64) -> void {
+    var t: i64 = p_mem_read64(c + 8);
+    var pc: i64 = p_mem_read64(c + 16);
+    var end: i64 = p_mem_read64(c + 24);
+    var v: i64 = aml_pop();
+    if aml_vk(v) != aml_VINT { aml_fail(-9); return; }
+    var size: i64 = aml_vv(v);
+    if size < 0 || size > 0x10000 { aml_fail(-15); return; }
+    var p: i64 = aml_alloc(size);
+    if p == 0 { return; }
+    var nb: i64 = end - pc;
+    if nb > size { nb = size; }
+    if nb > 0 { aml_copy(p, aml_tab_base(t) + pc, nb); }
+    aml_push(aml_VBUF, size, p);
+    // The term ends with its last byte, not with the size before them (the
+    // one under this continuation goes on there)
+    p_mem_write64(c + 16, end);
+    aml_cpop();
+}
+
+// ─── the evaluator: the opcodes ──────────────────────────────────────────
+// An integer out of a value: a string of digits ("0x1F", "31"), a buffer's
+// first bytes, an unset local (0). 0, or -1 with aml_err set.
+fn aml_toint(src: i64, dst: i64) -> i64 {
+    var k: i64 = aml_vk(src);
+    if k == aml_VINT { aml_vcopy(dst, src); return 0; }
+    if k == aml_VUNIT { aml_vset(dst, aml_VINT, 8, 0); return 0; }
+    if k == aml_VREF {
+        if aml_deref_to(src, aml_T3) < 0 { return -1; }
+        return aml_toint(aml_T3, dst);
+    }
+    if k == aml_VSTR { return aml_str_int(src, dst); }
+    if k == aml_VBUF {
+        var n: i64 = aml_vl(src);
+        if n <= 0 { return aml_fail(-9); }
+        if n > 8 { n = 8; }
+        var p: i64 = aml_vv(src);
+        var v: i64 = 0;
+        var i: i64 = n - 1;
+        while i >= 0 {
+            v = (v << 8) | p_mem_read8(p + i);
+            i = i - 1;
+        }
+        aml_vset(dst, aml_VINT, 8, v);
+        return 0;
+    }
+    return aml_fail(-9);
+}
+
+fn aml_str_int(s: i64, dst: i64) -> i64 {
+    var p: i64 = aml_vv(s);
+    var n: i64 = aml_vl(s);
+    var i: i64 = 0;
+    var v: i64 = 0;
+    var hex: i64 = 0;
+    if n <= 0 { return aml_fail(-9); }
+    while i < n && p_mem_read8(p + i) == 32 { i = i + 1; }
+    if i + 1 < n && p_mem_read8(p + i) == 48 && (p_mem_read8(p + i + 1) == 120 || p_mem_read8(p + i + 1) == 88) {
+        hex = 1;
+        i = i + 2;
+    }
+    if i >= n { return aml_fail(-9); }
+    while i < n {
+        var c: i64 = p_mem_read8(p + i);
+        var d: i64 = -1;
+        if c >= 48 && c <= 57 { d = c - 48; }
+        if hex == 1 && c >= 65 && c <= 70 { d = c - 55; }
+        if hex == 1 && c >= 97 && c <= 102 { d = c - 87; }
+        if d < 0 { break; }
+        if hex == 1 { v = aml_shl(v, 4) | d; } else { v = aml_wadd(aml_wmul(v, 10), d); }
+        i = i + 1;
+    }
+    while i < n && p_mem_read8(p + i) == 32 { i = i + 1; }
+    if i != n { return aml_fail(-9); }
+    aml_vset(dst, aml_VINT, 8, v);
+    return 0;
+}
+
+fn aml_op_exec(c: i64) -> void {
+    var op: i64 = p_mem_read64(c + 24);
+    aml_take(c);
+    if aml_err != 0 { return; }
+    if aml_nop(op) == 1 || op == 0xA3 || op == 0xCC { aml_cpop(); return; }
+    // (What shares the arithmetic's range of opcodes comes first: Divide
+    // 0x78, Concatenate 0x73, Increment 0x75 and Decrement 0x76 are among
+    // Add 0x72 to Xor 0x7F, and are not plain two-operand sums)
+    if op == 0x78 || op == 0x85 { aml_op_divmod(c, op); return; }
+    if op == 0x75 || op == 0x76 { aml_op_incdec(c, op); return; }
+    if op == 0x73 || op == 0x84 {
+        // Concatenate, and ConcatenateResourceTemplate (the end tag of the
+        // first goes)
+        aml_op_concat(c, (op == 0x84) as i64);
+        return;
+    }
+    if (op >= 0x72 && op <= 0x7F) || op == 0x80 { aml_op_binary(c, op); return; }
+    if op == 0x81 || op == 0x82 { aml_op_findbit(c, op); return; }
+    if op == 0x90 || op == 0x91 || op == 0x92 { aml_op_logic(c, op); return; }
+    if op == 0x93 || op == 0x94 || op == 0x95 || op == 0x193 || op == 0x194 || op == 0x195 { aml_op_compare(c, op); return; }
+    if op == 0x70 || op == 0x98 {
+        aml_store(aml_TMP, aml_TMP + 16);
+        aml_cpop();
+        return;
+    }
+    if op == 0x71 {
+        aml_pushc(aml_TMP);
+        aml_cpop();
+        return;
+    }
+    if op == 0x83 { aml_op_deref(c); return; }
+    if op == 0x112 { aml_op_condref(c); return; }
+    if op == 0x88 { aml_op_index(c); return; }
+    if op == 0x87 { aml_op_sizeof(c); return; }
+    if op == 0x8E {
+        aml_pushi(aml_objtype(aml_TMP));
+        aml_cpop();
+        return;
+    }
+    if op == 0x9E { aml_op_mid(c); return; }
+    if op == 0x97 { aml_op_tostring(c); return; }
+    if op == 0x96 { aml_op_tobuffer(c); return; }
+    if op == 0x99 {
+        if aml_toint(aml_TMP, aml_T1) < 0 { return; }
+        aml_put(c, aml_T1);
+        aml_cpop();
+        return;
+    }
+    if op == 0x9D || op == 0x9F { aml_op_numstr(c, op); return; }
+    if op == 0x128 || op == 0x129 { aml_op_bcd(c, op); return; }
+    if op == 0x89 { aml_op_match(c); return; }
+    if op == 0x121 { aml_op_stall(); aml_cpop(); return; }
+    if op == 0x122 { aml_op_sleep(); aml_cpop(); return; }
+    if op == 0x133 {
+        aml_pushi(aml_wmul(wait_now(), 1000000));
+        aml_cpop();
+        return;
+    }
+    if op == 0x8A || op == 0x8B || op == 0x8C || op == 0x8D || op == 0x8F || op == 0x113 { aml_op_create(c, op); return; }
+    aml_fail(-7);
+}
+
+// Add, Subtract, Multiply, ShiftLeft, ShiftRight, And, Nand, Or, Nor, Xor, Not
+fn aml_op_binary(c: i64, op: i64) -> void {
+    if aml_toint(aml_TMP, aml_T2) < 0 { return; }
+    if aml_toint(aml_TMP + 16, aml_T3) < 0 { return; }
+    var x: i64 = aml_vv(aml_T2);
+    var y: i64 = aml_vv(aml_T3);
+    var r: i64 = 0;
+    if op == 0x72 { r = aml_wadd(x, y); }
+    if op == 0x74 { r = aml_wsub(x, y); }
+    if op == 0x77 { r = aml_wmul(x, y); }
+    if op == 0x79 { r = aml_shl(x, y & 63); }
+    if op == 0x7A { r = aml_shr(x, y & 63); }
+    if op == 0x7B { r = x & y; }
+    if op == 0x7C { r = ~(x & y); }
+    if op == 0x7D { r = x | y; }
+    if op == 0x7E { r = ~(x | y); }
+    if op == 0x7F { r = (x | y) & ~(x & y); }
+    if op == 0x80 { r = ~x; }
+    aml_vset(aml_T1, aml_VINT, 8, r);
+    aml_put(c, aml_T1);
+    aml_cpop();
+}
+
+// Divide: the quotient into its first target, the remainder into its second,
+// and as a term it is the quotient. Modulo: the remainder into its one target,
+// and as a term it is the remainder.
+fn aml_op_divmod(c: i64, op: i64) -> void {
+    if aml_toint(aml_TMP, aml_T2) < 0 { return; }
+    if aml_toint(aml_TMP + 16, aml_T3) < 0 { return; }
+    var x: i64 = aml_vv(aml_T2);
+    var y: i64 = aml_vv(aml_T3);
+    if aml_udivmod(x, y) < 0 { aml_fail(-8); return; }
+    if op == 0x85 {
+        aml_vcopy(aml_T1, aml_T3);
+        aml_put(c, aml_T1);
+        aml_cpop();
+        return;
+    }
+    aml_vcopy(aml_T1, aml_T2);
+    if aml_put_at(c, aml_T1, 2) < 0 { return; }
+    aml_vcopy(aml_T1, aml_T3);
+    if aml_put_at(c, aml_T1, 3) < 0 { return; }
+    aml_pushc(aml_T2);
+    aml_cpop();
+}
+
+// The result into operand number `i` when it is a target (a constant as the
+// target: nowhere)
+fn aml_put_at(c: i64, src: i64, i: i64) -> i64 {
+    var tg: i64 = aml_TMP + i * 16;
+    if aml_vk(tg) != aml_VREF { return aml_fail(-9); }
+    var sub: i64 = aml_vl(tg);
+    if sub == aml_RCONST || sub == aml_RDEBUG { return 0; }
+    aml_store(src, tg);
+    if aml_err != 0 { return -1; }
+    return 0;
+}
+
+// FindSetLeftBit, FindSetRightBit: the place of the bit, counted from one
+fn aml_op_findbit(c: i64, op: i64) -> void {
+    if aml_toint(aml_TMP, aml_T2) < 0 { return; }
+    var x: i64 = aml_vv(aml_T2);
+    var r: i64 = 0;
+    var i: i64 = 0;
+    while i < 64 && r == 0 {
+        var b: i64 = i;
+        if op == 0x81 { b = 63 - i; }
+        if (aml_shr(x, b) & 1) != 0 { r = b + 1; }
+        i = i + 1;
+    }
+    aml_vset(aml_T1, aml_VINT, 8, r);
+    aml_put(c, aml_T1);
+    aml_cpop();
+}
+
+// LAnd, LOr and LNot give Ones or Zero
+fn aml_op_logic(c: i64, op: i64) -> void {
+    if aml_toint(aml_TMP, aml_T2) < 0 { return; }
+    var x: i64 = aml_vv(aml_T2);
+    var y: i64 = 0;
+    if op != 0x92 {
+        if aml_toint(aml_TMP + 16, aml_T3) < 0 { return; }
+        y = aml_vv(aml_T3);
+    }
+    var r: i64 = 0;
+    if op == 0x90 && x != 0 && y != 0 { r = -1; }
+    if op == 0x91 && (x != 0 || y != 0) { r = -1; }
+    if op == 0x92 && x == 0 { r = -1; }
+    aml_pushi(r);
+    aml_cpop();
+}
+
+// LEqual, LGreater, LLess and the three with LNot: unsigned, as AML compares
+fn aml_op_compare(c: i64, op: i64) -> void {
+    if aml_toint(aml_TMP, aml_T2) < 0 { return; }
+    if aml_toint(aml_TMP + 16, aml_T3) < 0 { return; }
+    var x: i64 = aml_vv(aml_T2);
+    var y: i64 = aml_vv(aml_T3);
+    var r: i64 = 0;
+    if op == 0x93 && x == y { r = -1; }
+    if op == 0x193 && x != y { r = -1; }
+    if op == 0x94 && aml_uge(x, y) == 1 && x != y { r = -1; }
+    if op == 0x95 && aml_uge(y, x) == 1 && x != y { r = -1; }
+    // 0x194 is LLessEqual (y is not less than x), 0x195 LGreaterEqual
+    if op == 0x194 && aml_uge(y, x) == 1 { r = -1; }
+    if op == 0x195 && aml_uge(x, y) == 1 { r = -1; }
+    aml_pushi(r);
+    aml_cpop();
+}
+
+fn aml_op_incdec(c: i64, op: i64) -> void {
+    if aml_deref_to(aml_TMP, aml_T1) < 0 { aml_fail(aml_err); return; }
+    if aml_toint(aml_T1, aml_T2) < 0 { return; }
+    var r: i64 = aml_wadd(aml_vv(aml_T2), 1);
+    if op == 0x76 { r = aml_wsub(aml_vv(aml_T2), 1); }
+    aml_vset(aml_T1, aml_VINT, 8, r);
+    aml_store(aml_T1, aml_TMP);
+    aml_cpop();
+}
+
+// DeRefOf: its operand came as it is (a reference or not); one step of it is
+// the result: a target when the term is one, a value otherwise
+fn aml_op_deref(c: i64) -> void {
+    if aml_deref_once(aml_TMP, aml_T1) < 0 { aml_fail(-9); return; }
+    if (p_mem_read64(c + 40) >> 24) == aml_MTARGET {
+        aml_pushc(aml_T1);
+    } else {
+        aml_deref_push(aml_T1);
+    }
+    aml_cpop();
+}
+
+// CondRefOf (name, target): the reference into the target and One when the
+// name is there, Zero when it is not
+fn aml_op_condref(c: i64) -> void {
+    if aml_vk(aml_TMP) != aml_VREF {
+        aml_pushi(0);
+    } else {
+        aml_store(aml_TMP, aml_TMP + 16);
+        aml_pushi(-1);
+    }
+    aml_cpop();
+}
+
+fn aml_op_index(c: i64) -> void {
+    var r: i64 = aml_index_ref(aml_TMP, aml_TMP + 16, aml_T1);
+    if r < 0 { aml_fail(r); return; }
+    var tg: i64 = aml_TMP + 32;
+    if aml_vk(tg) == aml_VREF && aml_vl(tg) == aml_RCONST {
+        if (p_mem_read64(c + 40) >> 24) == aml_MTARGET {
+            aml_pushc(aml_T1);
+        } else {
+            aml_deref_push(aml_T1);
+        }
+    } else {
+        aml_store(aml_T1, tg);
+    }
+    aml_cpop();
+}
+
+fn aml_op_sizeof(c: i64) -> void {
+    if aml_deref_to(aml_TMP, aml_T1) < 0 { aml_fail(aml_err); return; }
+    var k: i64 = aml_vk(aml_T1);
+    if k != aml_VSTR && k != aml_VBUF && k != aml_VPKG { aml_fail(-9); return; }
+    aml_pushi(aml_vl(aml_T1));
+    aml_cpop();
+}
+
+// ObjectType: the code ACPI gives each kind of object
+fn aml_objtype(s: i64) -> i64 {
+    var k: i64 = aml_vk(s);
+    if k == aml_VINT { return 1; }
+    if k == aml_VSTR { return 2; }
+    if k == aml_VBUF { return 3; }
+    if k == aml_VPKG { return 4; }
+    if k != aml_VREF { return 0; }
+    var cur: i64 = s;
+    var hops: i64 = 0;
+    while aml_vk(cur) == aml_VREF && hops < 8 {
+        var sub: i64 = aml_vl(cur);
+        if sub == aml_RCONST { return 1; }
+        if sub == aml_RDEBUG { return 16; }
+        if sub == aml_RBYTE { return 14; }
+        if sub == aml_RSTRB { return 2; }
+        if sub == aml_RNODE {
+            var n: i64 = aml_follow(aml_vv(cur));
+            if n < 0 { return 0; }
+            var nk: i64 = aml_nkind(n);
+            if nk == aml_KNAME {
+                if aml_nstate(n) == 1 { return aml_objtype(aml_nval(n)); }
+                return 0;
+            }
+            if nk == aml_KFIELD || nk == aml_KIDXF || nk == aml_KBANK { return 5; }
+            if nk == aml_KBUF { return 14; }
+            if nk == aml_KDEV { return 6; }
+            if nk == aml_KEVENT { return 7; }
+            if nk == aml_KMETH { return 8; }
+            if nk == aml_KMUTEX { return 9; }
+            if nk == aml_KREG || nk == aml_KDREG { return 10; }
+            if nk == aml_KPOWR { return 11; }
+            if nk == aml_KPROC { return 12; }
+            if nk == aml_KTHRM { return 13; }
+            return 0;
+        }
+        cur = aml_vv(cur);
+        hops = hops + 1;
+    }
+    return aml_objtype(cur);
+}
+
+// Concatenate two values (res = 1: resource templates, the first's end tag dropped)
+fn aml_op_concat(c: i64, res: i64) -> void {
+    var k1: i64 = aml_vk(aml_TMP);
+    var k2: i64 = aml_vk(aml_TMP + 16);
+    if res == 0 && k1 == aml_VINT && k2 == aml_VINT {
+        aml_vset(aml_T1, aml_VINT, 8, (aml_vv(aml_TMP) << 32) | (aml_vv(aml_TMP + 16) & aml_M32));
+        aml_put(c, aml_T1);
+        aml_cpop();
+        return;
+    }
+    if (k1 != aml_VSTR && k1 != aml_VBUF) || (k2 != aml_VSTR && k2 != aml_VBUF) { aml_fail(-9); return; }
+    var l1: i64 = aml_vl(aml_TMP);
+    var l2: i64 = aml_vl(aml_TMP + 16);
+    if res == 1 && k1 == aml_VBUF {
+        // the small end tag (0x79 and its check byte) of the first template goes
+        var i: i64 = l1 - 1;
+        while i >= 0 && p_mem_read8(aml_vv(aml_TMP) + i) != 0x79 { i = i - 1; }
+        if i >= 0 { l1 = i; }
+    }
+    if l1 < 0 || l2 < 0 || l1 + l2 > 0x10000 { aml_fail(-15); return; }
+    var p: i64 = aml_alloc(l1 + l2 + 1);
+    if p == 0 { return; }
+    aml_copy(p, aml_vv(aml_TMP), l1);
+    aml_copy(p + l1, aml_vv(aml_TMP + 16), l2);
+    var k: i64 = aml_VBUF;
+    if k1 == aml_VSTR && k2 == aml_VSTR { k = aml_VSTR; }
+    aml_vset(aml_T1, k, l1 + l2, p);
+    aml_put(c, aml_T1);
+    aml_cpop();
+}
+
+// Mid (source, index, length): of a string or a buffer
+fn aml_op_mid(c: i64) -> void {
+    var k: i64 = aml_vk(aml_TMP);
+    if k != aml_VSTR && k != aml_VBUF { aml_fail(-9); return; }
+    if aml_toint(aml_TMP + 16, aml_T2) < 0 { return; }
+    if aml_toint(aml_TMP + 32, aml_T3) < 0 { return; }
+    var i: i64 = aml_vv(aml_T2);
+    var l: i64 = aml_vv(aml_T3);
+    var n: i64 = aml_vl(aml_TMP);
+    var m: i64 = 0;
+    var p: i64 = aml_vv(aml_TMP);
+    if i >= 0 && i < n {
+        m = n - i;
+        if l > 0 && l < m { m = l; }
+        p = p + i;
+    }
+    aml_vset(aml_T1, k, m, p);
+    aml_put(c, aml_T1);
+    aml_cpop();
+}
+
+// ToString (source, length)
+fn aml_op_tostring(c: i64) -> void {
+    var k: i64 = aml_vk(aml_TMP);
+    if aml_toint(aml_TMP + 16, aml_T2) < 0 { return; }
+    var l: i64 = aml_vv(aml_T2);
+    if k == aml_VSTR {
+        var n: i64 = aml_vl(aml_TMP);
+        if l > 0 && l < n { n = l; }
+        aml_vset(aml_T1, aml_VSTR, n, aml_vv(aml_TMP));
+    } else if k == aml_VBUF {
+        var nb: i64 = aml_vl(aml_TMP);
+        if l <= 0 || l > nb { l = nb; }
+        var m: i64 = 0;
+        while m < l && p_mem_read8(aml_vv(aml_TMP) + m) != 0 { m = m + 1; }
+        aml_vset(aml_T1, aml_VSTR, m, aml_vv(aml_TMP));
+    } else {
+        aml_fail(-9);
+        return;
+    }
+    aml_put(c, aml_T1);
+    aml_cpop();
+}
+
+// ToBuffer: an integer gives its eight bytes, a string its characters
+fn aml_op_tobuffer(c: i64) -> void {
+    var k: i64 = aml_vk(aml_TMP);
+    if k == aml_VBUF {
+        aml_vcopy(aml_T1, aml_TMP);
+        aml_put(c, aml_T1);
+        aml_cpop();
+        return;
+    }
+    var n: i64 = 8;
+    var p: i64 = 0;
+    if k == aml_VSTR { n = aml_vl(aml_TMP) + 1; }
+    if k != aml_VSTR && k != aml_VINT { aml_fail(-9); return; }
+    var q: i64 = aml_alloc(n);
+    if q == 0 { return; }
+    if k == aml_VSTR {
+        aml_copy(q, aml_vv(aml_TMP), n - 1);
+    } else {
+        if aml_toint(aml_TMP, aml_T2) < 0 { return; }
+        p = aml_vv(aml_T2);
+        var i: i64 = 0;
+        while i < 8 {
+            p_mem_write8(q + i, (p >> (8 * i)) & 0xFF);
+            i = i + 1;
+        }
+    }
+    aml_vset(aml_T1, aml_VBUF, n, q);
+    aml_put(c, aml_T1);
+    aml_cpop();
+}
+
+// ToDecimalString and ToHexString of an integer; a string stays as it is
+fn aml_op_numstr(c: i64, op: i64) -> void {
+    var k: i64 = aml_vk(aml_TMP);
+    if k == aml_VSTR {
+        aml_vcopy(aml_T1, aml_TMP);
+        aml_put(c, aml_T1);
+        aml_cpop();
+        return;
+    }
+    if aml_toint(aml_TMP, aml_T2) < 0 { return; }
+    var q: i64 = aml_alloc(24);
+    if q == 0 { return; }
+    var x: i64 = aml_vv(aml_T2);
+    var n: i64 = 0;
+    if op == 0x9F {
+        p_mem_write8(q, 48);
+        p_mem_write8(q + 1, 120);
+        n = 2;
+        var started: i64 = 0;
+        var i: i64 = 15;
+        while i >= 0 {
+            var d: i64 = (aml_shr(x, i * 4)) & 0xF;
+            if d != 0 || started == 1 || i == 0 {
+                started = 1;
+                if d < 10 { p_mem_write8(q + n, 48 + d); } else { p_mem_write8(q + n, 55 + d); }
+                n = n + 1;
+            }
+            i = i - 1;
+        }
+    } else {
+        // decimal, unsigned: up to twenty digits
+        var hi: i64 = aml_shr(x, 32);
+        var lo: i64 = x & aml_M32;
+        var i2: i64 = 0;
+        while (hi != 0) {
+            var rem: i64 = hi % 10;
+            var top: i64 = rem * 0x100000000 + lo;
+            p_mem_write8(q + i2, 48 + (top % 10));
+            i2 = i2 + 1;
+            hi = hi / 10;
+            lo = top / 10;
+        }
+        while lo != 0 {
+            p_mem_write8(q + i2, 48 + (lo % 10));
+            i2 = i2 + 1;
+            lo = lo / 10;
+        }
+        if i2 == 0 { p_mem_write8(q, 48); i2 = 1; }
+        // written least significant first: the halves are swapped (once each)
+        var j: i64 = 0;
+        while j < i2 / 2 {
+            var t: i64 = p_mem_read8(q + j);
+            p_mem_write8(q + j, p_mem_read8(q + i2 - 1 - j));
+            p_mem_write8(q + i2 - 1 - j, t);
+            j = j + 1;
+        }
+        n = i2;
+    }
+    aml_vset(aml_T1, aml_VSTR, n, q);
+    aml_put(c, aml_T1);
+    aml_cpop();
+}
+
+// FromBCD and ToBCD
+fn aml_op_bcd(c: i64, op: i64) -> void {
+    if aml_toint(aml_TMP, aml_T2) < 0 { return; }
+    var x: i64 = aml_vv(aml_T2);
+    var r: i64 = 0;
+    var bad: i64 = 0;
+    if op == 0x128 {
+        var p: i64 = 1;
+        var i: i64 = 0;
+        while i < 16 && bad == 0 {
+            var d: i64 = (aml_shr(x, i * 4)) & 0xF;
+            if d > 9 { bad = 1; } else { r = aml_wadd(r, aml_wmul(d, p)); }
+            p = aml_wmul(p, 10);
+            i = i + 1;
+        }
+        if bad == 1 { r = -1; }
+    } else {
+        var i2: i64 = 0;
+        while i2 < 16 && x != 0 {
+            if aml_udivmod(x, 10) < 0 { return; }
+            r = r | ((aml_vv(aml_T3) & 0xF) << (i2 * 4));
+            x = aml_vv(aml_T2);
+            i2 = i2 + 1;
+        }
+    }
+    aml_vset(aml_T1, aml_VINT, 8, r);
+    aml_put(c, aml_T1);
+    aml_cpop();
+}
+
+fn aml_match1(m: i64, e: i64, v: i64) -> i64 {
+    if m == 0 { return 1; }
+    if m == 1 {
+        if e == v { return 1; }
+        return 0;
+    }
+    if m == 2 { return 1 - aml_uge(v, e); }
+    if m == 3 { return 1 - aml_uge(e, v); }
+    if m == 4 { return aml_uge(e, v); }
+    if aml_uge(e, v) == 1 && e != v { return 1; }
+    return 0;
+}
+
+// Match (package, op1, value1, op2, value2, start, target): the first element
+// from `start` at which both hold, or Ones
+fn aml_op_match(c: i64) -> void {
+    if aml_vk(aml_TMP) != aml_VPKG { aml_fail(-9); return; }
+    if aml_toint(aml_TMP + 16, aml_T2) < 0 { return; }
+    aml_vcopy(aml_T3, aml_T2);
+    if aml_toint(aml_TMP + 32, aml_T2) < 0 { return; }
+    var v2: i64 = aml_vv(aml_T2);
+    var v1: i64 = aml_vv(aml_T3);
+    if aml_toint(aml_TMP + 48, aml_T2) < 0 { return; }
+    var i: i64 = aml_vv(aml_T2);
+    if i < 0 { i = 0; }
+    var n: i64 = aml_vl(aml_TMP);
+    var cp: i64 = aml_CPOS + (aml_csp - 1) * 16;
+    var m: i64 = p_mem_read64(cp + 8);
+    var found: i64 = -1;
+    while i < n {
+        if aml_deref_to(aml_vv(aml_TMP) + i * 16, aml_T1) < 0 { return; }
+        if aml_toint(aml_T1, aml_T2) < 0 { return; }
+        var e: i64 = aml_vv(aml_T2);
+        if aml_match1(m & 0xFF, e, v1) == 1 && aml_match1((m >> 8) & 0xFF, e, v2) == 1 {
+            found = i;
+            i = n;
+        } else {
+            i = i + 1;
+        }
+    }
+    aml_vset(aml_T1, aml_VINT, 8, found);
+    aml_put(c, aml_T1);
+    aml_cpop();
+}
+
+fn aml_op_stall() -> void {
+    if aml_toint(aml_TMP, aml_T2) < 0 { return; }
+    var us: i64 = aml_vv(aml_T2);
+    if us > 1000 { us = 1000; }
+    while us > 0 {
+        wait_pause();
+        us = us - 100;
+    }
+}
+
+fn aml_op_sleep() -> void {
+    if aml_toint(aml_TMP, aml_T2) < 0 { return; }
+    var ms: i64 = aml_vv(aml_T2);
+    if ms > 5000 { ms = 5000; }
+    if ms > 0 { wait_ms(ms); }
+}
+
+// CreateBitField, CreateByteField, CreateWordField, CreateDWordField,
+// CreateQWordField and CreateField: a buffer field under the running scope,
+// over a copy of the buffer (so that a write never touches the table)
+fn aml_op_create(c: i64, op: i64) -> void {
+    var t: i64 = p_mem_read64(c + 8);
+    if aml_vk(aml_TMP) != aml_VBUF { aml_fail(-9); return; }
+    var boff: i64 = 0;
+    var blen: i64 = 1;
+    if aml_toint(aml_TMP + 16, aml_T2) < 0 { return; }
+    boff = aml_shl(aml_vv(aml_T2), 3);
+    if op == 0x8C { blen = 8; }
+    if op == 0x8B { blen = 16; }
+    if op == 0x8A { blen = 32; }
+    if op == 0x8F { blen = 64; }
+    if op == 0x113 {
+        boff = aml_vv(aml_T2);
+        if aml_toint(aml_TMP + 32, aml_T2) < 0 { return; }
+        blen = aml_vv(aml_T2);
+    }
+    if boff < 0 || blen < 0 || blen > 64 { aml_fail(-14); return; }
+    var cp: i64 = aml_CPOS + (aml_csp - 1) * 16;
+    if aml_name_scan(t, p_mem_read64(cp + 8)) < 0 { return; }
+    var node: i64 = aml_lookup(aml_cur_scope());
+    if node < 0 { return; }
+    aml_nset_kind(node, aml_KBUF);
+    var np: i64 = aml_np(node);
+    p_mem_write32(np + 20, 0);
+    p_mem_write64(np + 24, 0);
+    p_mem_write64(np + 32, boff);
+    p_mem_write64(np + 40, blen);
+    p_mem_write8(np + 7, 1);
+    var l: i64 = aml_vl(aml_TMP);
+    if l < 0 || l > 0x10000 { aml_fail(-14); return; }
+    var q: i64 = aml_palloc(l + 1);
+    if q == 0 { return; }
+    aml_copy(q, aml_vv(aml_TMP), l);
+    aml_vset(np + 48, aml_VBUF, l, q);
+    aml_cpop();
+}
+
+// ─── fields over buffers and regions ─────────────────────────────────────
+// Bits out of a buffer of `len` bytes at `p`: into aml_T1
+fn aml_bits_get(p: i64, len: i64, bitoff: i64, bitlen: i64) -> i64 {
+    if bitlen <= 0 { aml_vset(aml_T1, aml_VINT, 8, 0); return 0; }
+    if bitlen > 64 || bitoff < 0 { return -6; }
+    var boff: i64 = bitoff >> 3;
+    var sh: i64 = bitoff & 7;
+    var nb: i64 = (sh + bitlen + 7) >> 3;
+    if len < 0 || boff + nb > len { return -14; }
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < nb {
+        v = v | (p_mem_read8(p + boff + i) << (8 * i));
+        i = i + 1;
+    }
+    aml_vset(aml_T1, aml_VINT, 8, aml_shr(v, sh) & aml_mask(bitlen));
+    return 0;
+}
+
+fn aml_bits_put(p: i64, len: i64, bitoff: i64, bitlen: i64, x: i64) -> i64 {
+    if bitlen <= 0 { return 0; }
+    if bitlen > 64 || bitoff < 0 { return -6; }
+    var boff: i64 = bitoff >> 3;
+    var sh: i64 = bitoff & 7;
+    var nb: i64 = (sh + bitlen + 7) >> 3;
+    if len < 0 || boff + nb > len { return -14; }
+    var m: i64 = aml_mask(bitlen);
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < nb {
+        v = v | (p_mem_read8(p + boff + i) << (8 * i));
+        i = i + 1;
+    }
+    v = (v & ~(m << sh)) | ((x & m) << sh);
+    i = 0;
+    while i < nb {
+        p_mem_write8(p + boff + i, aml_shr(v, 8 * i) & 0xFF);
+        i = i + 1;
+    }
+    return 0;
+}
+
+// A field of a region, whole: one access of its width; else byte by byte
+fn aml_region_bits(reg: i64, bitoff: i64, bitlen: i64) -> i64 {
+    if aml_nkind(reg) != aml_KREG || (aml_nflags(reg) & 1) == 0 { return -12; }
+    if bitlen <= 0 { aml_vset(aml_T1, aml_VINT, 8, 0); return 0; }
+    if bitlen > 64 || bitoff < 0 { return -6; }
+    var boff: i64 = bitoff >> 3;
+    var sh: i64 = bitoff & 7;
+    if sh == 0 && (bitlen == 8 || bitlen == 16 || bitlen == 32 || bitlen == 64) {
+        var r: i64 = aml_reg_read(reg, boff, bitlen >> 3);
+        if r < 0 { return r; }
+        aml_vset(aml_T1, aml_VINT, 8, r);
+        return 0;
+    }
+    var nb: i64 = (sh + bitlen + 7) >> 3;
+    if nb > 9 { return -6; }
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < nb {
+        var b: i64 = aml_reg_read(reg, boff + i, 1);
+        if b < 0 { return b; }
+        v = v | (b << (8 * i));
+        i = i + 1;
+    }
+    aml_vset(aml_T1, aml_VINT, 8, aml_shr(v, sh) & aml_mask(bitlen));
+    return 0;
+}
+
+fn aml_region_bits_put(reg: i64, bitoff: i64, bitlen: i64, x: i64) -> i64 {
+    if aml_nkind(reg) != aml_KREG || (aml_nflags(reg) & 1) == 0 { return -12; }
+    if bitlen <= 0 { return 0; }
+    if bitlen > 64 || bitoff < 0 { return -6; }
+    var boff: i64 = bitoff >> 3;
+    var sh: i64 = bitoff & 7;
+    if sh == 0 && (bitlen == 8 || bitlen == 16 || bitlen == 32 || bitlen == 64) {
+        return aml_reg_write(reg, boff, bitlen >> 3, x);
+    }
+    var nb: i64 = (sh + bitlen + 7) >> 3;
+    if nb > 9 { return -6; }
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < nb {
+        var b: i64 = aml_reg_read(reg, boff + i, 1);
+        if b < 0 { return b; }
+        v = v | (b << (8 * i));
+        i = i + 1;
+    }
+    var m: i64 = aml_mask(bitlen);
+    v = (v & ~(m << sh)) | ((x & m) << sh);
+    i = 0;
+    while i < nb {
+        var w: i64 = aml_reg_write(reg, boff + i, 1, aml_shr(v, 8 * i) & 0xFF);
+        if w < 0 { return w; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// A field unit's value into aml_T1: 0, or a negative code
+fn aml_field_read(n: i64) -> i64 {
+    var k: i64 = aml_nkind(n);
+    if k == aml_KBUF { return aml_bits_get(aml_vv(aml_nval(n)), aml_vl(aml_nval(n)), aml_nb(n), aml_nc(n)); }
+    if k == aml_KFIELD { return aml_region_bits(aml_na(n), aml_nb(n), aml_nc(n) & 0xFFFFF); }
+    if k == aml_KIDXF {
+        // the index register gets the unit's index, the data register is read
+        aml_vset(aml_T2, aml_VINT, 8, aml_nb(n));
+        var w: i64 = aml_field_write(aml_na(n) & 0xFFFFF, aml_T2);
+        if w < 0 { return w; }
+        var r: i64 = aml_field_read((aml_na(n) >> 20) & 0xFFFFF);
+        if r < 0 { return r; }
+        aml_vset(aml_T1, aml_VINT, 8, aml_vv(aml_T1) & aml_mask(aml_nc(n) & 0xFFFFF));
+        return 0;
+    }
+    if k == aml_KBANK {
+        if aml_nstate(n) != 1 { return -6; }
+        var w2: i64 = aml_field_write((aml_na(n) >> 20) & 0xFFFFF, aml_nval(n));
+        if w2 < 0 { return w2; }
+        return aml_region_bits(aml_na(n) & 0xFFFFF, aml_nb(n), aml_nc(n) & 0xFFFFF);
+    }
+    return -9;
+}
+
+// An integer (in the slot `v`) into a field unit: 0, or a negative code
+fn aml_field_write(n: i64, v: i64) -> i64 {
+    var k: i64 = aml_nkind(n);
+    if aml_toint(v, aml_T3) < 0 { return -9; }
+    var x: i64 = aml_vv(aml_T3);
+    if k == aml_KBUF { return aml_bits_put(aml_vv(aml_nval(n)), aml_vl(aml_nval(n)), aml_nb(n), aml_nc(n), x); }
+    if k == aml_KFIELD { return aml_region_bits_put(aml_na(n), aml_nb(n), aml_nc(n) & 0xFFFFF, x); }
+    if k == aml_KIDXF {
+        aml_vset(aml_T2, aml_VINT, 8, aml_nb(n));
+        var w: i64 = aml_field_write(aml_na(n) & 0xFFFFF, aml_T2);
+        if w < 0 { return w; }
+        aml_vset(aml_T2, aml_VINT, 8, x & aml_mask(aml_nc(n) & 0xFFFFF));
+        return aml_field_write((aml_na(n) >> 20) & 0xFFFFF, aml_T2);
+    }
+    if k == aml_KBANK {
+        if aml_nstate(n) != 1 { return -6; }
+        var w2: i64 = aml_field_write((aml_na(n) >> 20) & 0xFFFFF, aml_nval(n));
+        if w2 < 0 { return w2; }
+        return aml_region_bits_put(aml_na(n) & 0xFFFFF, aml_nb(n), aml_nc(n) & 0xFFFFF, x);
+    }
+    return -9;
+}
+
+// ─── operation regions ───────────────────────────────────────────────────
+// `size` bytes (1, 2, 4, 8) at `off` in the region `reg`: the value, or a
+// negative code. The address is checked against the region's length.
+fn aml_reg_read(reg: i64, off: i64, size: i64) -> i64 {
+    var space: i64 = aml_nc(reg) & 0xFF;
+    var base: i64 = aml_na(reg);
+    var len: i64 = aml_nb(reg);
+    if off < 0 || size <= 0 || base < 0 { return -13; }
+    if len > 0 && off + size > len { return -13; }
+    var addr: i64 = base + off;
+    if space == 1 {
+        // SystemIO: ports
+        if addr + size > 0x10000 { return -13; }
+        if size == 1 { return p_inb(addr); }
+        if size == 2 { return p_inw(addr); }
+        if size == 4 { return p_inl(addr); }
+        return p_inl(addr) | (p_inl(addr + 4) << 32);
+    }
+    if space == 0 {
+        // SystemMemory: the kernel maps the first 4 GB as they are
+        if addr >= 0x100000000 { return -12; }
+        if size == 1 { return p_mem_read8(addr); }
+        if size == 2 { return p_mem_read16(addr); }
+        if size == 4 { return p_mem_read32(addr); }
+        return p_mem_read64(addr);
+    }
+    if space == 2 { return aml_pci_read(reg, addr, size); }
+    if space == 3 {
+        // EmbeddedControl: a byte at a time, each one a transaction
+        var v: i64 = 0;
+        var i: i64 = 0;
+        while i < size {
+            var b: i64 = aml_ec_read(addr + i);
+            if b < 0 { return b; }
+            v = v | (b << (8 * i));
+            i = i + 1;
+        }
+        return v;
+    }
+    if space == 5 {
+        // SystemCMOS: the index port 0x70, the data port 0x71
+        var v2: i64 = 0;
+        var j: i64 = 0;
+        while j < size {
+            p_outb(0x70, (addr + j) & 0x7F);
+            v2 = v2 | (p_inb(0x71) << (8 * j));
+            j = j + 1;
+        }
+        return v2;
+    }
+    return -12;
+}
+
+fn aml_reg_write(reg: i64, off: i64, size: i64, x: i64) -> i64 {
+    var space: i64 = aml_nc(reg) & 0xFF;
+    var base: i64 = aml_na(reg);
+    var len: i64 = aml_nb(reg);
+    if off < 0 || size <= 0 || base < 0 { return -13; }
+    if len > 0 && off + size > len { return -13; }
+    var addr: i64 = base + off;
+    if space == 1 {
+        if addr + size > 0x10000 { return -13; }
+        if size == 1 { p_outb(addr, x & 0xFF); return 0; }
+        if size == 2 { p_outw(addr, x & 0xFFFF); return 0; }
+        if size == 4 { p_outl(addr, x & aml_M32); return 0; }
+        p_outl(addr, x & aml_M32);
+        p_outl(addr + 4, aml_shr(x, 32) & aml_M32);
+        return 0;
+    }
+    if space == 0 {
+        if addr >= 0x100000000 { return -12; }
+        if size == 1 { p_mem_write8(addr, x & 0xFF); return 0; }
+        if size == 2 { p_mem_write16(addr, x & 0xFFFF); return 0; }
+        if size == 4 { p_mem_write32(addr, x & aml_M32); return 0; }
+        p_mem_write64(addr, x);
+        return 0;
+    }
+    if space == 2 { return aml_pci_write(reg, addr, size, x); }
+    if space == 3 {
+        var i: i64 = 0;
+        while i < size {
+            var w: i64 = aml_ec_write(addr + i, aml_shr(x, 8 * i) & 0xFF);
+            if w < 0 { return w; }
+            i = i + 1;
+        }
+        return 0;
+    }
+    if space == 5 {
+        var j: i64 = 0;
+        while j < size {
+            p_outb(0x70, (addr + j) & 0x7F);
+            p_outb(0x71, aml_shr(x, 8 * j) & 0xFF);
+            j = j + 1;
+        }
+        return 0;
+    }
+    return -12;
+}
+
+// The integer a child Name of `n` holds, or -1
+fn aml_int_child(n: i64, c0: i64, c1: i64, c2: i64, c3: i64) -> i64 {
+    p_mem_write8(aml_NAME, c0);
+    p_mem_write8(aml_NAME + 1, c1);
+    p_mem_write8(aml_NAME + 2, c2);
+    p_mem_write8(aml_NAME + 3, c3);
+    var c: i64 = aml_child(n, aml_NAME);
+    if c < 0 { return -1; }
+    c = aml_follow(c);
+    if c < 0 { return -1; }
+    if aml_nkind(c) != aml_KNAME || aml_nstate(c) != 1 { return -1; }
+    if aml_vk(aml_nval(c)) != aml_VINT { return -1; }
+    var v: i64 = aml_vv(aml_nval(c));
+    if v < 0 { return -1; }
+    return v;
+}
+
+// PCI_Config: bus, device and function from the address when it has them,
+// else from the _ADR and _BBN of the devices the region is declared under
+fn aml_pci_addr(reg: i64, addr: i64) -> i64 {
+    if (addr >> 16) != 0 {
+        return (((addr >> 16) & 0xFF) << 16) | (((addr >> 11) & 0x1F) << 11) | (((addr >> 8) & 7) << 8) | (addr & 0xFC);
+    }
+    var bus: i64 = 0;
+    var dev: i64 = 0;
+    var fnc: i64 = 0;
+    var n: i64 = reg;
+    while n != 0 {
+        var a: i64 = aml_int_child(n, 95, 65, 68, 82);
+        if a >= 0 {
+            dev = (a >> 16) & 0xFF;
+            fnc = a & 0xFF;
+        }
+        var b: i64 = aml_int_child(n, 95, 66, 78, 95);
+        if b >= 0 { bus = b & 0xFF; }
+        n = aml_npar(n);
+    }
+    return (bus << 16) | (dev << 11) | (fnc << 8) | (addr & 0xFC);
+}
+
+fn aml_pci_read(reg: i64, addr: i64, size: i64) -> i64 {
+    var a: i64 = aml_pci_addr(reg, addr);
+    p_outl(0xCF8, 0x80000000 | a);
+    if size == 1 { return p_inb(0xCFC + (addr & 3)); }
+    if size == 2 { return p_inw(0xCFC + (addr & 3)); }
+    if size == 4 { return p_inl(0xCFC); }
+    var lo: i64 = p_inl(0xCFC);
+    p_outl(0xCF8, 0x80000000 | a | 4);
+    return lo | (p_inl(0xCFC) << 32);
+}
+
+fn aml_pci_write(reg: i64, addr: i64, size: i64, x: i64) -> i64 {
+    var a: i64 = aml_pci_addr(reg, addr);
+    p_outl(0xCF8, 0x80000000 | a);
+    if size == 1 { p_outb(0xCFC + (addr & 3), x & 0xFF); return 0; }
+    if size == 2 { p_outw(0xCFC + (addr & 3), x & 0xFFFF); return 0; }
+    if size == 4 { p_outl(0xCFC, x & aml_M32); return 0; }
+    p_outl(0xCFC, x & aml_M32);
+    p_outl(0xCF8, 0x80000000 | a | 4);
+    p_outl(0xCFC, aml_shr(x, 32) & aml_M32);
+    return 0;
+}
+
+// ─── the embedded controller ─────────────────────────────────────────────
+// Ports 0x62 (data) and 0x66 (command), the status at 0x64: bit 1 the input
+// buffer is full (wait before a write), bit 0 the output buffer is full
+// (wait before a read). Every wait has an end: without a controller the
+// access fails in well under a second.
+fn aml_ec_wait(mask: i64, want: i64, ms: i64) -> i64 {
+    var dl: i64 = wait_begin(ms);
+    while true {
+        var s: i64 = p_inb(0x64);
+        if ((s & mask) != 0) == (want != 0) { return 0; }
+        if wait_step(dl) != 0 { return -13; }
+    }
+}
+
+// Is there a controller? "Burst enable" (0x82) is answered with 0x90 by one.
+fn aml_ec_probe() -> i64 {
+    if aml_ec_state == 1 { return 0; }
+    if aml_ec_state == -1 { return -13; }
+    // a byte the controller had put out (an event) is taken first
+    if (p_inb(0x64) & 1) != 0 { p_inb(0x62); }
+    if aml_ec_wait(2, 0, 20) != 0 { aml_ec_state = -1; return -13; }
+    p_outb(0x66, 0x82);
+    if aml_ec_wait(1, 1, 40) != 0 { aml_ec_state = -1; return -13; }
+    var v: i64 = p_inb(0x62);
+    if v != 0x90 { aml_ec_state = -1; return -13; }
+    // burst off again
+    aml_ec_wait(2, 0, 20);
+    p_outb(0x66, 0x83);
+    aml_ec_wait(1, 1, 40);
+    p_inb(0x62);
+    aml_ec_state = 1;
+    return 0;
+}
+
+// A byte of the controller's memory
+fn aml_ec_read(addr: i64) -> i64 {
+    if aml_ec_probe() != 0 { return -13; }
+    if aml_ec_wait(2, 0, 50) != 0 { return -13; }
+    p_outb(0x66, 0x80);
+    if aml_ec_wait(2, 0, 50) != 0 { return -13; }
+    p_outb(0x62, addr & 0xFF);
+    if aml_ec_wait(2, 0, 50) != 0 { return -13; }
+    if aml_ec_wait(1, 1, 50) != 0 { return -13; }
+    aml_ec_ops = aml_ec_ops + 1;
+    return p_inb(0x62);
+}
+
+fn aml_ec_write(addr: i64, v: i64) -> i64 {
+    if aml_ec_probe() != 0 { return -13; }
+    if aml_ec_wait(2, 0, 50) != 0 { return -13; }
+    p_outb(0x66, 0x81);
+    if aml_ec_wait(2, 0, 50) != 0 { return -13; }
+    p_outb(0x62, addr & 0xFF);
+    if aml_ec_wait(2, 0, 50) != 0 { return -13; }
+    p_outb(0x62, v & 0xFF);
+    aml_ec_ops = aml_ec_ops + 1;
+    return 0;
+}
+
+// ─── what the API is made of ─────────────────────────────────────────────
+// The value of one term of a table, in the scope `scope`, into `dst`
+fn aml_eval_term(t: i64, pc: i64, scope: i64, dst: i64) -> i64 {
+    aml_reset();
+    var fi: i64 = aml_frame_new();
+    if fi < 0 { return aml_err; }
+    var f: i64 = aml_FR + fi * aml_FSZ;
+    p_mem_write64(f, t);
+    p_mem_write64(f + 8, pc);
+    p_mem_write64(f + 24, scope);
+    p_mem_write64(f + 32, 0);
+    p_mem_write64(f + 40, 1);
+    aml_cpush(aml_KFRAME, t, pc, fi, 0, 0, 0);
+    var r: i64 = aml_run();
+    if r != 0 { return r; }
+    aml_vcopy(dst, aml_T4);
+    return 0;
+}
+
+// The value of a Name that was not a constant, kept in its node
+fn aml_eval_name_node(n: i64) -> i64 {
+    aml_reset();
+    p_mem_write8(aml_np(n) + 7, 2);
+    aml_cpush(aml_KNAMEV, aml_ntbl(n), 0, n, 0, 0, 0);
+    if aml_expr_frame(n) != 0 { return aml_err; }
+    var r: i64 = aml_run();
+    if r != 0 {
+        p_mem_write8(aml_np(n) + 7, 3);
+        return r;
+    }
+    return 0;
+}
+
+// The value of a Name, a field or another object that is not a method, at
+// once (its definition was made after the load): into `dst`
+fn aml_node_get(node: i64, dst: i64) -> i64 {
+    var n: i64 = aml_follow(node);
+    if n < 0 { return -3; }
+    var k: i64 = aml_nkind(n);
+    if k == aml_KNAME {
+        var st: i64 = aml_nstate(n);
+        if st != 1 {
+            if st == 3 { aml_err = 0; }
+            var r: i64 = aml_eval_name_node(n);
+            if r != 0 { return r; }
+        }
+        aml_vcopy(dst, aml_nval(n));
+        return 0;
+    }
+    if k == aml_KFIELD || k == aml_KIDXF || k == aml_KBANK || k == aml_KBUF {
+        aml_err = 0;
+        var r2: i64 = aml_field_read(n);
+        if r2 < 0 { return r2; }
+        aml_vcopy(dst, aml_T1);
+        return 0;
+    }
+    if k == aml_KNONE || k == aml_KEXT { return -3; }
+    aml_vset(dst, aml_VREF, aml_RNODE, n);
+    return 0;
+}
+
+// The code the tables keep outside their methods, run once every table is
+// there (as an operating system runs it): one frame a table. A table whose
+// code stops with an error is counted, and the next one is run.
+fn aml_module_run() -> void {
+    var t: i64 = 0;
+    while t < aml_ntab {
+        aml_reset();
+        var fi: i64 = aml_frame_new();
+        if fi < 0 { return; }
+        var f: i64 = aml_FR + fi * aml_FSZ;
+        p_mem_write64(f, t);
+        p_mem_write64(f + 8, 36);
+        p_mem_write64(f + 16, aml_tab_len(t));
+        p_mem_write64(f + 24, 0);
+        p_mem_write64(f + 40, 2);
+        aml_cpush(aml_KFRAME, t, 36, fi, 0, 0, 0);
+        var r: i64 = aml_run();
+        if r != 0 {
+            aml_mc_errors = aml_mc_errors + 1;
+            aml_mc_last = r;
+        }
+        t = t + 1;
+    }
+    aml_reset();
+}
+
+pub var aml_mc_last: i64 = 0;        // why the top-level code of a table stopped last
+
+// A path as the caller writes it (\_SB.PCI0.LPC0.EC0.BAT0._BST, names of any
+// length up to four) into aml_NAME: 0, or -1 when it is not a path
+fn aml_path_norm(src: i64, len: i64) -> i64 {
+    if len <= 0 || len > 400 { return -1; }
+    aml_name_len = 0;
+    aml_nabs = 0;
+    aml_nups = 0;
+    aml_npos = 0;
+    var i: i64 = 0;
+    var seg: i64 = 0;
+    while i <= len {
+        var c: i64 = 46;
+        if i < len { c = p_mem_read8(src + i); }
+        if c >= 97 && c <= 122 { c = c - 32; }
+        if c == 46 {
+            if seg == 0 && aml_name_len > aml_npos { return -1; }
+            while seg > 0 && seg < 4 {
+                p_mem_write8(aml_NAME + aml_name_len, 95);
+                aml_name_len = aml_name_len + 1;
+                seg = seg + 1;
+            }
+            if seg > 4 { return -1; }
+            seg = 0;
+        } else if c == 92 {
+            if i != 0 || aml_name_len != 0 { return -1; }
+            p_mem_write8(aml_NAME, 92);
+            aml_name_len = 1;
+            aml_nabs = 1;
+        } else if c == 94 {
+            if seg != 0 { return -1; }
+            if aml_name_len > 400 { return -1; }
+            p_mem_write8(aml_NAME + aml_name_len, 94);
+            aml_name_len = aml_name_len + 1;
+            aml_nups = aml_nups + 1;
+        } else {
+            if aml_nchar(c) == 0 { return -1; }
+            if seg == 0 {
+                if aml_npos == 0 { aml_npos = aml_name_len; }
+                if c >= 48 && c <= 57 { return -1; }
+                if aml_name_len > aml_npos {
+                    p_mem_write8(aml_NAME + aml_name_len, 46);
+                    aml_name_len = aml_name_len + 1;
+                }
+            }
+            if aml_name_len >= 480 { return -1; }
+            p_mem_write8(aml_NAME + aml_name_len, c);
+            aml_name_len = aml_name_len + 1;
+            seg = seg + 1;
+        }
+        i = i + 1;
+    }
+    if aml_name_len == 0 || aml_name_len == aml_npos { return -1; }
+    return 0;
+}
+
+// Copy a value into the result area for the caller; `dst` is its descriptor
+fn aml_result_copy(src: i64, dst: i64, depth: i64) -> i64 {
+    var k: i64 = aml_vk(src);
+    if k == aml_VINT {
+        aml_vcopy(dst, src);
+        return 0;
+    }
+    if k == aml_VSTR || k == aml_VBUF {
+        var l: i64 = aml_vl(src);
+        if l < 0 || l > 0x2000 { return aml_fail(-15); }
+        var p: i64 = aml_res_alloc(l + 1);
+        if p == 0 { return -1; }
+        aml_copy(p, aml_vv(src), l);
+        p_mem_write8(p + l, 0);
+        aml_vset(dst, k, l, p);
+        return 0;
+    }
+    if k == aml_VPKG {
+        var n: i64 = aml_vl(src);
+        if n < 0 || n > 512 || depth > 3 { return aml_fail(-15); }
+        var arr: i64 = aml_res_alloc(n * 16);
+        if arr == 0 { return -1; }
+        aml_vset(dst, k, n, arr);
+        var i: i64 = 0;
+        while i < n {
+            if aml_deref_to(aml_vv(src) + i * 16, aml_T3) < 0 { return -1; }
+            if aml_result_copy(aml_T3, arr + i * 16, depth + 1) < 0 { return -1; }
+            i = i + 1;
+        }
+        return 0;
+    }
+    if k == aml_VREF {
+        if aml_deref_to(src, aml_T3) == 0 { return aml_result_copy(aml_T3, dst, depth + 1); }
+        aml_err = 0;
+    }
+    aml_vset(dst, aml_VINT, 8, 0);
+    return 0;
+}
+
+fn aml_res_alloc(n: i64) -> i64 {
+    var m: i64 = (n + 15) & -16;
+    if aml_res_used + m > 0x3000 { aml_fail(-15); return 0; }
+    var p: i64 = aml_RES + aml_res_used;
+    aml_res_used = aml_res_used + m;
+    return p;
+}
+
+// The value of an evaluation to the caller: the descriptor of 64 bytes at
+// `result`: [0] the kind (0 an integer, 1 a string, 2 a buffer, 3 a package),
+// [4] the length (8; the characters; the bytes; the elements), [8] the integer
+// or the address of the bytes or of the elements' descriptors (16 bytes each,
+// of the same shape), [24] the first 40 bytes of a string or a buffer.
+fn aml_result_put(v: i64, result: i64) -> i64 {
+    aml_res_used = 0;
+    aml_zero(result, 64);
+    var r: i64 = aml_result_copy(v, result, 0);
+    var k: i64 = p_mem_read32(result);
+    if r == 0 && (k == aml_VSTR || k == aml_VBUF) {
+        var l: i64 = p_mem_read32(result + 4);
+        if l > 40 { l = 40; }
+        aml_copy(result + 24, p_mem_read64(result + 8), l);
+    }
+    return r;
+}
+
+// ─── the API ─────────────────────────────────────────────────────────────
+// Evaluate a control method of the namespace, or read a Name or a field.
+//   path_addr, path_len: the path's characters (\_SB.PCI0.LPC0.BAT0._BST;
+//     the leading backslash may be left out)
+//   args: 0, or the address of the arguments: their count, then up to seven
+//     values of 8 bytes
+//   result: 64 bytes of the caller's, as aml_result_put describes; what they
+//     point to stays until the next evaluation
+// Returns 0 or a negative code (the AML_E_ constants). Not re-entrant: a
+// second call while one runs answers AML_E_BUSY.
+pub fn aml_eval(path_addr: i64, path_len: i64, args: i64, result: i64) -> i64 {
+    if aml_busy != 0 { return AML_E_BUSY; }
+    aml_busy = 1;
+    var r: i64 = aml_eval_inner(path_addr, path_len, args, result);
+    aml_busy = 0;
+    return r;
+}
+
+fn aml_eval_inner(path_addr: i64, path_len: i64, args: i64, result: i64) -> i64 {
+    if aml_ready() != 0 { return AML_E_MEMORY; }
+    if aml_ntab == 0 { return AML_E_NOT_FOUND; }
+    aml_prepare();
+    if aml_path_norm(path_addr, path_len) < 0 { return AML_E_NOT_FOUND; }
+    var node: i64 = aml_find(0, aml_npos, aml_nups);
+    if node < 0 { return AML_E_NOT_FOUND; }
+    var k: i64 = aml_nkind(node);
+    var given: i64 = 0;
+    if args != 0 { given = p_mem_read64(args); }
+    if k != aml_KMETH {
+        if given != 0 { return AML_E_TYPE; }
+        aml_reset();
+        var g: i64 = aml_node_get(node, aml_T4);
+        if g < 0 { return g; }
+    } else {
+        var argc: i64 = aml_nflags(node) & 7;
+        if given != argc { return AML_E_ARGS; }
+        aml_reset();
+        var fi: i64 = aml_frame_new();
+        if fi < 0 { return aml_err; }
+        var f: i64 = aml_FR + fi * aml_FSZ;
+        p_mem_write64(f, aml_ntbl(node));
+        p_mem_write64(f + 8, aml_ndef(node) + 1);
+        p_mem_write64(f + 16, aml_nc(node));
+        p_mem_write64(f + 24, aml_npar(node));
+        var i: i64 = 0;
+        while i < argc {
+            aml_vset(f + 320 + i * 16, aml_VINT, 8, p_mem_read64(args + 8 + i * 8));
+            i = i + 1;
+        }
+        aml_cpush(aml_KFRAME, aml_ntbl(node), aml_ndef(node) + 1, fi, 0, 0, 0);
+        var r: i64 = aml_run();
+        if r != 0 { return r; }
+    }
+    return aml_result_put(aml_T4, result);
+}
+
+// The convenience for an integer: the value, or a negative code
+pub fn aml_eval_int(path_addr: i64, path_len: i64) -> i64 {
+    var r: i64 = aml_eval(path_addr, path_len, 0, aml_RINT);
+    if r != 0 { return r; }
+    if p_mem_read32(aml_RINT) != aml_VINT { return AML_E_TYPE; }
+    return p_mem_read64(aml_RINT + 8);
+}
+
+pub fn aml_table_count() -> i64 {
+    return aml_ntab;
+}
+
+// Search the loaded namespace from node `start` (pass 1 for the first call)
+// for a non-External node whose 4-byte name matches `seg4` (e.g. "_PSR",
+// "_BST", "_LID", "_TMP"). Writes its full NUL-terminated path into `out`
+// (up to 255 bytes) and returns the node index (> 0), or 0 when done.
+pub fn aml_find_named(seg4: i64, start: i64, out: i64) -> i64 {
+    if aml_ntab == 0 { return 0; }
+    var n: i64 = start;
+    if n < 1 { n = 1; }
+    while n < aml_nnodes {
+        var k: i64 = aml_nkind(n);
+        if k != aml_KEXT {
+            var np: i64 = aml_np(n);
+            if p_mem_read8(np) == p_mem_read8(seg4) &&
+               p_mem_read8(np + 1) == p_mem_read8(seg4 + 1) &&
+               p_mem_read8(np + 2) == p_mem_read8(seg4 + 2) &&
+               p_mem_read8(np + 3) == p_mem_read8(seg4 + 3) {
+                var depth: i64 = 0;
+                var p: i64 = n;
+                while aml_npar(p) != 0 && depth < 40 {
+                    depth = depth + 1;
+                    p = aml_npar(p);
+                }
+                var plen: i64 = 1 + (depth + 1) * 5 - 1;
+                if plen < 255 {
+                    p_mem_write8(out, 92);
+                    var d: i64 = depth;
+                    p = n;
+                    while p != 0 {
+                        var pos: i64 = 1 + d * 5;
+                        var i: i64 = 0;
+                        while i < 4 {
+                            p_mem_write8(out + pos + i, p_mem_read8(aml_np(p) + i));
+                            i = i + 1;
+                        }
+                        if d > 0 { p_mem_write8(out + pos - 1, 46); }
+                        d = d - 1;
+                        p = aml_npar(p);
+                    }
+                    p_mem_write8(out + plen, 0);
+                    return n;
+                }
+            }
+        }
+        n = n + 1;
+    }
+    return 0;
+}
+
+// A path built character by character (the caller has no buffers of its own)
+pub fn aml_path_begin() -> void {
+    p_mem_write8(aml_PATH, 0);
+}
+
+pub fn aml_path_add(c: i64) -> void {
+    var n: i64 = 0;
+    while p_mem_read8(aml_PATH + n) != 0 && n < 480 { n = n + 1; }
+    if n < 480 {
+        p_mem_write8(aml_PATH + n, c);
+        p_mem_write8(aml_PATH + n + 1, 0);
+    }
+}
+
+// Append a NUL-terminated text
+pub fn aml_path_add_text(txt: i64) -> void {
+    var i: i64 = 0;
+    while p_mem_read8(txt + i) != 0 {
+        aml_path_add(p_mem_read8(txt + i));
+        i = i + 1;
+    }
+}
+
+pub fn aml_path_len() -> i64 {
+    var n: i64 = 0;
+    while p_mem_read8(aml_PATH + n) != 0 && n < 480 { n = n + 1; }
+    return n;
+}
+
+pub fn aml_eval_path(args: i64, result: i64) -> i64 {
+    return aml_eval(aml_PATH, aml_path_len(), args, result);
+}
+
+pub fn aml_path_z(path_addr: i64) -> i64 {
+    // the length of a NUL-terminated path, for aml_eval(path, aml_path_z(path), ...)
+    var n: i64 = 0;
+    while p_mem_read8(path_addr + n) != 0 && n < 480 { n = n + 1; }
+    return n;
+}
+
+// ─── error codes ─────────────────────────────────────────────────────────
+fn aml_ename(code: i64) -> i64 {
+    if code == -1 { return "not a DSDT or an SSDT, or no room for it" as i64; }
+    if code == -2 { return "no page, node or room" as i64; }
+    if code == -3 { return "no such name" as i64; }
+    if code == -4 { return "not a method" as i64; }
+    if code == -5 { return "not the arguments the method takes" as i64; }
+    if code == -6 { return "the table cannot be read as AML there" as i64; }
+    if code == -7 { return "an opcode the reader does not execute" as i64; }
+    if code == -8 { return "a division by zero or a bad BCD value" as i64; }
+    if code == -9 { return "an operand of the wrong kind" as i64; }
+    if code == -10 { return "nested too deep" as i64; }
+    if code == -11 { return "too many steps" as i64; }
+    if code == -12 { return "a region of a space the reader does not read, or not defined" as i64; }
+    if code == -13 { return "the region did not answer (no embedded controller?), or the address is out of it" as i64; }
+    if code == -14 { return "an index out of range" as i64; }
+    if code == -15 { return "no room for what it made" as i64; }
+    if code == -16 { return "busy" as i64; }
+    return "not made" as i64;
+}
+
+// ─── the commands ────────────────────────────────────────────────────────
+fn aml_kind_text(k: i64) -> i64 {
+    if k == aml_KSCOPE { return "Scope" as i64; }
+    if k == aml_KDEV { return "Device" as i64; }
+    if k == aml_KPROC { return "Processor" as i64; }
+    if k == aml_KTHRM { return "ThermalZone" as i64; }
+    if k == aml_KPOWR { return "PowerResource" as i64; }
+    if k == aml_KMETH { return "Method" as i64; }
+    if k == aml_KNAME { return "Name" as i64; }
+    if k == aml_KALIAS { return "Alias" as i64; }
+    if k == aml_KMUTEX { return "Mutex" as i64; }
+    if k == aml_KEVENT { return "Event" as i64; }
+    if k == aml_KREG { return "Region" as i64; }
+    if k == aml_KFIELD { return "Field" as i64; }
+    if k == aml_KIDXF { return "IndexField" as i64; }
+    if k == aml_KBANK { return "BankField" as i64; }
+    if k == aml_KBUF { return "BuffField" as i64; }
+    if k == aml_KEXT { return "External" as i64; }
+    if k == aml_KDREG { return "DataRegion" as i64; }
+    return "?" as i64;
+}
+
+fn aml_space_text(s: i64) -> i64 {
+    if s == 0 { return "SystemMemory" as i64; }
+    if s == 1 { return "SystemIO" as i64; }
+    if s == 2 { return "PCI_Config" as i64; }
+    if s == 3 { return "EmbeddedControl" as i64; }
+    if s == 5 { return "SystemCMOS" as i64; }
+    return "another space" as i64;
+}
+
+// An integer read as unsigned: print_dec would show a negative number for
+// the half above 2^63
+fn aml_put_udec(v: i64) -> void {
+    if v >= 0 { print_dec(v); return; }
+    var hi: i64 = aml_shr(v, 32);
+    var lo: i64 = v & aml_M32;
+    var i: i64 = 0;
+    while hi != 0 {
+        var rem: i64 = hi % 10;
+        var top: i64 = rem * 0x100000000 + lo;
+        p_mem_write8(aml_HEX + i, 48 + (top % 10));
+        i = i + 1;
+        hi = hi / 10;
+        lo = top / 10;
+    }
+    while lo != 0 {
+        p_mem_write8(aml_HEX + i, 48 + (lo % 10));
+        i = i + 1;
+        lo = lo / 10;
+    }
+    while i > 0 {
+        i = i - 1;
+        con_putc(p_mem_read8(aml_HEX + i));
+    }
+}
+
+fn aml_put_hex(v: i64) -> void {
+    con_putc(48);
+    con_putc(120);
+    var i: i64 = 15;
+    var started: i64 = 0;
+    while i >= 0 {
+        var d: i64 = (aml_shr(v, i * 4)) & 0xF;
+        if d != 0 || started == 1 || i == 0 {
+            started = 1;
+            if d < 10 { con_putc(48 + d); } else { con_putc(87 + d); }
+        }
+        i = i - 1;
+    }
+}
+
+// "= 2732 (0xaac)", "= package[4]", "= string[17]", "= buffer[128]"
+fn aml_dump_value(s: i64, state: i64) -> void {
+    if state != 1 { con_puts(" = (not made)"); return; }
+    var k: i64 = aml_vk(s);
+    if k == aml_VINT {
+        con_puts(" = ");
+        aml_put_udec(aml_vv(s));
+        con_puts(" (");
+        aml_put_hex(aml_vv(s));
+        con_putc(41);
+        return;
+    }
+    if k == aml_VSTR { con_puts(" = string["); }
+    else if k == aml_VBUF { con_puts(" = buffer["); }
+    else if k == aml_VPKG { con_puts(" = package["); }
+    else { con_puts(" = ?"); return; }
+    print_dec(aml_vl(s));
+    con_putc(93);
+}
+
+// One line of the namespace: the path (when a prefix was given) or a name in
+// its place in the tree
+fn aml_dump_line(node: i64, depth: i64, plen: i64, full: i64) -> void {
+    var np: i64 = aml_np(node);
+    var i: i64 = 0;
+    if full == 1 {
+        con_putc(92);
+        con_putn(aml_DPATH, plen - 4);
+    } else {
+        if depth == 0 { con_putc(92); }
+        while i < depth && i < 20 {
+            con_putc(32);
+            con_putc(32);
+            i = i + 1;
+        }
+    }
+    con_putn(np, 4);
+    con_puts("  ");
+    var k: i64 = aml_nkind(node);
+    con_putz(aml_kind_text(k));
+    if k == aml_KMETH {
+        con_putc(40);
+        print_dec(aml_nflags(node) & 7);
+        con_putc(41);
+        if (aml_nflags(node) & 8) != 0 { con_puts(" serialized"); }
+    }
+    if k == aml_KNAME { aml_dump_value(np + 48, aml_nstate(node)); }
+    if k == aml_KFIELD || k == aml_KBANK || k == aml_KBUF {
+        con_puts(" [");
+        print_dec(aml_nb(node));
+        con_putc(58);
+        print_dec(aml_nc(node) & 0xFFFFF);
+        con_putc(93);
+        if k == aml_KBUF {
+            con_puts(" of a buffer");
+        } else {
+            var r: i64 = aml_na(node) & 0xFFFFF;
+            if aml_nkind(r) == aml_KREG {
+                con_putc(32);
+                con_putz(aml_space_text(aml_nc(r) & 0xFF));
+            }
+        }
+    }
+    if k == aml_KIDXF {
+        con_puts(" index ");
+        print_dec(aml_nb(node));
+        con_putc(58);
+        print_dec(aml_nc(node) & 0xFFFFF);
+    }
+    if k == aml_KREG {
+        con_putc(32);
+        con_putz(aml_space_text(aml_nc(node) & 0xFF));
+        con_puts(" base ");
+        aml_put_hex(aml_na(node));
+        con_puts(" len ");
+        aml_put_hex(aml_nb(node));
+        if (aml_nflags(node) & 1) == 0 { con_puts(" (base not made)"); }
+    }
+    con_putc(10);
+}
+
+// The namespace under `root` (0: all of it), a line a name, by a walk with
+// a stack of its own. Without a prefix the names stand in the tree, each
+// under its parent; with one, each line is a whole path.
+fn aml_dump_tree(root: i64) -> void {
+    var n: i64 = 0;
+    var lines: i64 = 0;
+    var full: i64 = 0;
+    var depth: i64 = 0;
+    var plen: i64 = 0;
+    if root != 0 {
+        // the path of the node itself, and its depth
+        var d: i64 = 0;
+        var p: i64 = root;
+        while aml_npar(p) != 0 {
+            d = d + 1;
+            p = aml_npar(p);
+        }
+        depth = d;
+        plen = (d + 1) * 5 - 1;
+        p = root;
+        while p != 0 {
+            var pos: i64 = d * 5;
+            var i: i64 = 0;
+            while i < 4 {
+                p_mem_write8(aml_DPATH + pos + i, p_mem_read8(aml_np(p) + i));
+                i = i + 1;
+            }
+            if d > 0 { p_mem_write8(aml_DPATH + pos - 1, 46); }
+            d = d - 1;
+            p = aml_npar(p);
+        }
+        full = 1;
+    }
+    p_mem_write64(aml_DSTK, root);
+    p_mem_write64(aml_DSTK + 8, depth);
+    p_mem_write64(aml_DSTK + 16, plen);
+    n = 1;
+    while n > 0 {
+        n = n - 1;
+        var e: i64 = aml_DSTK + n * 24;
+        var node: i64 = p_mem_read64(e);
+        var dep: i64 = p_mem_read64(e + 8);
+        var pl: i64 = p_mem_read64(e + 16);
+        if node != 0 || full == 1 {
+            lines = lines + 1;
+            if lines > 500 {
+                con_puts("... (more names follow: amldump <path> lists a part)\n");
+                return;
+            }
+            aml_dump_line(node, dep, pl, full);
+        }
+        if dep >= 28 || pl + 6 >= 1000 { continue; }
+        // the children's path is this one, a dot and their name
+        var cl: i64 = pl + 5;
+        if node == 0 { cl = 4; } else { p_mem_write8(aml_DPATH + pl, 46); }
+        var k0: i64 = n;
+        var c: i64 = p_mem_read32(aml_np(node) + 12);
+        while c != 0 && n < 250 {
+            var x: i64 = aml_DSTK + n * 24;
+            p_mem_write64(x, c);
+            p_mem_write64(x + 8, dep + 1);
+            p_mem_write64(x + 16, cl);
+            n = n + 1;
+            c = p_mem_read32(aml_np(c) + 16);
+        }
+        // the first defined comes out first: the block is turned around
+        var i2: i64 = 0;
+        while i2 < (n - k0) / 2 {
+            aml_copy(aml_HEX, aml_DSTK + (k0 + i2) * 24, 24);
+            aml_copy(aml_DSTK + (k0 + i2) * 24, aml_DSTK + (n - 1 - i2) * 24, 24);
+            aml_copy(aml_DSTK + (n - 1 - i2) * 24, aml_HEX, 24);
+            i2 = i2 + 1;
+        }
+    }
+}
+
+fn aml_dump_kinds() -> void {
+    con_puts("kinds:");
+    var k: i64 = 1;
+    while k < 18 {
+        var c: i64 = p_mem_read64(aml_CNT + k * 8);
+        if c > 0 {
+            con_putc(32);
+            con_putz(aml_kind_text(k));
+            con_putc(32);
+            print_dec(c);
+        }
+        k = k + 1;
+    }
+    con_putc(10);
+}
+
+fn aml_dump_op(id: i64) -> i64 {
+    if id == 0x86 { return "Notify" as i64; }
+    if id == 0x101 { return "Mutex" as i64; }
+    if id == 0x11F { return "LoadTable" as i64; }
+    if id == 0x12A { return "Unload" as i64; }
+    if id == 0x132 { return "Fatal" as i64; }
+    if id == 0x123 { return "Acquire" as i64; }
+    if id == 0x124 { return "Wait" as i64; }
+    if id == 0x125 { return "Signal" as i64; }
+    if id == 0x126 { return "Reset" as i64; }
+    return "Release" as i64;
+}
+
+fn aml_dump_census() -> void {
+    con_puts("opcodes met but not executed (skipped):");
+    var any: i64 = 0;
+    var id: i64 = 0;
+    while id < 512 {
+        var c: i64 = p_mem_read32(aml_CENS + id * 4);
+        if c > 0 {
+            con_putc(32);
+            con_putz(aml_dump_op(id));
+            con_putc(32);
+            print_dec(c);
+            any = any + 1;
+        }
+        id = id + 1;
+    }
+    if any == 0 { con_puts(" none"); }
+    con_putc(10);
+}
+
+fn aml_dump_stats() -> void {
+    con_puts("tables: ");
+    print_dec(aml_ntab);
+    con_puts("; operands the tables left out: ");
+    print_dec(aml_missing);
+    con_puts("; lengths that disagreed with the terms: ");
+    print_dec(aml_badlen);
+    con_putc(10);
+    con_puts("names, banks or regions not made: ");
+    print_dec(aml_lazy_errors);
+    con_puts("; tables whose top-level code stopped: ");
+    print_dec(aml_mc_errors);
+    if aml_mc_errors > 0 {
+        con_puts(" (last: ");
+        con_putz(aml_ename(aml_mc_last));
+        con_putc(41);
+    }
+    con_putc(10);
+    con_puts("embedded controller: ");
+    if aml_ec_state == 1 {
+        con_puts("there, ");
+        print_dec(aml_ec_ops);
+        con_puts(" accesses");
+    } else if aml_ec_state == -1 { con_puts("none answers at ports 0x62/0x66"); } else { con_puts("not asked yet"); }
+    con_putc(10);
+}
+
+// `amldump [prefix]`
+pub fn cmd_amldump(input_len: i64) -> void {
+    con_putc(10);
+    if aml_ready() != 0 { con_puts("AML: no page for the namespace\n"); return; }
+    aml_prepare();
+    var at: i64 = 7;
+    while at < input_len && input_get(at) == 32 { at = at + 1; }
+    var node: i64 = 0;
+    if at < input_len {
+        if aml_path_norm(INPUT_BUF_ADDR + at, input_len - at) < 0 { con_puts("AML: not a path\n"); return; }
+        node = aml_find(0, aml_npos, aml_nups);
+        if node < 0 {
+            con_puts("AML: no name ");
+            con_putn(INPUT_BUF_ADDR + at, input_len - at);
+            con_puts("\n");
+            return;
+        }
+    }
+    con_puts("AML: ");
+    print_dec(aml_nnodes - 1);
+    con_puts(" names in all, ");
+    print_dec(aml_ntab);
+    con_puts(" tables, ");
+    print_dec(aml_nmethods);
+    con_puts(" methods\n");
+    aml_dump_tree(node);
+    aml_dump_kinds();
+    aml_dump_census();
+    aml_dump_stats();
+}
+
+// What the last evaluation returned
+fn aml_print_slot(d: i64) -> void {
+    var k: i64 = p_mem_read32(d);
+    var l: i64 = p_mem_read32(d + 4);
+    var v: i64 = p_mem_read64(d + 8);
+    if k == aml_VINT {
+        con_puts("integer ");
+        aml_put_udec(v);
+        con_puts(" (");
+        aml_put_hex(v);
+        con_putc(41);
+        return;
+    }
+    if k == aml_VSTR {
+        con_puts("string[");
+        print_dec(l);
+        con_puts("] \"");
+        if l > 160 { l = 160; }
+        con_putn(v, l);
+        con_putc(34);
+        return;
+    }
+    if k == aml_VBUF {
+        con_puts("buffer[");
+        print_dec(l);
+        con_putc(93);
+        return;
+    }
+    if k == aml_VPKG {
+        con_puts("package[");
+        print_dec(l);
+        con_putc(93);
+        return;
+    }
+    con_puts("nothing");
+}
+
+// `aml <path> [n ...]`: evaluate, and print what came back
+pub fn cmd_aml(input_len: i64) -> void {
+    con_putc(10);
+    var at: i64 = 3;
+    while at < input_len && input_get(at) == 32 { at = at + 1; }
+    if at >= input_len { con_puts("aml <path> [n ...]: evaluate a method, or read a name\n"); return; }
+    var pe: i64 = at;
+    while pe < input_len && input_get(pe) != 32 { pe = pe + 1; }
+    if aml_path_norm(INPUT_BUF_ADDR + at, pe - at) < 0 { con_puts("AML: not a path\n"); return; }
+    // the arguments: decimal, or hexadecimal after 0x
+    p_mem_write64(aml_ARGS, 0);
+    var i: i64 = pe;
+    while i < input_len && p_mem_read64(aml_ARGS) < 7 {
+        while i < input_len && input_get(i) == 32 { i = i + 1; }
+        if i >= input_len { break; }
+        var neg: i64 = 0;
+        var v: i64 = 0;
+        var hex: i64 = 0;
+        var any: i64 = 0;
+        if input_get(i) == 45 { neg = 1; i = i + 1; }
+        if i + 1 < input_len && input_get(i) == 48 && (input_get(i + 1) == 120 || input_get(i + 1) == 88) { hex = 1; i = i + 2; }
+        while i < input_len && input_get(i) != 32 {
+            var d: i64 = aml_digit(input_get(i), hex);
+            if d < 0 { break; }
+            if hex == 1 { v = aml_shl(v, 4) | d; } else { v = aml_wadd(aml_wmul(v, 10), d); }
+            any = 1;
+            i = i + 1;
+        }
+        if any == 0 || (i < input_len && input_get(i) != 32) { con_puts("AML: not a number in the arguments\n"); return; }
+        if neg == 1 { v = aml_wneg(v); }
+        var n: i64 = p_mem_read64(aml_ARGS);
+        p_mem_write64(aml_ARGS + 8 + n * 8, v);
+        p_mem_write64(aml_ARGS, n + 1);
+    }
+    var argp: i64 = 0;
+    if p_mem_read64(aml_ARGS) > 0 { argp = aml_ARGS; }
+    con_puts("AML: ");
+    con_putn(aml_NAME + aml_nabs, aml_name_len - aml_nabs);
+    con_puts(" = ");
+    var r: i64 = aml_eval(aml_NAME, aml_name_len, argp, aml_RINT);
+    if r < 0 {
+        con_puts("error ");
+        print_dec(r);
+        con_puts(" (");
+        con_putz(aml_ename(r));
+        con_putc(41);
+        con_putc(10);
+        return;
+    }
+    var k: i64 = p_mem_read32(aml_RINT);
+    var l: i64 = p_mem_read32(aml_RINT + 4);
+    if k == aml_VBUF && l > 0 {
+        aml_print_slot(aml_RINT);
+        con_putc(58);
+        if l > 64 { l = 64; }
+        var i2: i64 = 0;
+        while i2 < l {
+            if (i2 & 15) == 0 {
+                con_putc(10);
+                con_puts("    ");
+                aml_put_hex(i2);
+                con_puts(":");
+            }
+            con_putc(32);
+            print_hex8(p_mem_read8(p_mem_read64(aml_RINT + 8) + i2));
+            i2 = i2 + 1;
+        }
+        con_putc(10);
+        return;
+    }
+    aml_print_slot(aml_RINT);
+    con_putc(10);
+    if k == aml_VPKG {
+        var arr: i64 = p_mem_read64(aml_RINT + 8);
+        var j: i64 = 0;
+        while j < l && j < 32 {
+            con_puts("    [");
+            print_dec(j);
+            con_puts("] ");
+            aml_print_slot(arr + j * 16);
+            con_putc(10);
+            j = j + 1;
+        }
+        if l > 32 { con_puts("    ...\n"); }
+    }
+}
+
+fn aml_digit(c: i64, hex: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if hex == 1 && c >= 65 && c <= 70 { return c - 55; }
+    if hex == 1 && c >= 97 && c <= 102 { return c - 87; }
+    return -1;
+}
+
+// The tables the firmware left in memory: the DSDT the FADT names, then
+// every SSDT of the root's list
+pub fn aml_load_firmware() -> i64 {
+    var fadt: i64 = acpi_fadt();
+    if fadt == 0 { return -1; }
+    var dsdt: i64 = p_mem_read32(fadt + 40);
+    if p_mem_read32(fadt + 4) >= 148 {
+        var x: i64 = p_mem_read64(fadt + 140);
+        if x > 0 && x < 0x100000000 { dsdt = x; }
+    }
+    var r: i64 = aml_load(dsdt);
+    var i: i64 = 0;
+    while r == 0 {
+        var t: i64 = acpi_table(i);
+        if t == 0 { return 0; }
+        if acpi_sig_is(t, "SSDT" as i64) == 1 { r = aml_load(t); }
+        i = i + 1;
+    }
+    return r;
+}
+
+// `amlload /FILE.BIN`: a table of the disk (a DSDT or an SSDT, as it is in
+// memory), into pages of the page pool. Without a file: the firmware's own.
+pub fn cmd_amlload(input_len: i64) -> void {
+    con_putc(10);
+    var at: i64 = 8;
+    while at < input_len && input_get(at) == 32 { at = at + 1; }
+    if at >= input_len {
+        aml_debug_state();
+        var rf: i64 = aml_load_firmware();
+        if rf < 0 {
+            con_puts("AML: the firmware's tables: ");
+            con_putz(aml_ename(rf));
+            aml_put_where();
+        } else {
+            con_puts("AML: the firmware's tables: ");
+            print_dec(aml_ntab);
+            con_puts(" loaded");
+        }
+        aml_load_report();
+        return;
+    }
+    if input_get(at) == 47 { at = at + 1; }
+    var a: i64 = INPUT_BUF_ADDR + at;
+    var l: i64 = input_len - at;
+    var kind: i64 = fs_lookup(a, l);
+    if kind == 0 {
+        con_puts("AML: no file ");
+        con_putn(a, l);
+        con_putc(10);
+        return;
+    }
+    var size: i64 = p_mem_read64(LM_FS_SIZE);
+    if size < 36 || size > 0x400000 {
+        con_puts("AML: the file is no size for a table\n");
+        return;
+    }
+    var buf: i64 = vm_alloc_pages((size + 4095) / 4096);
+    if buf == 0 { con_puts("AML: no room for the file\n"); return; }
+    var got: i64 = fs_read(a, l, buf, size);
+    if got != size {
+        con_puts("AML: the file could not be read whole\n");
+        return;
+    }
+    var want: i64 = p_mem_read32(buf + 4);
+    if want > got { want = got; }
+    con_puts("AML: ");
+    con_putn(buf, 4);
+    con_puts(", ");
+    print_dec(got);
+    con_puts(" bytes: ");
+    var r: i64 = aml_load(buf);
+    if r < 0 {
+        con_putz(aml_ename(r));
+        aml_put_where();
+        con_putc(10);
+        return;
+    }
+    con_puts("table ");
+    print_dec(aml_last_table);
+    con_puts(", ");
+    print_dec(aml_last_names);
+    con_puts(" names made");
+    con_putc(10);
+    aml_load_report();
+}
+
+// TEMP: the reader's state
+fn aml_debug_state() -> void {
+    con_puts("DBG nodes "); print_dec(aml_nnodes);
+    con_puts(" tables "); print_dec(aml_ntab);
+    con_puts(" chunk0 "); aml_put_hex(p_mem_read64(aml_CHUNK));
+    con_puts(" pa "); aml_put_hex(aml_pa);
+    con_puts(" qa "); aml_put_hex(aml_qa);
+    con_puts(" base0 "); aml_put_hex(p_mem_read64(aml_TAB));
+    con_puts("\n");
+}
+
+// Where the last "cannot be read" happened, when known
+fn aml_put_where() -> void {
+    if aml_fail_table < 0 { return; }
+    con_puts(" (table ");
+    print_dec(aml_fail_table);
+    con_puts(", offset ");
+    aml_put_hex(aml_fail_off);
+    con_putc(41);
+}
+
+fn aml_load_report() -> void {
+    aml_prepare();
+    aml_debug_state();
+    con_puts("AML: ");
+    print_dec(aml_nnodes - 1);
+    con_puts(" names in all, ");
+    print_dec(aml_ntab);
+    con_puts(" tables, ");
+    print_dec(aml_nmethods);
+    con_puts(" methods; ");
+    aml_dump_stats_tail();
+}
+
+fn aml_dump_stats_tail() -> void {
+    con_puts("operands left out ");
+    print_dec(aml_missing);
+    con_puts(", lengths disagreed ");
+    print_dec(aml_badlen);
+    con_puts(", not made ");
+    print_dec(aml_lazy_errors);
+    con_puts(", top-level code stopped ");
+    print_dec(aml_mc_errors);
+    con_putc(10);
+    aml_dump_census();
+}
+
+// END

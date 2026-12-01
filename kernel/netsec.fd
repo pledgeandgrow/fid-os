@@ -1,0 +1,301 @@
+// kernel/netsec.fd — the firewall, the kill-switch, and the address of the card
+//
+//   firewall on          a connection opened by this machine only to a port on
+//                        the list (TCP: 80, 443, 22 at the start); UDP only to
+//                        a port on its list (53, 67, 68, 123, 546, 547), or in
+//                        answer to what came in; ICMP leaves
+//   firewall off         everything leaves (the state at boot)
+//   firewall allow tcp|udp <port>
+//   firewall deny tcp|udp <port>
+//   firewall             the mode, the ports, how many packets were refused
+//   killswitch on        the card's transmitter and receiver are stopped, and
+//                        every send is refused: nothing leaves, nothing enters
+//   killswitch off       the mode there was before
+//   killswitch           which state
+//   macspoof             a random address, locally administered, written to the
+//                        card and used by the stack from here on
+//   macspoof reset       the address the card had when macspoof first ran
+//
+// The rules are asked of every packet where it leaves the machine
+// (netfilter.fd, asked from net.fd and ipv6.fd); this only sets them. The
+// lists are in memory: gone at reboot.
+//
+// What the firewall is not: a sandbox. A packet of a TCP connection made
+// already leaves whatever its port, and code in the kernel that calls the card
+// itself is not stopped. The kill-switch is the stronger of the two: the card
+// is off.
+
+module netsec;
+
+use layout;
+use console;
+use rng;
+use vm;
+use net;
+use netfilter;
+
+// What the task manager and the report read: kept in step with the mode
+pub var fw_enabled: i64 = 0;
+pub var fw_killswitch: i64 = 0;
+
+// The mode there was before the kill-switch was closed
+var ns_before: i64 = 0;
+// A page: [0] the address the card had when macspoof first ran (6 bytes),
+// [8] the address being set (6 bytes)
+var ns_buf: i64 = 0;
+var ns_have_orig: i64 = 0;
+
+// The word after `at` (spaces skipped), and its length
+fn ns_wstart(at: i64, lim: i64) -> i64 {
+    while at < lim && p_mem_read8(INPUT_BUF_ADDR + at) == 32 { at = at + 1; }
+    return at;
+}
+
+fn ns_wlen(at: i64, lim: i64) -> i64 {
+    var e: i64 = at;
+    while e < lim && p_mem_read8(INPUT_BUF_ADDR + e) != 32 { e = e + 1; }
+    return e - at;
+}
+
+fn ns_eq(at: i64, len: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len {
+        if p_mem_read8(lit + i) == 0 { return 0; }
+        if p_mem_read8(INPUT_BUF_ADDR + at + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    if p_mem_read8(lit + i) != 0 { return 0; }
+    return 1;
+}
+
+// A decimal number where the word starts; -1 when it is not one
+fn ns_num(at: i64, len: i64) -> i64 {
+    if len <= 0 || len > 5 { return -1; }
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(INPUT_BUF_ADDR + at + i);
+        if c < 48 || c > 57 { return -1; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn ns_mem() -> i64 {
+    if ns_buf != 0 { return ns_buf; }
+    ns_buf = vm_alloc_page();
+    return ns_buf;
+}
+
+fn ns_say_mac(p: i64) -> void {
+    var i: i64 = 0;
+    while i < 6 {
+        if i > 0 { con_putc(58); }
+        print_hex8(p_mem_read8(p + i));
+        i = i + 1;
+    }
+}
+
+fn ns_mode_set(mode: i64) -> void {
+    nf_set_mode(mode);
+    fw_enabled = 0;
+    fw_killswitch = 0;
+    if mode == 1 { fw_enabled = 1; }
+    if mode == 2 {
+        fw_enabled = 1;
+        fw_killswitch = 1;
+    }
+}
+
+// Whether a port may be opened (a connection made, a datagram sent) with the
+// rules as they are: what portcheck, ssh and socks5 say before they try
+pub fn fw_port_allowed(port: i64) -> i64 {
+    if nf_mode == NF_KILL { return 0; }
+    if nf_mode == NF_OPEN { return 1; }
+    if nf_port_allowed(0, port) == 1 { return 1; }
+    return nf_port_allowed(1, port);
+}
+
+// The card up, and its address as it is kept for `macspoof reset`
+fn ns_card_up() -> i64 {
+    if net_card_present() == 0 {
+        if net_ready() != 0 { return -1; }
+    }
+    if ns_have_orig == 0 {
+        var buf: i64 = ns_mem();
+        if buf == 0 { return -1; }
+        var i: i64 = 0;
+        while i < 6 {
+            p_mem_write8(buf + i, p_mem_read8(LM_NET_MAC + i));
+            i = i + 1;
+        }
+        ns_have_orig = 1;
+    }
+    return 0;
+}
+
+// ─── macspoof ─────────────────────────────────────────────────────────────
+
+pub fn cmd_macspoof(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = ns_wstart(8, input_len);
+    var l: i64 = ns_wlen(s, input_len);
+    var buf: i64 = ns_mem();
+    if buf == 0 {
+        con_puts("macspoof: no page for the address\n");
+        return;
+    }
+    if ns_card_up() != 0 {
+        con_puts("macspoof: no network card\n");
+        return;
+    }
+    if l == 5 && ns_eq(s, 5, "reset" as i64) == 1 {
+        if net_set_mac(buf) != 0 {
+            con_puts("macspoof: the card would not take it\n");
+            return;
+        }
+        con_puts("macspoof: the card's address is its own again: ");
+        ns_say_mac(buf);
+        con_putc(10);
+        return;
+    }
+    if l != 0 {
+        con_puts("usage: macspoof | macspoof reset\n");
+        return;
+    }
+    // Locally administered (the second bit of the first byte), not multicast
+    // (the first clear), and never all zeroes
+    var r: i64 = random64();
+    var p: i64 = buf + 8;
+    p_mem_write8(p, ((r & 0xFC) | 0x02) & 0xFE);
+    p_mem_write8(p + 1, (r >> 8) & 0xFF);
+    p_mem_write8(p + 2, (r >> 16) & 0xFF);
+    p_mem_write8(p + 3, (r >> 24) & 0xFF);
+    p_mem_write8(p + 4, ((r >> 32) & 0xFE) | 0x01);
+    p_mem_write8(p + 5, (r >> 40) & 0xFF);
+    if net_set_mac(p) != 0 {
+        con_puts("macspoof: the card would not take it\n");
+        return;
+    }
+    con_puts("macspoof: the card's address is now ");
+    ns_say_mac(p);
+    con_puts(" (its own, back with `macspoof reset`: ");
+    ns_say_mac(buf);
+    con_puts(")\n");
+}
+
+// ─── firewall ─────────────────────────────────────────────────────────────
+
+fn ns_say_list(udp: i64) -> void {
+    var i: i64 = 0;
+    while i < 16 {
+        var port: i64 = nf_list_port(udp, i);
+        if port > 0 {
+            print_dec(port);
+            con_putc(32);
+        }
+        i = i + 1;
+    }
+}
+
+pub fn cmd_firewall(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = ns_wstart(8, input_len);
+    var e: i64 = s;
+    while e < input_len && p_mem_read8(INPUT_BUF_ADDR + e) != 32 { e = e + 1; }
+    var l: i64 = e - s;
+    if l == 2 && ns_eq(s, 2, "on" as i64) == 1 {
+        ns_mode_set(1);
+        con_puts("firewall on: a connection opened by this machine only to a port on the list\n");
+        return;
+    }
+    if l == 3 && ns_eq(s, 3, "off" as i64) == 1 {
+        ns_mode_set(0);
+        con_puts("firewall off: everything leaves\n");
+        return;
+    }
+    if (l == 5 && ns_eq(s, 5, "allow" as i64) == 1) || (l == 4 && ns_eq(s, 4, "deny" as i64) == 1) {
+        var allow: i64 = 1;
+        if l == 4 { allow = 0; }
+        var s2: i64 = ns_wstart(e, input_len);
+        var e2: i64 = s2;
+        while e2 < input_len && p_mem_read8(INPUT_BUF_ADDR + e2) != 32 { e2 = e2 + 1; }
+        var udp: i64 = 0;
+        var kind_ok: i64 = 0;
+        if e2 - s2 == 3 && ns_eq(s2, 3, "udp" as i64) == 1 {
+            udp = 1;
+            kind_ok = 1;
+        }
+        if e2 - s2 == 3 && ns_eq(s2, 3, "tcp" as i64) == 1 { kind_ok = 1; }
+        if kind_ok == 0 {
+            con_puts("firewall: tcp or udp\n");
+            return;
+        }
+        var s3: i64 = ns_wstart(e2, input_len);
+        var port: i64 = ns_num(s3, input_len - s3);
+        if port < 1 || port > 65535 {
+            con_puts("firewall: a port is a number from 1 to 65535\n");
+            return;
+        }
+        var r: i64 = 0;
+        if allow == 1 {
+            r = nf_allow(udp, port);
+            if r == -1 { con_puts("firewall: the list is full (16)\n"); return; }
+            if r == -2 { con_puts("firewall: no page for the lists\n"); return; }
+            con_puts("firewall: port ");
+            print_dec(port);
+            if udp == 1 { con_puts(" (UDP)"); } else { con_puts(" (TCP)"); }
+            con_puts(" allowed\n");
+        } else {
+            nf_deny(udp, port);
+            con_puts("firewall: port ");
+            print_dec(port);
+            if udp == 1 { con_puts(" (UDP)"); } else { con_puts(" (TCP)"); }
+            con_puts(" refused\n");
+        }
+        return;
+    }
+    con_puts("firewall: ");
+    if nf_mode == 2 { con_puts("kill-switch"); }
+    else if nf_mode == 1 { con_puts("on"); }
+    else { con_puts("off"); }
+    con_puts(" | refused so far: ");
+    print_dec(nf_dropped);
+    con_puts("\n  TCP: ");
+    ns_say_list(0);
+    con_puts("\n  UDP: ");
+    ns_say_list(1);
+    con_putc(10);
+}
+
+// ─── killswitch ───────────────────────────────────────────────────────────
+
+pub fn cmd_killswitch(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = ns_wstart(10, input_len);
+    var l: i64 = ns_wlen(s, input_len);
+    if l == 2 && ns_eq(s, 2, "on" as i64) == 1 {
+        if nf_mode != 2 { ns_before = nf_mode; }
+        ns_mode_set(2);
+        // The card itself is stopped, and who answered last is forgotten
+        net_card_stop();
+        var i: i64 = 0;
+        while i < 256 {
+            p_mem_write8(LM_ARP_CACHE + i, 0);
+            i = i + 1;
+        }
+        con_puts("kill-switch on: the card's transmitter and receiver are stopped; nothing leaves, nothing enters\n");
+        return;
+    }
+    if l == 3 && ns_eq(s, 3, "off" as i64) == 1 {
+        if nf_mode == 2 {
+            ns_mode_set(ns_before);
+            net_card_start();
+        }
+        con_puts("kill-switch off: ");
+        if nf_mode == 1 { con_puts("the firewall is on again\n"); } else { con_puts("everything leaves\n"); }
+        return;
+    }
+    if nf_mode == 2 { con_puts("kill-switch: on\n"); } else { con_puts("kill-switch: off\n"); }
+}

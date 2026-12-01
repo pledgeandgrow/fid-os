@@ -1,0 +1,970 @@
+// kernel/filetool.fd — copying a file
+//
+// `copy <from> <to>` copies one file from wherever the kernel reads files
+// (a FAT32 volume, an ext4, exFAT or NTFS one, the memory filesystem) to
+//   - the FAT32 volume that is mounted writable, or with `<disk>:` in
+//     front of the name, the FAT32 volume of another disk (the stick the
+//     machine was started from, usually: one volume is mounted at a
+//     time, so the copy changes the mount for each piece it writes, and
+//     back to read the source). The copy goes in stages of 256 KB (a file
+//     too big to hold at once goes too, as far as the volume has room),
+//     under a short name (8.3) when the name it is given is not one:
+//     REPORT~1.TXT, the number rising until the name is free in its
+//     folder;
+//   - the memory filesystem, when the name starts with a slash (48 KB at
+//     most, as those files are).
+// Then the copy is read back and compared with the source, byte for byte.
+// A file of the name is replaced.
+//
+// `copy <folder> <disk>:<name>` copies the folder with everything in it.
+// Its names are listed first (the mount changes meanwhile, and no listing
+// survives that: 8000 names or so at once, through all the folders being
+// copied), then file by file as above, a folder of the short name being
+// made on the other disk for each. A folder of the name that is there
+// already is used as it is, so a copy taken up again goes on where it
+// stopped.
+//
+// This is the rescue stick's one command: boot from the stick, mount the
+// sick machine's disk (`mount <disk> <partition> ro`), and copy out to
+// the stick (`copy README.TXT 1:README.TXT`, `copy Users 1:USERS`).
+//
+// Nothing can be written to the disk a volume is mounted from unless
+// that volume is mounted rw (blk_mount refuses) — so the copy mounts the
+// destination itself, writable, and mounts the source again afterwards.
+
+module filetool;
+
+use layout;
+use console;
+use fs;
+use vfs;
+use rofs;
+use block;
+use keyboard;
+use isr;
+use vm;
+use perm with { PhysMem };
+
+// LM_TOOL_FILE holds no piece of a file: the words of the command line, a
+// name being built, and a folder copy's paths and place in the tree
+const FT_TOKENS: i64 = LM_TOOL_FILE;       // 128 bytes: 8 words (16 bytes each)
+const FT_NAME: i64 = LM_TOOL_FILE + 128;   // 256 bytes: a destination's name
+const FT_STACK: i64 = LM_TOOL_FILE + 512;  // 16 levels of 32 bytes (a folder copy's place in the tree)
+const FT_SRC: i64 = LM_TOOL_FILE + 2048;   // 1024 bytes: a source's path
+const FT_TO: i64 = LM_TOOL_FILE + 4096;    // 1024 bytes: a destination's
+const FT_ENT: i64 = LM_TOOL_FILE + 6144;   // 256 bytes: a name as a folder is listed
+const FT_LEVELS: i64 = 16;
+// The stages of a copy between one mount and the other: half of
+// LM_CLONE_BUF each (the disk tools are not run meanwhile)
+const FT_STAGE: i64 = LM_CLONE_BUF;
+const FT_STAGE2: i64 = LM_CLONE_BUF + 524288;
+const FT_STAGE_SIZE: i64 = 524288;
+// The names of the folders being copied, with their paths: pages of the
+// pool, taken once
+var ft_list: i64 = 0;
+var ft_arena: i64 = 0;
+const FT_LIST_SIZE: i64 = 131072;
+
+var ft_ntok: i64 = 0;
+var ft_quiet: i64 = 0;                    // a file's copy says nothing of itself (a folder's copy speaks at its end)
+var ft_name_any: i64 = 0;                 // the first short name wanted, found or not (a folder of it is used as it is)
+
+// The two mounts of a copy from one disk to another
+var ft_src_disk: i64 = -1;
+var ft_src_start: i64 = 0;
+var ft_src_blocks: i64 = 0;
+var ft_src_rw: i64 = 0;
+var ft_dst_disk: i64 = -1;
+var ft_switch: i64 = 0;                    // 1: source and destination are two mounts
+
+// ─── The command line ─────────────────────────────────────────────────────
+
+fn ft_split(input_len: i64) -> void {
+    var i: i64 = 0;
+    ft_ntok = 0;
+    while i < input_len && ft_ntok < 8 {
+        while i < input_len && input_get(i) == 32 { i = i + 1; }
+        if i < input_len {
+            var s: i64 = i;
+            while i < input_len && input_get(i) != 32 { i = i + 1; }
+            p_mem_write64(FT_TOKENS + ft_ntok * 16, s);
+            p_mem_write64(FT_TOKENS + ft_ntok * 16 + 8, i - s);
+            ft_ntok = ft_ntok + 1;
+        }
+    }
+}
+
+fn ft_tok_start(n: i64) -> i64 { return p_mem_read64(FT_TOKENS + n * 16); }
+fn ft_tok_len(n: i64) -> i64 { return p_mem_read64(FT_TOKENS + n * 16 + 8); }
+
+// ─── The two mounts ───────────────────────────────────────────────────────
+
+// The source's volume mounted again (its file system started again on
+// it): 0, or -1
+fn ft_mount_src() -> i64 {
+    if ft_switch == 0 { return 0; }
+    if ft_src_disk < 0 { blk_unmount(); return 0; }
+    blk_mount(ft_src_disk, ft_src_start, ft_src_blocks, ft_src_rw);
+    return disk_fs_init();
+}
+
+// The destination's volume, mounted writable and started as FAT32 or
+// exFAT: 0, or -1 (and what was mounted is put back)
+fn ft_mount_dst() -> i64 {
+    if ft_switch == 0 { return 0; }
+    var start: i64 = 0;
+    var blocks: i64 = blk_blocks(ft_dst_disk);
+    // A disk with a partition table: its first partition
+    if blk_partitioned(ft_dst_disk) != 0 && blk_parts(ft_dst_disk) > 0 {
+        start = blk_part_start(ft_dst_disk, 0);
+        blocks = blk_part_blocks(ft_dst_disk, 0);
+    }
+    blk_mount(ft_dst_disk, start, blocks, 1);
+    // Through disk_fs_init, which forgets the read-only file system the
+    // source's mount had started: the lookups of the copy are the
+    // destination's own
+    var ok: i64 = 0;
+    if disk_fs_init() == 0 {
+        if p_mem_read8(FAT_INITIALIZED) == 1 && fat32_writable() == 1 { ok = 1; }
+        if rofs_writable() == 1 { ok = 1; }
+    }
+    if ok == 0 {
+        ft_mount_src();
+        con_puts("copy: disk ");
+        print_dec(ft_dst_disk);
+        con_puts(" has no FAT32 or exFAT volume the kernel can write\n");
+        return -1;
+    }
+    return 0;
+}
+
+// The name the copy gets at FT_NAME: a short one (8.3) on FAT32, the name
+// itself on exFAT. Returns the length, or -1 when it cannot be made.
+fn ft_dest_name(to: i64, to_len: i64, from: i64, from_len: i64) -> i64 {
+    if rofs_mounted() == 1 { return ft_long_name(to, to_len, from, from_len); }
+    return ft_short_name(to, to_len, from, from_len);
+}
+
+// The name as it is given, on exFAT: the folder as typed, then its last
+// part; when that is empty (the name ends with a slash) the source's own
+// last part. Returns the length, or -1.
+fn ft_long_name(to: i64, to_len: i64, from: i64, from_len: i64) -> i64 {
+    var s_last: i64 = 0;
+    var i: i64 = 0;
+    while i < from_len {
+        if p_mem_read8(from + i) == 47 { s_last = i + 1; }
+        i = i + 1;
+    }
+    var slash: i64 = -1;
+    i = 0;
+    while i < to_len {
+        if p_mem_read8(to + i) == 47 { slash = i; }
+        i = i + 1;
+    }
+    var base_at: i64 = slash + 1;
+    var base: i64 = to + base_at;
+    var base_len: i64 = to_len - base_at;
+    if base_len == 0 {
+        base = from + s_last;
+        base_len = from_len - s_last;
+    }
+    if base_len == 0 || base_len > 200 { return -1; }
+    i = 0;
+    while i < base_at {
+        p_mem_write8(FT_NAME + i, p_mem_read8(to + i));
+        i = i + 1;
+    }
+    i = 0;
+    while i < base_len {
+        p_mem_write8(FT_NAME + base_at + i, p_mem_read8(base + i));
+        i = i + 1;
+    }
+    p_mem_write8(FT_NAME + base_at + base_len, 0);
+    return base_at + base_len;
+}
+
+// A folder made at FT_NAME (`out_len`), on the volume mounted
+fn ft_make_dir(out_len: i64) -> i64 {
+    if rofs_mounted() == 1 { return rofs_make_dir(FT_NAME, out_len); }
+    return fat32_mkdir(FT_NAME, out_len);
+}
+
+// The next piece of the file being written, and its end
+fn ft_writer_write(buf: i64, n: i64) -> i64 {
+    if rofs_mounted() == 1 { return rofs_writer_write(buf, n); }
+    return fat_writer_write(buf, n);
+}
+
+fn ft_writer_abort() -> void {
+    if rofs_mounted() == 1 {
+        rofs_writer_abort();
+        return;
+    }
+    fat_writer_abort();
+}
+
+// ─── The destination's name on the FAT32 volume ───────────────────────────
+
+// A letter as a short name may hold it: a capital, and _ for what is not
+// allowed in one
+fn ft_short_char(c: i64) -> i64 {
+    if c >= 97 && c <= 122 { return c - 32; }
+    if c < 33 || c > 126 { return 95; }
+    if c == 46 { return 46; }
+    if c == 47 || c == 92 || c == 58 || c == 42 || c == 63 || c == 34 || c == 60 || c == 62 || c == 124 { return 95; }
+    return c;
+}
+
+// Whether the file named at `name` (`len`) is there (on the mount of the moment)
+fn ft_exists(name: i64, len: i64) -> i64 {
+    if fs_lookup(name, len) == FS_NONE { return 0; }
+    return 1;
+}
+
+// The name the copy gets on the FAT32 volume, at FT_NAME: the folder as
+// it was given, then its last part as a short name (8.3), with ~1, ~2 ...
+// added until no file has it; when the last part is empty (the name ends
+// with a slash) the source's own last part. Returns the length, or -1
+// when it cannot be made.
+fn ft_short_name(to: i64, to_len: i64, from: i64, from_len: i64) -> i64 {
+    // The source's last part, for when none is given
+    var s_last: i64 = 0;
+    var i: i64 = 0;
+    while i < from_len {
+        if p_mem_read8(from + i) == 47 { s_last = i + 1; }
+        i = i + 1;
+    }
+    // The destination's folder: up to its last slash
+    var slash: i64 = -1;
+    i = 0;
+    while i < to_len {
+        if p_mem_read8(to + i) == 47 { slash = i; }
+        i = i + 1;
+    }
+    var base_at: i64 = slash + 1;
+    var base_len: i64 = to_len - base_at;
+    var base: i64 = to + base_at;
+    if base_len == 0 {
+        base = from + s_last;
+        base_len = from_len - s_last;
+    }
+    if base_len == 0 { return -1; }
+    // The last part as the letters a short name holds, at FT_NAME + 192
+    // (200 bytes at most), and where its last dot is
+    var s: i64 = FT_NAME + 192;
+    var dot: i64 = -1;
+    var dots: i64 = 0;
+    i = 0;
+    while i < base_len && i < 200 {
+        var c: i64 = ft_short_char(p_mem_read8(base + i));
+        if c == 46 { dots = dots + 1; dot = i; }
+        p_mem_write8(s + i, c);
+        i = i + 1;
+    }
+    var n: i64 = i;
+    var stem_len: i64 = n;
+    var ext_at: i64 = n;
+    var ext_len: i64 = 0;
+    if dot > 0 {
+        stem_len = dot;
+        ext_at = dot + 1;
+        ext_len = n - ext_at;
+        if ext_len > 3 { ext_len = 3; }
+    }
+    // The folder, as it was given
+    i = 0;
+    while i < base_at {
+        p_mem_write8(FT_NAME + i, p_mem_read8(to + i));
+        i = i + 1;
+    }
+    var o: i64 = base_at;
+    // Already a short name (one dot at most, 8 before it and 3 after)? It
+    // is taken as it is
+    if dots <= 1 && stem_len >= 1 && stem_len <= 8 && ext_len <= 3 {
+        i = 0;
+        while i < stem_len { p_mem_write8(FT_NAME + o + i, p_mem_read8(s + i)); i = i + 1; }
+        o = o + stem_len;
+        if ext_len > 0 {
+            p_mem_write8(FT_NAME + o, 46);
+            o = o + 1;
+            i = 0;
+            while i < ext_len { p_mem_write8(FT_NAME + o + i, p_mem_read8(s + ext_at + i)); i = i + 1; }
+            o = o + ext_len;
+        }
+        p_mem_write8(FT_NAME + o, 0);
+        return o;
+    }
+    // Otherwise: six letters of the stem, ~ and a number, the first three
+    // of the extension
+    var six: i64 = 6;
+    if stem_len < 6 { six = stem_len; }
+    var k: i64 = 1;
+    while k < 1000000 {
+        i = 0;
+        while i < six { p_mem_write8(FT_NAME + o + i, p_mem_read8(s + i)); i = i + 1; }
+        var at: i64 = o + six;
+        p_mem_write8(FT_NAME + at, 126);
+        at = at + 1;
+        // The number's digits, the most significant first
+        var div: i64 = 1;
+        var kk: i64 = k;
+        while kk >= 10 {
+            div = div * 10;
+            kk = kk / 10;
+        }
+        kk = k;
+        while div >= 1 {
+            p_mem_write8(FT_NAME + at, 48 + ((kk / div) % 10));
+            at = at + 1;
+            div = div / 10;
+        }
+        if ext_len > 0 {
+            p_mem_write8(FT_NAME + at, 46);
+            at = at + 1;
+            i = 0;
+            while i < ext_len { p_mem_write8(FT_NAME + at + i, p_mem_read8(s + ext_at + i)); i = i + 1; }
+            at = at + ext_len;
+        }
+        p_mem_write8(FT_NAME + at, 0);
+        if ft_name_any == 1 { return at; }
+        if ft_exists(FT_NAME, at) == 0 { return at; }
+        k = k + 1;
+    }
+    return -1;
+}
+
+// ─── The copies ───────────────────────────────────────────────────────────
+
+// Whether the file named at `name` (`len`) on the volume mounted is a folder
+fn ft_is_dir(name: i64, len: i64) -> i64 {
+    if rofs_mounted() == 1 { return rofs_is_dir(name, len); }
+    if p_mem_read8(FAT_INITIALIZED) == 1 { return fat32_is_dir(name, len); }
+    return 0;
+}
+
+// To the memory filesystem: the whole of it at once. 0, or -1
+fn ft_copy_mem(kind: i64, ref: i64, size: i64, to: i64, to_len: i64) -> i64 {
+    if size > 48000 {
+        con_puts("copy: more than 48 KB, which is the most a file of the memory filesystem holds; to a FAT32 volume it goes\n");
+        return -1;
+    }
+    var got: i64 = fs_read_at(kind, ref, size, 0, LM_TOOL_FILE + 16384, 48000);
+    if got != size {
+        con_puts("copy: the source could not be read\n");
+        return -1;
+    }
+    if fs_write_file(to, to_len, LM_TOOL_FILE + 16384, size) != 0 {
+        con_puts("copy: not written: the name (after the slash) is 1 to 34 letters, not proc, and the files are 64\n");
+        return -1;
+    }
+    con_puts("copy: ");
+    print_dec(size);
+    con_puts(" bytes to ");
+    con_putn(to, to_len);
+    con_putc(10);
+    return 0;
+}
+
+// To a FAT32 volume, a stage at a time. 0, or -1. (When source and
+// destination are two volumes, the mount changes between them: see the
+// module's head.)
+fn ft_copy_fat(kind: i64, ref: i64, size: i64, from: i64, from_len: i64, to: i64, to_len: i64) -> i64 {
+    // `<disk>:name`: another disk's volume (the name may be empty: the
+    // source's own is taken)
+    if to_len >= 2 && p_mem_read8(to + 1) == 58 && p_mem_read8(to) >= 48 && p_mem_read8(to) <= 57 {
+        ft_dst_disk = p_mem_read8(to) - 48;
+        if ft_dst_disk >= blk_count() {
+            con_puts("copy: no such disk (`disks` lists them)\n");
+            return -1;
+        }
+        to = to + 2;
+        to_len = to_len - 2;
+        ft_src_disk = blk_mounted();
+        ft_src_start = blk_mount_start_block();
+        ft_src_blocks = blk_mount_blocks();
+        ft_src_rw = blk_mount_writable();
+        ft_switch = 1;
+    }
+    if ft_switch == 1 && ft_dst_disk == ft_src_disk {
+        con_puts("copy: that is the disk the source is on\n");
+        return -1;
+    }
+    if ft_mount_dst() != 0 { return -1; }
+    if rofs_mounted() == 1 {
+        // exFAT: written; ext4 and NTFS: not
+        if rofs_writable() != 1 {
+            ft_mount_src();
+            con_putz(rofs_name());
+            con_puts(" is read-only here, or the volume is mounted read-only: `mount <disk> <partition> rw`\n");
+            return -1;
+        }
+    } else {
+        if p_mem_read8(FAT_INITIALIZED) != 1 {
+            ft_mount_src();
+            con_puts("copy: the disk's volume is not FAT32 (none is mounted): /name makes a memory file\n");
+            return -1;
+        }
+        if fat32_writable() != 1 {
+            ft_mount_src();
+            con_puts("copy: the FAT32 volume is mounted read-only: `mount <disk> <partition> rw`\n");
+            return -1;
+        }
+    }
+    var out_len: i64 = ft_dest_name(to, to_len, from, from_len);
+    if out_len < 0 {
+        ft_mount_src();
+        con_puts("copy: no name could be made for the copy\n");
+        return -1;
+    }
+    // The one copying may write there (the users are a FAT32 thing)
+    if rofs_mounted() == 0 && perm_write_ok(FT_NAME, out_len) == 0 {
+        ft_mount_src();
+        con_puts("copy: not allowed for this user: you may write in your own folder (USERS\\NAME) and in USERS\\SHARED\n");
+        return -1;
+    }
+    // The folder of the name must be there, and be a folder
+    var slash: i64 = -1;
+    var i: i64 = 0;
+    while i < out_len {
+        if p_mem_read8(FT_NAME + i) == 47 { slash = i; }
+        i = i + 1;
+    }
+    if slash >= 0 {
+        if ft_is_dir(FT_NAME, slash) != 1 {
+            con_puts("copy: no such folder: ");
+            con_putn(FT_NAME, slash);
+            con_putc(10);
+                    ft_mount_src();
+            return -1;
+        }
+    }
+    // A file of that name goes first (as `>` does)
+    if ft_exists(FT_NAME, out_len) == 1 {
+        if ft_is_dir(FT_NAME, out_len) == 1 {
+            con_puts("copy: a folder has that name\n");
+            ft_mount_src();
+            return -1;
+        }
+        if rofs_mounted() == 0 {
+            if fat32_delete_file(FT_NAME, out_len) != 0 {
+                con_puts("copy: the file of that name could not be replaced\n");
+                ft_mount_src();
+                return -1;
+            }
+        }
+    }
+    var t0: i64 = timer_ticks32();
+    var at: i64 = 0;
+    var r: i64 = 0;
+    // On exFAT the file is made now and written in place (rofs.fd); on
+    // FAT32 the pieces are staged and the file made at the end
+    if rofs_mounted() == 1 {
+        r = rofs_writer_begin(FT_NAME, out_len);
+    } else {
+        fat_writer_begin();
+    }
+    while at < size && r == 0 {
+        // A stage of the source, read under its own mount, then written
+        // under the destination's
+        var got: i64 = 0;
+        if ft_mount_src() != 0 { r = -1; }
+        if r == 0 {
+            var want: i64 = size - at;
+            if want > FT_STAGE_SIZE { want = FT_STAGE_SIZE; }
+            got = fs_read_at(kind, ref, size, at, FT_STAGE, want);
+            if got <= 0 {
+                con_puts("\ncopy: the source could not be read at byte ");
+                print_dec(at);
+                con_putc(10);
+                r = -1;
+            }
+        }
+        if r == 0 {
+            if ft_mount_dst() != 0 { r = -1; } else {
+                if ft_writer_write(FT_STAGE, got) != 0 {
+                    con_puts("\ncopy: the volume has no more room (or a write failed): nothing kept\n");
+                    r = -1;
+                }
+            }
+        }
+        at = at + got;
+        if r == 0 && ft_quiet == 0 {
+            con_putc(46);
+            if ft_esc() == 1 { r = -1; con_puts("\ncopy: ended by Esc: nothing kept\n"); }
+        }
+    }
+    if r == 0 && rofs_mounted() == 0 {
+        r = fat_writer_end(FT_NAME, out_len);
+        if r == -3 { con_puts("\ncopy: the name is not of the short form\n"); }
+        if r != 0 && r != -3 { con_puts("\ncopy: the file's entry could not be written\n"); }
+    }
+    if r != 0 {
+        // Given back under the destination's own mount, never another's
+        if ft_mount_dst() == 0 { ft_writer_abort(); }
+        ft_mount_src();
+        return -1;
+    }
+    if rofs_mounted() == 1 { rofs_writer_end(); }
+    if ft_quiet == 0 { con_putc(10); }
+    // Read back and compared, byte for byte
+    var kind2: i64 = fs_lookup(FT_NAME, out_len);
+    if kind2 == FS_NONE {
+        con_puts("\ncopy: the copy is not found after writing (the disk mounted: ");
+        print_dec(blk_mounted());
+        con_puts(")\n");
+        ft_mount_src();
+        return -1;
+    }
+    var ref2: i64 = p_mem_read64(LM_FS_REF);
+    var size2: i64 = p_mem_read64(LM_FS_SIZE);
+    if size2 != size {
+        con_puts("copy: the copy is ");
+        print_dec(size2);
+        con_puts(" bytes long, the source ");
+        print_dec(size);
+        con_puts(": not trusted\n");
+        ft_mount_src();
+        return -1;
+    }
+    at = 0;
+    while at < size && r == 0 {
+        // A stage from each, each under its own mount
+        var g1: i64 = 0;
+        var g2: i64 = 0;
+        var want: i64 = size - at;
+        if want > FT_STAGE_SIZE { want = FT_STAGE_SIZE; }
+        if ft_mount_src() != 0 { r = -1; }
+        if r == 0 { g1 = fs_read_at(kind, ref, size, at, FT_STAGE, want); }
+        if r == 0 && ft_mount_dst() != 0 { r = -1; }
+        if r == 0 { g2 = fs_read_at(kind2, ref2, size2, at, FT_STAGE2, want); }
+        if r == 0 && (g1 <= 0 || g1 != g2) {
+            con_puts("\ncopy: the copy could not be read back at byte ");
+            print_dec(at);
+            con_putc(10);
+            r = -1;
+        }
+        if r == 0 {
+            i = 0;
+            while i < g1 {
+                if p_mem_read8(FT_STAGE + i) != p_mem_read8(FT_STAGE2 + i) {
+                    con_puts("\ncopy: THE COPY DIFFERS from the source at byte ");
+                    print_dec(at + i);
+                    con_putc(10);
+                    r = -1;
+                    i = g1;
+                }
+                i = i + 1;
+            }
+        }
+        at = at + g1;
+    }
+    ft_mount_src();
+    if r != 0 { return -1; }
+    if ft_quiet == 1 {
+        con_putc(46);
+        return 0;
+    }
+    con_puts("copy: ");
+    print_dec(size);
+    con_puts(" bytes from ");
+    con_putn(from, from_len);
+    con_puts(" to disk ");
+    print_dec(ft_dst_disk);
+    con_puts(", ");
+    con_putn(FT_NAME, out_len);
+    con_puts("; read back the same, in ");
+    var ms: i64 = timer_ticks32() - t0;
+    print_dec(ms / 1000);
+    con_putc(46);
+    print_dec((ms % 1000) / 100);
+    con_puts(" s\n");
+    return 0;
+}
+
+// `copy <from> <to>`
+pub fn cmd_copy(input_len: i64) -> void {
+    con_putc(10);
+    ft_split(input_len);
+    if ft_ntok < 3 {
+        con_puts("copy <from> <to>: a file copied to the FAT32 volume (a long name gets a short one), to another disk's one with <disk>: before the name, or with a slash to the memory filesystem; then read back.\ncopy <folder> <disk>:<name>: the folder with all it holds, to another disk's FAT32 volume\n");
+        return;
+    }
+    var from: i64 = INPUT_BUF_ADDR + ft_tok_start(1);
+    var from_len: i64 = ft_tok_len(1);
+    var to: i64 = INPUT_BUF_ADDR + ft_tok_start(2);
+    var to_len: i64 = ft_tok_len(2);
+    var kind: i64 = fs_lookup(from, from_len);
+    if kind == FS_NONE {
+        con_puts("copy: no such file: ");
+        con_putn(from, from_len);
+        con_putc(10);
+        return;
+    }
+    if kind == FS_PROC {
+        con_puts("copy: not a file of a volume or of the memory filesystem\n");
+        return;
+    }
+    if ft_is_dir(from, from_len) == 1 {
+        // With everything in it, to another disk's FAT32 volume
+        if kind != FS_DISK || to_len < 2 || p_mem_read8(to + 1) != 58 || p_mem_read8(to) < 48 || p_mem_read8(to) > 57 {
+            con_puts("copy: a folder is copied to another disk's FAT32 volume: copy <folder> <disk>:<name> (`disks` lists them)\n");
+            return;
+        }
+        ft_switch = 0;
+        ft_quiet = 1;
+        ft_copy_tree(from, from_len, to, to_len);
+        ft_quiet = 0;
+        ft_switch = 0;
+        return;
+    }
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    var size: i64 = p_mem_read64(LM_FS_SIZE);
+    if p_mem_read8(to) == 47 {
+        ft_copy_mem(kind, ref, size, to, to_len);
+        return;
+    }
+    // (When the name is another disk's, the mount is left as it was
+    // after the copy: ft_switch is reset here, so that the next copy
+    // starts clean)
+    ft_switch = 0;
+    ft_copy_fat(kind, ref, size, from, from_len, to, to_len);
+    ft_switch = 0;
+}
+
+// ─── A folder, with all it holds ──────────────────────────────────────────
+
+// `len` bytes of text at `text` added to the names' pages, as [its length
+// (two bytes), its letters, 0]: where it is, or -1 (the pages are full)
+fn ft_arena_text(text: i64, len: i64) -> i64 {
+    if len > 1000 { return -1; }
+    if ft_arena + 3 + len > ft_list + FT_LIST_SIZE { return -1; }
+    var at: i64 = ft_arena;
+    p_mem_write16(at, len);
+    var i: i64 = 0;
+    while i < len {
+        p_mem_write8(at + 2 + i, p_mem_read8(text + i));
+        i = i + 1;
+    }
+    p_mem_write8(at + 2 + len, 0);
+    ft_arena = at + 3 + len;
+    return at;
+}
+
+// The text at `at` (as ft_arena_text keeps it): where its letters are, and
+// how many
+fn ft_text(at: i64) -> i64 { return at + 2; }
+fn ft_text_len(at: i64) -> i64 { return p_mem_read16(at); }
+
+// The folder whose path is the `len` bytes at `path`, on the volume
+// mounted: its names added to the pages from ft_arena, each as [whether a
+// folder, the name's length, the name, 0]. 0, or -1. (A listing cut short
+// — more names than the pages hold, or one the volume would not give — is
+// said, and what was listed is copied.)
+fn ft_list_folder(path: i64, len: i64) -> i64 {
+    if fs_dir_open(path, len) != 0 {
+        con_puts("\ncopy: the folder's names could not be read: ");
+        con_putn(path, len);
+        con_putc(10);
+        return -1;
+    }
+    var counted: i64 = 0;
+    while true {
+        var n: i64 = fs_dir_next(FT_ENT);
+        if n < 0 {
+            con_puts("\ncopy: the names of ");
+            con_putn(path, len);
+            con_puts(" could not be read past the first ");
+            print_dec(counted);
+            con_puts(": the rest of that folder is not copied\n");
+            return 0;
+        }
+        if n == 0 { return 0; }
+        if ft_arena + 3 + n > ft_list + FT_LIST_SIZE - 4096 {
+            con_puts("\ncopy: more names than the copy holds at once in ");
+            con_putn(path, len);
+            con_puts(": the rest of that folder is not copied (copy it in parts)\n");
+            return 0;
+        }
+        var d: i64 = 0;
+        if fs_entry_dir() == 1 { d = 1; }
+        p_mem_write8(ft_arena, d);
+        p_mem_write8(ft_arena + 1, n);
+        var i: i64 = 0;
+        while i < n {
+            p_mem_write8(ft_arena + 2 + i, p_mem_read8(FT_ENT + i));
+            i = i + 1;
+        }
+        p_mem_write8(ft_arena + 2 + n, 0);
+        ft_arena = ft_arena + 3 + n;
+        counted = counted + 1;
+    }
+    return 0;
+}
+
+// The path of the file named by the `nlen` bytes at `name` inside the
+// folder whose path is the text at `folder` (none when 0), as text at
+// `out`: its length, or -1 (too long for `out`, 1024 bytes)
+fn ft_join(out: i64, folder: i64, name: i64, nlen: i64) -> i64 {
+    var n: i64 = 0;
+    if folder != 0 {
+        n = ft_text_len(folder);
+        var i: i64 = 0;
+        while i < n {
+            p_mem_write8(out + i, p_mem_read8(ft_text(folder) + i));
+            i = i + 1;
+        }
+        // (A destination's path ends with a slash already)
+        if p_mem_read8(out + n - 1) != 47 {
+            p_mem_write8(out + n, 47);
+            n = n + 1;
+        }
+    }
+    if n + nlen > 1000 { return -1; }
+    var j: i64 = 0;
+    while j < nlen {
+        p_mem_write8(out + n + j, p_mem_read8(name + j));
+        j = j + 1;
+    }
+    p_mem_write8(out + n + nlen, 0);
+    return n + nlen;
+}
+
+// On the destination's volume (mounted writable), a folder for the source's
+// folder `name` (`nlen` bytes) inside the one whose path there is the text
+// at `prefix` (ending with a slash; none when 0): the path it has, at
+// FT_NAME, its length; -1 when there is none and none could be made
+fn ft_dir_for(prefix: i64, name: i64, nlen: i64) -> i64 {
+    var plen: i64 = 0;
+    if prefix != 0 {
+        plen = ft_text_len(prefix);
+        var i: i64 = 0;
+        while i < plen {
+            p_mem_write8(FT_TO + i, p_mem_read8(ft_text(prefix) + i));
+            i = i + 1;
+        }
+    }
+    if plen + nlen > 900 {
+        con_puts("\ncopy: the path is too long for the FAT32 volume\n");
+        return -1;
+    }
+    var j: i64 = 0;
+    while j < nlen {
+        p_mem_write8(FT_TO + plen + j, p_mem_read8(name + j));
+        j = j + 1;
+    }
+    // The first name of the short form (on exFAT: the name itself): a
+    // folder of it is the one wanted
+    ft_name_any = 1;
+    var out_len: i64 = ft_dest_name(FT_TO, plen + nlen, name, nlen);
+    ft_name_any = 0;
+    if out_len < 0 { return -1; }
+    if ft_exists(FT_NAME, out_len) == 1 {
+        if ft_is_dir(FT_NAME, out_len) == 1 { return out_len; }
+        // A file has that name: the folder takes the first free one
+        out_len = ft_short_name(FT_TO, plen + nlen, name, nlen);
+        if out_len < 0 { return -1; }
+    }
+    var r: i64 = ft_make_dir(out_len);
+    if r != 0 {
+        if ft_is_dir(FT_NAME, out_len) != 1 {
+            con_puts("\ncopy: a folder could not be made on the destination: ");
+            con_putn(FT_NAME, out_len);
+            con_putc(10);
+            return -1;
+        }
+    }
+    return out_len;
+}
+
+// `copy <folder> <disk>:<name>`: the folder on the volume mounted, with
+// everything in it, to the FAT32 volume of another disk. The files copied,
+// or -1
+fn ft_copy_tree(from: i64, from_len: i64, to: i64, to_len: i64) -> i64 {
+    var t0: i64 = timer_ticks32();
+    if ft_dst_disk >= blk_count() {
+        con_puts("copy: no such disk (`disks` lists them)\n");
+        return -1;
+    }
+    if ft_list == 0 { ft_list = vm_alloc_pages(32); }
+    if ft_list == 0 {
+        con_puts("copy: no pages for the folder's names\n");
+        return -1;
+    }
+    ft_arena = ft_list;
+    // The destination's disk (the name after it: <disk>:<name>), and the
+    // source's mount, to be put back
+    ft_dst_disk = p_mem_read8(to) - 48;
+    ft_src_disk = blk_mounted();
+    ft_src_start = blk_mount_start_block();
+    ft_src_blocks = blk_mount_blocks();
+    ft_src_rw = blk_mount_writable();
+    ft_switch = 1;
+    if ft_dst_disk == ft_src_disk {
+        con_puts("copy: that is the disk the source is on\n");
+        return -1;
+    }
+    // The folder itself: its names, and where it goes
+    var src0: i64 = ft_arena_text(from, from_len);
+    if src0 < 0 { con_puts("copy: the path is too long\n"); return -1; }
+    var start: i64 = ft_arena;
+    if ft_list_folder(from, from_len) != 0 { return -1; }
+    var end: i64 = ft_arena;
+    if ft_mount_dst() != 0 { return -1; }
+    var top_len: i64 = ft_dir_for(0, to + 2, to_len - 2);
+    if top_len < 0 { ft_mount_src(); return -1; }
+    var top_name: i64 = ft_arena_text(FT_NAME, top_len);
+    if top_name < 0 { ft_mount_src(); con_puts("copy: no room for the folder's path\n"); return -1; }
+    // Every path below it ends with a slash
+    p_mem_write8(ft_text(top_name) + top_len, 47);
+    p_mem_write8(ft_text(top_name) + top_len + 1, 0);
+    p_mem_write16(top_name, top_len + 1);
+    ft_arena = top_name + 3 + top_len + 1;
+    ft_mount_src();
+    // The place in the tree: each folder's names still to go, and the two
+    // paths of it
+    p_mem_write64(FT_STACK, start);
+    p_mem_write64(FT_STACK + 8, end);
+    p_mem_write64(FT_STACK + 16, src0);
+    p_mem_write64(FT_STACK + 24, top_name);
+    var depth: i64 = 1;
+    var files: i64 = 0;
+    var bytes: i64 = 0;
+    var failed: i64 = 0;
+    var stopped: i64 = 0;
+    while depth > 0 && stopped == 0 {
+        var f: i64 = FT_STACK + (depth - 1) * 32;
+        var e: i64 = p_mem_read64(f);
+        if e >= p_mem_read64(f + 8) {
+            // This folder is done: back to the one holding it
+            depth = depth - 1;
+            continue;
+        }
+        var nlen: i64 = p_mem_read8(e + 1);
+        p_mem_write64(f, e + 3 + nlen);
+        if ft_esc() == 1 {
+            con_puts("\ncopy: ended by Esc\n");
+            stopped = 1;
+        } else {
+            // (The source is mounted: the last copy or listing left it so)
+            var slen: i64 = ft_join(FT_SRC, p_mem_read64(f + 16), e + 2, nlen);
+            if slen < 0 {
+                con_puts("\ncopy: a path is too long\n");
+                failed = failed + 1;
+            } else {
+                if p_mem_read8(e) == 1 {
+                    // A folder: its names first, then its own on the other disk
+                    if depth >= FT_LEVELS {
+                        con_puts("\ncopy: deeper than 16 folders: ");
+                        con_putn(FT_SRC, slen);
+                        con_puts(" is not copied\n");
+                        failed = failed + 1;
+                    } else {
+                        var sub_start: i64 = ft_arena;
+                        if ft_list_folder(FT_SRC, slen) == 0 {
+                            var sub_end: i64 = ft_arena;
+                            var sub_src: i64 = ft_arena_text(FT_SRC, slen);
+                            var made: i64 = -1;
+                            var sub_dst: i64 = -1;
+                            if sub_src >= 0 && ft_mount_dst() == 0 {
+                                made = ft_dir_for(p_mem_read64(f + 24), e + 2, nlen);
+                                if made >= 0 {
+                                    sub_dst = ft_arena_text(FT_NAME, made);
+                                    if sub_dst >= 0 {
+                                        p_mem_write8(ft_text(sub_dst) + made, 47);
+                                        p_mem_write8(ft_text(sub_dst) + made + 1, 0);
+                                        p_mem_write16(sub_dst, made + 1);
+                                        ft_arena = sub_dst + 3 + made + 1;
+                                    }
+                                }
+                                ft_mount_src();
+                            }
+                            if sub_dst < 0 {
+                                failed = failed + 1;
+                            } else {
+                                depth = depth + 1;
+                                var g: i64 = FT_STACK + (depth - 1) * 32;
+                                p_mem_write64(g, sub_start);
+                                p_mem_write64(g + 8, sub_end);
+                                p_mem_write64(g + 16, sub_src);
+                                p_mem_write64(g + 24, sub_dst);
+                            }
+                        } else {
+                            failed = failed + 1;
+                        }
+                    }
+                } else {
+                    // A file
+                    var kind: i64 = fs_lookup(FT_SRC, slen);
+                    if kind == FS_NONE {
+                        con_puts("\ncopy: no such file (any more): ");
+                        con_putn(FT_SRC, slen);
+                        con_putc(10);
+                        failed = failed + 1;
+                    } else {
+                        p_mem_write8(FT_TO, 48 + ft_dst_disk);
+                        p_mem_write8(FT_TO + 1, 58);
+                        var dlen: i64 = ft_join(FT_TO + 2, p_mem_read64(f + 24), e + 2, nlen);
+                        if dlen < 0 {
+                            con_puts("\ncopy: a path is too long\n");
+                            failed = failed + 1;
+                        } else {
+                            var size: i64 = p_mem_read64(LM_FS_SIZE);
+                            if ft_copy_fat(kind, p_mem_read64(LM_FS_REF), size, FT_SRC, slen, FT_TO, dlen + 2) == 0 {
+                                files = files + 1;
+                                bytes = bytes + size;
+                            } else {
+                                failed = failed + 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    con_putc(10);
+    con_puts("copy: ");
+    print_dec(files);
+    con_puts(" files, ");
+    print_dec(bytes);
+    con_puts(" bytes, from ");
+    con_putn(from, from_len);
+    con_puts(" to disk ");
+    print_dec(ft_dst_disk);
+    con_puts(", ");
+    con_putn(to + 2, to_len - 2);
+    if failed > 0 {
+        con_puts("; ");
+        print_dec(failed);
+        con_puts(" not copied (said above)");
+    }
+    if stopped == 1 { con_puts("; ended by Esc"); }
+    con_puts("; in ");
+    var ms: i64 = timer_ticks32() - t0;
+    print_dec(ms / 1000);
+    con_putc(46);
+    print_dec((ms % 1000) / 100);
+    con_puts(" s\n");
+    if failed > 0 || stopped == 1 { return -1; }
+    return files;
+}
+
+// ─── Esc ──────────────────────────────────────────────────────────────────
+
+// Whether Esc was pressed since the last look (the ring is emptied up to
+// it, as kbd_take_esc does): 1, or 0. The other keys typed meanwhile stay
+// in the ring for the shell: a copy is long, and what was typed after it
+// must not be lost.
+fn ft_esc() -> i64 {
+    var tail: i64 = p_mem_read8(SCANCODE_TAIL);
+    var head: i64 = p_mem_read8(SCANCODE_HEAD);
+    while tail != head {
+        var next: i64 = tail + 1;
+        if next >= SCANCODE_SIZE { next = 0; }
+        if p_mem_read64(SCANCODE_BUF + tail * 8) == 0x01 {
+            p_mem_write8(SCANCODE_TAIL, next);
+            return 1;
+        }
+        tail = next;
+    }
+    return 0;
+}

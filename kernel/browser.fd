@@ -1,0 +1,1338 @@
+// kernel/browser.fd — the browser: pages on the screen, their links followed
+//
+//   browse [address]    a page on the graphics screen. Without an address,
+//                       a page of its own that says how it is used
+//
+// The page is fetched into memory (webget.fd), laid out (webdoc.fd), and
+// drawn on the framebuffer a screen at a time: white page, black text,
+// headings (the largest at twice the size), lists, tables, links in blue
+// with a line under them, quotations in gray, program text as it is, rules,
+// and JPEG and PNG images in their places. A bar at the bottom has the
+// address, a message when there is one, and which link is chosen.
+//
+// The keys: Down and Up a few lines; PageDown and PageUp (and Space) a page;
+// Home and End; Tab or Right the next link, Left the one before; Enter
+// follows the link chosen; Backspace (or B) the page before, F the one
+// after; U asks for an address; R fetches the page again; H the browser's
+// own page; Esc leaves.
+//
+// What there is not: JavaScript, style sheets, forms, frames, video, a
+// mouse, cookies, a history kept from one run to the next, tabs, and any
+// character beyond ASCII (the kernel's font has no others). The fingerprint
+// of the browser is the same for every user: one user agent, one client.
+//
+// What was checked: the layout in a Python model of the same functions (on a
+// written page, a broken one, and one generated of 485 KB). Nothing of the
+// browser was run.
+
+module browser;
+
+use layout;
+use console;
+use keyboard;
+use fs;
+use user;
+use vm;
+use framebuffer;
+use jpeg;
+use png;
+use webget;
+use webdoc;
+use mouse;
+use clipboard;
+
+const BR_BAR: i64 = 24;                 // the bar at the bottom
+const BR_HIST: i64 = 32;                // pages remembered
+const BR_ISRC_PAGES: i64 = 256;         // 1 MB for an image being fetched
+const BR_IMG_MAX: i64 = 12;             // images loaded for a page
+const BR_IMG_H: i64 = 600;              // an image's greatest height on the page
+
+const COL_TEXT: i64 = 0x111111;
+const COL_LINK: i64 = 0x0000EE;
+const COL_OWN: i64 = 0x606060;
+const COL_GRAY: i64 = 0x505050;
+const COL_CODE: i64 = 0x006000;
+const COL_HEAD: i64 = 0x000000;
+const COL_PAGE: i64 = 0xFFFFFF;
+const COL_BAR: i64 = 0x1F2937;
+const COL_BAR_TEXT: i64 = 0xF9FAFB;
+const COL_MSG: i64 = 0xFCD34D;
+const COL_SEL: i64 = 0xFDE68A;
+const COL_RULE: i64 = 0x9CA3AF;
+const COL_TRACK: i64 = 0xE5E7EB;
+const COL_THUMB: i64 = 0x6B7280;
+
+// Two pages of the browser's own: [0] a message (512)  [512] the address
+// being typed (512)  [1024] an address made absolute (2048)  [3072] a cell
+// of 8 bytes  [4096] the page's address (2048)  [6144] the page's base
+// address (2048)
+const BR_MSG: i64 = 0;
+const BR_INPUT: i64 = 512;
+const BR_ABS: i64 = 1024;
+const BR_CELL: i64 = 3072;
+const BR_URL: i64 = 4096;
+const BR_BASE: i64 = 6144;
+
+var br_m: i64 = 0;
+var br_hist: i64 = 0;
+var br_isrc: i64 = 0;
+var br_hist_n: i64 = 0;
+var br_hist_pos: i64 = -1;
+var br_in_hist: i64 = 0;
+var br_msg_len: i64 = 0;
+var br_url_len: i64 = 0;
+var br_base_len: i64 = 0;
+var br_w: i64 = 0;
+var br_h: i64 = 0;
+var br_scroll: i64 = 0;
+var br_sel: i64 = -1;
+var br_doc_h: i64 = 0;
+var br_prompting: i64 = 0;
+var br_status: i64 = 0;
+var br_q: i64 = 0;            // a page: the query a form sends, and a history file
+var br_prev_left: i64 = 0;    // the mouse's left button at the look before
+var br_mx: i64 = 0;           // where a click was
+var br_my: i64 = 0;
+var br_fent: i64 = -1;        // the entry of the field edited last
+
+fn br_r64(at: i64) -> i64 {
+    return p_mem_read64(at);
+}
+
+// A text copied (at most max - 1 characters, a 0 after): how many
+fn br_copy(dst: i64, src: i64, len: i64, max: i64) -> i64 {
+    var n: i64 = len;
+    if n > max - 1 { n = max - 1; }
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(dst + i, p_mem_read8(src + i));
+        i = i + 1;
+    }
+    p_mem_write8(dst + n, 0);
+    return n;
+}
+
+// The length of a text ending in 0, at most max
+fn br_len(at: i64, max: i64) -> i64 {
+    var n: i64 = 0;
+    while n < max && p_mem_read8(at + n) != 0 { n = n + 1; }
+    return n;
+}
+
+// Whether the text begins with the literal
+fn br_starts(at: i64, len: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while p_mem_read8(lit + i) != 0 {
+        if i >= len { return 0; }
+        if p_mem_read8(at + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// ─── drawing ──────────────────────────────────────────────────────────────
+
+// One pixel of the page, clipped to the page's area (not the bar)
+fn br_px(x: i64, y: i64, color: i64) -> void {
+    if x < 0 || y < 0 { return; }
+    if x >= br_w { return; }
+    if y >= br_h - BR_BAR { return; }
+    p_mem_write32(LM_GFX_BACKBUF + (y * br_w + x) * 4, color);
+}
+
+fn br_fill(x: i64, y: i64, w: i64, h: i64, color: i64) -> void {
+    var yy: i64 = y;
+    while yy < y + h {
+        var xx: i64 = x;
+        while xx < x + w {
+            br_px(xx, yy, color);
+            xx = xx + 1;
+        }
+        yy = yy + 1;
+    }
+}
+
+fn br_color_of(index: i64) -> i64 {
+    if index == 1 { return COL_LINK; }
+    if index == 2 { return COL_OWN; }
+    if index == 3 { return COL_GRAY; }
+    if index == 4 { return COL_CODE; }
+    if index == 5 { return COL_HEAD; }
+    return COL_TEXT;
+}
+
+// A glyph of the font at (x, y), `scale` times, in the colour: only its set
+// bits are drawn
+fn br_glyph(x: i64, y: i64, c: i64, scale: i64, color: i64) -> void {
+    if c < 32 || c > 127 { c = 32; }
+    var font: i64 = FB_FONT_ADDR + (c - 32) * 16;
+    var row: i64 = 0;
+    while row < 16 {
+        var bits: i64 = p_mem_read8(font + row);
+        if bits != 0 {
+            var col: i64 = 0;
+            while col < 8 {
+                if (bits & (0x80 >> col)) != 0 {
+                    if scale == 1 {
+                        br_px(x + col, y + row, color);
+                    } else {
+                        var sy: i64 = 0;
+                        while sy < scale {
+                            var sx: i64 = 0;
+                            while sx < scale {
+                                br_px(x + col * scale + sx, y + row * scale + sy, color);
+                                sx = sx + 1;
+                            }
+                            sy = sy + 1;
+                        }
+                    }
+                }
+                col = col + 1;
+            }
+        }
+        row = row + 1;
+    }
+}
+
+// Text at (x, y): `len` characters from `at`. Where it ends
+fn br_text(x: i64, y: i64, at: i64, len: i64, scale: i64, color: i64, bold: i64, under: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(at + i);
+        br_glyph(x + i * 8 * scale, y, c, scale, color);
+        if bold == 1 {
+            br_glyph(x + i * 8 * scale + 1, y, c, scale, color);
+        }
+        i = i + 1;
+    }
+    if under == 1 {
+        br_fill(x, y + 16 * scale - 1, len * 8 * scale, 1, color);
+    }
+    return x + len * 8 * scale;
+}
+
+// A text of the program's own
+fn br_lit(x: i64, y: i64, lit: i64, color: i64) -> i64 {
+    return br_text(x, y, lit, br_len(lit, 200), 1, color, 0, 0);
+}
+
+// A number
+fn br_num(x: i64, y: i64, n: i64, color: i64) -> i64 {
+    var digits: i64 = 1;
+    var p: i64 = 10;
+    while p <= n && digits < 12 {
+        digits = digits + 1;
+        p = p * 10;
+    }
+    var i: i64 = digits;
+    var v: i64 = n;
+    while i > 0 {
+        i = i - 1;
+        br_glyph(x + i * 8, y, 48 + (v % 10), 1, color);
+        v = v / 10;
+    }
+    return x + digits * 8;
+}
+
+// An image of the page (three bytes a pixel) drawn where it is visible
+fn br_image(x: i64, y: i64, w: i64, h: i64, buf: i64) -> void {
+    var row: i64 = 0;
+    while row < h {
+        var dy: i64 = y + row;
+        if dy >= 0 {
+            if dy >= br_h - BR_BAR { return; }
+            var line: i64 = LM_GFX_BACKBUF + (dy * br_w + x) * 4;
+            var src: i64 = buf + row * w * 3;
+            var col: i64 = 0;
+            while col < w {
+                p_mem_write32(line + col * 4, (p_mem_read8(src) << 16) | (p_mem_read8(src + 1) << 8) | p_mem_read8(src + 2));
+                src = src + 3;
+                col = col + 1;
+            }
+        }
+        row = row + 1;
+    }
+}
+
+// The bar at the bottom: the address being typed, a message, or the page's
+// address and the link chosen
+fn br_bar() -> void {
+    var y: i64 = br_h - BR_BAR;
+    var back: i64 = LM_GFX_BACKBUF + y * br_w * 4;
+    var pairs: i64 = (br_w * BR_BAR) / 2;
+    var fill: i64 = (COL_BAR & 0xFFFFFFFF) * 0x100000000 + COL_BAR;
+    var i: i64 = 0;
+    while i < pairs {
+        p_mem_write64(back + i * 8, fill);
+        i = i + 1;
+    }
+    var ty: i64 = y + 4;
+    var room: i64 = (br_w - 16) / 8;
+    var x: i64 = 8;
+    if br_prompting == 1 {
+        x = br_text(x, ty, br_m + BR_MSG, br_msg_len, 1, COL_MSG, 0, 0);
+        x = br_text(x, ty, br_m + BR_INPUT, br_len(br_m + BR_INPUT, 500), 1, COL_BAR_TEXT, 0, 0);
+        br_fill(x + 1, ty, 8, 16, COL_BAR_TEXT);
+        return;
+    }
+    if br_msg_len > 0 {
+        br_text(x, ty, br_m + BR_MSG, br_msg_len, 1, COL_MSG, 0, 0);
+        return;
+    }
+    // The address, as much of it as fits before the link's place
+    var fit: i64 = room - 14;
+    if fit < 8 { fit = 8; }
+    if fit > br_url_len { fit = br_url_len; }
+    x = br_text(x, ty, br_m + BR_URL, fit, 1, COL_BAR_TEXT, 0, 0);
+    if br_status >= 400 {
+        x = br_lit(x + 8, ty, "HTTP " as i64, COL_MSG);
+        br_num(x, ty, br_status, COL_MSG);
+    }
+    if wd_links > 0 {
+        var lx: i64 = br_w - 8 - 12 * 8;
+        lx = br_lit(lx, ty, "link " as i64, COL_BAR_TEXT);
+        if br_sel >= 0 {
+            lx = br_num(lx, ty, br_sel + 1, COL_SEL);
+        } else {
+            lx = br_lit(lx, ty, "-" as i64, COL_BAR_TEXT);
+        }
+        lx = br_lit(lx, ty, "/" as i64, COL_BAR_TEXT);
+        br_num(lx, ty, wd_links, COL_BAR_TEXT);
+    }
+}
+
+// The page on the back buffer, then the screen
+fn br_paint() -> void {
+    var view_h: i64 = br_h - BR_BAR;
+    // The page: white, two pixels at a time
+    var white: i64 = (COL_PAGE & 0xFFFFFFFF) * 0x100000000 + COL_PAGE;
+    var pairs: i64 = (br_w * view_h) / 2;
+    var i: i64 = 0;
+    while i < pairs {
+        p_mem_write64(LM_GFX_BACKBUF + i * 8, white);
+        i = i + 1;
+    }
+    // What is visible
+    i = 0;
+    while i < wd_ecount {
+        var e: i64 = wd_e + i * 56;
+        var x: i64 = br_r64(e);
+        var y: i64 = br_r64(e + 8);
+        var w: i64 = br_r64(e + 16);
+        var h: i64 = br_r64(e + 24);
+        var off: i64 = br_r64(e + 32);
+        var len: i64 = br_r64(e + 40);
+        var packed: i64 = br_r64(e + 48);
+        var kind: i64 = packed & 0xFF;
+        if y + h >= br_scroll {
+            if y <= br_scroll + view_h {
+                var dy: i64 = y - br_scroll;
+                if kind == WD_TEXT {
+                    var scale: i64 = (packed >> 8) & 0xFF;
+                    var style: i64 = (packed >> 16) & 0xFFFF;
+                    var link: i64 = (packed >> 32) - 1;
+                    if link >= 0 && link == br_sel {
+                        br_fill(x, dy, w, h, COL_SEL);
+                    }
+                    br_text(x, dy, wd_t + off, len, scale, br_color_of((style >> 4) & 0xF), style & 1, (style >> 1) & 1);
+                } else if kind == WD_IMAGE {
+                    var m: i64 = wd_image_rec(off);
+                    br_image(x, dy, w, h, br_r64(m + 56));
+                } else if kind == WD_RULE {
+                    br_fill(x, dy, w, 2, COL_RULE);
+                } else {
+                    // The outline of an image not shown
+                    br_fill(x, dy, w, 1, COL_RULE);
+                    br_fill(x, dy + h - 1, w, 1, COL_RULE);
+                    br_fill(x, dy, 1, h, COL_RULE);
+                    br_fill(x + w - 1, dy, 1, h, COL_RULE);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    // Where the page is: a bar at the right edge
+    var max_scroll: i64 = br_doc_h - view_h;
+    if max_scroll < 1 { max_scroll = 1; }
+    br_fill(br_w - 8, 0, 8, view_h, COL_TRACK);
+    var thumb: i64 = view_h * view_h / br_doc_h;
+    if thumb < 24 { thumb = 24; }
+    if thumb > view_h { thumb = view_h; }
+    var ty: i64 = br_scroll * (view_h - thumb) / max_scroll;
+    if ty < 0 { ty = 0; }
+    if ty > view_h - thumb { ty = view_h - thumb; }
+    br_fill(br_w - 8, ty, 8, thumb, COL_THUMB);
+    br_bar();
+}
+
+fn br_present() -> void {
+    fb_present();
+}
+
+fn br_say(text: i64) -> void {
+    br_msg_len = br_copy(br_m + BR_MSG, text, br_len(text, 500), 512);
+}
+
+// ─── addresses and history ────────────────────────────────────────────────
+
+// Whether the address is the page shown, fragment apart
+fn br_same_page(url: i64, ulen: i64) -> i64 {
+    if wd_ecount == 0 { return 0; }
+    var a: i64 = wg_nofragment(url, ulen);
+    var b: i64 = wg_nofragment(br_m + BR_URL, br_url_len);
+    if a != b { return 0; }
+    var i: i64 = 0;
+    while i < a {
+        if p_mem_read8(url + i) != p_mem_read8(br_m + BR_URL + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// An address with a fragment (#name): the page scrolled to the name
+fn br_to_fragment(url: i64, ulen: i64) -> void {
+    var i: i64 = 0;
+    while i < ulen {
+        if p_mem_read8(url + i) == 35 {
+            var n: i64 = wd_anchor_find(url + i + 1, ulen - i - 1);
+            if n >= 0 && n < wd_ecount {
+                br_scroll = br_r64(wd_e + n * 56 + 8) - 8;
+                br_clamp_scroll();
+            }
+            return;
+        }
+        i = i + 1;
+    }
+}
+
+// The page being left goes into the history (unless it is there already),
+// and what came after it is dropped
+fn br_leave() -> void {
+    if br_hist == 0 { return; }
+    if br_in_hist == 0 {
+        br_hist_n = br_hist_pos + 1;
+        if br_hist_n >= BR_HIST {
+            // The oldest makes room
+            var i: i64 = 0;
+            while i < BR_HIST - 1 {
+                var j: i64 = 0;
+                while j < 256 {
+                    p_mem_write8(br_hist + i * 256 + j, p_mem_read8(br_hist + (i + 1) * 256 + j));
+                    j = j + 1;
+                }
+                i = i + 1;
+            }
+            br_hist_n = BR_HIST - 1;
+            br_hist_pos = br_hist_pos - 1;
+        }
+        br_copy(br_hist + br_hist_n * 256, br_m + BR_URL, br_url_len, 256);
+        br_hist_pos = br_hist_n;
+        br_hist_n = br_hist_n + 1;
+    } else {
+        br_hist_n = br_hist_pos + 1;
+    }
+    br_in_hist = 0;
+}
+
+// The page before, or the one after, in the history
+fn br_back(forward: i64) -> void {
+    if br_hist == 0 { return; }
+    var pos: i64 = br_hist_pos;
+    if forward == 0 {
+        if br_in_hist == 1 { pos = br_hist_pos - 1; }
+    } else {
+        if br_in_hist == 0 { return; }
+        pos = br_hist_pos + 1;
+    }
+    if pos < 0 || pos >= br_hist_n { return; }
+    br_hist_pos = pos;
+    br_in_hist = 1;
+    var l: i64 = br_len(br_hist + pos * 256, 255);
+    br_url_len = br_copy(br_m + BR_URL, br_hist + pos * 256, l, 2048);
+    br_load(br_m + BR_URL, br_url_len);
+}
+
+// The base address of the page: the one it names, made absolute against its
+// own address; else its own address. Its length.
+fn br_base_url() -> i64 {
+    var l: i64 = wd_base(br_m + BR_CELL);
+    if l <= 0 {
+        br_base_len = br_copy(br_m + BR_BASE, br_m + BR_URL, br_url_len, 2048);
+        return br_base_len;
+    }
+    var n: i64 = br_copy(br_m + BR_ABS, wd_u + br_r64(br_m + BR_CELL), l, 2048);
+    var r: i64 = wg_resolve(br_m + BR_URL, br_url_len, br_m + BR_ABS, n, br_m + BR_BASE);
+    if r < 0 {
+        r = br_copy(br_m + BR_BASE, br_m + BR_URL, br_url_len, 2048);
+    }
+    br_base_len = r;
+    return r;
+}
+
+// The link chosen, as an absolute address at BR_ABS. Its length, or -1
+fn br_follow() -> i64 {
+    if br_sel < 0 || br_sel >= wd_links { return -1; }
+    var hoff: i64 = wd_link_url(br_sel, br_m + BR_CELL);
+    if hoff < 0 { return -1; }
+    var hlen: i64 = br_r64(br_m + BR_CELL);
+    var n: i64 = -1;
+    if hlen > 0 {
+        n = wg_resolve(br_m + BR_BASE, br_base_len, wd_u + hoff, hlen, br_m + BR_ABS);
+    } else {
+        // A button whose form names no action: the page's own address
+        if br_url_len > 0 {
+            n = br_copy(br_m + BR_ABS, br_m + BR_URL, br_url_len, 2048);
+        }
+    }
+    var sub: i64 = wd_link_submit(br_sel);
+    if sub != 0 && n > 0 {
+        // A fragment of the action goes: the query comes after what the
+        // address already asks, or after a question mark
+        var k: i64 = 0;
+        while k < n {
+            if p_mem_read8(br_m + BR_ABS + k) == 35 { n = k; }
+            k = k + 1;
+        }
+        var sep: i64 = 63;
+        k = 0;
+        while k < n {
+            if p_mem_read8(br_m + BR_ABS + k) == 63 { sep = 38; }
+            k = k + 1;
+        }
+        var ql: i64 = wd_form_query(sub - 1, wd_link_submit_count(br_sel), br_q, 3000);
+        if ql >= 0 {
+            if n + 1 + ql > 2047 { ql = 2046 - n; }
+            if ql > 0 {
+                p_mem_write8(br_m + BR_ABS + n, sep);
+                k = 0;
+                while k < ql {
+                    p_mem_write8(br_m + BR_ABS + n + 1 + k, p_mem_read8(br_q + k));
+                    k = k + 1;
+                }
+                n = n + 1 + ql;
+            }
+        }
+    }
+    return n;
+}
+
+// A page saying that nothing came
+fn br_error_page() -> void {
+    var p: i64 = wg_buf;
+    var n: i64 = 0;
+    var part: i64 = "<html><head><title>Not fetched</title></head><body><h1>The page could not be fetched</h1><p>" as i64;
+    var i: i64 = 0;
+    while p_mem_read8(part + i) != 0 {
+        p_mem_write8(p + n, p_mem_read8(part + i));
+        n = n + 1;
+        i = i + 1;
+    }
+    i = 0;
+    while i < br_url_len && n < 1500 {
+        p_mem_write8(p + n, p_mem_read8(br_m + BR_URL + i));
+        n = n + 1;
+        i = i + 1;
+    }
+    i = 0;
+    part = "</p><p>" as i64;
+    while p_mem_read8(part + i) != 0 {
+        p_mem_write8(p + n, p_mem_read8(part + i));
+        n = n + 1;
+        i = i + 1;
+    }
+    var why: i64 = wg_why_text(br_m + BR_MSG);
+    br_msg_len = 0;
+    i = 0;
+    while i < why && n < 1800 {
+        p_mem_write8(p + n, p_mem_read8(br_m + BR_MSG + i));
+        n = n + 1;
+        i = i + 1;
+    }
+    i = 0;
+    part = "</p><p>Press Backspace for the page before, or U for another address.</p></body></html>" as i64;
+    while p_mem_read8(part + i) != 0 {
+        p_mem_write8(p + n, p_mem_read8(part + i));
+        n = n + 1;
+        i = i + 1;
+    }
+    wg_len = n;
+    wg_status = 0;
+}
+
+// The browser's own page
+fn br_home_page() -> void {
+    var p: i64 = wg_buf;
+    var part: i64 = "<html><head><title>Fides OS</title></head><body><h1>Fides OS Browser</h1><p>The keys: Down and Up scroll a few lines; PageDown and PageUp (and Space) a page; Home and End; Tab or Right chooses the next link, Left the one before; Enter follows the link chosen; Backspace (or B) goes back, F forward; U asks for an address; R fetches the page again; H shows this page; Esc leaves the browser. A click follows a link, and a click in the scroll bar turns a page; E fills the next field of a form, which is sent as the query of its address when its button is chosen.</p><p>What it shows: text, headings, lists, tables, links, and JPEG and PNG images. What it does not have: JavaScript, style sheets, frames, video, cookies, tabs, password fields (they are not kept), POST forms; a check box or a radio button is shown, not set. A page made with those shows less than its makers meant. Characters beyond ASCII are written as their nearest ASCII.</p><h2>Addresses</h2><p>Type one with U, for example https://example.com/ . A name without http:// or https:// is a file of the volume mounted.</p><h2>Places to start</h2><ul><li><a href=\"https://example.com/\">example.com</a>, the simplest page there is</li><li><a href=\"https://www.wikipedia.org/\">Wikipedia</a></li></ul>" as i64;
+    var n: i64 = 0;
+    while p_mem_read8(part + n) != 0 {
+        p_mem_write8(p + n, p_mem_read8(part + n));
+        n = n + 1;
+    }
+    n = n + br_home_links(p + n, "Bookmarks" as i64, "BOOKMARKS.TXT" as i64, 60, 0);
+    n = n + br_home_links(p + n, "Where you have been" as i64, "HISTORY.TXT" as i64, 30, 1);
+    var end: i64 = "</body></html>" as i64;
+    var e: i64 = 0;
+    while p_mem_read8(end + e) != 0 {
+        p_mem_write8(p + n + e, p_mem_read8(end + e));
+        e = e + 1;
+    }
+    wg_len = n + e;
+    wg_status = 200;
+}
+
+// ─── images ───────────────────────────────────────────────────────────────
+
+fn br_free_images() -> void {
+    var i: i64 = 0;
+    while i < wd_images {
+        var m: i64 = wd_image_rec(i);
+        var buf: i64 = br_r64(m + 56);
+        if buf != 0 {
+            var pages: i64 = (br_r64(m + 40) * br_r64(m + 48) * 3 + 4095) / 4096;
+            if pages < 1 { pages = 1; }
+            var k: i64 = 0;
+            while k < pages {
+                vm_free_page(buf + k * 4096);
+                k = k + 1;
+            }
+        }
+        p_mem_write64(m + 32, 0);
+        p_mem_write64(m + 56, 0);
+        i = i + 1;
+    }
+    wd_images = 0;
+}
+
+// The image number `idx` fetched, decoded and made the right size. 0 when
+// it is ready to be laid out
+fn br_load_image(idx: i64) -> i64 {
+    var m: i64 = wd_image_rec(idx);
+    var src: i64 = wd_u + br_r64(m);
+    var slen: i64 = br_r64(m + 8);
+    var n: i64 = wg_resolve(br_m + BR_BASE, br_base_len, src, slen, br_m + BR_ABS);
+    if n <= 0 { return -1; }
+    if br_isrc == 0 {
+        br_isrc = vm_alloc_pages(BR_ISRC_PAGES);
+        if br_isrc == 0 { return -1; }
+    }
+    if wg_get_into(br_m + BR_ABS, n, br_isrc, BR_ISRC_PAGES * 4096) != 0 { return -1; }
+    var len: i64 = wg_get_last_len;
+    if len < 8 { return -1; }
+    var decoded: i64 = 0;
+    if p_mem_read8(br_isrc) == 0xFF && p_mem_read8(br_isrc + 1) == 0xD8 {
+        if jpeg_decode(br_isrc, len) == 0 { decoded = 1; }
+    } else if p_mem_read8(br_isrc) == 0x89 && p_mem_read8(br_isrc + 1) == 80 {
+        if png_decode(br_isrc, len) == 0 { decoded = 1; }
+    }
+    if decoded == 0 { return -1; }
+    var sw: i64 = j_width();
+    var sh: i64 = j_height();
+    var orient: i64 = j_orientation();
+    if sw < 1 || sh < 1 || sw > 20000 || sh > 20000 { return -1; }
+    var vw: i64 = sw;
+    var vh: i64 = sh;
+    if orient >= 5 {
+        vw = sh;
+        vh = sw;
+    }
+    var max_w: i64 = br_w - 32;
+    var dw: i64 = vw;
+    var dh: i64 = vh;
+    if dw > max_w {
+        dh = dh * max_w / dw;
+        dw = max_w;
+    }
+    if dh > BR_IMG_H {
+        dw = dw * BR_IMG_H / dh;
+        dh = BR_IMG_H;
+    }
+    if dw < 1 { dw = 1; }
+    if dh < 1 { dh = 1; }
+    var pages: i64 = (dw * dh * 3 + 4095) / 4096;
+    var buf: i64 = vm_alloc_pages(pages);
+    if buf == 0 { return -1; }
+    var sbuf: i64 = j_image_buf();
+    // Each pixel of the page's image from where it is stored (turned as the
+    // camera held it), as jpeg.fd's own showing of an image does it
+    var y: i64 = 0;
+    while y < dh {
+        var vy: i64 = y * vh / dh;
+        if vy >= vh { vy = vh - 1; }
+        var x: i64 = 0;
+        while x < dw {
+            var vx: i64 = x * vw / dw;
+            if vx >= vw { vx = vw - 1; }
+            var ix: i64 = vx;
+            var iy: i64 = vy;
+            if orient == 2 { ix = sw - 1 - vx; }
+            if orient == 3 {
+                ix = sw - 1 - vx;
+                iy = vh - 1 - vy;
+            }
+            if orient == 4 { iy = sh - 1 - vy; }
+            if orient == 5 {
+                ix = vy;
+                iy = vx;
+            }
+            if orient == 6 {
+                ix = vy;
+                iy = vw - 1 - vx;
+            }
+            if orient == 7 {
+                ix = vh - 1 - vy;
+                iy = vw - 1 - vx;
+            }
+            if orient == 8 {
+                ix = vh - 1 - vy;
+                iy = vx;
+            }
+            var from: i64 = sbuf + (iy * sw + ix) * 3;
+            var to: i64 = buf + (y * dw + x) * 3;
+            p_mem_write8(to, p_mem_read8(from));
+            p_mem_write8(to + 1, p_mem_read8(from + 1));
+            p_mem_write8(to + 2, p_mem_read8(from + 2));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    wd_image_set(idx, dw, dh, buf);
+    return 0;
+}
+
+// The images of the page that are not loaded yet (at most BR_IMG_MAX)
+fn br_load_images() -> void {
+    var loaded: i64 = 0;
+    var i: i64 = 0;
+    while i < wd_images && loaded < BR_IMG_MAX {
+        var m: i64 = wd_image_rec(i);
+        var state: i64 = br_r64(m + 32);
+        if (state & 256) != 0 && (state & 1) == 0 {
+            br_say("Fetching an image..." as i64);
+            br_paint();
+            br_present();
+            if br_load_image(i) == 0 { loaded = loaded + 1; }
+        }
+        i = i + 1;
+    }
+}
+
+// ─── the page laid out ────────────────────────────────────────────────────
+
+fn br_lay_out() -> void {
+    wd_begin(br_w);
+    wd_parse(wg_buf, wg_len);
+    wd_newline(0);
+    br_base_url();
+    br_load_images();
+    wd_begin(br_w);
+    wd_parse(wg_buf, wg_len);
+    wd_newline(0);
+    br_doc_h = wd_height();
+    if br_doc_h < br_h - BR_BAR { br_doc_h = br_h - BR_BAR; }
+    br_scroll = 0;
+    if wd_truncated == 1 {
+        br_say("The page is longer than what fits in memory: its end is not shown." as i64);
+    }
+}
+
+// The page at the address shown: fetched (unless it is the page shown,
+// asked at another place), its images, laid out. The history is not touched
+fn br_load(url: i64, ulen: i64) -> i64 {
+    var r: i64 = 0;
+    br_msg_len = 0;
+    br_sel = -1;
+    if br_same_page(url, ulen) == 1 {
+        br_url_len = br_copy(br_m + BR_URL, url, ulen, 2048);
+        br_to_fragment(url, ulen);
+        return 0;
+    }
+    br_url_len = br_copy(br_m + BR_URL, url, ulen, 2048);
+    br_scroll = 0;
+    br_status = 0;
+    br_doc_h = br_h - BR_BAR;
+    br_say("Fetching the page..." as i64);
+    br_paint();
+    br_present();
+    br_free_images();
+    r = wg_get(br_m + BR_URL, br_url_len);
+    if r != 0 {
+        br_error_page();
+    }
+    br_status = wg_status;
+    if r == 0 && br_in_hist == 0 { br_remember(); }
+    br_lay_out();
+    br_msg_len = 0;
+    return r;
+}
+
+// To another page: the one shown goes into the history, then this one
+fn br_go(url: i64, ulen: i64) -> i64 {
+    br_leave();
+    return br_load(url, ulen);
+}
+
+fn br_home() -> void {
+    br_leave();
+    br_free_images();
+    br_home_page();
+    br_url_len = br_copy(br_m + BR_URL, "fides:home" as i64, 9, 2048);
+    br_scroll = 0;
+    br_sel = -1;
+    br_status = 200;
+    br_msg_len = 0;
+    br_lay_out();
+    br_msg_len = 0;
+}
+
+// ─── keys ─────────────────────────────────────────────────────────────────
+
+fn br_clamp_scroll() -> void {
+    var max_scroll: i64 = br_doc_h - (br_h - BR_BAR);
+    if max_scroll < 0 { max_scroll = 0; }
+    if br_scroll < 0 { br_scroll = 0; }
+    if br_scroll > max_scroll { br_scroll = max_scroll; }
+}
+
+fn br_next_link(step: i64) -> void {
+    if wd_links <= 0 { return; }
+    if br_sel < 0 {
+        if step > 0 { br_sel = 0; } else { br_sel = wd_links - 1; }
+    } else {
+        br_sel = br_sel + step;
+        if br_sel >= wd_links { br_sel = 0; }
+        if br_sel < 0 { br_sel = wd_links - 1; }
+    }
+    // The first of the link's words on the screen
+    var i: i64 = 0;
+    while i < wd_ecount {
+        var e: i64 = wd_e + i * 56;
+        if ((br_r64(e + 48) >> 32) - 1) == br_sel {
+            var y: i64 = br_r64(e + 8);
+            var view_h: i64 = br_h - BR_BAR;
+            if y < br_scroll {
+                br_scroll = y - 8;
+            } else if y + 20 > br_scroll + view_h {
+                br_scroll = y + 20 - view_h;
+            }
+            i = wd_ecount;
+        }
+        i = i + 1;
+    }
+    br_clamp_scroll();
+}
+
+// ─── the browser ──────────────────────────────────────────────────────────
+
+// An address with no way said is taken to be on the Web, unless it begins
+// with a slash (a file's name). Its length.
+fn br_complete_url(url: i64, ulen: i64) -> i64 {
+    if br_starts(url, ulen, "http://" as i64) == 1 { return ulen; }
+    if br_starts(url, ulen, "https://" as i64) == 1 { return ulen; }
+    if br_starts(url, ulen, "file://" as i64) == 1 { return ulen; }
+    if ulen == 0 { return 0; }
+    if p_mem_read8(url) == 47 { return ulen; }
+    if ulen > 2047 - 8 { return -1; }
+    var k: i64 = ulen;
+    while k > 0 {
+        p_mem_write8(url + 8 + k - 1, p_mem_read8(url + k - 1));
+        k = k - 1;
+    }
+    var part: i64 = "https://" as i64;
+    k = 0;
+    while k < 8 {
+        p_mem_write8(url + k, p_mem_read8(part + k));
+        k = k + 1;
+    }
+    p_mem_write8(url + ulen + 8, 0);
+    return ulen + 8;
+}
+
+pub fn cmd_browse(input_len: i64) -> void {
+    if fb_active() == 0 {
+        con_putc(10);
+        con_puts("browse: no graphics screen (a framebuffer) to show a page on\n");
+        return;
+    }
+    if wg_alloc() != 0 || wd_alloc() != 0 {
+        con_putc(10);
+        con_puts("browse: not enough memory for the browser\n");
+        return;
+    }
+    if br_m == 0 {
+        br_m = vm_alloc_pages(2);
+        br_hist = vm_alloc_pages(2);
+        if br_m == 0 || br_hist == 0 {
+            br_m = 0;
+            con_putc(10);
+            con_puts("browse: not enough memory for the browser\n");
+            return;
+        }
+    }
+    if br_q == 0 {
+        br_q = vm_alloc_page();
+        if br_q == 0 {
+            con_putc(10);
+            con_puts("browse: not enough memory for the browser\n");
+            return;
+        }
+    }
+    br_w = fb_read64(FB_WIDTH);
+    br_h = fb_read64(FB_HEIGHT);
+    if br_w < 320 || br_h < 240 || br_w > 1024 || br_h > 1024 {
+        con_putc(10);
+        con_puts("browse: the screen is not one the browser draws on (320 to 1024 pixels each way)\n");
+        return;
+    }
+    br_hist_n = 0;
+    br_hist_pos = -1;
+    br_in_hist = 0;
+    br_msg_len = 0;
+    br_prompting = 0;
+    br_sel = -1;
+    br_scroll = 0;
+    br_status = 0;
+    br_doc_h = br_h - BR_BAR;
+    p_mem_write8(FB_CONSOLE_FLAG, 0);
+    // The address given, or the browser's own page
+    var s: i64 = 6;
+    while s < input_len && p_mem_read8(INPUT_BUF_ADDR + s) == 32 { s = s + 1; }
+    var e: i64 = input_len;
+    while e > s && p_mem_read8(INPUT_BUF_ADDR + e - 1) == 32 { e = e - 1; }
+    if e > s {
+        if e - s > 2047 { e = s + 2047; }
+        var l: i64 = br_copy(br_m + BR_URL, INPUT_BUF_ADDR + s, e - s, 2048);
+        l = br_complete_url(br_m + BR_URL, l);
+        if l >= 0 {
+            br_load(br_m + BR_URL, l);
+        }
+    } else {
+        br_home_page();
+        br_url_len = br_copy(br_m + BR_URL, "fides:home" as i64, 9, 2048);
+        br_scroll = 0;
+        br_sel = -1;
+        br_status = 200;
+        br_msg_len = 0;
+        br_lay_out();
+        br_msg_len = 0;
+    }
+    var run: i64 = 1;
+    while run == 1 {
+        br_paint();
+        br_present();
+        var sc: i64 = br_getkey();
+        if clip_ctrl_key(sc) == 1 { continue; }
+        if sc == -2 {
+            br_click();
+            continue;
+        }
+        var view_h: i64 = br_h - BR_BAR;
+        if sc == 1 || sc == 16 {
+            // Esc, or q
+            run = 0;
+        } else if sc == 0x150 {
+            br_scroll = br_scroll + 60;
+            br_clamp_scroll();
+        } else if sc == 0x148 {
+            br_scroll = br_scroll - 60;
+            br_clamp_scroll();
+        } else if sc == 0x151 || sc == 57 {
+            br_scroll = br_scroll + view_h - 40;
+            br_clamp_scroll();
+        } else if sc == 0x149 {
+            br_scroll = br_scroll - (view_h - 40);
+            br_clamp_scroll();
+        } else if sc == 0x147 {
+            br_scroll = 0;
+        } else if sc == 0x14F {
+            br_scroll = br_doc_h;
+            br_clamp_scroll();
+        } else if sc == 15 || sc == 0x14D {
+            br_msg_len = 0;
+            br_next_link(1);
+        } else if sc == 0x14B {
+            br_msg_len = 0;
+            br_next_link(-1);
+        } else if sc == 28 {
+            var n: i64 = br_follow();
+            if n >= 0 {
+                br_go(br_m + BR_ABS, n);
+            }
+        } else if sc == 14 {
+            br_back(0);
+        } else {
+            var c: i64 = scancode_to_ascii(sc);
+            if c >= 65 && c <= 90 { c = c + 32; }
+            if c == 98 {
+                br_back(0);
+            } else if c == 102 {
+                br_back(1);
+            } else if c == 117 {
+                br_prompt();
+            } else if c == 114 {
+                br_load(br_m + BR_URL, br_url_len);
+            } else if c == 101 {
+                br_edit_field();
+            } else if c == 104 {
+                br_home();
+            }
+        }
+    }
+    br_free_images();
+    fb_console_reset();
+    p_mem_write8(FB_CONSOLE_FLAG, 1);
+}
+
+// ─── the mouse ────────────────────────────────────────────────────────────
+
+// The next key (the extended ones as 0x1xx), or -2 for a click of the left
+// mouse button, where it was (br_mx, br_my). The Control keys come as they
+// are: asked of the clipboard first by whoever gets a key
+fn br_getkey() -> i64 {
+    while 1 == 1 {
+        var btns: i64 = mouse_get_buttons();
+        var left: i64 = btns & 1;
+        if left == 1 && br_prev_left == 0 {
+            br_prev_left = 1;
+            br_mx = mouse_get_x() * br_w / 640;
+            br_my = mouse_get_y() * br_h / 480;
+            return -2;
+        }
+        br_prev_left = left;
+        var sc: i64 = kbd_poll_scancode();
+        if sc >= 0 {
+            sc = kbd_process_modifiers(sc);
+            if sc >= 0 && (sc & 0xFF) < 0x80 { return sc; }
+        } else {
+            p_hlt();
+        }
+    }
+    return -1;
+}
+
+// A click: a page each way in the scroll bar; a link followed; a field edited
+fn br_click() -> void {
+    var view_h: i64 = br_h - BR_BAR;
+    if br_mx >= br_w - 8 {
+        var max_scroll: i64 = br_doc_h - view_h;
+        if max_scroll < 1 { max_scroll = 1; }
+        var thumb: i64 = view_h * view_h / br_doc_h;
+        if thumb < 24 { thumb = 24; }
+        if thumb > view_h { thumb = view_h; }
+        var ty: i64 = br_scroll * (view_h - thumb) / max_scroll;
+        if ty < 0 { ty = 0; }
+        if ty > view_h - thumb { ty = view_h - thumb; }
+        if br_my < ty {
+            br_scroll = br_scroll - (view_h - 40);
+        } else {
+            if br_my >= ty + thumb { br_scroll = br_scroll + (view_h - 40); }
+        }
+        br_clamp_scroll();
+        return;
+    }
+    var i: i64 = 0;
+    while i < wd_ecount {
+        var e: i64 = wd_e + i * 56;
+        var packed: i64 = br_r64(e + 48);
+        var kind: i64 = packed & 0xFF;
+        if kind == WD_TEXT || kind == WD_FIELD || kind == WD_IMAGE {
+            var x: i64 = br_r64(e);
+            var y: i64 = br_r64(e + 8) - br_scroll;
+            if br_mx >= x && br_mx < x + br_r64(e + 16) && br_my >= y && br_my < y + br_r64(e + 24) {
+                if kind == WD_FIELD {
+                    br_fent = i;
+                    br_edit_one(br_r64(e + 32));
+                    return;
+                }
+                var link: i64 = (packed >> 32) - 1;
+                if link >= 0 {
+                    br_sel = link;
+                    br_msg_len = 0;
+                    var n: i64 = br_follow();
+                    if n >= 0 { br_go(br_m + BR_ABS, n); }
+                    return;
+                }
+            }
+        }
+        i = i + 1;
+    }
+}
+
+// The next field of the page after the one edited last (the first when
+// none was): asked for its value
+fn br_edit_field() -> void {
+    var i: i64 = br_fent + 1;
+    var found: i64 = -1;
+    while i < wd_ecount {
+        if (br_r64(wd_e + i * 56 + 48) & 0xFF) == WD_FIELD {
+            found = i;
+            i = wd_ecount;
+        }
+        i = i + 1;
+    }
+    if found < 0 {
+        i = 0;
+        while i < wd_ecount {
+            if (br_r64(wd_e + i * 56 + 48) & 0xFF) == WD_FIELD {
+                found = i;
+                i = wd_ecount;
+            }
+            i = i + 1;
+        }
+    }
+    if found < 0 {
+        br_say("This page has no field to fill." as i64);
+        return;
+    }
+    br_fent = found;
+    var view_h: i64 = br_h - BR_BAR;
+    var y: i64 = br_r64(wd_e + found * 56 + 8);
+    if y < br_scroll + 8 {
+        br_scroll = y - 8;
+    } else {
+        if y + 20 > br_scroll + view_h { br_scroll = y + 20 - view_h; }
+    }
+    br_clamp_scroll();
+    br_edit_one(br_r64(wd_e + found * 56 + 32));
+}
+
+fn br_edit_one(idx: i64) -> void {
+    var n: i64 = br_prompt_text("Value (Enter to keep, Esc to leave it): " as i64, wd_field_value(idx), wd_field_vlen(idx));
+    if n >= 0 {
+        wd_field_set(idx, br_m + BR_INPUT, n);
+    }
+}
+
+// ─── what is typed ────────────────────────────────────────────────────────
+
+// A text typed at the bar, under a title, with what is there to begin with.
+// Its length at BR_INPUT, or -1 (Esc). Control+V pastes the clipboard
+fn br_prompt_text(title: i64, pre: i64, plen: i64) -> i64 {
+    br_prompting = 1;
+    var i: i64 = 0;
+    while i < 512 {
+        p_mem_write8(br_m + BR_INPUT + i, 0);
+        i = i + 1;
+    }
+    var len: i64 = 0;
+    if plen > 0 && pre != br_m + BR_INPUT {
+        len = br_copy(br_m + BR_INPUT, pre, plen, 500);
+    }
+    br_say(title);
+    var done: i64 = 0;
+    while done == 0 {
+        br_paint();
+        br_present();
+        var sc: i64 = br_getkey();
+        if clip_ctrl_key(sc) == 1 { continue; }
+        if sc == -2 { continue; }
+        if sc == 1 {
+            done = 2;
+        } else if sc == 28 {
+            done = 1;
+        } else if sc == 14 {
+            if len > 0 {
+                len = len - 1;
+                p_mem_write8(br_m + BR_INPUT + len, 0);
+            }
+        } else if clip_is_paste(sc) == 1 {
+            var ci: i64 = 0;
+            while ci < clip_len() && len < 480 {
+                var c: i64 = p_mem_read8(clip_buf() + ci);
+                if c >= 32 && c < 127 {
+                    p_mem_write8(br_m + BR_INPUT + len, c);
+                    len = len + 1;
+                }
+                ci = ci + 1;
+            }
+            p_mem_write8(br_m + BR_INPUT + len, 0);
+        } else {
+            var c: i64 = scancode_to_ascii(sc);
+            if c >= 32 && c < 127 && len < 480 {
+                p_mem_write8(br_m + BR_INPUT + len, c);
+                len = len + 1;
+                p_mem_write8(br_m + BR_INPUT + len, 0);
+            }
+        }
+    }
+    br_prompting = 0;
+    br_msg_len = 0;
+    if done == 1 { return len; }
+    return -1;
+}
+
+// An address typed
+fn br_prompt() -> void {
+    var len: i64 = br_prompt_text("Address (Enter to go, Esc to leave): " as i64, br_m + BR_INPUT, 0);
+    if len > 0 {
+        var l: i64 = br_complete_url(br_m + BR_INPUT, len);
+        if l >= 0 {
+            br_go(br_m + BR_INPUT, l);
+        }
+    }
+}
+
+// ─── where you have been ──────────────────────────────────────────────────
+
+// The page's address as the last line of HISTORY.TXT (up to 200 addresses:
+// the oldest go first), unless it is the last one there. Only a page of
+// the Web is remembered, and only on a volume that can be written to
+fn br_remember() -> void {
+    if br_url_len < 8 || br_url_len > 240 { return; }
+    if br_starts(br_m + BR_URL, br_url_len, "http://" as i64) != 1 && br_starts(br_m + BR_URL, br_url_len, "https://" as i64) != 1 { return; }
+    var buf: i64 = br_q;
+    user_lock = 1;
+    var k: i64 = fs_lookup("HISTORY.TXT" as i64, 11);
+    var got: i64 = 0;
+    if k != FS_NONE {
+        got = fs_read_at(k, p_mem_read64(LM_FS_REF), p_mem_read64(LM_FS_SIZE), 0, buf, 3000);
+    }
+    user_lock = 0;
+    if got < 0 { got = 0; }
+    // The last line
+    var last: i64 = got;
+    while last > 0 && p_mem_read8(buf + last - 1) != 10 { last = last - 1; }
+    if got - last == br_url_len + 1 && last + br_url_len <= got {
+        var same: i64 = 1;
+        var i: i64 = 0;
+        while i < br_url_len {
+            if p_mem_read8(buf + last + i) != p_mem_read8(br_m + BR_URL + i) { same = 0; }
+            i = i + 1;
+        }
+        if same == 1 { return; }
+    }
+    // Long: the oldest go, until the first half is left
+    if got + br_url_len + 1 > 3000 {
+        var cut: i64 = 0;
+        while cut < got && cut < 1500 {
+            while cut < got && p_mem_read8(buf + cut) != 10 { cut = cut + 1; }
+            cut = cut + 1;
+        }
+        var j: i64 = 0;
+        while cut + j < got {
+            p_mem_write8(buf + j, p_mem_read8(buf + cut + j));
+            j = j + 1;
+        }
+        got = got - cut;
+    }
+    var w: i64 = 0;
+    while w < br_url_len {
+        p_mem_write8(buf + got + w, p_mem_read8(br_m + BR_URL + w));
+        w = w + 1;
+    }
+    p_mem_write8(buf + got + w, 10);
+    user_lock = 1;
+    fs_write_file("HISTORY.TXT" as i64, 11, buf, got + w + 1);
+    user_lock = 0;
+}
+
+// The lines of a file of addresses as links under a heading, at `out` in
+// the page being made (the last `lines` of the file; from the last when
+// `newest_first` is 1): how many bytes were written
+fn br_home_links(out: i64, title: i64, fname: i64, lines: i64, newest_first: i64) -> i64 {
+    var buf: i64 = vm_alloc_pages(8);
+    if buf == 0 { return 0; }
+    user_lock = 1;
+    var k: i64 = fs_lookup(fname, br_len(fname, 32));
+    var got: i64 = 0;
+    if k != FS_NONE {
+        got = fs_read_at(k, p_mem_read64(LM_FS_REF), p_mem_read64(LM_FS_SIZE), 0, buf, 24000);
+    }
+    user_lock = 0;
+    if got <= 0 {
+        var g: i64 = 0;
+        while g < 8 {
+            vm_free_page(buf + g * 4096);
+            g = g + 1;
+        }
+        return 0;
+    }
+    var p: i64 = 0;
+    var h2: i64 = "<h2>" as i64;
+    var c: i64 = 0;
+    while p_mem_read8(h2 + c) != 0 {
+        p_mem_write8(out + p + c, p_mem_read8(h2 + c));
+        c = c + 1;
+    }
+    p = p + c;
+    c = 0;
+    while p_mem_read8(title + c) != 0 {
+        p_mem_write8(out + p + c, p_mem_read8(title + c));
+        c = c + 1;
+    }
+    p = p + c;
+    var h2e: i64 = "</h2><ul>" as i64;
+    c = 0;
+    while p_mem_read8(h2e + c) != 0 {
+        p_mem_write8(out + p + c, p_mem_read8(h2e + c));
+        c = c + 1;
+    }
+    p = p + c;
+    // Where the lines are: their ends
+    var ends: i64 = buf + 24576;
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < got && n < 700 {
+        if p_mem_read8(buf + i) == 10 {
+            p_mem_write64(ends + n * 8, i);
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    var first: i64 = 0;
+    if n > lines { first = n - lines; }
+    var count: i64 = 0;
+    while count < n - first {
+        var li: i64 = first + count;
+        if newest_first == 1 { li = n - 1 - count; }
+        var end: i64 = p_mem_read64(ends + li * 8);
+        var start: i64 = 0;
+        if li > 0 { start = p_mem_read64(ends + (li - 1) * 8) + 1; }
+        var ll: i64 = end - start;
+        while ll > 0 && (p_mem_read8(buf + start + ll - 1) == 13 || p_mem_read8(buf + start + ll - 1) == 32) { ll = ll - 1; }
+        while ll > 0 && p_mem_read8(buf + start) == 32 { start = start + 1; ll = ll - 1; }
+        var ok: i64 = 1;
+        if ll == 0 || ll > 200 { ok = 0; }
+        i = 0;
+        while i < ll {
+            var ch: i64 = p_mem_read8(buf + start + i);
+            if ch == 34 || ch == 60 || ch == 62 || ch == 38 || ch < 32 { ok = 0; }
+            i = i + 1;
+        }
+        if ok == 1 {
+            var open: i64 = "<li><a href=\"" as i64;
+            c = 0;
+            while p_mem_read8(open + c) != 0 {
+                p_mem_write8(out + p + c, p_mem_read8(open + c));
+                c = c + 1;
+            }
+            p = p + c;
+            i = 0;
+            while i < ll {
+                p_mem_write8(out + p + i, p_mem_read8(buf + start + i));
+                i = i + 1;
+            }
+            p = p + ll;
+            var close: i64 = "\"></a></li>" as i64;
+            c = 0;
+            while p_mem_read8(close + c) != 0 {
+                p_mem_write8(out + p + c, p_mem_read8(close + c));
+                c = c + 1;
+            }
+            p = p + c;
+        }
+        count = count + 1;
+    }
+    var h3: i64 = "</ul>" as i64;
+    c = 0;
+    while p_mem_read8(h3 + c) != 0 {
+        p_mem_write8(out + p + c, p_mem_read8(h3 + c));
+        c = c + 1;
+    }
+    p = p + c;
+    var f: i64 = 0;
+    while f < 8 {
+        vm_free_page(buf + f * 4096);
+        f = f + 1;
+    }
+    return p;
+}

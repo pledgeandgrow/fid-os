@@ -1,0 +1,762 @@
+// kernel/webget.fd — a page brought into memory: addresses, and the ways of
+// fetching them
+//
+//   wg_get(url, ulen)   the body at wg_buf (at most 2 MB: what fit is kept,
+//                       wg_why says 6), its length at wg_len, the HTTP status
+//                       at wg_status, and what went wrong at wg_why
+//
+// Three ways, by the address:
+//   https://   through the TLS client (tlsclient.fd): its own fetch, made to
+//              end in memory instead of the screen or a file. Redirects are
+//              followed there. Only what that client can do: TLS 1.3, the
+//              certificates of ROOTS.PEM, a host of 60 characters at most
+//   http://    plain HTTP/1.1 over a stream of tcpstream.fd, written here: a
+//              GET, a body by its length, in chunks, or to the end of the
+//              stream; up to five redirects (to https included)
+//   anything else, or file://   a file of the volume mounted (fs.fd)
+//
+// An address is split (wg_split), and a relative one is made absolute
+// against the page's (wg_resolve), as a browser does: from the server's root,
+// from the page's folder, with "." and "..", with a query, and with a
+// fragment (which is not sent: the browser looks for the name in the page).
+
+module webget;
+
+use layout;
+use console;
+use fs;
+use user;
+use vm;
+use net;
+use netproto;
+use tcpstream;
+use tlsclient;
+use socksproxy;
+
+const WG_PAGES: i64 = 512;          // 2 MB for a body
+const WG_CAP: i64 = WG_PAGES * 4096;
+const WG_URL: i64 = 2048;           // the longest address kept
+
+pub var wg_buf: i64 = 0;            // the body
+pub var wg_len: i64 = 0;
+pub var wg_cap: i64 = WG_CAP;      // how much of the body is kept (a page: 2 MB)
+pub var wg_status: i64 = 0;         // 0 when there was no HTTP answer
+pub var wg_why: i64 = 0;            // 0 none; 1 no memory; 2 the address is not one;
+                                    // 3 the name or the file was not found; 4 refused, or
+                                    // the secure connection failed; 5 no answer; 6 too big;
+                                    // 7 a way of fetching that is not had
+pub var wg_final: i64 = 0;          // the address fetched last (its length: wg_final_len)
+pub var wg_final_len: i64 = 0;
+
+var wg_m: i64 = 0;                  // two pages: the address fetched (2048), a
+                                    // scratch address (2048), a line (4096)
+const WG_SCRATCH: i64 = 2048;
+const WG_LINE: i64 = 4096;
+const WG_LINE_MAX: i64 = 4096;
+
+pub fn wg_alloc() -> i64 {
+    if wg_buf != 0 { return 0; }
+    var b: i64 = vm_alloc_pages(WG_PAGES);
+    var m: i64 = vm_alloc_pages(2);
+    if b == 0 || m == 0 { return -1; }
+    wg_buf = b;
+    wg_m = m;
+    wg_final = m;
+    return 0;
+}
+
+fn wg_c(at: i64) -> i64 {
+    return p_mem_read8(at);
+}
+
+fn wg_digit(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return 1; }
+    return 0;
+}
+
+fn wg_number(at: i64, len: i64) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len && wg_digit(wg_c(at + i)) == 1 {
+        v = v * 10 + wg_c(at + i) - 48;
+        i = i + 1;
+    }
+    return v;
+}
+
+// Whether the address begins with the text
+fn wg_starts(url: i64, ulen: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while p_mem_read8(lit + i) != 0 {
+        if i >= ulen { return 0; }
+        if wg_c(url + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// An address without its fragment (#...): its length
+pub fn wg_nofragment(url: i64, ulen: i64) -> i64 {
+    var i: i64 = 0;
+    while i < ulen {
+        if wg_c(url + i) == 35 { return i; }
+        i = i + 1;
+    }
+    return ulen;
+}
+
+// ─── addresses ────────────────────────────────────────────────────────────
+
+// An address split. At `out`: [0] the way (1 https, 2 http, 3 file, 0 a
+// file's name), [8] where its host begins (from the address), [16] the
+// host's length, [24] the port, [32] where the path begins, [40] the path's
+// length (0: the root). 0, or -1 when the address is not one.
+pub fn wg_split(url: i64, ulen: i64, out: i64) -> i64 {
+    var way: i64 = 0;
+    var at: i64 = 0;
+    var port: i64 = 0;
+    if wg_starts(url, ulen, "https://" as i64) == 1 {
+        way = 1;
+        port = 443;
+        at = 8;
+    } else if wg_starts(url, ulen, "http://" as i64) == 1 {
+        way = 2;
+        port = 80;
+        at = 7;
+    } else if wg_starts(url, ulen, "file://" as i64) == 1 {
+        // "file:///name": no host, the name is all that follows
+        p_mem_write64(out, 3);
+        p_mem_write64(out + 8, 0);
+        p_mem_write64(out + 16, 0);
+        p_mem_write64(out + 24, 0);
+        p_mem_write64(out + 32, 7);
+        p_mem_write64(out + 40, ulen - 7);
+        return 0;
+    }
+    if way == 0 {
+        // A file of the volume mounted: all of it is the name
+        p_mem_write64(out, 0);
+        p_mem_write64(out + 8, 0);
+        p_mem_write64(out + 16, 0);
+        p_mem_write64(out + 24, 0);
+        p_mem_write64(out + 32, 0);
+        p_mem_write64(out + 40, ulen);
+        return 0;
+    }
+    while at < ulen && wg_c(url + at) == 47 { at = at + 1; }
+    var host_at: i64 = at;
+    while at < ulen {
+        var c: i64 = wg_c(url + at);
+        if c == 58 || c == 47 || c == 63 || c == 35 || c == 32 { break; }
+        at = at + 1;
+    }
+    var host_len: i64 = at - host_at;
+    if host_len == 0 { return -1; }
+    if at < ulen && wg_c(url + at) == 58 {
+        at = at + 1;
+        var p0: i64 = at;
+        while at < ulen && wg_digit(wg_c(url + at)) == 1 { at = at + 1; }
+        if at == p0 { return -1; }
+        port = wg_number(url + p0, at - p0);
+        if port < 1 || port > 65535 { return -1; }
+    }
+    var path_at: i64 = at;
+    var path_len: i64 = ulen - at;
+    if at >= ulen || wg_c(url + at) != 47 {
+        // No path, or one that begins with a query or a fragment: the root
+        path_at = at;
+        path_len = 0;
+    }
+    p_mem_write64(out, way);
+    p_mem_write64(out + 8, host_at);
+    p_mem_write64(out + 16, host_len);
+    p_mem_write64(out + 24, port);
+    p_mem_write64(out + 32, path_at);
+    p_mem_write64(out + 40, path_len);
+    return 0;
+}
+
+fn wg_put(out: i64, at: i64, len: i64, pos: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len && pos < WG_URL - 1 {
+        p_mem_write8(out + pos, wg_c(at + i));
+        pos = pos + 1;
+        i = i + 1;
+    }
+    return pos;
+}
+
+fn wg_put_text(out: i64, lit: i64, pos: i64) -> i64 {
+    var i: i64 = 0;
+    while p_mem_read8(lit + i) != 0 && pos < WG_URL - 1 {
+        p_mem_write8(out + pos, p_mem_read8(lit + i));
+        pos = pos + 1;
+        i = i + 1;
+    }
+    return pos;
+}
+
+fn wg_put_number(out: i64, n: i64, pos: i64) -> i64 {
+    var digits: i64 = 1;
+    var p: i64 = 10;
+    while p <= n && digits < 8 {
+        digits = digits + 1;
+        p = p * 10;
+    }
+    var i: i64 = pos + digits;
+    var v: i64 = n;
+    while i > pos {
+        i = i - 1;
+        p_mem_write8(out + i, 48 + (v % 10));
+        v = v / 10;
+    }
+    return pos + digits;
+}
+
+// In the address at `out` (its length `len`): the path's "." and ".." done
+// away with. Its new length.
+fn wg_normalize(out: i64, len: i64) -> i64 {
+    // Where the path begins: after the host
+    var i: i64 = 0;
+    var way: i64 = 0;
+    if wg_starts(out, len, "https://" as i64) == 1 { way = 8; }
+    if wg_starts(out, len, "http://" as i64) == 1 { way = 7; }
+    i = way;
+    while i < len && wg_c(out + i) != 47 { i = i + 1; }
+    if i >= len { return len; }
+    // No further than the query or the fragment
+    var end: i64 = len;
+    var k: i64 = i;
+    while k < len {
+        var c: i64 = wg_c(out + k);
+        if c == 63 || c == 35 { end = k; break; }
+        k = k + 1;
+    }
+    var again: i64 = 1;
+    while again == 1 {
+        again = 0;
+        var p: i64 = i;
+        while p + 3 <= end {
+            if wg_c(out + p) == 47 && wg_c(out + p + 1) == 46 && wg_c(out + p + 2) == 47 {
+                // "/./": the two go
+                var q: i64 = p + 2;
+                while q < len - 2 {
+                    p_mem_write8(out + q, wg_c(out + q + 2));
+                    q = q + 1;
+                }
+                len = len - 2;
+                end = end - 2;
+                again = 1;
+                break;
+            }
+            if p + 4 <= end && wg_c(out + p) == 47 && wg_c(out + p + 1) == 46 && wg_c(out + p + 2) == 46 && wg_c(out + p + 3) == 47 {
+                // "/../": with what precedes it, if something does
+                var cut: i64 = i;
+                if p > i {
+                    cut = p - 1;
+                    while cut > i && wg_c(out + cut) != 47 { cut = cut - 1; }
+                }
+                var drop: i64 = p + 4 - cut;
+                var q2: i64 = cut;
+                while q2 < len - drop {
+                    p_mem_write8(out + q2, wg_c(out + q2 + drop));
+                    q2 = q2 + 1;
+                }
+                len = len - drop;
+                end = end - drop;
+                again = 1;
+                break;
+            }
+            p = p + 1;
+        }
+    }
+    // A "/.." at the very end
+    if end - i >= 3 && wg_c(out + end - 3) == 47 && wg_c(out + end - 2) == 46 && wg_c(out + end - 1) == 46 {
+        var cut2: i64 = end - 4;
+        while cut2 > i && wg_c(out + cut2) != 47 { cut2 = cut2 - 1; }
+        var drop2: i64 = end - cut2;
+        var q3: i64 = cut2;
+        while q3 < len - drop2 {
+            p_mem_write8(out + q3, wg_c(out + q3 + drop2));
+            q3 = q3 + 1;
+        }
+        len = len - drop2 + 1;
+        // A "/" left where it was
+        p_mem_write8(out + cut2, 47);
+    }
+    return len;
+}
+
+// The address `href` (in the page at `base`), made absolute at `out`: its
+// length, or -1 when it would not fit. `out` may be the page's own address.
+pub fn wg_resolve(base: i64, blen: i64, href: i64, hlen: i64, out: i64) -> i64 {
+    var scratch: i64 = wg_m + WG_SCRATCH;
+    var o: i64 = scratch;
+    while hlen > 0 && wg_c(href) == 32 {
+        href = href + 1;
+        hlen = hlen - 1;
+    }
+    var parts: i64 = wg_m + WG_SCRATCH + 1792;
+    if hlen == 0 {
+        o = wg_put(o, base, wg_nofragment(base, blen), 0);
+        p_mem_write8(o, 0);
+        var n0: i64 = o - scratch;
+        var i0: i64 = 0;
+        while i0 < n0 { p_mem_write8(out + i0, wg_c(scratch + i0)); i0 = i0 + 1; }
+        return n0;
+    }
+    if wg_c(href) == 35 {
+        // A fragment of this page
+        o = wg_put(o, base, wg_nofragment(base, blen), 0);
+        o = wg_put(o, href, hlen, o);
+        p_mem_write8(o, 0);
+        var n1: i64 = o - scratch;
+        var i1: i64 = 0;
+        while i1 < n1 { p_mem_write8(out + i1, wg_c(scratch + i1)); i1 = i1 + 1; }
+        return n1;
+    }
+    // A way of its own ("...://")
+    var k: i64 = 0;
+    var own: i64 = 0;
+    while k < hlen {
+        var c: i64 = wg_c(href + k);
+        if c == 58 {
+            if k + 2 < hlen && wg_c(href + k + 1) == 47 && wg_c(href + k + 2) == 47 { own = 1; }
+            break;
+        }
+        if c == 47 || c == 63 || c == 35 || c == 32 { break; }
+        k = k + 1;
+    }
+    if own == 1 {
+        if hlen >= WG_URL { return -1; }
+        var i2: i64 = 0;
+        while i2 < hlen {
+            p_mem_write8(out + i2, wg_c(href + i2));
+            i2 = i2 + 1;
+        }
+        p_mem_write8(out + hlen, 0);
+        return hlen;
+    }
+    if wg_split(base, blen, parts) != 0 { return -1; }
+    var way: i64 = p_mem_read64(parts);
+    if way == 0 || way == 3 {
+        // A file: from the folder of the page, or from the root of the volume
+        if wg_c(href) == 47 {
+            o = wg_put(o, href, hlen, 0);
+        } else {
+            var cut: i64 = blen;
+            while cut > 0 && wg_c(base + cut - 1) != 47 { cut = cut - 1; }
+            o = wg_put(o, base, cut, 0);
+            o = wg_put(o, href, hlen, o);
+        }
+    } else {
+        if wg_c(href) == 47 && hlen > 1 && wg_c(href + 1) == 47 {
+            // "//host/path": the page's way
+            if way == 1 { o = wg_put_text(o, "https:" as i64, o); } else { o = wg_put_text(o, "http:" as i64, o); }
+            o = wg_put(o, href, hlen, o);
+        } else {
+            if way == 1 { o = wg_put_text(o, "https://" as i64, o); } else { o = wg_put_text(o, "http://" as i64, o); }
+            o = wg_put(o, base + p_mem_read64(parts + 8), p_mem_read64(parts + 16), o);
+            if (way == 1 && p_mem_read64(parts + 24) != 443) || (way == 2 && p_mem_read64(parts + 24) != 80) {
+                p_mem_write8(o, 58);
+                o = wg_put_number(o, p_mem_read64(parts + 24), o + 1);
+            }
+            if wg_c(href) == 47 {
+                o = wg_put(o, href, hlen, o);
+            } else if wg_c(href) == 63 {
+                // A query for the page itself
+                var pl: i64 = p_mem_read64(parts + 40);
+                var q: i64 = 0;
+                while q < pl && wg_c(base + p_mem_read64(parts + 32) + q) != 63 { q = q + 1; }
+                p_mem_write8(o, 47);
+                o = o + 1;
+                o = wg_put(o, base + p_mem_read64(parts + 32), q, o);
+                o = wg_put(o, href, hlen, o);
+            } else {
+                // From the page's folder
+                var pat: i64 = p_mem_read64(parts + 32);
+                var plen: i64 = p_mem_read64(parts + 40);
+                var q2: i64 = 0;
+                var last: i64 = 0;
+                while q2 < plen {
+                    var c2: i64 = wg_c(base + pat + q2);
+                    if c2 == 63 || c2 == 35 { break; }
+                    if c2 == 47 { last = q2 + 1; }
+                    q2 = q2 + 1;
+                }
+                p_mem_write8(o, 47);
+                o = o + 1;
+                o = wg_put(o, base + pat, last, o);
+                o = wg_put(o, href, hlen, o);
+            }
+        }
+        p_mem_write8(o, 0);
+        o = wg_normalize(scratch, o - scratch);
+    }
+    var n: i64 = o - scratch;
+    if n >= WG_URL { return -1; }
+    var i3: i64 = 0;
+    while i3 < n {
+        p_mem_write8(out + i3, wg_c(scratch + i3));
+        i3 = i3 + 1;
+    }
+    p_mem_write8(out + n, 0);
+    return n;
+}
+
+// ─── plain HTTP ───────────────────────────────────────────────────────────
+
+// A header's value found in the line (its name, then a colon): where the
+// value begins (spaces skipped), or -1
+fn wg_header(line: i64, len: i64, name: i64) -> i64 {
+    var i: i64 = 0;
+    while p_mem_read8(name + i) != 0 {
+        if i >= len { return -1; }
+        var c: i64 = wg_c(line + i);
+        if c >= 65 && c <= 90 { c = c + 32; }
+        if c != p_mem_read8(name + i) { return -1; }
+        i = i + 1;
+    }
+    while i < len && wg_c(line + i) == 32 { i = i + 1; }
+    return i;
+}
+
+// A word in the line, letters' case aside
+fn wg_has_word(line: i64, len: i64, word: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len {
+        var j: i64 = 0;
+        var same: i64 = 1;
+        while p_mem_read8(word + j) != 0 {
+            if i + j >= len { same = 0; break; }
+            var c: i64 = wg_c(line + i + j);
+            if c >= 65 && c <= 90 { c = c + 32; }
+            if c != p_mem_read8(word + j) { same = 0; break; }
+            j = j + 1;
+        }
+        if same == 1 { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The body kept, up to the capacity. 0, or -1 when it would not fit
+fn wg_more(sid: i64, want: i64) -> i64 {
+    var left: i64 = want;
+    while left > 0 {
+        var room: i64 = wg_cap - wg_len;
+        if room <= 0 {
+            wg_why = 6;
+            return -1;
+        }
+        var ask: i64 = left;
+        if ask > room { ask = room; }
+        if ask > 8192 { ask = 8192; }
+        var got: i64 = ts_read(sid, wg_buf + wg_len, ask, 8000);
+        if got <= 0 { return -1; }
+        wg_len = wg_len + got;
+        left = left - got;
+    }
+    return 0;
+}
+
+// A datagram of the body read to the end of its line (chunked encoding)
+fn wg_skip_line(sid: i64) -> void {
+    var line: i64 = wg_m + WG_LINE;
+    ts_read_line(sid, line, 64, 8000);
+}
+
+// HTTP/1.1, plain: the address is at `url`. 0, or -1 with wg_why said
+fn wg_http(url: i64, ulen: i64, parts: i64, hops: i64) -> i64 {
+    var host: i64 = url + p_mem_read64(parts + 8);
+    var host_len: i64 = p_mem_read64(parts + 16);
+    var port: i64 = p_mem_read64(parts + 24);
+    var line: i64 = wg_m + WG_LINE;
+    var ip: i64 = ts_parse_ip(host, host_len);
+    if ip < 0 {
+        if sp_on() != 0 {
+            // Through a proxy (socksproxy.fd): the name is given to it
+            ip = 0;
+        } else {
+            ip = np_resolve(host, host_len);
+            if ip < 0 {
+                wg_why = 3;
+                return -1;
+            }
+        }
+    }
+    var sid: i64 = sp_connect(host, host_len, ip, port);
+    if sid < 0 {
+        wg_why = 5;
+        return -1;
+    }
+    // The request
+    var p: i64 = line;
+    var part: i64 = "GET " as i64;
+    var i: i64 = 0;
+    while p_mem_read8(part + i) != 0 { p_mem_write8(p + i, p_mem_read8(part + i)); i = i + 1; }
+    p = p + i;
+    var pat: i64 = p_mem_read64(parts + 32);
+    var plen: i64 = p_mem_read64(parts + 40);
+    if plen == 0 {
+        p_mem_write8(p, 47);
+        p = p + 1;
+    } else {
+        i = 0;
+        while i < plen { p_mem_write8(p + i, wg_c(url + pat + i)); i = i + 1; }
+        p = p + plen;
+    }
+    part = " HTTP/1.1\r\nHost: " as i64;
+    i = 0;
+    while p_mem_read8(part + i) != 0 { p_mem_write8(p + i, p_mem_read8(part + i)); i = i + 1; }
+    p = p + i;
+    i = 0;
+    while i < host_len { p_mem_write8(p + i, wg_c(host + i)); i = i + 1; }
+    p = p + host_len;
+    if port != 80 {
+        p_mem_write8(p, 58);
+        p = wg_put_number(line, port, p - line) + line;
+    }
+    part = "\r\nUser-Agent: FidesOS/1.0\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n" as i64;
+    i = 0;
+    while p_mem_read8(part + i) != 0 { p_mem_write8(p + i, p_mem_read8(part + i)); i = i + 1; }
+    p = p + i;
+    if ts_send(sid, line, p - line) != 0 {
+        ts_close(sid);
+        wg_why = 5;
+        return -1;
+    }
+    // The status line
+    var n: i64 = ts_read_line(sid, line, 1024, 8000);
+    if n <= 12 {
+        ts_close(sid);
+        wg_why = 5;
+        return -1;
+    }
+    wg_status = wg_number(line + 9, 3);
+    // The headers
+    var length: i64 = -1;
+    var chunked: i64 = 0;
+    var loc: i64 = wg_m + WG_SCRATCH;
+    var loc_len: i64 = 0;
+    while 1 == 1 {
+        n = ts_read_line(sid, line, WG_LINE_MAX - 1, 8000);
+        if n < 0 { break; }
+        if n == 0 { break; }
+        var at: i64 = wg_header(line, n, "content-length" as i64);
+        if at >= 0 { length = wg_number(line + at, n - at); }
+        at = wg_header(line, n, "transfer-encoding" as i64);
+        if at >= 0 && wg_has_word(line + at, n - at, "chunked" as i64) == 1 { chunked = 1; }
+        at = wg_header(line, n, "location" as i64);
+        if at >= 0 {
+            loc_len = n - at;
+            if loc_len > WG_URL - 1 { loc_len = WG_URL - 1; }
+            i = 0;
+            while i < loc_len { p_mem_write8(loc + i, wg_c(line + at + i)); i = i + 1; }
+        }
+    }
+    if (wg_status == 301 || wg_status == 302 || wg_status == 303 || wg_status == 307 || wg_status == 308) && loc_len > 0 {
+        ts_close(sid);
+        if hops >= 5 {
+            wg_why = 4;
+            return -1;
+        }
+        // To the address it sends us to (it may be https)
+        var next: i64 = wg_m + WG_SCRATCH + 1024;
+        var nl: i64 = wg_resolve(url, ulen, loc, loc_len, next);
+        if nl <= 0 {
+            wg_why = 2;
+            return -1;
+        }
+        // The new address, where it can be resolved against
+        var i4: i64 = 0;
+        while i4 < nl { p_mem_write8(loc + i4, wg_c(next + i4)); i4 = i4 + 1; }
+        p_mem_write8(loc + nl, 0);
+        return wg_fetch_inner(loc, nl, hops + 1);
+    }
+    // The body
+    if wg_status == 204 || wg_status == 304 {
+        ts_close(sid);
+        return 0;
+    }
+    var r: i64 = 0;
+    if chunked == 1 {
+        while r == 0 {
+            n = ts_read_line(sid, line, 256, 8000);
+            if n <= 0 { break; }
+            var size: i64 = 0;
+            i = 0;
+            while i < n && wg_c(line + i) != 59 {
+                var c: i64 = wg_c(line + i);
+                if c >= 97 { c = c - 87; } else if c >= 65 { c = c - 55; } else { c = c - 48; }
+                if c < 0 || c > 15 { break; }
+                size = size * 16 + c;
+                i = i + 1;
+            }
+            if size == 0 { break; }
+            r = wg_more(sid, size);
+            if r == 0 { wg_skip_line(sid); }
+        }
+    } else {
+        while length < 0 || wg_len < length {
+            var room: i64 = wg_cap - wg_len;
+            if room <= 0 {
+                wg_why = 6;
+                break;
+            }
+            var ask: i64 = room;
+            if ask > 8192 { ask = 8192; }
+            var got: i64 = ts_read(sid, wg_buf + wg_len, ask, 8000);
+            if got <= 0 { break; }
+            wg_len = wg_len + got;
+        }
+    }
+    ts_close(sid);
+    return 0;
+}
+
+// ─── the address fetched ──────────────────────────────────────────────────
+
+fn wg_keep_final(url: i64, ulen: i64) -> void {
+    var n: i64 = ulen;
+    if n > WG_URL - 1 { n = WG_URL - 1; }
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(wg_final + i, wg_c(url + i));
+        i = i + 1;
+    }
+    p_mem_write8(wg_final + n, 0);
+    wg_final_len = n;
+}
+
+fn wg_fetch_inner(url: i64, ulen: i64, hops: i64) -> i64 {
+    var parts: i64 = wg_m + WG_SCRATCH + 1792;
+    var scratch: i64 = wg_m + WG_SCRATCH + 1024;
+    var u: i64 = url;
+    var ul: i64 = ulen;
+    wg_why = 0;
+    wg_status = 0;
+    wg_len = 0;
+    // Without its fragment
+    var nf: i64 = wg_nofragment(url, ulen);
+    if nf != ulen {
+        u = scratch;
+        ul = nf;
+        if nf > WG_URL - 1 { nf = WG_URL - 1; }
+        var i: i64 = 0;
+        while i < nf { p_mem_write8(scratch + i, wg_c(url + i)); i = i + 1; }
+        p_mem_write8(scratch + nf, 0);
+        ul = nf;
+    }
+    if wg_split(u, ul, parts) != 0 {
+        wg_why = 2;
+        return -1;
+    }
+    var way: i64 = p_mem_read64(parts);
+    wg_keep_final(u, ul);
+    if way == 1 {
+        var r: i64 = fetch_to_buf(u, ul, wg_buf, wg_cap);
+        wg_len = fetch_len;
+        wg_status = fetch_status();
+        if r != 0 {
+            wg_why = 4;
+            return -1;
+        }
+        if fetch_len >= wg_cap {
+            wg_why = 6;
+        }
+        return 0;
+    }
+    if way == 2 {
+        return wg_http(u, ul, parts, hops);
+    }
+    if way == 3 {
+        // "file://" gone: the name of the file
+        var pat: i64 = p_mem_read64(parts + 32);
+        var plen: i64 = p_mem_read64(parts + 40);
+        u = u + pat;
+        ul = plen;
+        while ul > 1 && wg_c(u) == 47 {
+            u = u + 1;
+            ul = ul - 1;
+        }
+    }
+    // A file of the volume mounted
+    user_lock = 1;
+    var got: i64 = fs_read(u, ul, wg_buf, wg_cap);
+    user_lock = 0;
+    if got < 0 {
+        wg_why = 3;
+        return -1;
+    }
+    wg_len = got;
+    return 0;
+}
+
+// The address fetched: the body at wg_buf. 0 when a body is there (even an
+// error's: look at wg_status), -1 when nothing came (wg_why says why)
+pub fn wg_get(url: i64, ulen: i64) -> i64 {
+    if wg_buf == 0 {
+        if wg_alloc() != 0 {
+            wg_why = 1;
+            return -1;
+        }
+    }
+    return wg_fetch_inner(url, ulen, 0);
+}
+
+// The address fetched into another buffer, `max` bytes at most (an image's).
+// As wg_get; the page's own buffer is left as it was
+pub fn wg_get_into(url: i64, ulen: i64, buf: i64, max: i64) -> i64 {
+    var save_buf: i64 = wg_buf;
+    var save_cap: i64 = wg_cap;
+    var save_len: i64 = wg_len;
+    var save_final_len: i64 = wg_final_len;
+    if wg_buf == 0 {
+        if wg_alloc() != 0 {
+            wg_why = 1;
+            return -1;
+        }
+    }
+    wg_buf = buf;
+    wg_cap = max;
+    var r: i64 = wg_fetch_inner(url, ulen, 0);
+    var got: i64 = wg_len;
+    var st: i64 = wg_status;
+    var why: i64 = wg_why;
+    var final_len: i64 = wg_final_len;
+    // What says how the page's fetching went is the image's own here: kept
+    // apart for the caller
+    wg_buf = save_buf;
+    wg_cap = save_cap;
+    wg_len = save_len;
+    wg_final_len = save_final_len;
+    wg_get_last_status = st;
+    wg_get_last_len = got;
+    wg_get_last_why = why;
+    wg_get_last_final_len = final_len;
+    return r;
+}
+
+pub var wg_get_last_status: i64 = 0;
+pub var wg_get_last_len: i64 = 0;
+pub var wg_get_last_why: i64 = 0;
+pub var wg_get_last_final_len: i64 = 0;
+
+// Why nothing came, said in a line for the browser's screen
+pub fn wg_why_text(out: i64) -> i64 {
+    var text: i64 = "the page could not be fetched" as i64;
+    if wg_why == 1 { text = "not enough memory for a page" as i64; }
+    if wg_why == 2 { text = "the address is not one" as i64; }
+    if wg_why == 3 { text = "the name was not found (or the file is not there)" as i64; }
+    if wg_why == 4 { text = "refused, or the secure connection failed" as i64; }
+    if wg_why == 5 { text = "no answer" as i64; }
+    if wg_why == 6 { text = "the page is larger than what fits in memory (the first 2 MB are shown)" as i64; }
+    var i: i64 = 0;
+    while p_mem_read8(text + i) != 0 && i < 200 {
+        p_mem_write8(out + i, p_mem_read8(text + i));
+        i = i + 1;
+    }
+    p_mem_write8(out + i, 0);
+    return i;
+}

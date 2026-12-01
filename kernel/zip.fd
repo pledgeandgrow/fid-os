@@ -1,0 +1,445 @@
+// kernel/zip.fd — ZIP archive extractor and creator
+//
+//   unzip <archive.zip>        extracts Stored (method 0) and Deflate (method 8)
+//                              entries to the mounted volume (FAT32 / exFAT)
+//   zip <out.zip> <file>       packs <file> into a valid ZIP archive (Stored)
+
+module zip;
+
+use layout;
+use console;
+use fs;
+use vfs;
+use vm;
+use user;
+
+fn z_u16(p: i64) -> i64 {
+    return p_mem_read8(p) | (p_mem_read8(p + 1) << 8);
+}
+
+fn z_u32(p: i64) -> i64 {
+    return p_mem_read8(p) | (p_mem_read8(p + 1) << 8) | (p_mem_read8(p + 2) << 16) | (p_mem_read8(p + 3) << 24);
+}
+
+fn z_w16(p: i64, v: i64) -> void {
+    p_mem_write8(p, v & 0xFF);
+    p_mem_write8(p + 1, (v >> 8) & 0xFF);
+}
+
+fn z_w32(p: i64, v: i64) -> void {
+    p_mem_write8(p, v & 0xFF);
+    p_mem_write8(p + 1, (v >> 8) & 0xFF);
+    p_mem_write8(p + 2, (v >> 16) & 0xFF);
+    p_mem_write8(p + 3, (v >> 24) & 0xFF);
+}
+
+// IEEE 802.3 CRC-32
+pub fn z_crc32(buf: i64, len: i64) -> i64 {
+    var crc: i64 = 0xFFFFFFFF;
+    var i: i64 = 0;
+    while i < len {
+        crc = crc ^ p_mem_read8(buf + i);
+        var b: i64 = 0;
+        while b < 8 {
+            if (crc & 1) != 0 { crc = (crc >> 1) ^ 0xEDB88320; }
+            else { crc = crc >> 1; }
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+    return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+}
+
+// ─── Minimal raw-deflate inflate (RFC 1951) ──────────────────────────────────
+
+var z_in: i64 = 0;
+var z_in_len: i64 = 0;
+var z_in_pos: i64 = 0;
+var z_bb: i64 = 0;
+var z_bc: i64 = 0;
+
+fn z_bits(n: i64) -> i64 {
+    while z_bc < n {
+        var b: i64 = 0;
+        if z_in_pos < z_in_len {
+            b = p_mem_read8(z_in + z_in_pos);
+            z_in_pos = z_in_pos + 1;
+        }
+        z_bb = z_bb | (b << z_bc);
+        z_bc = z_bc + 8;
+    }
+    var v: i64 = z_bb & ((1 << n) - 1);
+    z_bb = z_bb >> n;
+    z_bc = z_bc - n;
+    return v;
+}
+
+// Huffman table layout in scratch: [0..15] counts (16*4), [64..] symbols (320*4)
+fn z_huff_build(tab: i64, lens: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < 16 { p_mem_write32(tab + i * 4, 0); i = i + 1; }
+    i = 0;
+    while i < n {
+        var l: i64 = p_mem_read8(lens + i);
+        if l > 0 && l < 16 {
+            p_mem_write32(tab + l * 4, p_mem_read32(tab + l * 4) + 1);
+        }
+        i = i + 1;
+    }
+    var offs: i64 = tab + 1400;
+    var sum: i64 = 0;
+    i = 1;
+    while i < 16 {
+        p_mem_write32(offs + i * 4, sum);
+        sum = sum + p_mem_read32(tab + i * 4);
+        i = i + 1;
+    }
+    i = 0;
+    while i < n {
+        var l: i64 = p_mem_read8(lens + i);
+        if l > 0 && l < 16 {
+            var idx: i64 = p_mem_read32(offs + l * 4);
+            p_mem_write32(tab + 64 + idx * 4, i);
+            p_mem_write32(offs + l * 4, idx + 1);
+        }
+        i = i + 1;
+    }
+}
+
+fn z_huff_dec(tab: i64) -> i64 {
+    var code: i64 = 0;
+    var first: i64 = 0;
+    var idx: i64 = 0;
+    var len: i64 = 1;
+    while len < 16 {
+        code = (code << 1) | z_bits(1);
+        var cnt: i64 = p_mem_read32(tab + len * 4);
+        if code - cnt < first {
+            return p_mem_read32(tab + 64 + (idx + code - first) * 4);
+        }
+        idx = idx + cnt;
+        first = (first + cnt) << 1;
+        len = len + 1;
+    }
+    return -1;
+}
+
+fn z_len_base(sym: i64) -> i64 {
+    var s: i64 = sym - 257;
+    if s <= 7 { return 3 + s; }
+    if s <= 11 { return 11 + (s - 8) * 2; }
+    if s <= 15 { return 19 + (s - 12) * 4; }
+    if s <= 19 { return 35 + (s - 16) * 8; }
+    if s <= 23 { return 67 + (s - 20) * 16; }
+    if s <= 27 { return 131 + (s - 24) * 32; }
+    return 258;
+}
+
+fn z_len_extra(sym: i64) -> i64 {
+    var s: i64 = sym - 257;
+    if s < 8 || s == 28 { return 0; }
+    return (s - 4) / 4;
+}
+
+fn z_dist_base(d: i64) -> i64 {
+    if d < 4 { return d + 1; }
+    var ex: i64 = (d - 2) / 2;
+    return ((2 + (d & 1)) << ex) + 1;
+}
+
+fn z_dist_extra(d: i64) -> i64 {
+    if d < 4 { return 0; }
+    return (d - 2) / 2;
+}
+
+fn z_cl_order(i: i64) -> i64 {
+    if i == 0 { return 16; } if i == 1 { return 17; } if i == 2 { return 18; }
+    if i == 3 { return 0; }  if i == 4 { return 8; }  if i == 5 { return 7; }
+    if i == 6 { return 9; }  if i == 7 { return 6; }  if i == 8 { return 10; }
+    if i == 9 { return 5; }  if i == 10 { return 11; } if i == 11 { return 4; }
+    if i == 12 { return 12; } if i == 13 { return 3; } if i == 14 { return 13; }
+    if i == 15 { return 2; }  if i == 16 { return 14; } if i == 17 { return 1; }
+    return 15;
+}
+
+// Inflate raw deflate stream into `out` (max `out_max`). Returns output length or -1.
+// (storops.fd asks it of tar archives in gzip; `scratch` is two pages)
+pub fn z_inflate(src: i64, slen: i64, out: i64, out_max: i64, scratch: i64) -> i64 {
+    z_in = src;
+    z_in_len = slen;
+    z_in_pos = 0;
+    z_bb = 0;
+    z_bc = 0;
+    var opos: i64 = 0;
+    var lit_tab: i64 = scratch;
+    var dist_tab: i64 = scratch + 2048;
+    var lens: i64 = scratch + 4096;
+    var bfinal: i64 = 0;
+    while bfinal == 0 {
+        bfinal = z_bits(1);
+        var btype: i64 = z_bits(2);
+        if btype == 0 {
+            // Stored block
+            z_bb = 0;
+            z_bc = 0;
+            if z_in_pos + 4 > z_in_len { return -1; }
+            var blen: i64 = z_u16(z_in + z_in_pos);
+            z_in_pos = z_in_pos + 4;
+            if z_in_pos + blen > z_in_len || opos + blen > out_max { return -1; }
+            var i: i64 = 0;
+            while i < blen {
+                p_mem_write8(out + opos, p_mem_read8(z_in + z_in_pos + i));
+                opos = opos + 1;
+                i = i + 1;
+            }
+            z_in_pos = z_in_pos + blen;
+        } else if btype == 1 || btype == 2 {
+            if btype == 1 {
+                var i: i64 = 0;
+                while i < 144 { p_mem_write8(lens + i, 8); i = i + 1; }
+                while i < 256 { p_mem_write8(lens + i, 9); i = i + 1; }
+                while i < 280 { p_mem_write8(lens + i, 7); i = i + 1; }
+                while i < 288 { p_mem_write8(lens + i, 8); i = i + 1; }
+                z_huff_build(lit_tab, lens, 288);
+                i = 0;
+                while i < 32 { p_mem_write8(lens + i, 5); i = i + 1; }
+                z_huff_build(dist_tab, lens, 32);
+            } else {
+                var hlit: i64 = z_bits(5) + 257;
+                var hdist: i64 = z_bits(5) + 1;
+                var hclen: i64 = z_bits(4) + 4;
+                var i: i64 = 0;
+                while i < 19 { p_mem_write8(lens + i, 0); i = i + 1; }
+                i = 0;
+                while i < hclen {
+                    p_mem_write8(lens + z_cl_order(i), z_bits(3));
+                    i = i + 1;
+                }
+                z_huff_build(lit_tab, lens, 19);
+                var total: i64 = hlit + hdist;
+                i = 0;
+                while i < total {
+                    var sym: i64 = z_huff_dec(lit_tab);
+                    if sym < 0 { return -1; }
+                    if sym < 16 {
+                        p_mem_write8(lens + i, sym);
+                        i = i + 1;
+                    } else if sym == 16 {
+                        var rep: i64 = z_bits(2) + 3;
+                        var pv: i64 = 0;
+                        if i > 0 { pv = p_mem_read8(lens + i - 1); }
+                        while rep > 0 && i < total { p_mem_write8(lens + i, pv); i = i + 1; rep = rep - 1; }
+                    } else if sym == 17 {
+                        var rep: i64 = z_bits(3) + 3;
+                        while rep > 0 && i < total { p_mem_write8(lens + i, 0); i = i + 1; rep = rep - 1; }
+                    } else {
+                        var rep: i64 = z_bits(7) + 11;
+                        while rep > 0 && i < total { p_mem_write8(lens + i, 0); i = i + 1; rep = rep - 1; }
+                    }
+                }
+                z_huff_build(lit_tab, lens, hlit);
+                z_huff_build(dist_tab, lens + hlit, hdist);
+            }
+            while 1 == 1 {
+                var sym: i64 = z_huff_dec(lit_tab);
+                if sym < 0 { return -1; }
+                if sym < 256 {
+                    if opos >= out_max { return -1; }
+                    p_mem_write8(out + opos, sym);
+                    opos = opos + 1;
+                } else if sym == 256 {
+                    break;
+                } else {
+                    var mlen: i64 = z_len_base(sym) + z_bits(z_len_extra(sym));
+                    var dsym: i64 = z_huff_dec(dist_tab);
+                    if dsym < 0 { return -1; }
+                    var dist: i64 = z_dist_base(dsym) + z_bits(z_dist_extra(dsym));
+                    if dist <= 0 || dist > opos || opos + mlen > out_max { return -1; }
+                    var k: i64 = 0;
+                    while k < mlen {
+                        p_mem_write8(out + opos, p_mem_read8(out + opos - dist));
+                        opos = opos + 1;
+                        k = k + 1;
+                    }
+                }
+            }
+        } else {
+            return -1;
+        }
+    }
+    return opos;
+}
+
+// ─── Commands: unzip & zip ───────────────────────────────────────────────────
+
+pub fn cmd_unzip(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = 5;
+    while s < input_len && p_mem_read8(INPUT_BUF_ADDR + s) == 32 { s = s + 1; }
+    var e: i64 = input_len;
+    while e > s && p_mem_read8(INPUT_BUF_ADDR + e - 1) == 32 { e = e - 1; }
+    if e <= s {
+        con_puts("usage: unzip <archive.zip>\n");
+        return;
+    }
+    if vfs_writable() != 1 {
+        con_puts("unzip: mount a writable volume first (mount <disk> <part> rw)\n");
+        return;
+    }
+    user_lock = 1;
+    var k: i64 = fs_lookup(INPUT_BUF_ADDR + s, e - s);
+    user_lock = 0;
+    if k == FS_NONE || k == FS_PROC {
+        con_puts("unzip: file not found\n");
+        return;
+    }
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    var sz: i64 = p_mem_read64(LM_FS_SIZE);
+    if sz < 22 || sz > 4194304 {
+        con_puts("unzip: archive size unsupported (max 4 MB)\n");
+        return;
+    }
+    var pages: i64 = (sz + 4095) / 4096;
+    var zbuf: i64 = vm_alloc_pages(pages);
+    var scratch: i64 = vm_alloc_pages(2);
+    if zbuf == 0 || scratch == 0 {
+        con_puts("unzip: out of memory\n");
+        return;
+    }
+    user_lock = 1;
+    var got: i64 = fs_read_at(k, ref, sz, 0, zbuf, sz);
+    user_lock = 0;
+    if got < 22 {
+        con_puts("unzip: read failed\n");
+        return;
+    }
+    var pos: i64 = 0;
+    var count: i64 = 0;
+    while pos + 30 <= got && z_u32(zbuf + pos) == 0x04034B50 {
+        var method: i64 = z_u16(zbuf + pos + 8);
+        var crc_exp: i64 = z_u32(zbuf + pos + 14);
+        var csize: i64 = z_u32(zbuf + pos + 18);
+        var usize: i64 = z_u32(zbuf + pos + 22);
+        var nlen: i64 = z_u16(zbuf + pos + 26);
+        var elen: i64 = z_u16(zbuf + pos + 28);
+        var name_ptr: i64 = zbuf + pos + 30;
+        var data_ptr: i64 = name_ptr + nlen + elen;
+        if data_ptr + csize > zbuf + got { break; }
+        if nlen > 0 && p_mem_read8(name_ptr + nlen - 1) == 47 {
+            // Directory entry
+            user_lock = 1;
+            cmd_mkdir(name_ptr, nlen - 1);
+            user_lock = 0;
+        } else if method == 0 {
+            user_lock = 1;
+            fs_write_file(name_ptr, nlen, data_ptr, csize);
+            user_lock = 0;
+            con_puts("  extracted "); con_putn(name_ptr, nlen); con_puts(" ("); print_dec(csize); con_puts(" B)\n");
+            count = count + 1;
+        } else if method == 8 && usize <= 4194304 {
+            var opages: i64 = (usize + 4095) / 4096;
+            if opages < 1 { opages = 1; }
+            var obuf: i64 = vm_alloc_pages(opages);
+            if obuf != 0 {
+                var olen: i64 = z_inflate(data_ptr, csize, obuf, usize, scratch);
+                if olen == usize && z_crc32(obuf, olen) == crc_exp {
+                    user_lock = 1;
+                    fs_write_file(name_ptr, nlen, obuf, olen);
+                    user_lock = 0;
+                    con_puts("  inflated  "); con_putn(name_ptr, nlen); con_puts(" ("); print_dec(olen); con_puts(" B)\n");
+                    count = count + 1;
+                } else {
+                    con_puts("  CRC/inflate error: "); con_putn(name_ptr, nlen); con_putc(10);
+                }
+            }
+        } else {
+            con_puts("  skipped (unsupported method): "); con_putn(name_ptr, nlen); con_putc(10);
+        }
+        pos = (data_ptr - zbuf) + csize;
+    }
+    con_puts("unzip: "); print_dec(count); con_puts(" file(s) extracted.\n");
+}
+
+pub fn cmd_zip(input_len: i64) -> void {
+    con_putc(10);
+    var s1: i64 = 3;
+    while s1 < input_len && p_mem_read8(INPUT_BUF_ADDR + s1) == 32 { s1 = s1 + 1; }
+    var e1: i64 = s1;
+    while e1 < input_len && p_mem_read8(INPUT_BUF_ADDR + e1) != 32 { e1 = e1 + 1; }
+    var s2: i64 = e1;
+    while s2 < input_len && p_mem_read8(INPUT_BUF_ADDR + s2) == 32 { s2 = s2 + 1; }
+    var e2: i64 = s2;
+    while e2 < input_len && p_mem_read8(INPUT_BUF_ADDR + e2) != 32 { e2 = e2 + 1; }
+    var l1: i64 = e1 - s1;
+    var l2: i64 = e2 - s2;
+    if l1 <= 0 || l2 <= 0 {
+        con_puts("usage: zip <out.zip> <file>\n");
+        return;
+    }
+    if vfs_writable() != 1 {
+        con_puts("zip: mount a writable volume first\n");
+        return;
+    }
+    user_lock = 1;
+    var k: i64 = fs_lookup(INPUT_BUF_ADDR + s2, l2);
+    user_lock = 0;
+    if k == FS_NONE || k == FS_PROC {
+        con_puts("zip: source file not found\n");
+        return;
+    }
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    var sz: i64 = p_mem_read64(LM_FS_SIZE);
+    if sz > 2097152 {
+        con_puts("zip: file too large (max 2 MB)\n");
+        return;
+    }
+    var total: i64 = 30 + l2 + sz + 46 + l2 + 22;
+    var pages: i64 = (total + 4095) / 4096;
+    var out: i64 = vm_alloc_pages(pages);
+    if out == 0 { con_puts("zip: out of memory\n"); return; }
+    var i: i64 = 0;
+    while i < total { p_mem_write8(out + i, 0); i = i + 1; }
+    // Read file data directly into out + 30 + l2
+    var data_off: i64 = 30 + l2;
+    if sz > 0 {
+        user_lock = 1;
+        fs_read_at(k, ref, sz, 0, out + data_off, sz);
+        user_lock = 0;
+    }
+    var crc: i64 = z_crc32(out + data_off, sz);
+    // Local file header
+    z_w32(out, 0x04034B50);
+    z_w16(out + 4, 20);
+    z_w32(out + 14, crc);
+    z_w32(out + 18, sz);
+    z_w32(out + 22, sz);
+    z_w16(out + 26, l2);
+    i = 0;
+    while i < l2 { p_mem_write8(out + 30 + i, p_mem_read8(INPUT_BUF_ADDR + s2 + i)); i = i + 1; }
+    // Central directory header
+    var cd: i64 = data_off + sz;
+    z_w32(out + cd, 0x02014B50);
+    z_w16(out + cd + 4, 20);
+    z_w16(out + cd + 6, 20);
+    z_w32(out + cd + 16, crc);
+    z_w32(out + cd + 20, sz);
+    z_w32(out + cd + 24, sz);
+    z_w16(out + cd + 28, l2);
+    i = 0;
+    while i < l2 { p_mem_write8(out + cd + 46 + i, p_mem_read8(INPUT_BUF_ADDR + s2 + i)); i = i + 1; }
+    // End of central directory
+    var eocd: i64 = cd + 46 + l2;
+    z_w32(out + eocd, 0x06054B50);
+    z_w16(out + eocd + 8, 1);
+    z_w16(out + eocd + 10, 1);
+    z_w32(out + eocd + 12, 46 + l2);
+    z_w32(out + eocd + 16, cd);
+    user_lock = 1;
+    var r: i64 = fs_write_file(INPUT_BUF_ADDR + s1, l1, out, total);
+    user_lock = 0;
+    if r == 0 {
+        con_puts("zip: wrote "); con_putn(INPUT_BUF_ADDR + s1, l1); con_puts(" ("); print_dec(total); con_puts(" B)\n");
+    } else {
+        con_puts("zip: write failed\n");
+    }
+}

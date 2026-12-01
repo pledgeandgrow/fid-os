@@ -1,0 +1,234 @@
+// kernel/i2chid.fd — Synopsys DesignWare I2C (Intel LPSS & AMD FCH) + I2C-HID
+//
+// Virtually all 2015-2026 laptop touchpads (ELAN, Synaptics, ALPS, Goodix)
+// speak HID-over-I2C behind a Synopsys DesignWare I2C controller:
+//   - Intel LPSS I2C: PCI vendor 0x8086, class 0x0C, subclass 0x80 (or 0x05)
+//   - AMD FCH I2C   : MMIO at 0xFEDC2000..0xFEDC6000 (standard Zen/Ryzen FCH)
+//
+// `touchpad` probes the I2C bus for an I2C-HID device, reads its 30-byte HID
+// descriptor, powers it on (SET_POWER ON + RESET), and reports Vendor/Product.
+// `i2chid_poll()` reads input reports into LM_MOUSE_STATE.
+
+module i2chid;
+
+use layout;
+use console;
+use pci;
+use vm;
+
+// Synopsys DesignWare I2C registers
+const DW_CON: i64 = 0x00;
+const DW_TAR: i64 = 0x04;
+const DW_DATA_CMD: i64 = 0x10;
+const DW_FS_HCNT: i64 = 0x1C;
+const DW_FS_LCNT: i64 = 0x20;
+const DW_CLR_INTR: i64 = 0x40;
+const DW_CLR_TX_ABRT: i64 = 0x54;
+const DW_ENABLE: i64 = 0x6C;
+const DW_STATUS: i64 = 0x70;
+const DW_RXFLR: i64 = 0x78;
+const DW_TX_ABRT_SRC: i64 = 0x80;
+
+pub var i2c_base: i64 = 0;
+pub var i2c_addr: i64 = 0;
+pub var i2c_ready: i64 = 0;
+pub var i2c_vid: i64 = 0;
+pub var i2c_pid: i64 = 0;
+var i2c_in_reg: i64 = 0;
+var i2c_cmd_reg: i64 = 0;
+var i2c_data_reg: i64 = 0;
+var i2c_max_in: i64 = 0;
+
+fn dw_r32(off: i64) -> i64 { return p_mem_read32(i2c_base + off); }
+fn dw_w32(off: i64, v: i64) -> void { p_mem_write32(i2c_base + off, v); }
+
+fn dw_wait_idle() -> i64 {
+    var t: i64 = 0;
+    while t < 50000 {
+        if (dw_r32(DW_STATUS) & 1) == 0 { return 0; }
+        t = t + 1;
+    }
+    return -1;
+}
+
+fn dw_init_target(addr: i64) -> i64 {
+    dw_w32(DW_ENABLE, 0);
+    var t: i64 = 0;
+    while t < 10000 && (dw_r32(DW_ENABLE) & 1) != 0 { t = t + 1; }
+    // Master mode, Fast mode (400 kHz), 7-bit addressing, restart enabled, slave disabled
+    dw_w32(DW_CON, 0x65);
+    dw_w32(DW_TAR, addr & 0x7F);
+    dw_r32(DW_CLR_INTR);
+    dw_r32(DW_CLR_TX_ABRT);
+    dw_w32(DW_ENABLE, 1);
+    return 0;
+}
+
+// Write `wlen` bytes from `wbuf`, then read `rlen` bytes into `rbuf`. Returns 0 or -1.
+fn dw_xfer(addr: i64, wbuf: i64, wlen: i64, rbuf: i64, rlen: i64) -> i64 {
+    dw_init_target(addr);
+    var i: i64 = 0;
+    while i < wlen {
+        var cmd: i64 = p_mem_read8(wbuf + i) & 0xFF;
+        if rlen == 0 && i == wlen - 1 { cmd = cmd | 0x200; } // STOP
+        dw_w32(DW_DATA_CMD, cmd);
+        i = i + 1;
+    }
+    i = 0;
+    while i < rlen {
+        var cmd: i64 = 0x100; // READ
+        if i == rlen - 1 { cmd = cmd | 0x200; } // STOP
+        dw_w32(DW_DATA_CMD, cmd);
+        var wait: i64 = 0;
+        while dw_r32(DW_RXFLR) == 0 && wait < 50000 {
+            if dw_r32(DW_TX_ABRT_SRC) != 0 {
+                dw_r32(DW_CLR_TX_ABRT);
+                return -1;
+            }
+            wait = wait + 1;
+        }
+        if dw_r32(DW_RXFLR) == 0 { return -1; }
+        p_mem_write8(rbuf + i, dw_r32(DW_DATA_CMD) & 0xFF);
+        i = i + 1;
+    }
+    if dw_wait_idle() != 0 { return -1; }
+    if dw_r32(DW_TX_ABRT_SRC) != 0 {
+        dw_r32(DW_CLR_TX_ABRT);
+        return -1;
+    }
+    return 0;
+}
+
+fn i2c_u16(buf: i64, off: i64) -> i64 {
+    return p_mem_read8(buf + off) | (p_mem_read8(buf + off + 1) << 8);
+}
+
+fn i2c_probe_device(addr: i64, desc_reg: i64) -> i64 {
+    var wbuf: i64 = LM_GAME_SCRATCH + 5120;
+    var rbuf: i64 = LM_GAME_SCRATCH + 5152;
+    p_mem_write8(wbuf, desc_reg & 0xFF);
+    p_mem_write8(wbuf + 1, (desc_reg >> 8) & 0xFF);
+    if dw_xfer(addr, wbuf, 2, rbuf, 30) != 0 { return 0; }
+    var dlen: i64 = i2c_u16(rbuf, 0);
+    var ver: i64 = i2c_u16(rbuf, 2);
+    if dlen != 30 || ver != 0x0100 { return 0; }
+    i2c_addr = addr;
+    i2c_max_in = i2c_u16(rbuf, 10);
+    i2c_in_reg = i2c_u16(rbuf, 12);
+    i2c_cmd_reg = i2c_u16(rbuf, 16);
+    i2c_data_reg = i2c_u16(rbuf, 18);
+    i2c_vid = i2c_u16(rbuf, 20);
+    i2c_pid = i2c_u16(rbuf, 22);
+    // Power ON (SET_POWER = 0x08, ON = 0x00)
+    p_mem_write8(wbuf, i2c_cmd_reg & 0xFF);
+    p_mem_write8(wbuf + 1, (i2c_cmd_reg >> 8) & 0xFF);
+    p_mem_write8(wbuf + 2, 0x00);
+    p_mem_write8(wbuf + 3, 0x08);
+    dw_xfer(addr, wbuf, 4, rbuf, 0);
+    // RESET (opcode 0x01)
+    p_mem_write8(wbuf + 2, 0x00);
+    p_mem_write8(wbuf + 3, 0x01);
+    dw_xfer(addr, wbuf, 4, rbuf, 0);
+    return 1;
+}
+
+fn i2c_try_bus(base: i64) -> i64 {
+    if base == 0 { return 0; }
+    if vm_map_identity(base, 0x1000) != 0 { return 0; }
+    i2c_base = base;
+    // Check DesignWare component type register at 0xFC (0x44570140)
+    var comp: i64 = dw_r32(0xFC);
+    if comp != 0x44570140 && (comp & 0xFFFF0000) != 0x44570000 { return 0; }
+    // Probe common laptop touchpad slave addresses & descriptor registers
+    var ai: i64 = 0;
+    while ai < 5 {
+        var a: i64 = 0x15;
+        if ai == 1 { a = 0x2C; }
+        else if ai == 2 { a = 0x20; }
+        else if ai == 3 { a = 0x38; }
+        else if ai == 4 { a = 0x5D; }
+        if i2c_probe_device(a, 0x0001) == 1 { return 1; }
+        if i2c_probe_device(a, 0x0020) == 1 { return 1; }
+        ai = ai + 1;
+    }
+    return 0;
+}
+
+pub fn i2chid_init() -> i64 {
+    i2c_ready = 0;
+    // 1. Scan PCI for Intel LPSS I2C (0x8086, class 0x0C, subclass 0x80)
+    var bus: i64 = 0;
+    while bus < 256 {
+        var dev: i64 = 0;
+        while dev < 32 {
+            var func: i64 = 0;
+            while func < 8 {
+                var ven: i64 = pci_get_vendor(bus, dev, func);
+                if ven == 0x8086 && pci_get_class(bus, dev, func) == 0x0C && pci_get_subclass(bus, dev, func) == 0x80 {
+                    var bar: i64 = pci_config_read(bus, dev, func, 0x10);
+                    if (bar & 1) == 0 && (bar & 0xFFFFFFF0) != 0 {
+                        var mmio: i64 = bar & 0xFFFFFFF0;
+                        if (bar & 6) == 4 { mmio = mmio | (pci_config_read(bus, dev, func, 0x14) << 32); }
+                        var cmd: i64 = pci_config_read(bus, dev, func, 0x04);
+                        pci_config_write(bus, dev, func, 0x04, cmd | 0x06);
+                        if i2c_try_bus(mmio) == 1 {
+                            i2c_ready = 1;
+                            return 0;
+                        }
+                    }
+                }
+                func = func + 1;
+            }
+            dev = dev + 1;
+        }
+        bus = bus + 1;
+    }
+    // 2. Probe standard AMD Ryzen FCH DesignWare I2C MMIO controllers (0xFEDC2000..0xFEDC5000)
+    var idx: i64 = 0;
+    while idx < 4 {
+        if i2c_try_bus(0xFEDC2000 + idx * 0x1000) == 1 {
+            i2c_ready = 1;
+            return 0;
+        }
+        idx = idx + 1;
+    }
+    return -1;
+}
+
+// Poll one I2C-HID input report and fold relative motion/buttons into LM_MOUSE_STATE
+pub fn i2chid_poll() -> i64 {
+    if i2c_ready == 0 { return 0; }
+    var rbuf: i64 = LM_GAME_SCRATCH + 5200;
+    var rlen: i64 = 16;
+    if i2c_max_in > 0 && i2c_max_in < rlen { rlen = i2c_max_in; }
+    if dw_xfer(i2c_addr, rbuf, 0, rbuf, rlen) != 0 { return 0; }
+    var plen: i64 = i2c_u16(rbuf, 0);
+    if plen < 5 || plen == 0xFFFF { return 0; }
+    // Standard mouse/touchpad boot-compatible report: [2]=id, [3]=buttons, [4]=dx, [5]=dy
+    var btns: i64 = p_mem_read8(rbuf + 3) & 7;
+    var dx: i64 = p_mem_read8(rbuf + 4);
+    var dy: i64 = p_mem_read8(rbuf + 5);
+    if dx >= 128 { dx = dx - 256; }
+    if dy >= 128 { dy = dy - 256; }
+    var cx: i64 = p_mem_read32(LM_MOUSE_CURSOR_X) + dx;
+    var cy: i64 = p_mem_read32(LM_MOUSE_CURSOR_Y) + dy;
+    if cx < 0 { cx = 0; }
+    if cy < 0 { cy = 0; }
+    p_mem_write32(LM_MOUSE_CURSOR_X, cx);
+    p_mem_write32(LM_MOUSE_CURSOR_Y, cy);
+    p_mem_write8(LM_MOUSE_STATE + 2, btns);
+    p_mem_write8(LM_MOUSE_STATE + 6, 1);
+    return 1;
+}
+
+pub fn cmd_touchpad() -> void {
+    con_puts("\nI2C-HID Touchpad:\n");
+    if i2c_ready == 0 { i2chid_init(); }
+    if i2c_ready == 0 {
+        con_puts("  No I2C-HID touchpad found (Intel LPSS / AMD FCH I2C probed).\n");
+        return;
+    }
+    con_puts("  Controller MMIO: "); print_hex(i2c_base); con_putc(10);
+    con_puts("  Slave address  : "); print_hex(i2c_addr); con_putc(10);
+    con_puts("  Vendor / Prod  : "); print_hex(i2c_vid); con_puts(" / "); print_hex(i2c_pid); con_putc(10);
+}

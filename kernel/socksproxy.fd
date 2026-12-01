@@ -1,0 +1,222 @@
+// kernel/socksproxy.fd — the browser's connections through a SOCKS5 proxy
+//
+//   proxy <host> <port>   from now on the fetcher (http) and the TLS client
+//                         (https) connect through the SOCKS5 proxy at that
+//                         address: a Tor gateway on the local network, for
+//                         one. The site's name is given to the proxy, which
+//                         looks it up itself: nothing between this machine
+//                         and the proxy learns it, and what leaves is one
+//                         connection to the proxy. The proxy's port is
+//                         allowed through the firewall.
+//   proxy                 says which proxy is in use
+//   proxy off             connections are direct again
+//
+//   sp_on()                           1 while a proxy is set
+//   sp_connect(host, hlen, ip, port)  a stream to the site: through the
+//                                     proxy when one is set (else what
+//                                     ts_connect gives); -1 when there is
+//                                     none. `host` is the site's name as it
+//                                     was written (hlen 0: an address only)
+//
+// What it does not do: a proxy that asks for an account and a password; and
+// it is only fetch and browse that go through the proxy: every other
+// command connects as before.
+
+module socksproxy;
+
+use layout;
+use console;
+use tcpstream;
+use netproto;
+use netfilter;
+use vm;
+
+pub var sp_set: i64 = 0;
+pub var sp_ip: i64 = 0;
+pub var sp_port: i64 = 0;
+var sp_m: i64 = 0;        // a page: the proxy's name as typed, and the
+                          // messages of the SOCKS5 exchange
+
+pub fn sp_on() -> i64 {
+    return sp_set;
+}
+
+fn sp_wstart(at: i64, lim: i64) -> i64 {
+    while at < lim && p_mem_read8(INPUT_BUF_ADDR + at) == 32 { at = at + 1; }
+    return at;
+}
+
+fn sp_wlen(at: i64, lim: i64) -> i64 {
+    var e: i64 = at;
+    while e < lim && p_mem_read8(INPUT_BUF_ADDR + e) != 32 { e = e + 1; }
+    return e - at;
+}
+
+// A stream to the site, through the proxy when one is set
+pub fn sp_connect(host: i64, hlen: i64, ip: i64, port: i64) -> i64 {
+    if sp_set == 0 { return ts_connect(ip, port); }
+    if sp_m == 0 { return -1; }
+    var m: i64 = sp_m + 128;
+    var sid: i64 = ts_connect(sp_ip, sp_port);
+    if sid < 0 { return -1; }
+    // The greeting: one way in, "no account"; the answer says which it took
+    p_mem_write8(m, 5);
+    p_mem_write8(m + 1, 1);
+    p_mem_write8(m + 2, 0);
+    if ts_send(sid, m, 3) != 3 {
+        ts_close(sid);
+        return -1;
+    }
+    if ts_read_exact(sid, m, 2, 8000) != 2 {
+        ts_close(sid);
+        return -1;
+    }
+    if p_mem_read8(m) != 5 || p_mem_read8(m + 1) != 0 {
+        ts_close(sid);
+        return -1;
+    }
+    // The request: CONNECT, the site by its name (or its address), its port
+    var p: i64 = 0;
+    p_mem_write8(m + p, 5); p = p + 1;
+    p_mem_write8(m + p, 1); p = p + 1;
+    p_mem_write8(m + p, 0); p = p + 1;
+    var aip: i64 = -1;
+    if hlen > 0 { aip = ts_parse_ip(host, hlen); }
+    if hlen <= 0 || aip >= 0 {
+        var v: i64 = ip;
+        if aip >= 0 { v = aip; }
+        p_mem_write8(m + p, 1); p = p + 1;
+        p_mem_write8(m + p, (v >> 24) & 0xFF);
+        p_mem_write8(m + p + 1, (v >> 16) & 0xFF);
+        p_mem_write8(m + p + 2, (v >> 8) & 0xFF);
+        p_mem_write8(m + p + 3, v & 0xFF);
+        p = p + 4;
+    } else {
+        var nl: i64 = hlen;
+        if nl > 255 { nl = 255; }
+        p_mem_write8(m + p, 3); p = p + 1;
+        p_mem_write8(m + p, nl); p = p + 1;
+        var i: i64 = 0;
+        while i < nl {
+            p_mem_write8(m + p + i, p_mem_read8(host + i));
+            i = i + 1;
+        }
+        p = p + nl;
+    }
+    p_mem_write8(m + p, (port >> 8) & 0xFF);
+    p_mem_write8(m + p + 1, port & 0xFF);
+    p = p + 2;
+    if ts_send(sid, m, p) != p {
+        ts_close(sid);
+        return -1;
+    }
+    // The reply: its head, then the address the proxy bound (not kept)
+    if ts_read_exact(sid, m, 4, 8000) != 4 {
+        ts_close(sid);
+        return -1;
+    }
+    if p_mem_read8(m) != 5 || p_mem_read8(m + 1) != 0 {
+        ts_close(sid);
+        return -1;
+    }
+    var rest: i64 = 6;
+    var atyp: i64 = p_mem_read8(m + 3);
+    if atyp == 4 { rest = 18; }
+    if atyp == 3 {
+        if ts_read_exact(sid, m + 8, 1, 8000) != 1 {
+            ts_close(sid);
+            return -1;
+        }
+        rest = p_mem_read8(m + 8) + 2;
+    }
+    if rest > 0 {
+        var got: i64 = 0;
+        while got < rest {
+            var n: i64 = rest - got;
+            if n > 128 { n = 128; }
+            if ts_read_exact(sid, m + 16, n, 8000) != n {
+                ts_close(sid);
+                return -1;
+            }
+            got = got + n;
+        }
+    }
+    return sid;
+}
+
+pub fn cmd_proxy(input_len: i64) -> void {
+    con_putc(10);
+    if sp_m == 0 {
+        sp_m = vm_alloc_page();
+        if sp_m == 0 {
+            con_puts("proxy: out of memory\n");
+            return;
+        }
+    }
+    var s: i64 = sp_wstart(5, input_len);
+    var l: i64 = sp_wlen(s, input_len);
+    if l == 0 {
+        if sp_set == 0 {
+            con_puts("proxy: none (connections are direct)\n");
+        } else {
+            con_puts("proxy: ");
+            con_putz(sp_m);
+            con_puts(", port ");
+            print_dec(sp_port);
+            con_puts(" (every connection of fetch and browse)\n");
+        }
+        return;
+    }
+    if l == 3 && p_mem_read8(INPUT_BUF_ADDR + s) == 111 && p_mem_read8(INPUT_BUF_ADDR + s + 1) == 102 && p_mem_read8(INPUT_BUF_ADDR + s + 2) == 102 {
+        sp_set = 0;
+        con_puts("proxy: off (connections are direct)\n");
+        return;
+    }
+    var s2: i64 = sp_wstart(s + l, input_len);
+    var l2: i64 = sp_wlen(s2, input_len);
+    if l2 == 0 || l > 60 {
+        con_puts("usage: proxy <host> <port>   (a SOCKS5 proxy; off: direct again)\n");
+        return;
+    }
+    var port: i64 = 0;
+    var i: i64 = 0;
+    var bad: i64 = 0;
+    while i < l2 {
+        var c: i64 = p_mem_read8(INPUT_BUF_ADDR + s2 + i);
+        if c < 48 || c > 57 { bad = 1; }
+        port = port * 10 + c - 48;
+        i = i + 1;
+    }
+    if bad == 1 || port < 1 || port > 65535 {
+        con_puts("proxy: the port is a number from 1 to 65535\n");
+        return;
+    }
+    var ip: i64 = ts_parse_ip(INPUT_BUF_ADDR + s, l);
+    if ip < 0 {
+        con_puts("proxy: asking the name server about ");
+        con_putn(INPUT_BUF_ADDR + s, l);
+        con_puts("...\n");
+        con_flush();
+        ip = np_resolve(INPUT_BUF_ADDR + s, l);
+    }
+    if ip < 0 {
+        con_puts("proxy: the proxy's address was not found\n");
+        return;
+    }
+    i = 0;
+    while i < l {
+        p_mem_write8(sp_m + i, p_mem_read8(INPUT_BUF_ADDR + s + i));
+        i = i + 1;
+    }
+    p_mem_write8(sp_m + l, 0);
+    sp_ip = ip;
+    sp_port = port;
+    sp_set = 1;
+    // The proxy's port goes through the firewall
+    nf_allow(0, port);
+    con_puts("proxy: ");
+    con_putn(INPUT_BUF_ADDR + s, l);
+    con_puts(", port ");
+    print_dec(port);
+    con_puts(": fetch and browse connect through it from now on (the proxy looks the names up)\n");
+}

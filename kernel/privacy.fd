@@ -1,0 +1,409 @@
+// kernel/privacy.fd — four privacy tools that stand on their own
+//
+//   socks5 <proxy_ip> <port> <host> <dport>   greet a SOCKS5 proxy and ask it
+//                                             for a connection to host:dport;
+//                                             says what it answered, then closes
+//   wg genkey                                 a Curve25519 key pair in the form
+//                                             WireGuard keys take (private and
+//                                             public); nothing is configured
+//   panic                                     the volume mounted put away, then
+//                                             everything the kernel used wiped
+//                                             (ramwipe.fd), then power off
+//   pwaudit <password>                        length, character classes, an
+//                                             estimate of the entropy, and whether
+//                                             the word is on a short list of common
+//                                             passwords
+//
+// What is not here: onion routing (socks5 speaks to a proxy that would have to
+// be run by something else), a WireGuard tunnel, and a hotkey for panic. What
+// the wipe at panic covers, and what it cannot, is said in ramwipe.fd.
+
+module privacy;
+
+use layout;
+use console;
+use vfs;
+use rofs;
+use block;
+use acpi;
+use ramwipe;
+use rng;
+use curve;
+use vm;
+use tcpstream;
+use netsec;
+use clipboard;
+
+const PV_KEY: i64 = LM_GAME_SCRATCH + 28672;     // 32 bytes
+const PV_BASE: i64 = LM_GAME_SCRATCH + 28704;    // 32 bytes
+const PV_PUB: i64 = LM_GAME_SCRATCH + 28736;     // 32 bytes
+const PV_SCRATCH: i64 = LM_GAME_SCRATCH + 28800; // 768 bytes (x25519's)
+
+// The word after `at` (spaces skipped), and its length
+fn pv_wstart(at: i64, lim: i64) -> i64 {
+    while at < lim && p_mem_read8(INPUT_BUF_ADDR + at) == 32 { at = at + 1; }
+    return at;
+}
+
+fn pv_wlen(at: i64, lim: i64) -> i64 {
+    var e: i64 = at;
+    while e < lim && p_mem_read8(INPUT_BUF_ADDR + e) != 32 { e = e + 1; }
+    return e - at;
+}
+
+// A decimal number where the word starts; -1 when it is not one
+fn pv_num(at: i64, len: i64) -> i64 {
+    if len <= 0 || len > 5 { return -1; }
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(INPUT_BUF_ADDR + at + i);
+        if c < 48 || c > 57 { return -1; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+// ─── socks5 ────────────────────────────────────────────────────────────────
+
+pub fn cmd_socks5(input_len: i64) -> void {
+    con_putc(10);
+    var s1: i64 = pv_wstart(6, input_len); var l1: i64 = pv_wlen(s1, input_len);
+    var s2: i64 = pv_wstart(s1 + l1, input_len); var l2: i64 = pv_wlen(s2, input_len);
+    var s3: i64 = pv_wstart(s2 + l2, input_len); var l3: i64 = pv_wlen(s3, input_len);
+    var s4: i64 = pv_wstart(s3 + l3, input_len); var l4: i64 = pv_wlen(s4, input_len);
+    if l1 == 0 || l2 == 0 || l3 == 0 || l4 == 0 {
+        con_puts("usage: socks5 <proxy_ip> <proxy_port> <host> <port>\n");
+        return;
+    }
+    var ip: i64 = ts_parse_ip(INPUT_BUF_ADDR + s1, l1);
+    var port: i64 = pv_num(s2, l2);
+    var dport: i64 = pv_num(s4, l4);
+    if ip < 0 || port <= 0 || port > 65535 || dport <= 0 || dport > 65535 || l3 > 255 {
+        con_puts("socks5: bad address, port or host name\n");
+        return;
+    }
+    var sid: i64 = ts_connect(ip, port);
+    if sid < 0 {
+        con_puts("socks5: no connection to the proxy\n");
+        return;
+    }
+    var buf: i64 = LM_GAME_SCRATCH + 29696;      // 300 bytes: the requests and the reply
+    // The greeting: version 5, one method, "no authentication"
+    p_mem_write8(buf, 5); p_mem_write8(buf + 1, 1); p_mem_write8(buf + 2, 0);
+    ts_send(sid, buf, 3);
+    if ts_read_exact(sid, buf, 2, 3000) != 2 || p_mem_read8(buf) != 5 {
+        con_puts("socks5: the proxy did not answer the greeting\n");
+        ts_close(sid);
+        return;
+    }
+    if p_mem_read8(buf + 1) != 0 {
+        con_puts("socks5: the proxy asks for a method this does not speak\n");
+        ts_close(sid);
+        return;
+    }
+    // The request: CONNECT, to a name (type 3), the port
+    p_mem_write8(buf, 5); p_mem_write8(buf + 1, 1); p_mem_write8(buf + 2, 0);
+    p_mem_write8(buf + 3, 3); p_mem_write8(buf + 4, l3);
+    var i: i64 = 0;
+    while i < l3 {
+        p_mem_write8(buf + 5 + i, p_mem_read8(INPUT_BUF_ADDR + s3 + i));
+        i = i + 1;
+    }
+    p_mem_write8(buf + 5 + l3, (dport >> 8) & 0xFF);
+    p_mem_write8(buf + 6 + l3, dport & 0xFF);
+    ts_send(sid, buf, 7 + l3);
+    if ts_read_exact(sid, buf, 4, 5000) != 4 {
+        con_puts("socks5: no answer to the request\n");
+        ts_close(sid);
+        return;
+    }
+    var rep: i64 = p_mem_read8(buf + 1);
+    if rep == 0 {
+        con_puts("socks5: the proxy connected to ");
+        con_putn(INPUT_BUF_ADDR + s3, l3);
+        con_putc(58);
+        print_dec(dport);
+        con_puts(" (the connection is closed again here)\n");
+    } else {
+        con_puts("socks5: the proxy refused (reply code ");
+        print_dec(rep);
+        con_puts(")\n");
+    }
+    ts_close(sid);
+}
+
+// ─── wg genkey ─────────────────────────────────────────────────────────────
+
+fn pv_hex32(p: i64) -> void {
+    var i: i64 = 0;
+    while i < 32 {
+        print_hex8(p_mem_read8(p + i));
+        i = i + 1;
+    }
+    con_putc(10);
+}
+
+pub fn cmd_wg(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = pv_wstart(2, input_len);
+    var l: i64 = pv_wlen(s, input_len);
+    if l != 6 {
+        con_puts("usage: wg genkey   (prints a private key and its public key; nothing is configured)\n");
+        return;
+    }
+    // 32 random bytes, clamped as Curve25519 asks: bit 254 set, the low three
+    // clear, the top one clear
+    var i: i64 = 0;
+    while i < 32 {
+        var r: i64 = random64();
+        p_mem_write8(PV_KEY + i, r & 0xFF);
+        p_mem_write8(PV_BASE + i, 0);
+        i = i + 1;
+    }
+    p_mem_write8(PV_BASE, 9);
+    p_mem_write8(PV_KEY, p_mem_read8(PV_KEY) & 248);
+    p_mem_write8(PV_KEY + 31, (p_mem_read8(PV_KEY + 31) & 127) | 64);
+    con_puts("private key: ");
+    pv_hex32(PV_KEY);
+    var r: i64 = x25519(PV_KEY, PV_BASE, PV_PUB, PV_SCRATCH);
+    if r == 0 {
+        con_puts("public key : ");
+        pv_hex32(PV_PUB);
+    } else {
+        con_puts("public key : not made (the base point was refused)\n");
+    }
+    i = 0;
+    while i < 32 { p_mem_write8(PV_KEY + i, 0); i = i + 1; }
+}
+
+// ─── panic ─────────────────────────────────────────────────────────────────
+
+// What is wiped: everything the kernel used (ramwipe.fd says what, and what
+// it cannot reach). The wipe runs here even on a machine with no way to
+// power off by ACPI.
+pub fn cmd_panic() -> void {
+    con_puts("\npanic: putting the volume away, wiping what the kernel used, powering off\n");
+    con_flush();
+    vfs_put_away();
+    rofs_forget();
+    p_mem_write8(FAT_INITIALIZED, 0);
+    blk_unmount();
+    ramwipe_all();
+    acpi_power_off();
+    con_puts("panic: the machine did not power off\n");
+}
+
+// ─── pwaudit ───────────────────────────────────────────────────────────────
+
+// Thirty words that lead the usual lists of the most common passwords
+fn pv_common(p: i64, n: i64) -> i64 {
+    var list: i64 = "password 123456 123456789 12345678 12345 1234567 qwerty abc123 password1 iloveyou admin welcome monkey dragon letmein football 000000 access flower hottie loveme zaq1zaq1 password123 sunshine princess qwerty123 welcome1 hello123 login master" as i64;
+    var at: i64 = 0;
+    while p_mem_read8(list + at) != 0 {
+        var j: i64 = 0;
+        while j < n && p_mem_read8(list + at + j) != 32 && p_mem_read8(list + at + j) != 0 {
+            if p_mem_read8(list + at + j) != p_mem_read8(p + j) { break; }
+            j = j + 1;
+        }
+        if j == n && (p_mem_read8(list + at + j) == 32 || p_mem_read8(list + at + j) == 0) { return 1; }
+        while p_mem_read8(list + at) != 32 && p_mem_read8(list + at) != 0 { at = at + 1; }
+        if p_mem_read8(list + at) == 0 { return 0; }
+        at = at + 1;
+    }
+    return 0;
+}
+
+// A word of the built-in list, followed by digits only (password123)
+fn pv_list_word_digits(p: i64, n: i64) -> i64 {
+    var w: i64 = n;
+    while w > 0 && p_mem_read8(p + w - 1) >= 48 && p_mem_read8(p + w - 1) <= 57 { w = w - 1; }
+    if w == n || w == 0 { return 0; }
+    return pv_common(p, w);
+}
+
+// Four keys in a row of the keyboard, one after the other (qwerty, asdf,
+// zxcv, 1234, or the other way round)
+fn pv_row(p: i64, n: i64) -> i64 {
+    var rows: i64 = "1234567890qwertyuiopasdfghjklzxcvbnm" as i64;
+    var i: i64 = 0;
+    while i + 3 < n {
+        var c1: i64 = p_mem_read8(p + i);
+        var c2: i64 = p_mem_read8(p + i + 1);
+        var c3: i64 = p_mem_read8(p + i + 2);
+        var c4: i64 = p_mem_read8(p + i + 3);
+        if c1 >= 65 && c1 <= 90 { c1 = c1 + 32; }
+        if c2 >= 65 && c2 <= 90 { c2 = c2 + 32; }
+        if c3 >= 65 && c3 <= 90 { c3 = c3 + 32; }
+        if c4 >= 65 && c4 <= 90 { c4 = c4 + 32; }
+        var j: i64 = 0;
+        while p_mem_read8(rows + j + 3) != 0 {
+            if p_mem_read8(rows + j) == c1 && p_mem_read8(rows + j + 1) == c2 && p_mem_read8(rows + j + 2) == c3 && p_mem_read8(rows + j + 3) == c4 { return 1; }
+            if p_mem_read8(rows + j) == c4 && p_mem_read8(rows + j + 1) == c3 && p_mem_read8(rows + j + 2) == c2 && p_mem_read8(rows + j + 3) == c1 { return 1; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The same character four times running
+fn pv_run(p: i64, n: i64) -> i64 {
+    var i: i64 = 0;
+    while i + 3 < n {
+        var same: i64 = 1;
+        var j: i64 = 1;
+        while j < 4 {
+            if p_mem_read8(p + i) != p_mem_read8(p + i + j) { same = 0; }
+            j = j + 1;
+        }
+        if same == 1 { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Whether the word is a line of the file: read in pieces, a line at most 127
+// characters; the number of the line, or 0
+fn pv_in_file(name: i64, nlen: i64, p: i64, n: i64) -> i64 {
+    var page: i64 = vm_alloc_pages(16);
+    if page == 0 { return 0; }
+    var line: i64 = LM_GAME_SCRATCH + 30976;      // 128 bytes
+    var k: i64 = 0;
+    var ref: i64 = 0;
+    var sz: i64 = 0;
+    user_lock = 1;
+    k = fs_lookup(name, nlen);
+    if k == FS_NONE {
+        user_lock = 0;
+        return -1;
+    }
+    ref = p_mem_read64(LM_FS_REF);
+    sz = p_mem_read64(LM_FS_SIZE);
+    var off: i64 = 0;
+    var number: i64 = 0;
+    var ll: i64 = 0;
+    var found: i64 = 0;
+    var done: i64 = 0;
+    while done == 0 && found == 0 {
+        var got: i64 = fs_read_at(k, ref, sz, off, page, 65536);
+        if got <= 0 { break; }
+        var i: i64 = 0;
+        while i < got {
+            var c: i64 = p_mem_read8(page + i);
+            i = i + 1;
+            if c == 10 {
+                number = number + 1;
+                if ll == n {
+                    var same: i64 = 1;
+                    var j: i64 = 0;
+                    while j < n {
+                        if p_mem_read8(line + j) != p_mem_read8(p + j) { same = 0; break; }
+                        j = j + 1;
+                    }
+                    if same == 1 { found = number; }
+                }
+                ll = 0;
+            } else if c != 13 {
+                if ll < 127 {
+                    p_mem_write8(line + ll, c);
+                    ll = ll + 1;
+                } else {
+                    // A line too long: the rest of it skipped
+                    ll = 128;
+                }
+            }
+            if found != 0 { i = got; }
+        }
+        off = off + got;
+        if off >= sz || got < 65536 { done = 1; }
+    }
+    user_lock = 0;
+    var f: i64 = 0;
+    while f < 16 { vm_free_page(page + f * 4096); f = f + 1; }
+    return found;
+}
+
+// `pwaudit <password> [wordlist]`: the word judged by its length, its
+// character classes and its patterns, against a short list of the most common
+// passwords, and, when a file of words is given (a list of leaked passwords,
+// one a line), against every line of it. The word is typed in the open.
+pub fn cmd_pwaudit(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = pv_wstart(7, input_len);
+    var l: i64 = pv_wlen(s, input_len);
+    if l == 0 {
+        con_puts("usage: pwaudit <password> [wordlist]   (the word is typed in the open)\n");
+        return;
+    }
+    var s2: i64 = pv_wstart(s + l, input_len);
+    var l2: i64 = pv_wlen(s2, input_len);
+    var p: i64 = INPUT_BUF_ADDR + s;
+    var lo: i64 = 0; var hi: i64 = 0; var dg: i64 = 0; var sy: i64 = 0;
+    var i: i64 = 0;
+    while i < l {
+        var c: i64 = p_mem_read8(p + i);
+        if c >= 97 && c <= 122 { lo = 1; }
+        else if c >= 65 && c <= 90 { hi = 1; }
+        else if c >= 48 && c <= 57 { dg = 1; }
+        else { sy = 1; }
+        i = i + 1;
+    }
+    var pool: i64 = lo * 26 + hi * 26 + dg * 10 + sy * 33;
+    // log2 of the pool, rounded, as twice the number
+    var l2x2: i64 = 9;
+    if pool >= 36 { l2x2 = 10; }
+    if pool >= 52 { l2x2 = 11; }
+    if pool >= 62 { l2x2 = 12; }
+    if pool >= 94 { l2x2 = 13; }
+    var bits: i64 = (l * l2x2 + 1) / 2;
+    var weaknesses: i64 = 0;
+    con_puts("length "); print_dec(l);
+    con_puts(", classes "); print_dec(lo + hi + dg + sy);
+    con_puts(", about "); print_dec(bits); con_puts(" bits if the characters were chosen at random\n");
+    if pv_common(p, l) == 1 {
+        con_puts("- on the list of common passwords\n");
+        weaknesses = weaknesses + 1;
+    }
+    if pv_list_word_digits(p, l) == 1 {
+        con_puts("- a common word with digits after it\n");
+        weaknesses = weaknesses + 1;
+    }
+    if pv_row(p, l) == 1 {
+        con_puts("- four keys next to each other on the keyboard\n");
+        weaknesses = weaknesses + 1;
+    }
+    if pv_run(p, l) == 1 {
+        con_puts("- the same character four times running\n");
+        weaknesses = weaknesses + 1;
+    }
+    if dg == 1 && lo == 0 && hi == 0 && sy == 0 {
+        con_puts("- digits only\n");
+        weaknesses = weaknesses + 1;
+    }
+    if l < 8 {
+        con_puts("- shorter than eight characters\n");
+        weaknesses = weaknesses + 1;
+    }
+    if l2 > 0 {
+        var at: i64 = pv_in_file(INPUT_BUF_ADDR + s2, l2, p, l);
+        if at < 0 {
+            con_puts("- the word list could not be read\n");
+        } else if at > 0 {
+            con_puts("- FOUND in the word list, line ");
+            print_dec(at);
+            con_putc(10);
+            weaknesses = weaknesses + 1;
+        } else {
+            con_puts("- not a line of the word list\n");
+        }
+    }
+    con_puts("verdict: ");
+    if weaknesses >= 3 { con_puts("weak\n"); }
+    else if weaknesses >= 1 { con_puts("weak in ");
+        print_dec(weaknesses);
+        con_puts(" way(s)\n"); }
+    else if bits >= 70 { con_puts("strong by these measures (they cannot see what the word means to you)\n"); }
+    else { con_puts("moderate: no pattern found, but short for its classes\n"); }
+}

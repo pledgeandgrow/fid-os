@@ -1,0 +1,325 @@
+// kernel/memtest.fd — a test of the machine's memory
+//
+// Every word of the memory that is neither the kernel's own (the first
+// 64 MB: layout.fd) nor the firmware's is written with a pattern and read
+// back, pass by pass: its own address, 55 and AA, zeroes, random bytes.
+// The first wrong word ends the pass and is named; Esc ends the test.
+//
+// Where the memory is comes from whoever started the kernel: the USB
+// stick's loader (a copy of the firmware's memory map), or the multiboot
+// information (QEMU's -kernel, GRUB). Without one of them nothing is
+// tested: writing into memory that is not there, or that a device owns,
+// is how a machine hangs. Memory above 4 GB is mapped as it is reached
+// (vm_map_identity).
+
+module memtest;
+
+use layout;
+use console;
+use keyboard;
+use crypt;
+use vm;
+use isr;
+
+const MT_LOW: i64 = 0x4000000;              // the first byte that is not the kernel's
+const MT_MAX: i64 = 32;                     // ranges kept
+const MT_TAB: i64 = LM_TOOL_STATE + 2048;   // 32 × 16 bytes: [start][end] of each
+const MT_RAND: i64 = LM_TOOL_STATE + 2600;  // 64 bytes: what the random pass is made of
+const MT_PASSES: i64 = LM_TOOL_STATE + 2700;// 8 bytes: the patterns of the passes, as numbers
+
+var mt_count: i64 = 0;
+var mt_top: i64 = 0;
+
+// ─── Where the memory is ──────────────────────────────────────────────────
+
+// A range the firmware lets go of [start, end): kept if any of it is above
+// the kernel's own memory
+fn mt_add(start: i64, end: i64) -> void {
+    if start < MT_LOW { start = MT_LOW; }
+    if start >= end { return; }
+    if end > mt_top { mt_top = end; }
+    if mt_count < MT_MAX {
+        p_mem_write64(MT_TAB + mt_count * 16, start);
+        p_mem_write64(MT_TAB + mt_count * 16 + 8, end);
+        mt_count = mt_count + 1;
+    }
+}
+
+fn mt_start(n: i64) -> i64 { return p_mem_read64(MT_TAB + n * 16); }
+fn mt_end(n: i64) -> i64 { return p_mem_read64(MT_TAB + n * 16 + 8); }
+
+// The note the USB stick's loader leaves (boot.fd says what is in it):
+// 1 when there is one
+fn mt_loader() -> i64 {
+    if p_mem_read64(LM_BOOT_INFO) != 0xB007F1DE0001 { return 0; }
+    var map: i64 = p_mem_read64(LM_BOOT_INFO + 8);
+    var size: i64 = p_mem_read64(LM_BOOT_INFO + 16);
+    var step: i64 = p_mem_read64(LM_BOOT_INFO + 24);
+    if map == 0 || size <= 0 || step < 40 { return 0; }
+    var at: i64 = 0;
+    while at + 40 <= size {
+        var d: i64 = map + at;
+        var kind: i64 = p_mem_read32(d);
+        var start: i64 = p_mem_read64(d + 8);
+        var end: i64 = start + p_mem_read64(d + 24) * 4096;
+        // Conventional memory, and what the loader and the boot services used
+        if kind == 1 || kind == 2 || kind == 3 || kind == 4 || kind == 7 { mt_add(start, end); }
+        at = at + step;
+    }
+    return 1;
+}
+
+// The multiboot information: a map, or the two sizes; 1 when there is one
+fn mt_multiboot1() -> i64 {
+    if p_mem_read32(LM_BOOT_MAGIC) != 0x2BADB002 { return 0; }
+    var info: i64 = p_mem_read32(0x528);
+    if info == 0 { return 0; }
+    var flags: i64 = p_mem_read32(info);
+    if (flags & 0x40) != 0 {
+        // Where the map is and how long: the book says bytes 96 and 100 of
+        // the block, QEMU's own loader 48 and 44. The one is taken that
+        // looks like a map (an address, a length in whole entries, a first
+        // entry of an entry's size)
+        var at: i64 = p_mem_read32(info + 96);
+        var len: i64 = p_mem_read32(info + 100);
+        if mt_map_ok(at, len) == 0 {
+            at = p_mem_read32(info + 48);
+            len = p_mem_read32(info + 44);
+        }
+        var end: i64 = at + len;
+        while at + 24 <= end && at != 0 {
+            var size: i64 = p_mem_read32(at);
+            if size < 20 { size = 20; }
+            var start: i64 = p_mem_read64(at + 4);
+            var l: i64 = p_mem_read64(at + 12);
+            var kind: i64 = p_mem_read32(at + 20);
+            if kind == 1 { mt_add(start, start + l); }
+            // The entry's size does not count the size itself (24 says it does)
+            if size == 24 { at = at + 24; } else { at = at + size + 4; }
+        }
+        return 1;
+    }
+    if (flags & 1) != 0 {
+        mt_add(0, (p_mem_read32(info + 8) + 1024) * 1024);
+        return 1;
+    }
+    return 0;
+}
+
+// Whether `at` and `len` could be a memory map
+fn mt_map_ok(at: i64, len: i64) -> i64 {
+    if at == 0 { return 0; }
+    if len < 24 || len > 1048576 { return 0; }
+    if (len % 24) != 0 { return 0; }
+    var size0: i64 = p_mem_read32(at);
+    if size0 == 20 || size0 == 24 { return 1; }
+    return 0;
+}
+
+fn mt_multiboot2() -> i64 {
+    if p_mem_read32(LM_BOOT_MAGIC) != 0x36D76289 { return 0; }
+    var info: i64 = p_mem_read32(0x528);
+    if info == 0 { return 0; }
+    var end: i64 = info + p_mem_read32(info);
+    var at: i64 = info + 8;
+    var found: i64 = 0;
+    while at + 8 <= end {
+        var kind: i64 = p_mem_read16(at);
+        var size: i64 = p_mem_read32(at + 4);
+        if size < 8 { at = end; } else {
+            if kind == 6 {
+                // The map: entries of their own size from the tag's 16th byte
+                var entry: i64 = at + 16;
+                var esize: i64 = p_mem_read32(at + 8);
+                if esize < 40 { esize = 40; }
+                while entry + 40 <= at + size {
+                    var start: i64 = p_mem_read64(entry);
+                    var len: i64 = p_mem_read64(entry + 8);
+                    if p_mem_read32(entry + 16) == 1 { mt_add(start, start + len); }
+                    entry = entry + esize;
+                }
+                found = 1;
+            }
+            if kind == 4 && found == 0 {
+                mt_add(0, (p_mem_read32(at + 12) + 1024) * 1024);
+            }
+            at = at + size;
+        }
+    }
+    return 1;
+}
+
+// ─── The passes ───────────────────────────────────────────────────────────
+
+// The word pattern `pat` puts at `addr`: 0 zeroes, 1 its own address,
+// 2 and 3 the two checkerboards, 4 random bytes mixed with the address
+fn mt_word(pat: i64, addr: i64) -> i64 {
+    if pat == 0 { return 0; }
+    if pat == 1 { return addr; }
+    if pat == 2 { return 0x5555555555555555; }
+    if pat == 3 { return (0x5555555555555555 << 1) | 1; }
+    return p_mem_read64(MT_RAND + (addr & 56)) ^ addr;
+}
+
+fn mt_name(pat: i64) -> i64 {
+    if pat == 0 { return "zeroes" as i64; }
+    if pat == 1 { return "its own address" as i64; }
+    if pat == 2 { return "55" as i64; }
+    if pat == 3 { return "AA" as i64; }
+    return "random bytes" as i64;
+}
+
+// Every word of [start, end) written. 0, or -1 when Esc was pressed.
+fn mt_fill(start: i64, end: i64, pat: i64) -> i64 {
+    var a: i64 = start;
+    while a < end {
+        p_mem_write64(a, mt_word(pat, a));
+        a = a + 8;
+        // Every two megabytes: a mark, and a look at the keyboard
+        if (a & 0x1FFFFF) == 0 {
+            if kbd_poll_scancode() == 0x01 { return -1; }
+        }
+    }
+    return 0;
+}
+
+// Every word of [start, end) read back. 0, or -1 with the first wrong one
+// at MT_BAD (and what was meant and what was read next to it)
+fn mt_verify(start: i64, end: i64, pat: i64) -> i64 {
+    var a: i64 = start;
+    while a < end {
+        var got: i64 = p_mem_read64(a);
+        var want: i64 = mt_word(pat, a);
+        if got != want {
+            p_mem_write64(LM_TOOL_STATE + 1984, a);
+            p_mem_write64(LM_TOOL_STATE + 1992, want);
+            p_mem_write64(LM_TOOL_STATE + 2000, got);
+            return -1;
+        }
+        a = a + 8;
+    }
+    return 0;
+}
+
+// The bytes of all the ranges
+fn mt_bytes() -> i64 {
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < mt_count {
+        n = n + mt_end(i) - mt_start(i);
+        i = i + 1;
+    }
+    return n;
+}
+
+// `memtest` (five passes) or `memtest quick` (two: the address, then random)
+pub fn cmd_memtest(input_len: i64) -> void {
+    con_putc(10);
+    mt_count = 0;
+    mt_top = 0;
+    var known: i64 = mt_loader();
+    if known == 0 { known = mt_multiboot2(); }
+    if known == 0 { known = mt_multiboot1(); }
+    if known == 0 || mt_count == 0 {
+        con_puts("memtest: nothing is known of where the memory is (no loader told of a map), or none is above the kernel's own: nothing tested\n");
+        return;
+    }
+    con_puts("memtest: the memory above the kernel's own 64 MB that the firmware does not keep\n");
+    var i: i64 = 0;
+    while i < mt_count && i < 8 {
+        con_puts("  ");
+        print_hex(mt_start(i));
+        con_puts(" - ");
+        print_hex(mt_end(i));
+        con_puts(" (");
+        print_dec((mt_end(i) - mt_start(i)) / 1048576);
+        con_puts(" MB)");
+        if vm_map_identity(mt_start(i), mt_end(i) - mt_start(i)) != 0 {
+            con_puts(": could not be mapped, left out");
+            p_mem_write64(MT_TAB + i * 16 + 8, mt_start(i));
+        }
+        con_putc(10);
+        i = i + 1;
+    }
+    if mt_count > 8 { con_puts("  ... and "); print_dec(mt_count - 8); con_puts(" more\n"); }
+    // The passes
+    var quick: i64 = 0;
+    if input_len > 7 { quick = 1; }
+    var npass: i64 = 5;
+    p_mem_write64(MT_PASSES, 1);
+    p_mem_write64(MT_PASSES + 8, 2);
+    p_mem_write64(MT_PASSES + 16, 3);
+    p_mem_write64(MT_PASSES + 24, 0);
+    p_mem_write64(MT_PASSES + 32, 4);
+    if quick == 1 {
+        npass = 2;
+        con_puts("  (quick: two passes)\n");
+    }
+    var total: i64 = timer_ticks32();
+    var errors: i64 = 0;
+    var esc: i64 = 0;
+    var p: i64 = 0;
+    while p < npass && esc == 0 {
+        var pat: i64 = p_mem_read64(MT_PASSES + p * 8);
+        cr_random(MT_RAND, 64);
+        var t0: i64 = timer_ticks32();
+        con_puts("  pass ");
+        print_dec(p + 1);
+        con_puts(" (");
+        con_putz(mt_name(pat));
+        con_puts("): ");
+        i = 0;
+        var stop: i64 = 0;
+        while i < mt_count && stop == 0 {
+            var start: i64 = mt_start(i);
+            var end: i64 = mt_end(i);
+            if mt_fill(start, end, pat) != 0 {
+                stop = 1;
+                esc = 1;
+                con_puts("ended by Esc\n");
+            }
+            if stop == 0 {
+                if mt_verify(start, end, pat) != 0 {
+                    stop = 1;
+                    errors = errors + 1;
+                    con_puts("ERROR\n    at ");
+                    print_hex(p_mem_read64(LM_TOOL_STATE + 1984));
+                    con_puts(": ");
+                    con_putz(mt_name(pat));
+                    con_puts(" means ");
+                    print_hex(p_mem_read64(LM_TOOL_STATE + 1992));
+                    con_puts(", and it reads ");
+                    print_hex(p_mem_read64(LM_TOOL_STATE + 2000));
+                    con_putc(10);
+                }
+            }
+            i = i + 1;
+        }
+        if stop == 0 {
+            print_dec(mt_bytes() / 1048576);
+            con_puts(" MB in ");
+            var ms: i64 = timer_ticks32() - t0;
+            print_dec(ms / 1000);
+            con_putc(46);
+            print_dec((ms % 1000) / 100);
+            con_puts(" s\n");
+        }
+        p = p + 1;
+    }
+    con_puts("memtest: ");
+    print_dec(mt_bytes() / 1048576);
+    con_puts(" MB");
+    if errors == 0 && esc == 0 {
+        con_puts(", ");
+        var ms2: i64 = timer_ticks32() - total;
+        print_dec(ms2 / 1000);
+        con_putc(46);
+        print_dec((ms2 % 1000) / 100);
+        con_puts(" s: no error\n");
+    } else {
+        con_puts(": ");
+        print_dec(errors);
+        con_puts(" error(s), ");
+        if esc == 1 { con_puts("ended by Esc\n"); } else { con_puts("the memory is not to be trusted\n"); }
+    }
+}

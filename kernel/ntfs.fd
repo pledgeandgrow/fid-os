@@ -1,0 +1,1398 @@
+// kernel/ntfs.fd — the NTFS file system, read-only
+//
+// Windows' own file system (the layouts as Linux's ntfs3 headers have
+// them):
+//
+//   - a boot sector: the cluster size, where $MFT begins, the size of an
+//     MFT record and of an index block;
+//   - the MFT: every file and folder is a record (1 KB usually) in which
+//     the last two bytes of every 512-byte sector are given over to a
+//     fix-up array (after the "FILE" signature: the array's offset and
+//     its count);
+//   - a record holds attributes, each a header and then either its data
+//     (resident: a file of a few hundred bytes) or a run list (mapping
+//     pairs: how many clusters, and how far from the last run; a run
+//     without an offset is sparse). When a file's attributes do not fit
+//     one record, an $ATTRIBUTE_LIST names the records that hold the rest;
+//   - a folder's content is an index ($I30): entries with a file's name
+//     and its record number, in the $INDEX_ROOT when small, otherwise in
+//     a B-tree of INDX blocks ($INDEX_ALLOCATION), each block with
+//     fix-ups like a record; the key between two blocks stands in the
+//     node above them;
+//   - a compressed file's $DATA is stored in units of 16 clusters, each
+//     as the clusters its LZNT1 form takes and the rest of its range
+//     sparse. The form is chunks of at most 4096 bytes, each behind a
+//     two-byte header (0xB000 and its size, or 0x3FFF and the bytes as
+//     they are); inside a chunk a flag byte governs 8 items, a literal
+//     or a (offset, length) pair whose packing depends on how far into
+//     the chunk we are.
+//
+// Names are matched without regard to case (ASCII and Latin-1; $UpCase is
+// not read) and listed as Latin-1. Nothing is written. The volume's
+// "dirty" flag is reported by `ntfs`. The shell's file commands come here
+// while an NTFS volume is the one mounted (through rofs.fd).
+
+module ntfs;
+
+use layout;
+use console;
+use vm;
+use block;
+
+pub var ntfs_on: i64 = 0;
+pub var ntfs_size: i64 = 0;         // the size of what the last lookup found
+pub var ntfs_why: i64 = 0;          // why the volume was refused (ntfs says it)
+pub var ntfs_dirty: i64 = 0;        // the volume was not put away cleanly
+pub var ntfs_was_dir: i64 = 0;      // the last lookup found a folder
+pub var ntfs_read_why: i64 = 0;     // why the last read failed: 1 its record, 2 its form, 3 encrypted, 4 the disk
+var ntfs_last_ref: i64 = 0;    // the record the last lookup found
+
+// What the boot sector says
+var nt_cluster: i64 = 4096;         // bytes in a cluster
+var nt_rec_size: i64 = 1024;        // bytes in an MFT record
+var nt_indx_size: i64 = 4096;       // bytes in an index block
+var nt_serial: i64 = 0;
+var nt_mft_lcn: i64 = 0;
+var nt_mft_records: i64 = 0;        // how many records $MFT holds
+
+// Pages of the pool, made once the sizes are known
+var nt_rec: i64 = 0;                // an MFT record (the file being read)
+var nt_rec2: i64 = 0;               // another (one the attribute list names)
+var nt_ext: i64 = 0;                // an attribute found in another record, copied whole
+var nt_tmp: i64 = 0;                // the clusters a record lies in
+var nt_indx: i64 = 0;               // an index block
+var nt_data: i64 = 0;               // two clusters
+var nt_unit: i64 = 0;               // a compression unit, in the clear
+var nt_cbuf: i64 = 0;               // its stored form
+var nt_list: i64 = 0;               // an attribute list (64 KB at most)
+var nt_mft_runs: i64 = 0;           // $MFT's runs: 256 × 24 bytes
+var nt_runs: i64 = 0;               // the attribute being read: 1024 × 24 bytes
+var nt_iruns: i64 = 0;              // a folder's $INDEX_ALLOCATION: 256 × 24 bytes
+var nt_path: i64 = 0;               // the current directory as text, "" being the root
+var nt_abs: i64 = 0;                // the absolute path being resolved
+var nt_scr: i64 = 0;                // the index root (4 KB), the last key, a name, the walk's stack
+
+const NT_IROOT: i64 = 0;            // in nt_scr: a resident $INDEX_ROOT's value
+const NT_KEY: i64 = 4096;           // the last key read (a $FILE_NAME: 0x42 + 255 × 2 bytes)
+const NT_NAME: i64 = 4672;          // a name as bytes (256)
+const NT_COMP: i64 = 4928;          // the component being looked at: its start (8), its length (8)
+const NT_WALK: i64 = 5120;          // 8 frames of 32 bytes: [root or block][block's VCN][entry offset][the entry whose block was walked, or -1]
+const NT_I30: i64 = 5400;           // "$I30" as UTF-16
+const NT_FIND: i64 = 5416;          // what nt_run_find left: a run's first VCN (8), the clusters left in it (8)
+const NT_LABEL: i64 = 5440;         // the volume's name as bytes (256)
+const NT_OFFS: i64 = 5760;          // where each entry of the node being searched starts (256 of 8 bytes)
+const NT_OFFS_MAX: i64 = 256;
+const NT_WALK_MAX: i64 = 8;
+
+const NT_MFT_RUNS_MAX: i64 = 256;
+const NT_RUNS_MAX: i64 = 1024;
+const NT_IRUNS_MAX: i64 = 256;
+const NT_ROOT: i64 = 5;
+const NT_UNIT_MAX: i64 = 131072;
+
+var nt_mft_n: i64 = 0;              // runs of $MFT
+var nt_n: i64 = 0;                  // runs of the attribute being read
+var nt_in: i64 = 0;                 // runs of the folder's $INDEX_ALLOCATION
+
+// The file being read
+var nt_f_at: i64 = 0;               // where its unnamed $DATA is
+var nt_f_resident: i64 = 0;         // its $DATA is in its record
+var nt_f_roff: i64 = 0;             // where, in the record
+var nt_f_size: i64 = 0;
+var nt_f_compressed: i64 = 0;
+var nt_f_cunit: i64 = 0;
+
+// The walk through a folder's index
+var nt_w_depth: i64 = 0;            // frames on the stack (1: in the root)
+var nt_indx_vcn: i64 = -1;          // which block NT_INDX holds (-1: none)
+var nt_label_len: i64 = 0;          // the volume's name's length
+
+// ─── Reading, fix-ups ─────────────────────────────────────────────────────
+
+fn nt_r16(a: i64) -> i64 { return p_mem_read16(a); }
+fn nt_r32(a: i64) -> i64 { return p_mem_read32(a); }
+fn nt_r64(a: i64) -> i64 { return p_mem_read64(a); }
+
+fn nt_pages() -> i64 {
+    if nt_rec == 0 { nt_rec = vm_alloc_page(); }
+    if nt_rec2 == 0 { nt_rec2 = vm_alloc_page(); }
+    if nt_ext == 0 { nt_ext = vm_alloc_page(); }
+    if nt_tmp == 0 { nt_tmp = vm_alloc_pages((nt_rec_size + nt_cluster + 4095) / 4096); }
+    if nt_indx == 0 { nt_indx = vm_alloc_pages((nt_indx_size + 4095) / 4096); }
+    if nt_data == 0 { nt_data = vm_alloc_pages((nt_cluster * 2 + 4095) / 4096); }
+    if nt_unit == 0 { nt_unit = vm_alloc_pages(NT_UNIT_MAX / 4096); }
+    if nt_cbuf == 0 { nt_cbuf = vm_alloc_pages(NT_UNIT_MAX / 4096); }
+    if nt_list == 0 { nt_list = vm_alloc_pages(16); }
+    if nt_mft_runs == 0 { nt_mft_runs = vm_alloc_pages(2); }
+    if nt_runs == 0 { nt_runs = vm_alloc_pages(6); }
+    if nt_iruns == 0 { nt_iruns = vm_alloc_pages(2); }
+    if nt_path == 0 { nt_path = vm_alloc_page(); }
+    if nt_scr == 0 || nt_abs == 0 { return -1; }
+    if nt_rec == 0 || nt_rec2 == 0 || nt_indx == 0 || nt_data == 0 || nt_unit == 0 { return -1; }
+    if nt_ext == 0 || nt_tmp == 0 { return -1; }
+    if nt_cbuf == 0 || nt_list == 0 || nt_mft_runs == 0 || nt_runs == 0 || nt_iruns == 0 { return -1; }
+    if nt_path == 0 { return -1; }
+    return 0;
+}
+
+fn nt_copy(from: i64, to: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(to + i, p_mem_read8(from + i));
+        i = i + 1;
+    }
+}
+
+// `n` clusters from `lcn` into buf: 0, or -1
+fn nt_read_lcn(lcn: i64, n: i64, buf: i64) -> i64 {
+    var k: i64 = nt_cluster / 512;
+    if blk_mounted_read_many(lcn * k, n * k, buf) != n * k { return -1; }
+    return 0;
+}
+
+// The fix-ups of a record or index block in buf (`size` bytes): the update
+// sequence array holds its number, then what the last two bytes of every
+// sector were; the number is where they were. 0, or -1 when broken
+fn nt_fixups(buf: i64, size: i64) -> i64 {
+    var off: i64 = nt_r16(buf + 4);
+    var num: i64 = nt_r16(buf + 6);
+    if off < 0x10 || off + num * 2 > size { return -1; }
+    if num != size / 512 + 1 { return -1; }
+    var usn: i64 = nt_r16(buf + off);
+    var i: i64 = 1;
+    while i < num {
+        var at: i64 = i * 512 - 2;
+        if nt_r16(buf + at) != usn { return -1; }
+        p_mem_write16(buf + at, nt_r16(buf + off + 2 * i));
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ─── Run lists ─────────────────────────────────────────────────────────────
+
+// The mapping pairs at `at` (ending before `end`) into `tab`, each run as
+// [first VCN, LCN, clusters] (LCN -1: sparse), the VCNs from `vcn0`: the
+// number of runs, or -1 when broken or more than `max`
+fn nt_runs_parse(at: i64, end: i64, tab: i64, max: i64, vcn0: i64) -> i64 {
+    var lcn: i64 = 0;
+    var vcn: i64 = vcn0;
+    var n: i64 = 0;
+    while at < end {
+        var h: i64 = p_mem_read8(at);
+        at = at + 1;
+        if h == 0 { return n; }
+        var ls: i64 = h & 0xF;
+        var os: i64 = (h >> 4) & 0xF;
+        if ls < 1 || ls > 8 || os > 8 { return -1; }
+        if at + ls + os > end { return -1; }
+        var len: i64 = 0;
+        var i: i64 = 0;
+        while i < ls {
+            len = len | (p_mem_read8(at + i) << (8 * i));
+            i = i + 1;
+        }
+        at = at + ls;
+        var where: i64 = -1;
+        if os > 0 {
+            var d: i64 = 0;
+            i = 0;
+            while i < os {
+                d = d | (p_mem_read8(at + i) << (8 * i));
+                i = i + 1;
+            }
+            at = at + os;
+            // Signed: a step back
+            if os < 8 && (p_mem_read8(at - 1) & 0x80) != 0 { d = d - (1 << (8 * os)); }
+            lcn = lcn + d;
+            where = lcn;
+        }
+        if n >= max || len < 1 { return -1; }
+        p_mem_write64(tab + n * 24, vcn);
+        p_mem_write64(tab + n * 24 + 8, where);
+        p_mem_write64(tab + n * 24 + 16, len);
+        n = n + 1;
+        vcn = vcn + len;
+    }
+    return n;
+}
+
+// The run of a table holding VCN `vcn`: its LCN (-1: sparse), with the run's
+// first VCN and the clusters left in it from `vcn` at NT_FIND; -2 in none of
+// the runs
+fn nt_run_find(tab: i64, n: i64, vcn: i64) -> i64 {
+    var i: i64 = 0;
+    while i < n {
+        var start: i64 = p_mem_read64(tab + i * 24);
+        var count: i64 = p_mem_read64(tab + i * 24 + 16);
+        if vcn >= start && vcn < start + count {
+            var lcn: i64 = p_mem_read64(tab + i * 24 + 8);
+            p_mem_write64(nt_scr + NT_FIND, start);
+            p_mem_write64(nt_scr + NT_FIND + 8, count - (vcn - start));
+            if lcn < 0 { return -1; }
+            return lcn + (vcn - start);
+        }
+        i = i + 1;
+    }
+    p_mem_write64(nt_scr + NT_FIND, 0);
+    p_mem_write64(nt_scr + NT_FIND + 8, 0);
+    return -2;
+}
+
+// The $ATTRIBUTE_LIST of the file `ino`, into NT_LIST: its length, 0 when
+// there is none, -1 when it cannot be read
+fn nt_list_read(ino: i64) -> i64 {
+    // The list is in the file's own record (nt_rec2, not to disturb nt_rec)
+    if nt_mft_read(ino, nt_rec2) != 0 { return -1; }
+    var list: i64 = 0;
+    var b: i64 = nt_attr_first(nt_rec2);
+    while b != 0 {
+        if nt_a_type(b) == 0x20 { list = b; }
+        b = nt_attr_next(nt_rec2, b);
+    }
+    if list == 0 { return 0; }
+    var len: i64 = 0;
+    if nt_a_nonres(list) == 0 {
+        len = nt_a_rsize(list);
+        if nt_a_roff(list) + len > nt_a_size(list) { return -1; }
+        if len > 65536 { return -1; }
+        nt_copy(list + nt_a_roff(list), nt_list, len);
+        return len;
+    }
+    var tn: i64 = nt_runs_parse(list + nt_a_runoff(list), list + nt_a_size(list), nt_iruns, NT_IRUNS_MAX, 0);
+    if tn < 0 { return -1; }
+    len = nt_a_dsize(list);
+    if len > 65536 { return -1; }
+    if nt_read_runs(nt_iruns, tn, 0, nt_list, len) != 0 { return -1; }
+    return len;
+}
+
+// Whether the list entry at `at` (in NT_LIST) names a part of the
+// attribute `a`'s stream: the same name, or none for both
+fn nt_list_named(at: i64, a: i64) -> i64 {
+    var nl: i64 = nt_a_name_len(a);
+    if p_mem_read8(nt_list + at + 6) != nl { return 0; }
+    var no: i64 = p_mem_read8(nt_list + at + 7);
+    var i: i64 = 0;
+    while i < nl {
+        if nt_r16(nt_list + at + no + i * 2) != nt_r16(a + nt_r16(a + 10) + i * 2) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// The lowest part of the stream `kind`, named as the `nlen` UTF-16 units at
+// `name` (none when 0), that the attribute list of the file `ino` keeps in
+// a record of its own: that attribute, copied whole to NT_EXT; 0 when there
+// is none
+fn nt_list_part(ino: i64, kind: i64, name: i64, nlen: i64) -> i64 {
+    var len: i64 = nt_list_read(ino);
+    if len <= 0 { return 0; }
+    var best: i64 = 0;
+    var low: i64 = 0;
+    var id: i64 = 0;
+    var at: i64 = 0;
+    while at + 26 <= len {
+        var size: i64 = nt_r16(nt_list + at + 4);
+        if size < 26 { return 0; }
+        var vcn: i64 = nt_r64(nt_list + at + 8);
+        var ref: i64 = nt_r64(nt_list + at + 16) & 0xFFFFFFFF;
+        var same: i64 = 0;
+        if nt_r32(nt_list + at) == kind && ref != ino && p_mem_read8(nt_list + at + 6) == nlen {
+            same = 1;
+            var no: i64 = p_mem_read8(nt_list + at + 7);
+            if no + nlen * 2 > size { same = 0; }
+            var i: i64 = 0;
+            while same == 1 && i < nlen {
+                if nt_r16(nt_list + at + no + i * 2) != nt_r16(name + i * 2) { same = 0; }
+                i = i + 1;
+            }
+        }
+        if same == 1 {
+            if best == 0 || vcn < low {
+                best = ref;
+                low = vcn;
+                id = nt_r16(nt_list + at + 24);
+            }
+        }
+        at = at + size;
+    }
+    if best == 0 { return 0; }
+    if nt_mft_read(best, nt_rec2) != 0 { return 0; }
+    var a: i64 = nt_attr_first(nt_rec2);
+    while a != 0 {
+        var asz: i64 = nt_a_size(a);
+        if nt_a_type(a) == kind && nt_a_id(a) == id && asz <= 4096 {
+            nt_copy(a, nt_ext, asz);
+            return nt_ext;
+        }
+        a = nt_attr_next(nt_rec2, a);
+    }
+    return 0;
+}
+
+// A run list as one table: the attribute `a` (wherever it was found) first,
+// then those of its stream its attribute list names in other records (`ino`:
+// the file's own record). `which` says whose table it is (1 $MFT's, 0 a
+// file's, 2 a folder's index): its count is kept up to date as runs are
+// added, so that reading a record through it works meanwhile. The count, or
+// -1.
+fn nt_runs_all(ino: i64, a: i64, tab: i64, max: i64, which: i64) -> i64 {
+    var n: i64 = nt_runs_parse(a + nt_a_runoff(a), a + nt_a_size(a), tab, max, nt_a_svcn(a));
+    if n < 0 { return -1; }
+    if which == 1 { nt_mft_n = n; }
+    if which == 0 { nt_n = n; }
+    if which == 2 { nt_in = n; }
+    var len: i64 = nt_list_read(ino);
+    if len < 0 { return -1; }
+    if len == 0 { return n; }
+    var count: i64 = n;
+    var at: i64 = 0;
+    while at + 26 <= len {
+        var kind: i64 = nt_r32(nt_list + at);
+        var size: i64 = nt_r16(nt_list + at + 4);
+        var ref: i64 = nt_r64(nt_list + at + 16);
+        var id: i64 = nt_r16(nt_list + at + 24);
+        if size < 26 { return -1; }
+        // The list's first entry may name the part in the file's own record:
+        // it is the one parsed already
+        if (ref & 0xFFFFFFFF) == ino { at = at + size; continue; }
+        if kind == nt_a_type(a) && nt_list_named(at, a) == 1 {
+            if nt_mft_read(ref & 0xFFFFFFFF, nt_rec2) != 0 { return -1; }
+            var c: i64 = nt_attr_first(nt_rec2);
+            while c != 0 {
+                if nt_a_type(c) == kind && nt_a_id(c) == id && nt_a_nonres(c) != 0 {
+                    var got: i64 = nt_runs_parse(c + nt_a_runoff(c), c + nt_a_size(c), tab + count * 24, max - count, nt_a_svcn(c));
+                    if got < 0 { return -1; }
+                    count = count + got;
+                    if which == 1 { nt_mft_n = count; }
+                    if which == 0 { nt_n = count; }
+                    if which == 2 { nt_in = count; }
+                }
+                c = nt_attr_next(nt_rec2, c);
+            }
+        }
+        at = at + size;
+    }
+    return count;
+}
+
+// `len` bytes from VCN `vcn` of a run table into buf, sparse runs as
+// zeroes: 0, or -1
+fn nt_read_runs(tab: i64, n: i64, vcn: i64, buf: i64, len: i64) -> i64 {
+    var at: i64 = 0;
+    while at < len {
+        var lcn: i64 = nt_run_find(tab, n, vcn);
+        if lcn == -2 { return -1; }
+        var i: i64 = 0;
+        if lcn >= 0 {
+            if nt_read_lcn(lcn, 1, nt_data) != 0 { return -1; }
+            while i < nt_cluster && at + i < len {
+                p_mem_write8(buf + at + i, p_mem_read8(nt_data + i));
+                i = i + 1;
+            }
+        } else {
+            while i < nt_cluster && at + i < len {
+                p_mem_write8(buf + at + i, 0);
+                i = i + 1;
+            }
+        }
+        at = at + nt_cluster;
+        vcn = vcn + 1;
+    }
+    return 0;
+}
+
+// ─── Attributes ────────────────────────────────────────────────────────────
+
+fn nt_a_type(a: i64) -> i64 { return nt_r32(a); }
+fn nt_a_size(a: i64) -> i64 { return nt_r32(a + 4); }
+fn nt_a_nonres(a: i64) -> i64 { return p_mem_read8(a + 8); }
+fn nt_a_name_len(a: i64) -> i64 { return p_mem_read8(a + 9); }
+fn nt_a_flags(a: i64) -> i64 { return nt_r16(a + 12); }
+fn nt_a_id(a: i64) -> i64 { return nt_r16(a + 14); }
+fn nt_a_svcn(a: i64) -> i64 { return nt_r64(a + 0x10); }
+fn nt_a_runoff(a: i64) -> i64 { return nt_r16(a + 0x20); }
+fn nt_a_cunit(a: i64) -> i64 { return p_mem_read8(a + 0x22); }
+fn nt_a_dsize(a: i64) -> i64 { return nt_r64(a + 0x30); }
+fn nt_a_rsize(a: i64) -> i64 { return nt_r32(a + 0x10); }
+fn nt_a_roff(a: i64) -> i64 { return nt_r16(a + 0x14); }
+
+// Whether an attribute's name is the `len` UTF-16 units at `name`
+fn nt_a_named(a: i64, name: i64, len: i64) -> i64 {
+    if nt_a_name_len(a) != len { return 0; }
+    var i: i64 = 0;
+    while i < len {
+        if nt_r16(a + nt_r16(a + 10) + i * 2) != nt_r16(name + i * 2) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// The first attribute of a record, and the one after `a` (0 at the end)
+fn nt_attr_first(rec: i64) -> i64 {
+    var off: i64 = nt_r16(rec + 0x14);
+    var used: i64 = nt_r32(rec + 0x18);
+    if off < 0x30 || off + 8 > used { return 0; }
+    return rec + off;
+}
+
+fn nt_attr_next(rec: i64, a: i64) -> i64 {
+    if a == 0 { return 0; }
+    var t: i64 = nt_a_type(a);
+    var size: i64 = nt_a_size(a);
+    if t == 0xFFFFFFFF || size < 0x18 || (size & 7) != 0 { return 0; }
+    if a + size + 8 > rec + nt_r32(rec + 0x18) { return 0; }
+    return a + size;
+}
+
+// ─── The MFT ──────────────────────────────────────────────────────────────
+
+// Record `n` of the MFT into buf, its fix-ups applied: 0, or -1
+fn nt_mft_read(n: i64, buf: i64) -> i64 {
+    if n < 0 || n >= nt_mft_records { return -1; }
+    var off: i64 = n * nt_rec_size;
+    // Cluster by cluster: a record may lie across two runs of $MFT
+    var within: i64 = off % nt_cluster;
+    if nt_read_runs(nt_mft_runs, nt_mft_n, off / nt_cluster, nt_tmp, within + nt_rec_size) != 0 { return -1; }
+    nt_copy(nt_tmp + within, buf, nt_rec_size);
+    if nt_r32(buf) != 0x454C4946 { return -1; }
+    return nt_fixups(buf, nt_rec_size);
+}
+
+// $MFT itself: its record is read from the cluster the boot sector
+// names, and its $DATA's runs are the table every other record is found
+// through. 0, or -1
+fn nt_mft_open() -> i64 {
+    var ncl: i64 = (nt_rec_size + nt_cluster - 1) / nt_cluster;
+    if nt_read_lcn(nt_mft_lcn, ncl, nt_data) != 0 { return -1; }
+    nt_copy(nt_data, nt_rec, nt_rec_size);
+    if nt_r32(nt_rec) != 0x454C4946 { return -1; }
+    if nt_fixups(nt_rec, nt_rec_size) != 0 { return -1; }
+    var a: i64 = nt_attr_first(nt_rec);
+    var data: i64 = 0;
+    while a != 0 {
+        if nt_a_type(a) == 0x80 && nt_a_name_len(a) == 0 { data = a; }
+        a = nt_attr_next(nt_rec, a);
+    }
+    if data == 0 || nt_a_nonres(data) == 0 { return -1; }
+    // $MFT's record count bounds every record number taken from the disk
+    var total: i64 = nt_a_dsize(data) / nt_rec_size;
+    if total < 16 { return -1; }
+    // The runs need the table before the count is known: the count
+    // guards reads, so it is set first to what the header says
+    nt_mft_records = total;
+    nt_mft_n = 0;
+    nt_mft_n = nt_runs_all(0, data, nt_mft_runs, NT_MFT_RUNS_MAX, 1);
+    if nt_mft_n < 1 { return -1; }
+    return 0;
+}
+
+// ─── A file ────────────────────────────────────────────────────────────────
+
+// Load file `ino` (an MFT record's number): its unnamed $DATA into
+// nt_f_* and nt_runs. 0, or -1 (ntfs_read_why says why)
+fn nt_load(ino: i64) -> i64 {
+    ntfs_read_why = 0;
+    if nt_mft_read(ino, nt_rec) != 0 { ntfs_read_why = 1; return -1; }
+    if (nt_r16(nt_rec + 0x16) & 1) == 0 { ntfs_read_why = 1; return -1; }
+    nt_f_resident = 0;
+    nt_f_size = 0;
+    nt_f_compressed = 0;
+    nt_f_cunit = 0;
+    nt_n = 0;
+    var a: i64 = nt_attr_first(nt_rec);
+    var data: i64 = 0;
+    while a != 0 {
+        // The stream's first part: the attribute without a name, from VCN 0
+        // (a resident one has its size and offset where a run's VCNs would be)
+        if nt_a_type(a) == 0x80 && nt_a_name_len(a) == 0 && (nt_a_nonres(a) == 0 || nt_a_svcn(a) == 0) { data = a; }
+        a = nt_attr_next(nt_rec, a);
+    }
+    if data == 0 {
+        // In records of its own, all of it: the lowest part its list names
+        data = nt_list_part(ino, 0x80, 0, 0);
+        if data == 0 { ntfs_read_why = 2; return -1; }
+    }
+    nt_f_at = data;
+    if nt_a_nonres(data) == 0 {
+        nt_f_resident = 1;
+        nt_f_roff = nt_a_roff(data);
+        nt_f_size = nt_a_rsize(data);
+        if nt_f_roff + nt_f_size > nt_a_size(data) { ntfs_read_why = 2; return -1; }
+        return 0;
+    }
+    // Encrypted (a sparse stream is read like any other: its holes are runs)
+    if (nt_a_flags(data) & 0xC000) == 0x4000 { ntfs_read_why = 3; return -1; }
+    nt_f_size = nt_a_dsize(data);
+    if (nt_a_flags(data) & 0x1) != 0 {
+        nt_f_compressed = 1;
+        nt_f_cunit = nt_a_cunit(data);
+        if nt_f_cunit < 1 || nt_f_cunit > 6 { ntfs_read_why = 2; return -1; }
+        if (1 << nt_f_cunit) * nt_cluster > NT_UNIT_MAX { ntfs_read_why = 2; return -1; }
+    }
+    nt_n = nt_runs_all(ino, data, nt_runs, NT_RUNS_MAX, 0);
+    if nt_n < 1 { ntfs_read_why = 2; return -1; }
+    return 0;
+}
+
+// From the file `ino`, `offset` bytes in, at most `max` bytes (and not
+// past `size`, nor past the stream's own size when that is smaller) into
+// buf: what was read, 0 at its end, -1 when it cannot be read
+// (ntfs_read_why says why)
+pub fn ntfs_read_at(ino: i64, offset: i64, size: i64, buf: i64, max: i64) -> i64 {
+    if nt_load(ino) != 0 { return -1; }
+    if size > nt_f_size { size = nt_f_size; }
+    if offset >= size { return 0; }
+    var n: i64 = size - offset;
+    if n > max { n = max; }
+    if nt_f_resident == 1 {
+        nt_copy(nt_f_at + nt_f_roff + offset, buf, n);
+        return n;
+    }
+    var at: i64 = 0;
+    while at < n {
+        var pos: i64 = offset + at;
+        var take: i64 = n - at;
+        if nt_f_compressed == 1 {
+            // Up to the end of the unit the byte is in (in NT_UNIT)
+            var per: i64 = 1 << nt_f_cunit;
+            var usize: i64 = per * nt_cluster;
+            if nt_read_unit((pos / usize) * per, usize) != 0 { ntfs_read_why = 4; return -1; }
+            var within: i64 = pos % usize;
+            if take > usize - within { take = usize - within; }
+            nt_copy(nt_unit + within, buf + at, take);
+        } else {
+            var vcn: i64 = pos / nt_cluster;
+            var within: i64 = pos % nt_cluster;
+            var lcn: i64 = nt_run_find(nt_runs, nt_n, vcn);
+            if lcn == -2 { return at; }
+            if lcn < 0 {
+                // A hole
+                if take > nt_cluster - within { take = nt_cluster - within; }
+                var i: i64 = 0;
+                while i < take {
+                    p_mem_write8(buf + at + i, 0);
+                    i = i + 1;
+                }
+            } else {
+                if within > 0 || n - at < nt_cluster {
+                    if take > nt_cluster - within { take = nt_cluster - within; }
+                    if nt_read_lcn(lcn, 1, nt_data) != 0 { ntfs_read_why = 4; return -1; }
+                    nt_copy(nt_data + within, buf + at, take);
+                } else {
+                    // Whole clusters, as many as the run has left from here
+                    var count: i64 = p_mem_read64(nt_scr + NT_FIND + 8);
+                    if take > count * nt_cluster { take = count * nt_cluster; }
+                    take = (take / nt_cluster) * nt_cluster;
+                    if nt_read_lcn(lcn, take / nt_cluster, buf + at) != 0 { ntfs_read_why = 4; return -1; }
+                }
+            }
+        }
+        at = at + take;
+    }
+    return at;
+}
+
+// A compression unit of the file loaded, from VCN `uvcn`, `usize` bytes,
+// into NT_UNIT (what is not stored is zero, the tail of the last one
+// included): 0, or -1
+fn nt_read_unit(uvcn: i64, usize: i64) -> i64 {
+    var stored: i64 = 0;
+    var i: i64 = 0;
+    var per: i64 = usize / nt_cluster;
+    while i < per {
+        var lcn: i64 = nt_run_find(nt_runs, nt_n, uvcn + i);
+        var count: i64 = per - i;
+        if lcn != -2 {
+            var left: i64 = p_mem_read64(nt_scr + NT_FIND + 8);
+            if left < count { count = left; }
+        }
+        if lcn >= 0 {
+            if nt_read_lcn(lcn, count, nt_cbuf + stored) != 0 { return -1; }
+            stored = stored + count * nt_cluster;
+        }
+        i = i + count;
+    }
+    var k: i64 = 0;
+    while k < usize {
+        p_mem_write8(nt_unit + k, 0);
+        k = k + 1;
+    }
+    if stored == 0 { return 0; }
+    return nt_lznt_unit(stored, usize);
+}
+
+// The stored form of a unit (in NT_CBUF, `stored` bytes) into NT_UNIT,
+// `usize` bytes: 0, or -1 (corrupt)
+fn nt_lznt_unit(stored: i64, usize: i64) -> i64 {
+    var at: i64 = 0;
+    var done: i64 = 0;
+    var stop: i64 = 0;
+    while stop == 0 && at + 2 <= stored && done < usize {
+        var hdr: i64 = nt_r16(nt_cbuf + at);
+        var want: i64 = 4096;
+        if usize - done < want { want = usize - done; }
+        if (hdr & 0xF000) == 0x3000 {
+            // A chunk kept as it is
+            if at + 2 + 4096 > stored { return -1; }
+            nt_copy(nt_cbuf + at + 2, nt_unit + done, want);
+            at = at + 2 + 4096;
+            done = done + want;
+        } else {
+            if (hdr & 0x8000) == 0 { return -1; }
+            var end: i64 = at + (hdr & 0xFFF) + 3;
+            if end > stored { return -1; }
+            var got: i64 = nt_lznt(nt_cbuf + at + 2, end - at - 2, nt_unit + done, want);
+            if got < 0 { return -1; }
+            at = end;
+            done = done + got;
+            // A chunk that comes out short is the last of the unit's data
+            if got < want { stop = 1; }
+        }
+    }
+    return 0;
+}
+
+// How far into a chunk each packing of a pair ends (2^4 to 2^12)
+fn nt_max_off(index: i64) -> i64 {
+    return 1 << (index + 4);
+}
+
+// One chunk of LZNT1: `srclen` bytes at `src` into `dstlen` bytes at
+// `dst`: what was produced, or -1 (corrupt)
+fn nt_lznt(src: i64, srclen: i64, dst: i64, dstlen: i64) -> i64 {
+    if srclen < 1 { return -1; }
+    var inp: i64 = 1;
+    var out: i64 = 0;
+    var ch: i64 = p_mem_read8(src);
+    var bit: i64 = 0;
+    var index: i64 = 0;
+    var run: i64 = 1;
+    while run == 1 && out < dstlen && inp < srclen {
+        while index < 8 && nt_max_off(index) < out { index = index + 1; }
+        if (ch & (1 << bit)) == 0 {
+            p_mem_write8(dst + out, p_mem_read8(src + inp));
+            inp = inp + 1;
+            out = out + 1;
+        } else {
+            if inp + 1 >= srclen { return -1; }
+            var pair: i64 = nt_r16(src + inp);
+            inp = inp + 2;
+            var shift: i64 = 12 - index;
+            var offset: i64 = 1 + (pair >> shift);
+            var length: i64 = 3 + (pair & ((1 << shift) - 1));
+            if offset > out { return -1; }
+            if out + length > dstlen { length = dstlen - out; }
+            while length > 0 {
+                p_mem_write8(dst + out, p_mem_read8(dst + out - offset));
+                out = out + 1;
+                length = length - 1;
+            }
+        }
+        bit = bit + 1;
+        if bit == 8 {
+            bit = 0;
+            if inp >= srclen { run = 0; } else {
+                ch = p_mem_read8(src + inp);
+                inp = inp + 1;
+            }
+        }
+    }
+    return out;
+}
+
+// ─── Folders and their indexes ─────────────────────────────────────────────
+
+// Begin the folder `ino`: its $INDEX_ROOT (resident: copied to NT_IROOT)
+// and the runs of its $INDEX_ALLOCATION, when it has one. 0, or -1
+fn nt_dir_begin(ino: i64) -> i64 {
+    if nt_mft_read(ino, nt_rec) != 0 { return -1; }
+    if (nt_r16(nt_rec + 0x16) & 2) == 0 { return -1; }
+    // The index's name, "$I30", as UTF-16
+    p_mem_write16(nt_scr + NT_I30, 36);
+    p_mem_write16(nt_scr + NT_I30 + 2, 73);
+    p_mem_write16(nt_scr + NT_I30 + 4, 51);
+    p_mem_write16(nt_scr + NT_I30 + 6, 48);
+    var root: i64 = 0;
+    var alloc: i64 = 0;
+    nt_in = 0;
+    var a: i64 = nt_attr_first(nt_rec);
+    while a != 0 {
+        if nt_a_type(a) == 0x90 && nt_a_nonres(a) == 0 && nt_a_named(a, nt_scr + NT_I30, 4) == 1 { root = a; }
+        if nt_a_type(a) == 0xA0 && nt_a_nonres(a) != 0 && nt_a_svcn(a) == 0 && nt_a_named(a, nt_scr + NT_I30, 4) == 1 { alloc = a; }
+        a = nt_attr_next(nt_rec, a);
+    }
+    // A big folder keeps its blocks in a record of its own
+    if root == 0 { root = nt_list_part(ino, 0x90, nt_scr + NT_I30, 4); }
+    if root == 0 { return -1; }
+    var len: i64 = nt_a_rsize(root);
+    if len < 32 || len > 4096 - 16 { return -1; }
+    nt_copy(root + nt_a_roff(root), nt_scr + NT_IROOT, len);
+    if 16 + nt_r32(nt_scr + NT_IROOT + 16) + 16 > len { return -1; }
+    if alloc == 0 { alloc = nt_list_part(ino, 0xA0, nt_scr + NT_I30, 4); }
+    if alloc != 0 {
+        nt_in = nt_runs_all(ino, alloc, nt_iruns, NT_IRUNS_MAX, 2);
+        if nt_in < 1 { return -1; }
+    }
+    nt_w_depth = 1;
+    p_mem_write64(nt_scr + NT_WALK, 1);
+    p_mem_write64(nt_scr + NT_WALK + 8, 0);
+    p_mem_write64(nt_scr + NT_WALK + 16, nt_r32(nt_scr + NT_IROOT + 16));
+    p_mem_write64(nt_scr + NT_WALK + 24, -1);
+    nt_indx_vcn = -1;
+    return 0;
+}
+
+// Index block `vcn` (of the folder's $INDEX_ALLOCATION) into NT_INDX,
+// its fix-ups applied: 0, or -1
+fn nt_block(vcn: i64) -> i64 {
+    if vcn == nt_indx_vcn { return 0; }
+    var pos: i64 = vcn * nt_indx_size;
+    var ncl: i64 = (nt_indx_size + nt_cluster - 1) / nt_cluster;
+    var lcn: i64 = nt_run_find(nt_iruns, nt_in, pos / nt_cluster);
+    if lcn < 0 { return -1; }
+    if nt_read_lcn(lcn, ncl, nt_cbuf) != 0 { return -1; }
+    nt_copy(nt_cbuf, nt_indx, nt_indx_size);
+    if nt_r32(nt_indx) != 0x58444E49 { return -1; }
+    if nt_fixups(nt_indx, nt_indx_size) != 0 { return -1; }
+    nt_indx_vcn = vcn;
+    return 0;
+}
+
+// The next name in the folder, in the index's order (a block's names before
+// those of the entry that points to it: every entry is a file's, wherever
+// it stands): its key ($FILE_NAME) in NT_KEY. 1, 0 at the end, -1 broken
+fn nt_dir_next() -> i64 {
+    var go: i64 = 1;
+    while go == 1 {
+        var f: i64 = nt_scr + NT_WALK + (nt_w_depth - 1) * 32;
+        // The node's index header, and how far into it the next entry is
+        var hdr: i64 = nt_scr + NT_IROOT + 16;
+        if p_mem_read64(f) != 1 {
+            if nt_block(p_mem_read64(f + 8)) != 0 { return -1; }
+            hdr = nt_indx + 0x18;
+        }
+        // An entry whose block was just walked through: its own name comes
+        // after the block's, and the walk stands past it already
+        var pend: i64 = p_mem_read64(f + 24);
+        if pend >= 0 {
+            p_mem_write64(f + 24, -1);
+            var pe: i64 = hdr + pend;
+            var pk: i64 = nt_r16(pe + 10);
+            if pk >= 0x42 && pk <= 576 && 16 + pk <= nt_r16(pe + 8) {
+                nt_copy(pe + 16, nt_scr + NT_KEY, pk);
+                nt_key_rec = nt_r32(pe);
+                return 1;
+            }
+        }
+        var off: i64 = p_mem_read64(f + 16);
+        var used: i64 = nt_r32(hdr + 4);
+        if off < nt_r32(hdr) || off > used { return -1; }
+        var e: i64 = hdr + off;
+        if off + 16 > used {
+            // The node is done: back to the one above
+            if nt_w_depth == 1 { return 0; }
+            nt_w_depth = nt_w_depth - 1;
+            continue;
+        }
+        var size: i64 = nt_r16(e + 8);
+        var key_size: i64 = nt_r16(e + 10);
+        var flags: i64 = nt_r16(e + 12);
+        if size < 16 || off + size > used { return -1; }
+        // Past this entry, for when the walk comes back
+        p_mem_write64(f + 16, off + size);
+        if (flags & 1) != 0 {
+            // Below this entry: a block, whose names come first
+            if nt_w_depth >= NT_WALK_MAX { return -1; }
+            var vcn: i64 = nt_r64(e + size - 8);
+            if nt_block(vcn) != 0 { return -1; }
+            p_mem_write64(f + 24, off);
+            nt_w_depth = nt_w_depth + 1;
+            f = nt_scr + NT_WALK + (nt_w_depth - 1) * 32;
+            p_mem_write64(f, 0);
+            p_mem_write64(f + 8, vcn);
+            p_mem_write64(f + 16, nt_r32(nt_indx + 0x18));
+            p_mem_write64(f + 24, -1);
+            continue;
+        }
+        if key_size >= 0x42 && key_size <= 576 && 16 + key_size <= size {
+            nt_copy(e + 16, nt_scr + NT_KEY, key_size);
+            nt_key_rec = nt_r32(e);
+            return 1;
+        }
+        if (flags & 2) != 0 {
+            // The last entry, without a name: the node is done
+            p_mem_write64(f + 16, used);
+        }
+    }
+    return 0;
+}
+
+// ─── Keys: a file's name as its folder's index keeps it ───────────────────
+
+// The record the last key belongs to: the index entry's first eight
+// bytes (the key's own first eight name its parent)
+var nt_key_rec: i64 = 0;
+
+fn nt_key_ref() -> i64 { return nt_key_rec; }
+fn nt_key_size() -> i64 { return nt_r64(nt_scr + NT_KEY + 48); }
+fn nt_key_is_dir() -> i64 {
+    if (nt_r32(nt_scr + NT_KEY + 56) & 0x10) != 0 { return 1; }
+    return 0;
+}
+fn nt_key_name_len() -> i64 { return p_mem_read8(nt_scr + NT_KEY + 64); }
+fn nt_key_ns() -> i64 { return p_mem_read8(nt_scr + NT_KEY + 65); }
+fn nt_key_unit(i: i64) -> i64 { return nt_r16(nt_scr + NT_KEY + 66 + i * 2); }
+
+// A letter as its small form (ASCII and Latin-1)
+fn nt_fold(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; }
+    if c >= 0xC0 && c <= 0xDE && c != 0xD7 { return c + 32; }
+    return c;
+}
+
+// Whether the key's name is the `len` bytes at `name`, either case
+fn nt_key_named(name: i64, len: i64) -> i64 {
+    if nt_key_name_len() != len { return 0; }
+    var i: i64 = 0;
+    while i < len {
+        if nt_fold(nt_key_unit(i)) != nt_fold(p_mem_read8(name + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// The key's name as bytes (Latin-1, and "?" for what is not of it) at
+// NT_NAME; its length
+fn nt_key_name() -> i64 {
+    var n: i64 = nt_key_name_len();
+    if n > 255 { n = 255; }
+    var i: i64 = 0;
+    while i < n {
+        var u: i64 = nt_key_unit(i);
+        if u < 32 || u > 255 { u = 63; }
+        p_mem_write8(nt_scr + NT_NAME + i, u);
+        i = i + 1;
+    }
+    return n;
+}
+
+// ─── Paths ────────────────────────────────────────────────────────────────
+
+// The path `name` (`len` bytes, as typed) as an absolute one with no dot
+// in it, at nt_abs ("/"-separated, "" for the root): its length, or -1
+fn nt_absolute(name: i64, len: i64) -> i64 {
+    var out: i64 = 0;
+    p_mem_write8(nt_abs, 0);
+    if len > 0 && p_mem_read8(name) != 47 {
+        while p_mem_read8(nt_path + out) != 0 {
+            p_mem_write8(nt_abs + 1 + out, p_mem_read8(nt_path + out));
+            out = out + 1;
+        }
+        if out > 0 {
+            p_mem_write8(nt_abs, 47);
+            out = out + 1;
+        }
+    }
+    var at: i64 = 0;
+    var go: i64 = 1;
+    while go == 1 && at < len {
+        while at < len && p_mem_read8(name + at) == 47 { at = at + 1; }
+        if at >= len {
+            go = 0;
+        } else {
+            var s: i64 = at;
+            while at < len && p_mem_read8(name + at) != 47 { at = at + 1; }
+            var n: i64 = at - s;
+            var dot: i64 = 0;
+            if n == 1 && p_mem_read8(name + s) == 46 { dot = 1; }
+            if n == 2 && p_mem_read8(name + s) == 46 && p_mem_read8(name + s + 1) == 46 { dot = 2; }
+            if dot == 2 {
+                // The folder above: the last part goes
+                if out > 0 {
+                    out = out - 1;
+                    while out > 0 && p_mem_read8(nt_abs + out) != 47 { out = out - 1; }
+                    p_mem_write8(nt_abs + out, 0);
+                }
+            } else {
+                if dot == 0 {
+                    if out + 1 + n > 900 { return -1; }
+                    p_mem_write8(nt_abs + out, 47);
+                    var i: i64 = 0;
+                    while i < n {
+                        p_mem_write8(nt_abs + out + 1 + i, p_mem_read8(name + s + i));
+                        i = i + 1;
+                    }
+                    out = out + 1 + n;
+                    p_mem_write8(nt_abs + out, 0);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// The `nth` part of the absolute path (from 0): where it starts in nt_abs
+// and how long it is, at NT_COMP and NT_COMP + 8; 0 when there is no such
+fn nt_component(nth: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    var k: i64 = 0;
+    var go: i64 = 1;
+    while go == 1 && i < len {
+        while i < len && p_mem_read8(nt_abs + i) == 47 { i = i + 1; }
+        if i >= len {
+            go = 0;
+        } else {
+            var s: i64 = i;
+            while i < len && p_mem_read8(nt_abs + i) != 47 { i = i + 1; }
+            if k == nth {
+                p_mem_write64(nt_scr + NT_COMP, s);
+                p_mem_write64(nt_scr + NT_COMP + 8, i - s);
+                return 1;
+            }
+            k = k + 1;
+        }
+    }
+    return 0;
+}
+
+// The file the absolute path in nt_abs (`len` bytes) names: its record
+// number, or 0 (its key is then the last read, its size in ntfs_size,
+// whether it is a folder in ntfs_was_dir)
+fn nt_lookup_abs(len: i64) -> i64 {
+    var dir: i64 = NT_ROOT;
+    var nth: i64 = 0;
+    while nt_component(nth, len) == 1 {
+        var s: i64 = p_mem_read64(nt_scr + NT_COMP);
+        var n: i64 = p_mem_read64(nt_scr + NT_COMP + 8);
+        if nt_dir_begin(dir) != 0 { return 0; }
+        // Through the tree, the way a search goes; and when that does not
+        // find it, through every name
+        var found: i64 = nt_dir_find(nt_abs + s, n);
+        if found == 0 {
+            if nt_dir_begin(dir) != 0 { return 0; }
+            var r: i64 = nt_dir_next();
+            while r == 1 && found == 0 {
+                if nt_key_named(nt_abs + s, n) == 1 { found = nt_key_ref(); }
+                if found == 0 { r = nt_dir_next(); }
+            }
+        }
+        if found == 0 { return 0; }
+        ntfs_last_ref = found;
+        if nt_component(nth + 1, len) == 0 {
+            ntfs_size = nt_key_size();
+            ntfs_was_dir = nt_key_is_dir();
+            return found;
+        }
+        if nt_key_is_dir() == 0 { return 0; }
+        dir = found;
+        nth = nth + 1;
+    }
+    return 0;
+}
+
+// ─── What rofs.fd asks ─────────────────────────────────────────────────────
+
+// The file `name` (`len` bytes): its MFT record's number, or 0; its size
+// in ntfs_size
+pub fn ntfs_lookup(name: i64, len: i64) -> i64 {
+    if len < 1 { return 0; }
+    var alen: i64 = nt_absolute(name, len);
+    if alen <= 0 { return 0; }
+    return nt_lookup_abs(alen);
+}
+
+// Whether `name` is a folder: 1, or 0
+pub fn ntfs_is_dir(name: i64, len: i64) -> i64 {
+    if ntfs_lookup(name, len) == 0 { return 0; }
+    return ntfs_was_dir;
+}
+
+pub fn ntfs_readonly() -> void {
+    con_putc(10);
+    con_puts("The NTFS volume is read-only (nothing writes NTFS here)\n");
+}
+
+// The last key as one line: its name padded to 28 columns, then <DIR>, or
+// the size and " B"
+fn nt_put_key() -> void {
+    var n: i64 = nt_key_name();
+    var k: i64 = 0;
+    while k < n {
+        con_putc(p_mem_read8(nt_scr + NT_NAME + k));
+        k = k + 1;
+    }
+    while k < 28 {
+        con_putc(32);
+        k = k + 1;
+    }
+    if k == n && k >= 28 { con_putc(32); }
+    if nt_key_is_dir() == 1 {
+        con_puts("<DIR>");
+        return;
+    }
+    print_dec(nt_key_size());
+    con_puts(" B");
+}
+
+// The folder `ino`, every name a line (the system's own files are not
+// shown in the root, nor a file's short name when it has a long one)
+fn nt_list(ino: i64) -> void {
+    if nt_dir_begin(ino) != 0 { return; }
+    while true {
+        var r: i64 = nt_dir_next();
+        if r != 1 { return; }
+        var show: i64 = 1;
+        var n: i64 = nt_key_name();
+        if nt_key_ns() == 2 { show = 0; }
+        if ino == NT_ROOT {
+            if n > 0 && p_mem_read8(nt_scr + NT_NAME) == 36 { show = 0; }
+            if n == 1 && p_mem_read8(nt_scr + NT_NAME) == 46 { show = 0; }
+        }
+        if show == 1 {
+            nt_put_key();
+            con_putc(10);
+        }
+    }
+}
+
+fn nt_put_path() -> void {
+    con_putc(47);
+    con_putz(nt_path);
+}
+
+// `ls <path>`: a folder of the NTFS volume, or a file's line
+pub fn ntfs_ls(name: i64, len: i64) -> void {
+    con_putc(10);
+    if len == 0 {
+        // The current folder, found again from its text
+        var i: i64 = 0;
+        while p_mem_read8(nt_path + i) != 0 {
+            p_mem_write8(nt_abs + i, p_mem_read8(nt_path + i));
+            i = i + 1;
+        }
+        p_mem_write8(nt_abs + i, 0);
+        nt_put_path();
+        con_puts(" (NTFS, read-only)\n");
+        if i == 0 {
+            nt_list(NT_ROOT);
+        } else {
+            if nt_lookup_abs(i) != 0 && ntfs_was_dir == 1 { nt_list(ntfs_last_ref); }
+        }
+        return;
+    }
+    var alen: i64 = nt_absolute(name, len);
+    if alen < 0 { con_puts("Not found\n"); return; }
+    if alen == 0 {
+        con_puts("/ (NTFS, read-only)\n");
+        nt_list(NT_ROOT);
+        return;
+    }
+    var ref: i64 = nt_lookup_abs(alen);
+    if ref == 0 {
+        con_puts("Not found\n");
+        return;
+    }
+    if ntfs_was_dir == 1 {
+        con_putz(nt_abs);
+        con_puts(" (NTFS, read-only)\n");
+        nt_list(ref);
+        return;
+    }
+    nt_put_key();
+    con_putc(10);
+}
+
+// `cd <path>`: the current folder of the NTFS volume
+pub fn ntfs_cd(name: i64, len: i64) -> void {
+    con_putc(10);
+    var alen: i64 = nt_absolute(name, len);
+    if alen < 0 { con_puts("No such folder\n"); return; }
+    if alen > 0 {
+        var ref: i64 = nt_lookup_abs(alen);
+        ntfs_last_ref = ref;
+        if ref == 0 || ntfs_was_dir == 0 {
+            con_puts("No such folder\n");
+            return;
+        }
+    }
+    var i: i64 = 0;
+    while i < alen {
+        p_mem_write8(nt_path + i, p_mem_read8(nt_abs + 1 + i));
+        i = i + 1;
+    }
+    p_mem_write8(nt_path + i, 0);
+    nt_put_path();
+    con_putc(10);
+}
+
+// `pwd` on the NTFS volume
+pub fn ntfs_pwd() -> void {
+    con_putc(10);
+    nt_put_path();
+    con_putc(10);
+}
+
+// `cat <file>` on the NTFS volume
+pub fn ntfs_cat(name: i64, len: i64) -> void {
+    con_putc(10);
+    var ref: i64 = ntfs_lookup(name, len);
+    if ref == 0 {
+        con_puts("Not found\n");
+        return;
+    }
+    if ntfs_was_dir == 1 {
+        con_puts("Is a folder\n");
+        return;
+    }
+    var size: i64 = ntfs_size;
+    var at: i64 = 0;
+    while at < size {
+        var got: i64 = ntfs_read_at(ref, at, size, LM_FILE_BUF, 4096);
+        if got < 0 {
+            con_puts("\n(could not be read: ");
+            nt_put_why();
+            con_puts(")\n");
+            return;
+        }
+        if got == 0 { break; }
+        con_putn(LM_FILE_BUF, got);
+        at = at + got;
+    }
+    con_putc(10);
+}
+
+// Why the last read failed, as words
+fn nt_put_why() -> void {
+    if ntfs_read_why == 1 { con_puts("its record could not be read"); return; }
+    if ntfs_read_why == 3 { con_puts("it is encrypted (EFS)"); return; }
+    if ntfs_read_why == 4 { con_puts("the disk did not give its bytes"); return; }
+    con_puts("it is laid out in a way this kernel does not read (or has more extents than it lists)");
+}
+
+// ─── The start ────────────────────────────────────────────────────────────
+
+// Is what is mounted an NTFS volume? 0 if so (ntfs_on is 1 then), -1 if
+// not, with ntfs_why saying where it was refused: 1 no pages for it, 2
+// its first sector could not be read, 3 not NTFS (or values this kernel
+// does not read), 4 its MFT could not be read.
+pub fn ntfs_init() -> i64 {
+    ntfs_on = 0;
+    ntfs_why = 0;
+    ntfs_dirty = 0;
+    if blk_mounted() < 0 { return -1; }
+    if nt_scr == 0 {
+        nt_scr = vm_alloc_pages(2);
+        nt_abs = vm_alloc_page();
+    }
+    if nt_scr == 0 || nt_abs == 0 { ntfs_why = 1; return -1; }
+    if blk_mounted_read_many(0, 1, nt_scr) != 1 { ntfs_why = 2; return -1; }
+    var i: i64 = 0;
+    while i < 8 {
+        if p_mem_read8(nt_scr + 3 + i) != p_mem_read8("NTFS    " as i64 + i) { ntfs_why = 3; return -1; }
+        i = i + 1;
+    }
+    if p_mem_read16(nt_scr + 510) != 0xAA55 { ntfs_why = 3; return -1; }
+    var bps: i64 = nt_r16(nt_scr + 11);
+    var spc: i64 = p_mem_read8(nt_scr + 13);
+    if bps != 512 || spc < 1 || spc > 32 { ntfs_why = 3; return -1; }
+    nt_cluster = bps * spc;
+    var rs: i64 = p_mem_read8(nt_scr + 0x40);
+    var is: i64 = p_mem_read8(nt_scr + 0x44);
+    if rs >= 128 { nt_rec_size = 1 << (256 - rs); } else { nt_rec_size = rs * nt_cluster; }
+    if is >= 128 { nt_indx_size = 1 << (256 - is); } else { nt_indx_size = is * nt_cluster; }
+    if nt_rec_size < 512 || nt_rec_size > 4096 { ntfs_why = 3; return -1; }
+    if nt_indx_size < 512 || nt_indx_size > 65536 { ntfs_why = 3; return -1; }
+    nt_mft_lcn = nt_r64(nt_scr + 0x30);
+    nt_serial = nt_r64(nt_scr + 0x48);
+    if nt_pages() != 0 { ntfs_why = 1; return -1; }
+    if nt_mft_open() != 0 { ntfs_why = 4; return -1; }
+    // The volume's flags: $Volume's $VOLUME_INFORMATION (record 3)
+    nt_label_len = 0;
+    if nt_mft_read(3, nt_rec) == 0 {
+        var a: i64 = nt_attr_first(nt_rec);
+        while a != 0 {
+            if nt_a_type(a) == 0x60 && nt_a_nonres(a) == 0 {
+                var d: i64 = nt_a_roff(a);
+                var l: i64 = nt_a_rsize(a);
+                var k: i64 = 0;
+                while k + 1 < l && k < 510 && d + k + 1 < nt_a_size(a) {
+                    var u: i64 = nt_r16(a + d + k);
+                    if u < 32 || u > 255 { u = 63; }
+                    p_mem_write8(nt_scr + NT_LABEL + k / 2, u);
+                    k = k + 2;
+                }
+                nt_label_len = k / 2;
+            }
+            if nt_a_type(a) == 0x70 && nt_a_nonres(a) == 0 {
+                var d: i64 = nt_a_roff(a);
+                if nt_a_rsize(a) >= 11 && d + 10 < nt_a_size(a) {
+                    if (p_mem_read8(nt_rec + d + 10) & 1) != 0 { ntfs_dirty = 1; }
+                }
+            }
+            a = nt_attr_next(nt_rec, a);
+        }
+    }
+    p_mem_write8(nt_path, 0);
+    ntfs_on = 1;
+    return 0;
+}
+
+// `ntfs`: the volume, or why it was refused
+pub fn cmd_ntfs() -> void {
+    con_putc(10);
+    if ntfs_on == 0 {
+        if blk_mounted() < 0 {
+            con_puts("ntfs: nothing is mounted\n");
+            return;
+        }
+        con_puts("ntfs: what is mounted was not taken as NTFS (");
+        if ntfs_why == 2 { con_puts("the first sector could not be read"); }
+        if ntfs_why == 3 { con_puts("no NTFS boot sector, or values in it this kernel does not read"); }
+        if ntfs_why == 4 { con_puts("its MFT could not be read"); }
+        if ntfs_why == 0 { con_puts("it was not looked at; try again"); }
+        con_puts(")\n");
+        return;
+    }
+    con_puts("NTFS volume, read-only: clusters of ");
+    print_dec(nt_cluster / 1024);
+    con_puts(" KB, MFT records of ");
+    print_dec(nt_rec_size);
+    con_puts(" bytes (");
+    print_dec(nt_mft_records);
+    con_puts(" of them); serial ");
+    print_hex(nt_serial);
+    if nt_label_len > 0 {
+        con_puts("; named ");
+        var k: i64 = 0;
+        while k < nt_label_len {
+            con_putc(p_mem_read8(nt_scr + NT_LABEL + k));
+            k = k + 1;
+        }
+    }
+    con_puts("; the current directory is ");
+    nt_put_path();
+    if ntfs_dirty == 1 {
+        con_puts("; marked dirty: it was not put away cleanly");
+    }
+    con_putc(10);
+}
+
+// ─── Finding a name in a folder's tree ────────────────────────────────────
+
+// The name `name` (`len` bytes) against the key at `k` (a $FILE_NAME as an
+// index keeps it): -1 when it comes before, 1 after, 0 the same, either
+// case (the order the keys are kept in)
+fn nt_cmp_key(k: i64, name: i64, len: i64) -> i64 {
+    var n: i64 = p_mem_read8(k + 64);
+    var i: i64 = 0;
+    while i < n && i < len {
+        var a: i64 = nt_fold(nt_r16(k + 66 + i * 2));
+        var b: i64 = nt_fold(p_mem_read8(name + i));
+        if a < b { return -1; }
+        if a > b { return 1; }
+        i = i + 1;
+    }
+    if n < len { return -1; }
+    if n > len { return 1; }
+    return 0;
+}
+
+// The record of the file named `name` (`len` bytes) in the folder whose walk
+// was begun (nt_dir_begin): through the tree as a search goes — in each
+// node, the first entry not before the name, and below it when it is not
+// the name itself (what a node's entry points to holds what comes between
+// the entry before it and itself). Its record, or 0. Names outside ASCII
+// and Latin-1 may be sorted otherwise than here: when this finds nothing,
+// the walk through every name is what decides.
+fn nt_dir_find(name: i64, len: i64) -> i64 {
+    var hdr: i64 = nt_scr + NT_IROOT + 16;
+    var depth: i64 = 1;
+    var go: i64 = 1;
+    var found: i64 = 0;
+    while go == 1 {
+        // Where each entry of the node starts, counted from its entries
+        var used: i64 = nt_r32(hdr + 4);
+        var count: i64 = 0;
+        var at: i64 = nt_r32(hdr);
+        var more: i64 = 1;
+        while more == 1 && at + 16 <= used && count < NT_OFFS_MAX {
+            var size: i64 = nt_r16(hdr + at + 8);
+            if size < 16 || at + size > used {
+                more = 0;
+            } else {
+                p_mem_write64(nt_scr + NT_OFFS + count * 8, at);
+                count = count + 1;
+                at = at + size;
+            }
+        }
+        // The first entry not before the name (one without a key is after
+        // every name); after them all, the last one
+        var lo: i64 = 0;
+        var hi: i64 = count;
+        while lo < hi {
+            var mid: i64 = (lo + hi) / 2;
+            var e: i64 = hdr + p_mem_read64(nt_scr + NT_OFFS + mid * 8);
+            var c: i64 = 1;
+            if nt_r16(e + 10) >= 0x42 { c = nt_cmp_key(e + 16, name, len); }
+            if c < 0 { lo = mid + 1; } else { hi = mid; }
+        }
+        if lo >= count { lo = count - 1; }
+        if lo < 0 {
+            go = 0;
+        } else {
+            var e: i64 = hdr + p_mem_read64(nt_scr + NT_OFFS + lo * 8);
+            var size: i64 = nt_r16(e + 8);
+            var flags: i64 = nt_r16(e + 12);
+            if nt_r16(e + 10) >= 0x42 && nt_cmp_key(e + 16, name, len) == 0 {
+                found = nt_r32(e);
+                // The key where a walk through the names leaves it too
+                nt_copy(e + 16, nt_scr + NT_KEY, nt_r16(e + 10));
+                nt_key_rec = found;
+                go = 0;
+            } else {
+                if (flags & 1) == 0 || depth >= NT_WALK_MAX {
+                    go = 0;
+                } else {
+                    if nt_block(nt_r64(e + size - 8)) != 0 { go = 0; }
+                    hdr = nt_indx + 0x18;
+                    depth = depth + 1;
+                }
+            }
+        }
+    }
+    return found;
+}
+
+// ─── A folder's names, one by one (for copying a folder) ──────────────────
+
+pub var ntfs_entry_dir: i64 = 0;     // the name ntfs_dir_next gave is a folder's
+
+// The folder `name` (`len` bytes) opened to give its names one by one:
+// 0, or -1
+pub fn ntfs_dir_open(name: i64, len: i64) -> i64 {
+    var ref: i64 = ntfs_lookup(name, len);
+    if ref == 0 || ntfs_was_dir == 0 { return -1; }
+    return nt_dir_begin(ref);
+}
+
+// The next name of the folder opened, as bytes at `out` (255 at most; a
+// name kept only as a short one is passed over): its length, 0 at the end,
+// -1 broken. Whether it is a folder's: ntfs_entry_dir
+pub fn ntfs_dir_next(out: i64) -> i64 {
+    while true {
+        var r: i64 = nt_dir_next();
+        if r != 1 { return r; }
+        if nt_key_ns() == 2 { continue; }
+        var n: i64 = nt_key_name();
+        var i: i64 = 0;
+        while i < n {
+            p_mem_write8(out + i, p_mem_read8(nt_scr + NT_NAME + i));
+            i = i + 1;
+        }
+        ntfs_entry_dir = nt_key_is_dir();
+        return n;
+    }
+    return 0;
+}

@@ -1,0 +1,988 @@
+// kernel/perm.fd — users, login and permissions
+//
+// The stick keeps its users in two files of its root, USERS.A and
+// USERS.B: each is one generation of the list, whole (a first line with the
+// generation's number, a line per user, a last line), and every change is
+// written into the file that is not the one in use — so that a change cut
+// short (the stick pulled out, the power gone) leaves the list before as it
+// was, and nobody is let in without a password. If both files are there and
+// neither reads whole, nobody is let in at all.
+//
+// A user's line: the name (up to eight letters and digits: a folder of the
+// stick has such a name), the count of rounds of the key's derivation, a
+// random salt, and PBKDF2-HMAC-SHA256 of the passphrase with that salt and
+// that many rounds (crypt.fd). The rounds are chosen when the first user is
+// made, by how fast this machine derives, and never below 10000.
+//
+// Permissions are by folder. The administrator may write anywhere on the
+// stick; a user may write in the user's own folder, USERS\<NAME> (made when
+// the user is), and in USERS\SHARED, where every user may; everything else
+// is read-only for a user, on every disk. A user may not mount another disk
+// writable, wipe, clone or erase a disk, change the users, or grant
+// programs what they may use: the administrator's. The memory filesystem is
+// everyone's for the time of a login, and emptied when they log out; every
+// program beside the shell is ended then too, so nothing of one user's goes
+// on under the next.
+//
+// The check is made where the file system writes (vfs.fd: a file made, a
+// file or folder removed, a folder made), so that the shell and a program's
+// own writes, when programs have them, are held the same. With no users'
+// files on the stick there is no login, and whoever is at the keyboard is
+// the administrator, as before there were users.
+
+module perm;
+
+use layout;
+use console;
+use vm;
+use keyboard;
+use fs;
+use vfs;
+use tmpfs;
+use block;
+use crypt;
+use user;
+use isr;
+
+const P_MAX: i64 = 16;
+const P_ENT: i64 = 80;                    // a user in the table
+const P_NAME: i64 = 0;                    // 16 bytes: letters and digits in capitals, ended by 0
+const P_ROUNDS: i64 = 16;
+const P_SALT: i64 = 24;                   // 16 bytes
+const P_HASH: i64 = 40;                   // 32 bytes
+const P_ADMIN: i64 = 72;                  // 1: the administrator
+
+// In the page of the typed passphrases
+const P_LINE: i64 = 0;                    // 128: a line typed
+const P_NEW1: i64 = 128;                  // 128: a passphrase typed
+const P_NEW2: i64 = 256;                  // 128: the same, again
+const P_OLD: i64 = 384;                   // 128: the passphrase now
+const P_HASHBUF: i64 = 512;               // 32: a key as derived
+
+pub var perm_on: i64 = 0;                 // the stick has users: nobody does anything until logged in
+pub var perm_admin: i64 = 1;              // the one logged in is the administrator
+pub var perm_me: i64 = 0;                 // the one logged in's place in the table
+pub var perm_sys_disk: i64 = -1;          // the disk the users were read from
+
+var p_n: i64 = 0;                         // users in the table
+var p_count: i64 = 0;                     // users the last file read held
+var p_gen: i64 = 0;                       // the generation read
+var p_slot: i64 = 0;                      // the file it was read from (0: USERS.A, 1: USERS.B)
+var p_internal: i64 = 0;                  // the users' files, or a folder of a user being made: the check stands aside
+var p_tab: i64 = 0;                       // a page: the table
+var p_txt: i64 = 0;                       // a page: a users' file as read, or as written
+var p_abs: i64 = 0;                       // a page: an absolute path being checked
+var p_buf: i64 = 0;                       // a page: a path being built; the words of a command
+var p_pass: i64 = 0;                      // a page: passphrases as typed
+
+fn p_pages() -> i64 {
+    if p_tab == 0 { p_tab = vm_alloc_page(); }
+    if p_txt == 0 { p_txt = vm_alloc_page(); }
+    if p_abs == 0 { p_abs = vm_alloc_page(); }
+    if p_buf == 0 { p_buf = vm_alloc_page(); }
+    if p_pass == 0 { p_pass = vm_alloc_page(); }
+    if p_tab == 0 || p_txt == 0 || p_abs == 0 || p_buf == 0 || p_pass == 0 { return -1; }
+    return 0;
+}
+
+fn p_user(i: i64) -> i64 { return p_tab + i * P_ENT; }
+fn p_me_name() -> i64 { return p_user(perm_me) + P_NAME; }
+
+fn p_copy(from: i64, to: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(to + i, p_mem_read8(from + i));
+        i = i + 1;
+    }
+}
+
+// A letter as a capital, as names and paths are compared
+fn p_fold(c: i64) -> i64 {
+    if c >= 97 && c <= 122 { return c - 32; }
+    return c;
+}
+
+// A letter a user's name may have, once a capital: a letter or a digit
+fn p_name_char(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return 1; }
+    if c >= 48 && c <= 57 { return 1; }
+    return 0;
+}
+
+fn p_text_len(at: i64, max: i64) -> i64 {
+    var n: i64 = 0;
+    while n < max && p_mem_read8(at + n) != 0 { n = n + 1; }
+    return n;
+}
+
+// Whether the text at `a` (`alen` bytes) is the `blen` bytes at `b`, either case
+fn p_same(a: i64, alen: i64, b: i64, blen: i64) -> i64 {
+    if alen != blen { return 0; }
+    var i: i64 = 0;
+    while i < alen {
+        if p_fold(p_mem_read8(a + i)) != p_fold(p_mem_read8(b + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// The user of that name in the table, or -1
+fn p_find(name: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < p_n {
+        if p_same(p_user(i) + P_NAME, p_text_len(p_user(i) + P_NAME, 16), name, len) == 1 { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// How many administrators the table holds
+fn p_admins() -> i64 {
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < p_n {
+        if p_mem_read64(p_user(i) + P_ADMIN) == 1 { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+// ─── The keyboard ─────────────────────────────────────────────────────────
+
+// A line typed, shown as it comes (Backspace takes a letter off): its
+// length at `out`, or -1 (Esc)
+fn p_read_line(out: i64, max: i64) -> i64 {
+    var n: i64 = 0;
+    while true {
+        var sc: i64 = kbd_read_scancode();
+        sc = kbd_process_modifiers(sc);
+        if sc == -1 { continue; }
+        if sc == 0x01 { return -1; }
+        var c: i64 = scancode_to_ascii(sc);
+        if c == 10 { return n; }
+        if c == 8 {
+            if n > 0 {
+                n = n - 1;
+                con_puts("\x08 \x08");
+            }
+        } else {
+            if c >= 32 && c < 127 && n < max {
+                p_mem_write8(out + n, c);
+                n = n + 1;
+                con_putc(c);
+            }
+        }
+        con_flush();
+    }
+    return n;
+}
+
+// A passphrase typed, not shown: its length at `out`, or -1 (Esc)
+fn p_read_hidden(out: i64, max: i64) -> i64 {
+    var n: i64 = 0;
+    while true {
+        var sc: i64 = kbd_read_scancode();
+        sc = kbd_process_modifiers(sc);
+        if sc == -1 { continue; }
+        if sc == 0x01 { return -1; }
+        var c: i64 = scancode_to_ascii(sc);
+        if c == 10 { return n; }
+        if c == 8 {
+            if n > 0 { n = n - 1; }
+        } else {
+            if c >= 32 && c < 127 && n < max {
+                p_mem_write8(out + n, c);
+                n = n + 1;
+            }
+        }
+        con_flush();
+    }
+    return n;
+}
+
+// ─── Paths ────────────────────────────────────────────────────────────────
+
+// How many folders deep the current folder is on the mounted FAT32 volume
+fn p_depth() -> i64 {
+    var d: i64 = 0;
+    var i: i64 = 0;
+    var at: i64 = fat32_cwd_text();
+    if p_mem_read8(at) != 0 { d = 1; }
+    while i < 190 && p_mem_read8(at + i) != 0 {
+        if p_mem_read8(at + i) == 47 { d = d + 1; }
+        i = i + 1;
+    }
+    return d;
+}
+
+// What is in the stick's root, named by the `nlen` bytes at `name`, as the
+// current folder reaches it (".." a time for each folder above): as text at
+// `out`, its length
+fn p_from_root(name: i64, nlen: i64, out: i64) -> i64 {
+    var d: i64 = p_depth();
+    var n: i64 = 0;
+    while d > 0 {
+        p_mem_write8(out + n, 46);
+        p_mem_write8(out + n + 1, 46);
+        p_mem_write8(out + n + 2, 47);
+        n = n + 3;
+        d = d - 1;
+    }
+    p_copy(name, out + n, nlen);
+    p_mem_write8(out + n + nlen, 0);
+    return n + nlen;
+}
+
+// The name of the users' file of `slot` (0 or 1), as a literal
+fn p_file_name(slot: i64) -> i64 {
+    if slot == 0 { return "USERS.A" as i64; }
+    return "USERS.B" as i64;
+}
+
+// Whether the one logged in may write the file or folder named by the `len`
+// bytes at `name` (as the file system takes it): 1, or 0
+pub fn perm_write_ok(name: i64, len: i64) -> i64 {
+    if p_internal == 1 { return 1; }
+    if perm_on == 0 || perm_admin == 1 { return 1; }
+    var alen: i64 = fat_abs_into(name, len, p_abs);
+    if alen < 7 { return 0; }
+    if p_same(p_abs, 6, "USERS/" as i64, 6) == 0 { return 0; }
+    // USERS/<NAME>, and what is in it
+    var me: i64 = p_text_len(p_me_name(), 16);
+    var rest: i64 = alen - 6;
+    if rest >= me && p_same(p_abs + 6, me, p_me_name(), me) == 1 {
+        if rest == me { return 1; }
+        if p_mem_read8(p_abs + 6 + me) == 47 { return 1; }
+    }
+    // USERS/SHARED, and what is in it
+    if rest == 6 && p_same(p_abs + 6, 6, "SHARED" as i64, 6) == 1 { return 1; }
+    if rest > 6 && p_same(p_abs + 6, 7, "SHARED/" as i64, 7) == 1 { return 1; }
+    return 0;
+}
+
+// Whether the disk may be mounted writable by the one logged in: the
+// administrator may mount any; a user only the stick the users were read from
+pub fn perm_mount_ok(disk: i64) -> i64 {
+    if perm_on == 0 || perm_admin == 1 { return 1; }
+    if disk == perm_sys_disk { return 1; }
+    return 0;
+}
+
+// Whether the one logged in is the administrator: 1, or 0 (and when `say`
+// is 1, that only the administrator may)
+pub fn perm_is_admin(say: i64) -> i64 {
+    if perm_on == 0 || perm_admin == 1 { return 1; }
+    if say == 1 { con_puts("Only the administrator may do that\n"); }
+    return 0;
+}
+
+// ─── The users' files ─────────────────────────────────────────────────────
+
+fn p_hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    return -1;
+}
+
+// The bytes of the text at `from` (`n` bytes, as hex) into `to`: 0, or -1
+fn p_unhex(from: i64, n: i64, to: i64) -> i64 {
+    var i: i64 = 0;
+    while i < n {
+        var a: i64 = p_hex_val(p_mem_read8(from + i * 2));
+        var b: i64 = p_hex_val(p_mem_read8(from + i * 2 + 1));
+        if a < 0 || b < 0 { return -1; }
+        p_mem_write8(to + i, (a << 4) | b);
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The number of `len` digits at `at`: -1 when one is not a digit
+fn p_number(at: i64, len: i64) -> i64 {
+    if len < 1 || len > 9 { return -1; }
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(at + i);
+        if c < 48 || c > 57 { return -1; }
+        v = v * 10 + c - 48;
+        i = i + 1;
+    }
+    return v;
+}
+
+// A decimal number as text at `out`: how many bytes
+fn p_put_num(out: i64, v: i64) -> i64 {
+    var d: i64 = 1;
+    while v >= d * 10 { d = d * 10; }
+    var n: i64 = 0;
+    while d >= 1 {
+        p_mem_write8(out + n, 48 + (v / d) % 10);
+        n = n + 1;
+        d = d / 10;
+    }
+    return n;
+}
+
+// One line of a users' file, at `at` (`l` letters, before the end of its
+// line): the user read into the table's `n`th place. 0, or -1
+fn p_parse_user(at: i64, l: i64, n: i64) -> i64 {
+    if n >= P_MAX { return -1; }
+    var u: i64 = p_user(n);
+    // <name> <rounds> <salt, 32 hex> <hash, 64 hex> <A or U>
+    var w: i64 = at;
+    while w < at + l && p_mem_read8(p_txt + w) != 32 { w = w + 1; }
+    var nl: i64 = w - at;
+    if nl < 1 || nl > 8 { return -1; }
+    if p_same(p_txt + at, nl, "SHARED" as i64, 6) == 1 { return -1; }
+    var k: i64 = 0;
+    while k < nl {
+        var c: i64 = p_fold(p_mem_read8(p_txt + at + k));
+        if p_name_char(c) == 0 { return -1; }
+        p_mem_write8(u + P_NAME + k, c);
+        k = k + 1;
+    }
+    p_mem_write8(u + P_NAME + nl, 0);
+    if p_mem_read8(p_txt + w) != 32 { return -1; }
+    w = w + 1;
+    var s: i64 = w;
+    while w < at + l && p_mem_read8(p_txt + w) != 32 { w = w + 1; }
+    var rounds: i64 = p_number(p_txt + s, w - s);
+    if rounds < 100 || rounds > 10000000 { return -1; }
+    p_mem_write64(u + P_ROUNDS, rounds);
+    if p_mem_read8(p_txt + w) != 32 { return -1; }
+    s = w + 1;
+    if p_unhex(p_txt + s, 16, u + P_SALT) != 0 { return -1; }
+    s = s + 32;
+    if p_mem_read8(p_txt + s) != 32 { return -1; }
+    s = s + 1;
+    if p_unhex(p_txt + s, 32, u + P_HASH) != 0 { return -1; }
+    s = s + 64;
+    if p_mem_read8(p_txt + s) != 32 { return -1; }
+    s = s + 1;
+    var adm: i64 = p_mem_read8(p_txt + s);
+    if s + 1 != at + l { return -1; }
+    if adm != 65 && adm != 85 { return -1; }
+    p_mem_write64(u + P_ADMIN, 0);
+    if adm == 65 { p_mem_write64(u + P_ADMIN, 1); }
+    return 0;
+}
+
+// The users' file in p_txt (`len` bytes) read into the table from its
+// `base`th place (p_count: the users read): the generation's number, or -1
+// when it is not whole, or a line is not as it should be
+fn p_parse(len: i64, base: i64) -> i64 {
+    p_count = 0;
+    if len < 20 { return -1; }
+    if p_same(p_txt, 10, "FIDESUSERS" as i64, 10) == 0 { return -1; }
+    if p_mem_read8(p_txt + 10) != 32 { return -1; }
+    var w: i64 = 11;
+    while w < len && p_mem_read8(p_txt + w) != 10 { w = w + 1; }
+    if w >= len { return -1; }
+    var gen: i64 = p_number(p_txt + 11, w - 11);
+    if gen < 0 || gen > 999999999 { return -1; }
+    var at: i64 = w + 1;
+    var ended: i64 = 0;
+    while at < len && ended == 0 {
+        var e: i64 = at;
+        while e < len && p_mem_read8(p_txt + e) != 10 { e = e + 1; }
+        var l: i64 = e - at;
+        if l > 0 && p_mem_read8(p_txt + e - 1) == 13 { l = l - 1; }
+        if l == 4 && p_same(p_txt + at, 4, "#end" as i64, 4) == 1 {
+            ended = 1;
+        } else {
+            if l > 0 {
+                if p_parse_user(at, l, base + p_count) != 0 { return -1; }
+                p_count = p_count + 1;
+            }
+        }
+        at = e + 1;
+    }
+    if ended == 0 { return -1; }
+    // Nothing after the last line
+    if at < len { return -1; }
+    return gen;
+}
+
+// The users' file of `slot` read into p_txt and into the table from its
+// `base`th place: the generation's number, or -1 (not there, or not whole)
+fn p_read_slot(slot: i64, base: i64) -> i64 {
+    var path: i64 = p_from_root(p_file_name(slot), 7, p_buf);
+    var kind: i64 = fs_lookup(p_buf, path);
+    if kind != FS_DISK { return -1; }
+    var size: i64 = p_mem_read64(LM_FS_SIZE);
+    if size < 1 || size > 4000 { return -1; }
+    if fs_read_at(FS_DISK, p_mem_read64(LM_FS_REF), size, 0, p_txt, size) != size { return -1; }
+    return p_parse(size, base);
+}
+
+// The users' files read, the later whole one into the table: 0, -1 when
+// there is none, -2 when there are files and none reads whole
+pub fn perm_load() -> i64 {
+    if p_pages() != 0 { return -1; }
+    if p_mem_read8(FAT_INITIALIZED) != 1 { return -1; }
+    p_n = 0;
+    var exists: i64 = 0;
+    var kind: i64 = fs_lookup(p_buf, p_from_root(p_file_name(0), 7, p_buf));
+    if kind == FS_DISK { exists = 1; }
+    kind = fs_lookup(p_buf, p_from_root(p_file_name(1), 7, p_buf));
+    if kind == FS_DISK { exists = 1; }
+    if exists == 0 { return -1; }
+    // Both read into the end of the table, to see which is the later whole one
+    var gen_a: i64 = p_read_slot(0, 8);
+    var gen_b: i64 = p_read_slot(1, 8);
+    var best: i64 = -1;
+    if gen_a >= 0 { best = 0; }
+    if gen_b >= 0 && gen_b > gen_a { best = 1; }
+    if best < 0 { return -2; }
+    p_gen = p_read_slot(best, 0);
+    if p_gen < 0 || p_count < 1 { return -2; }
+    p_n = p_count;
+    p_slot = best;
+    return 0;
+}
+
+// The table written as the next generation into the other of the users'
+// files, and read back: 0, or -1 (said)
+fn p_save() -> i64 {
+    if p_mem_read8(FAT_INITIALIZED) != 1 {
+        con_puts("The stick's volume must be the one mounted (it holds the users' files)\n");
+        return -1;
+    }
+    if fat32_writable() != 1 {
+        con_puts("The stick's volume is mounted read-only (mount <disk> <partition> rw)\n");
+        return -1;
+    }
+    var n: i64 = 0;
+    p_copy("FIDESUSERS " as i64, p_txt, 11);
+    n = 11;
+    n = n + p_put_num(p_txt + n, p_gen + 1);
+    p_mem_write8(p_txt + n, 10);
+    n = n + 1;
+    var i: i64 = 0;
+    while i < p_n {
+        var u: i64 = p_user(i);
+        var nl: i64 = p_text_len(u + P_NAME, 16);
+        p_copy(u + P_NAME, p_txt + n, nl);
+        n = n + nl;
+        p_mem_write8(p_txt + n, 32);
+        n = n + 1;
+        n = n + p_put_num(p_txt + n, p_mem_read64(u + P_ROUNDS));
+        p_mem_write8(p_txt + n, 32);
+        n = n + 1;
+        cr_hex(u + P_SALT, 16, p_txt + n);
+        n = n + 32;
+        p_mem_write8(p_txt + n, 32);
+        n = n + 1;
+        cr_hex(u + P_HASH, 32, p_txt + n);
+        n = n + 64;
+        p_mem_write8(p_txt + n, 32);
+        n = n + 1;
+        p_mem_write8(p_txt + n, 85);
+        if p_mem_read64(u + P_ADMIN) == 1 { p_mem_write8(p_txt + n, 65); }
+        n = n + 1;
+        p_mem_write8(p_txt + n, 10);
+        n = n + 1;
+        i = i + 1;
+    }
+    p_copy("#end\n" as i64, p_txt + n, 5);
+    n = n + 5;
+    if n > 4000 {
+        con_puts("The list of the users is too long for its file\n");
+        return -1;
+    }
+    var slot: i64 = 1 - p_slot;
+    var path: i64 = p_from_root(p_file_name(slot), 7, p_buf);
+    // The users' own files: written past the check
+    p_internal = 1;
+    var r: i64 = 0;
+    if fs_lookup(p_buf, path) == FS_DISK {
+        if fat32_delete_file(p_buf, path) != 0 { r = -1; }
+    }
+    if r == 0 {
+        fat_writer_begin();
+        if fat_writer_write(p_txt, n) != 0 {
+            r = -1;
+            fat_writer_abort();
+        } else {
+            r = fat_writer_end(p_buf, path);
+            if r != 0 { fat_writer_abort(); }
+        }
+    }
+    p_internal = 0;
+    if r != 0 {
+        con_puts("The users' file could not be written (no room on the stick, or a write failed): the users are as they were\n");
+        return -1;
+    }
+    // Read back
+    var got: i64 = p_read_slot(slot, 8);
+    if got != p_gen + 1 || p_count != p_n {
+        con_puts("The users' file was written but does not read back whole: start the stick again to see which list it takes\n");
+        return -1;
+    }
+    p_gen = p_gen + 1;
+    p_slot = slot;
+    return 0;
+}
+
+// ─── The key of a passphrase ──────────────────────────────────────────────
+
+// How many rounds a key's derivation takes on this machine: enough for
+// about 400 ms, and 10000 at the least
+fn p_calibrate() -> i64 {
+    var t0: i64 = timer_ticks32();
+    cr_pbkdf2("rounds" as i64, 6, p_txt, 16, 1000, p_pass + P_HASHBUF);
+    var ms: i64 = timer_ticks32() - t0;
+    if ms < 1 { ms = 1; }
+    var r: i64 = 400000 / ms;
+    if r < 10000 { r = 10000; }
+    if r > 2000000 { r = 2000000; }
+    return r;
+}
+
+// Whether `plen` letters at `pass` are the passphrase of the user at `u`:
+// 1, or 0
+fn p_key_is(pass: i64, plen: i64, u: i64) -> i64 {
+    cr_pbkdf2(pass, plen, u + P_SALT, 16, p_mem_read64(u + P_ROUNDS), p_pass + P_HASHBUF);
+    return cr_eq_n(p_pass + P_HASHBUF, u + P_HASH, 32);
+}
+
+// ─── Login ────────────────────────────────────────────────────────────────
+
+// What the one logged in may do, said
+fn p_say_rights() -> void {
+    con_puts("You are ");
+    con_putn(p_me_name(), p_text_len(p_me_name(), 16));
+    if perm_admin == 1 {
+        con_puts(", the administrator: everything may be written.\n");
+        return;
+    }
+    con_puts(", a user: you may write in USERS\\");
+    con_putn(p_me_name(), p_text_len(p_me_name(), 16));
+    con_puts(" and in USERS\\SHARED; everything else is read-only.\n");
+}
+
+// A wrong name or passphrase: said, and half a second lost
+fn p_refuse() -> void {
+    con_puts("Wrong name or passphrase\n");
+    var t0: i64 = timer_ticks32();
+    while timer_ticks32() - t0 < 500 {
+        con_flush();
+        p_hlt();
+    }
+}
+
+// The current folder of the mounted volume made the root
+fn p_to_root() -> void {
+    if p_mem_read8(FAT_INITIALIZED) == 1 { fat32_cd(p_buf, 0); }
+}
+
+// Ask who is at the keyboard, until one of the users is let in: 0. (-1 only
+// if there are no pages for the table)
+pub fn perm_login() -> i64 {
+    if p_pages() != 0 { return -1; }
+    con_putc(10);
+    con_puts("Fides OS: log in (the name is shown, the passphrase is not; a prompt ends in > )\n");
+    var go: i64 = 1;
+    while go == 1 {
+        con_puts("login> ");
+        con_flush();
+        var n: i64 = p_read_line(p_pass + P_LINE, 15);
+        con_putc(10);
+        if n < 0 {
+            con_putc(10);
+        } else {
+            var who: i64 = p_find(p_pass + P_LINE, n);
+            if who < 0 {
+                p_refuse();
+            } else {
+                con_puts("passphrase> ");
+                con_flush();
+                var m: i64 = p_read_hidden(p_pass + P_OLD, 127);
+                con_putc(10);
+                if m < 0 {
+                    con_putc(10);
+                } else {
+                    if p_key_is(p_pass + P_OLD, m, p_user(who)) == 1 {
+                        perm_me = who;
+                        perm_admin = 0;
+                        if p_mem_read64(p_user(who) + P_ADMIN) == 1 { perm_admin = 1; }
+                        p_to_root();
+                        p_say_rights();
+                        if p_mem_read8(FAT_INITIALIZED) == 1 && fat32_writable() != 1 {
+                            con_puts("The stick is mounted read-only: `mount <disk> <partition> rw` lets you write.\n");
+                        }
+                        go = 0;
+                    } else {
+                        p_refuse();
+                    }
+                }
+            }
+        }
+    }
+    cr_zero(p_pass, 4096);
+    return 0;
+}
+
+// At boot: the users read from the stick's root, and the login asked for
+pub fn perm_boot() -> i64 {
+    perm_sys_disk = blk_mounted();
+    var r: i64 = perm_load();
+    if r == 0 {
+        perm_on = 1;
+        perm_login();
+        return 0;
+    }
+    perm_on = 0;
+    perm_admin = 1;
+    perm_me = 0;
+    if r == -2 {
+        con_putc(10);
+        con_puts("The users' files on this stick are there and neither reads whole: nobody is let in.\n");
+        con_puts("Start the stick on another machine and look at USERS.A and USERS.B in its root.\n");
+        // Nothing is let through: the keyboard's owner is nobody
+        perm_admin = 0;
+    }
+    return r;
+}
+
+// The prompt's start: the name of a user (the administrator has none added)
+pub fn perm_put_prompt() -> void {
+    if perm_on == 1 && perm_admin == 0 {
+        con_putn(p_me_name(), p_text_len(p_me_name(), 16));
+    }
+}
+
+// ─── The commands ─────────────────────────────────────────────────────────
+
+// The words after the command's own: where each starts in the input and
+// how long it is (at p_buf + 256), four at most; how many
+fn p_words(input_len: i64) -> i64 {
+    var n: i64 = 0;
+    var at: i64 = 0;
+    // Over the command's own word
+    while at < input_len && input_get(at) != 32 { at = at + 1; }
+    while at < input_len && n < 4 {
+        while at < input_len && input_get(at) == 32 { at = at + 1; }
+        if at < input_len {
+            var s: i64 = at;
+            while at < input_len && input_get(at) != 32 { at = at + 1; }
+            p_mem_write64(p_buf + 256 + n * 16, INPUT_BUF_ADDR + s);
+            p_mem_write64(p_buf + 256 + n * 16 + 8, at - s);
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+fn p_word(n: i64) -> i64 { return p_mem_read64(p_buf + 256 + n * 16); }
+fn p_word_len(n: i64) -> i64 { return p_mem_read64(p_buf + 256 + n * 16 + 8); }
+
+// `whoami`: who is logged in
+pub fn cmd_whoami() -> void {
+    con_putc(10);
+    if perm_on == 0 {
+        con_puts("the administrator: no users are defined on this stick, so nobody logs in\n");
+        return;
+    }
+    con_putn(p_me_name(), p_text_len(p_me_name(), 16));
+    if perm_admin == 1 {
+        con_puts(" (the administrator)\n");
+    } else {
+        con_puts(" (a user)\n");
+    }
+}
+
+// `logout`: the memory filesystem emptied, the programs beside the shell
+// ended, and the next one asked for
+pub fn cmd_logout() -> void {
+    con_putc(10);
+    if perm_on == 0 {
+        con_puts("Nobody logs in on this stick (`user add` makes the first user)\n");
+        return;
+    }
+    var ended: i64 = pr_end_all();
+    var e: i64 = tmpfs_next(0);
+    while e != 0 {
+        var next: i64 = tmpfs_next(e);
+        tmpfs_delete(e);
+        e = next;
+    }
+    con_puts("Logged out");
+    if ended > 0 {
+        con_puts(" (");
+        print_dec(ended);
+        con_puts(" program(s) beside the shell ended)");
+    }
+    con_putc(10);
+    perm_me = 0;
+    perm_admin = 0;
+    perm_login();
+}
+
+// The folder named (as the file system takes it) made when it is not there:
+// 0, or -1
+fn p_mkdir(path: i64, len: i64) -> i64 {
+    var kind: i64 = fs_lookup(path, len);
+    if kind == FS_DISK && fat32_is_dir(path, len) == 1 { return 0; }
+    if kind == FS_DISK { return -1; }
+    if fat32_mkdir(path, len) != 0 { return -1; }
+    return 0;
+}
+
+// The stick writable, or said why not: 0, or -1
+fn p_need_writable() -> i64 {
+    if p_mem_read8(FAT_INITIALIZED) != 1 {
+        con_puts("The stick's volume must be the one mounted (it holds the users' files)\n");
+        return -1;
+    }
+    if fat32_writable() != 1 {
+        con_puts("The stick's volume is mounted read-only: `mount <disk> <partition> rw` first\n");
+        return -1;
+    }
+    return 0;
+}
+
+// A passphrase for `who` typed twice and agreed on: its length (at p_pass +
+// P_NEW1), or -1
+fn p_new_pass(who: i64) -> i64 {
+    con_puts("A passphrase for ");
+    con_putn(who, p_text_len(who, 16));
+    con_puts(" (not shown; Esc gives up): ");
+    con_flush();
+    var n1: i64 = p_read_hidden(p_pass + P_NEW1, 127);
+    if n1 < 0 { con_puts("(given up)\n"); return -1; }
+    con_putc(10);
+    if n1 < 4 { con_puts("Four letters at least\n"); return -1; }
+    con_puts("Once more: ");
+    con_flush();
+    var n2: i64 = p_read_hidden(p_pass + P_NEW2, 127);
+    if n2 < 0 { con_puts("(given up)\n"); return -1; }
+    con_putc(10);
+    if n2 != n1 || p_same(p_pass + P_NEW1, n1, p_pass + P_NEW2, n1) == 0 {
+        con_puts("The two were not the same: nothing changed\n");
+        return -1;
+    }
+    return n1;
+}
+
+// `user`: the users; `user add <name> [rounds]`, `user del <name>`,
+// `user off YES` (no login any more; the folders stay)
+pub fn cmd_user(input_len: i64) -> void {
+    con_putc(10);
+    var nw: i64 = p_words(input_len);
+    if nw == 0 {
+        // The users, one a line
+        if perm_on == 0 {
+            con_puts("No users are defined on this stick: nobody logs in, and whoever is at the keyboard is the administrator.\n");
+            con_puts("`user add <name>` makes the first user, the administrator, and asks for a passphrase from then on.\n");
+            return;
+        }
+        con_puts("Users of this stick:\n");
+        var i: i64 = 0;
+        while i < p_n {
+            con_puts("  ");
+            con_putn(p_user(i) + P_NAME, p_text_len(p_user(i) + P_NAME, 16));
+            con_puts("  ");
+            print_dec(p_mem_read64(p_user(i) + P_ROUNDS));
+            con_puts(" rounds");
+            if p_mem_read64(p_user(i) + P_ADMIN) == 1 { con_puts("  administrator"); }
+            if i == perm_me { con_puts("  (logged in)"); }
+            con_putc(10);
+            i = i + 1;
+        }
+        return;
+    }
+    if p_same(p_word(0), p_word_len(0), "add" as i64, 3) == 1 {
+        if perm_is_admin(1) == 0 { return; }
+        if p_need_writable() != 0 { return; }
+        if nw < 2 { con_puts("user add <name> [rounds]\n"); return; }
+        var name: i64 = p_word(1);
+        var nlen: i64 = p_word_len(1);
+        if nlen < 1 || nlen > 8 { con_puts("A user's name is one to eight letters and digits (a folder of the stick has such a name)\n"); return; }
+        var k: i64 = 0;
+        while k < nlen {
+            if p_name_char(p_fold(p_mem_read8(name + k))) == 0 { con_puts("A user's name is letters and digits only\n"); return; }
+            k = k + 1;
+        }
+        if p_same(name, nlen, "SHARED" as i64, 6) == 1 { con_puts("SHARED is the folder every user writes in: not a name\n"); return; }
+        if p_find(name, nlen) >= 0 { con_puts("A user of that name is there already\n"); return; }
+        if p_n >= P_MAX { con_puts("Sixteen users at most\n"); return; }
+        var rounds: i64 = 0;
+        if nw >= 3 {
+            rounds = p_number(p_word(2), p_word_len(2));
+            if rounds < 100 || rounds > 10000000 { con_puts("The count of rounds is 100 to 10000000\n"); return; }
+        } else {
+            if p_n == 0 {
+                con_puts("How fast this machine derives a key is measured...\n");
+                con_flush();
+                rounds = p_calibrate();
+            } else {
+                rounds = p_mem_read64(p_user(0) + P_ROUNDS);
+            }
+        }
+        // The user's entry, in the next place of the table
+        var u: i64 = p_user(p_n);
+        var i: i64 = 0;
+        while i < P_ENT {
+            p_mem_write8(u + i, 0);
+            i = i + 1;
+        }
+        k = 0;
+        while k < nlen {
+            p_mem_write8(u + P_NAME + k, p_fold(p_mem_read8(name + k)));
+            k = k + 1;
+        }
+        p_mem_write64(u + P_ROUNDS, rounds);
+        p_mem_write64(u + P_ADMIN, 0);
+        if p_n == 0 { p_mem_write64(u + P_ADMIN, 1); }
+        var n1: i64 = p_new_pass(u + P_NAME);
+        if n1 < 0 { return; }
+        cr_random(u + P_SALT, 16);
+        cr_pbkdf2(p_pass + P_NEW1, n1, u + P_SALT, 16, rounds, p_pass + P_HASHBUF);
+        p_copy(p_pass + P_HASHBUF, u + P_HASH, 32);
+        cr_zero(p_pass, 4096);
+        // The folders: USERS, USERS\SHARED, and the user's own
+        p_internal = 1;
+        var home: i64 = p_from_root("USERS" as i64, 5, p_buf);
+        var r: i64 = p_mkdir(p_buf, home);
+        if r == 0 {
+            home = p_from_root("USERS/SHARED" as i64, 12, p_buf);
+            r = p_mkdir(p_buf, home);
+        }
+        if r == 0 {
+            // USERS/<name>: made as the current folder reaches the root
+            p_copy("USERS/" as i64, p_txt + 3400, 6);
+            p_copy(name, p_txt + 3406, nlen);
+            p_mem_write8(p_txt + 3406 + nlen, 0);
+            home = p_from_root(p_txt + 3400, 6 + nlen, p_buf);
+            r = p_mkdir(p_buf, home);
+        }
+        p_internal = 0;
+        if r != 0 {
+            con_puts("The folders USERS\\SHARED and USERS\\<name> could not be made on the stick\n");
+            return;
+        }
+        p_n = p_n + 1;
+        if p_save() != 0 {
+            p_n = p_n - 1;
+            return;
+        }
+        if perm_on == 0 {
+            // From now on, whoever starts this stick logs in
+            perm_on = 1;
+            perm_admin = 1;
+            perm_me = 0;
+        }
+        con_puts("made ");
+        con_putn(u + P_NAME, p_text_len(u + P_NAME, 16));
+        if p_mem_read64(u + P_ADMIN) == 1 { con_puts(", an administrator"); } else { con_puts(", a user"); }
+        con_puts(" (");
+        print_dec(rounds);
+        con_puts(" rounds): from now on this stick asks for a login at start\n");
+        return;
+    }
+    if p_same(p_word(0), p_word_len(0), "del" as i64, 3) == 1 {
+        if perm_is_admin(1) == 0 { return; }
+        if nw < 2 { con_puts("user del <name>\n"); return; }
+        var who: i64 = p_find(p_word(1), p_word_len(1));
+        if who < 0 { con_puts("No user of that name\n"); return; }
+        if who == perm_me { con_puts("Your own user is not removed by you (another administrator does that)\n"); return; }
+        if p_mem_read64(p_user(who) + P_ADMIN) == 1 && p_admins() <= 1 { con_puts("The last administrator stays\n"); return; }
+        if p_need_writable() != 0 { return; }
+        var gone: i64 = p_txt + 3400;
+        p_copy(p_user(who) + P_NAME, gone, 16);
+        // The ones after it move up one place
+        var i: i64 = who;
+        while i + 1 < p_n {
+            p_copy(p_user(i + 1), p_user(i), P_ENT);
+            i = i + 1;
+        }
+        p_n = p_n - 1;
+        if perm_me > who { perm_me = perm_me - 1; }
+        con_puts("removed ");
+        con_putn(gone, p_text_len(gone, 16));
+        con_puts("; the user's folder stays\n");
+        p_save();
+        return;
+    }
+    if p_same(p_word(0), p_word_len(0), "off" as i64, 3) == 1 {
+        if perm_is_admin(1) == 0 { return; }
+        if nw < 2 || p_same(p_word(1), p_word_len(1), "YES" as i64, 3) != 1 {
+            con_puts("user off YES: no login from the next start, and the users forgotten (their folders stay)\n");
+            return;
+        }
+        if p_need_writable() != 0 { return; }
+        p_internal = 1;
+        var slot: i64 = 0;
+        var r: i64 = 0;
+        while slot < 2 {
+            var path: i64 = p_from_root(p_file_name(slot), 7, p_buf);
+            if fs_lookup(p_buf, path) == FS_DISK {
+                if fat32_delete_file(p_buf, path) != 0 { r = -1; }
+            }
+            slot = slot + 1;
+        }
+        p_internal = 0;
+        if r != 0 { con_puts("A users' file could not be removed: the users stay\n"); return; }
+        con_puts("The users are forgotten: from the next start nobody logs in (");
+        con_putn(p_me_name(), p_text_len(p_me_name(), 16));
+        con_puts(" stays the administrator until then)\n");
+        p_n = 0;
+        perm_on = 0;
+        perm_admin = 1;
+        perm_me = 0;
+        return;
+    }
+    con_puts("user | user add <name> [rounds] | user del <name> | user off YES\n");
+}
+
+// `passwd [name]`: a new passphrase for the user logged in, or (the
+// administrator) for any
+pub fn cmd_passwd(input_len: i64) -> void {
+    con_putc(10);
+    if perm_on == 0 {
+        con_puts("No users are defined on this stick: there is no passphrase to change (`user add` makes the first user)\n");
+        return;
+    }
+    var nw: i64 = p_words(input_len);
+    var who: i64 = perm_me;
+    if nw >= 1 {
+        who = p_find(p_word(0), p_word_len(0));
+        if who < 0 { con_puts("No user of that name\n"); return; }
+        if who != perm_me && perm_is_admin(1) == 0 { return; }
+    }
+    if p_need_writable() != 0 { return; }
+    var u: i64 = p_user(who);
+    // A user's own, given by the user: the passphrase now is asked for first
+    if perm_admin == 0 {
+        con_puts("The passphrase now: ");
+        con_flush();
+        var m: i64 = p_read_hidden(p_pass + P_OLD, 127);
+        con_putc(10);
+        if m < 0 { con_puts("(given up)\n"); return; }
+        if p_key_is(p_pass + P_OLD, m, u) == 0 { con_puts("Wrong passphrase: nothing changed\n"); return; }
+    }
+    var n1: i64 = p_new_pass(u + P_NAME);
+    if n1 < 0 { return; }
+    var salt: i64 = p_txt + 3000;
+    var hash: i64 = p_txt + 3100;
+    cr_random(salt, 16);
+    cr_pbkdf2(p_pass + P_NEW1, n1, salt, 16, p_mem_read64(u + P_ROUNDS), hash);
+    cr_zero(p_pass, 4096);
+    // The list written with the new salt and key; put back if it fails
+    var old_salt: i64 = p_txt + 3200;
+    var old_hash: i64 = p_txt + 3300;
+    p_copy(u + P_SALT, old_salt, 16);
+    p_copy(u + P_HASH, old_hash, 32);
+    p_copy(salt, u + P_SALT, 16);
+    p_copy(hash, u + P_HASH, 32);
+    if p_save() != 0 {
+        p_copy(old_salt, u + P_SALT, 16);
+        p_copy(old_hash, u + P_HASH, 32);
+        return;
+    }
+    con_puts("The passphrase of ");
+    con_putn(u + P_NAME, p_text_len(u + P_NAME, 16));
+    con_puts(" is changed\n");
+}

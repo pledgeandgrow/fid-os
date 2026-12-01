@@ -1,19 +1,162 @@
 // kernel/ata.fd — ATA/IDE disk driver (PIO mode, LBA28)
 // Primary ATA controller at 0x1F0-0x1F7.
+//
+// Every wait is for a limited time, in milliseconds (wait.fd), never for a
+// number of reads of the status port: a disk may be slow for its own reasons
+// (a drive coming out of sleep, one behind a USB bridge, an emulator on a
+// loaded host), and the driver must not give up on it while it works.
+//
+// The disk says itself when it has done with a command: its interrupt, IRQ14
+// (vector 0x2E), which intr.fd routes. A wait looks at the status port a
+// few times at once (most answers come in that little time), then halts
+// until an interrupt — the disk's own, or the timer's — and looks again: the
+// processor idles while the disk works instead of reading the port as fast
+// as it can.
 
 module ata;
 
 use layout;
+use wait;
+use intr;
+
+// How long the disk may take, in milliseconds
+const ATA_READY_MS: i64 = 1000;    // to be not busy, before a command
+const ATA_CMD_MS: i64 = 3000;      // to ask for the data of a command, or to end one
+const ATA_PROBE_MS: i64 = 100;     // a drive that is not there never asks
+
+// Set by the disk's interrupt; looked at by ata_wait_status
+var ata_irq_seen: i64 = 0;
+
+@interrupt(0x2E) fn irq14_handler() -> void {
+    ata_irq_seen = 1;
+    intr_eoi();
+}
+
+// The status port, looked at for what is waited for: 1 when bit `set` is on
+// or bit `clr` is off, else 0
+fn ata_look(set: i64, clr: i64) -> i64 {
+    var status: i64 = p_inb(0x1F7);
+    if (set != 0 && (status & set) != 0) { return 1; }
+    if (clr != 0 && (status & clr) == 0) { return 1; }
+    return 0;
+}
+
+// Wait (at most `ms`) for bit `set` of the status to be on, or bit `clr` to
+// be off. 0: it is; -1: the time passed.
+fn ata_wait_status(ms: i64, set: i64, clr: i64) -> i64 {
+    if (set | clr) == 0 { return 0; }
+    var dl: i64 = wait_begin(ms);
+    // (The interrupt of a command given up on earlier is not this one's)
+    ata_irq_seen = 0;
+    var quick: i64 = 0;
+    while quick < 24 {
+        if ata_look(set, clr) != 0 { return 0; }
+        wait_pause();
+        quick = quick + 1;
+    }
+    // Not that quick: halt until an interrupt, and look each time
+    while wait_past(dl) == 0 {
+        if wait_interrupts_on() == 1 {
+            p_hlt();
+        } else {
+            wait_pause();
+        }
+        if ata_look(set, clr) != 0 { return 0; }
+    }
+    return -1;
+}
+
+// Wait (at most `ms`) until the disk is not busy. 0, or -1: it kept busy.
+fn ata_wait_ready(ms: i64) -> i64 {
+    return ata_wait_status(ms, 0, 0x80);
+}
+
+// Wait (at most `ms`) until the disk asks for the data of the command (DRQ),
+// or fails (ERR). 0: it asks; -1: it failed, kept silent (no drive), or was
+// too slow.
+fn ata_wait_data(ms: i64) -> i64 {
+    if ata_wait_status(ms, 0x08 | 0x01, 0) != 0 { return -1; }
+    if (p_inb(0x1F7) & 0x01) != 0 { return -1; }
+    return 0;
+}
+
+// Did the last command end in an error? (Read once the disk is not busy.)
+fn ata_failed() -> i64 {
+    if (p_inb(0x1F7) & 0x01) != 0 { return 1; }
+    return 0;
+}
+
+// Read the 256 words the disk holds ready into buf (512 bytes)
+fn ata_take_data(buf: i64) -> void {
+    // 32 bits at a time: half the port reads of a word at a time
+    var i: i64 = 0;
+    while i < 128 {
+        p_mem_write32(buf + i * 4, p_inl(0x1F0));
+        i = i + 1;
+    }
+}
+
+// ─── Several sectors at a time (block.fd: a digest, a copy, a wipe) ──────
+
+// Read `count` sectors (at most 64) from `lba` into buf, with one command:
+// the count, then `count` blocks. Returns the number read, or -1.
+pub fn ata_read_many(lba: i64, count: i64, buf: i64) -> i64 {
+    if count < 1 || count > 64 { return -1; }
+    if ata_wait_ready(ATA_READY_MS) != 0 { return -1; }
+    p_outb(0x1F6, 0xE0 | ((lba >> 24) & 0x0F));
+    p_outb(0x1F2, count);
+    p_outb(0x1F3, lba & 0xFF);
+    p_outb(0x1F4, (lba >> 8) & 0xFF);
+    p_outb(0x1F5, (lba >> 16) & 0xFF);
+    p_outb(0x1F7, 0x20);  // READ SECTORS
+    var i: i64 = 0;
+    while i < count {
+        // Each sector asks for its turn
+        if ata_wait_data(ATA_CMD_MS) != 0 { return -1; }
+        ata_take_data(buf + i * 512);
+        i = i + 1;
+    }
+    if ata_wait_ready(ATA_CMD_MS) != 0 { return -1; }
+    if ata_failed() != 0 { return -1; }
+    return count;
+}
+
+// Write `count` sectors (at most 64) at `lba` from buf with one command,
+// then wait for them and flush the disk's cache once. Returns the number
+// written, or -1.
+pub fn ata_write_many(lba: i64, count: i64, buf: i64) -> i64 {
+    if count < 1 || count > 64 { return -1; }
+    if ata_wait_ready(ATA_READY_MS) != 0 { return -1; }
+    p_outb(0x1F6, 0xE0 | ((lba >> 24) & 0x0F));
+    p_outb(0x1F2, count);
+    p_outb(0x1F3, lba & 0xFF);
+    p_outb(0x1F4, (lba >> 8) & 0xFF);
+    p_outb(0x1F5, (lba >> 16) & 0xFF);
+    p_outb(0x1F7, 0x30);  // WRITE SECTORS
+    var i: i64 = 0;
+    while i < count {
+        if ata_wait_data(ATA_CMD_MS) != 0 { return -1; }
+        var j: i64 = 0;
+        while j < 128 {
+            p_outl(0x1F0, p_mem_read32(buf + i * 512 + j * 4));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    if ata_wait_ready(ATA_CMD_MS) != 0 { return -1; }
+    if ata_failed() != 0 { return -1; }
+    p_outb(0x1F7, 0xE7);  // FLUSH CACHE
+    if ata_wait_ready(ATA_CMD_MS) != 0 { return -1; }
+    if ata_failed() != 0 { return -1; }
+    return count;
+}
 
 // Ask the disk on the channel what it is; its answer (512 bytes) is put in
 // buf. Returns 1 if it answered, 0 if there is none or it did not.
 pub fn ata_identify(buf: i64) -> i64 {
-    var timeout: i64 = 100000;
-    while timeout > 0 {
-        if (p_inb(0x1F7) & 0x80) == 0 { break; }
-        timeout = timeout - 1;
-    }
-    if timeout == 0 { return 0; }
+    // No controller decodes these ports at all: the bus reads all ones
+    if p_inb(0x1F7) == 0xFF { return 0; }
+    if ata_wait_ready(ATA_READY_MS) != 0 { return 0; }
 
     p_outb(0x1F6, 0xE0);  // drive 0, LBA mode
     p_outb(0x1F2, 0);
@@ -22,36 +165,15 @@ pub fn ata_identify(buf: i64) -> i64 {
     p_outb(0x1F5, 0);
     p_outb(0x1F7, 0xEC);  // IDENTIFY DEVICE
 
-    timeout = 100000;
-    while timeout > 0 {
-        var status: i64 = p_inb(0x1F7);
-        if (status & 0x08) != 0 { break; }
-        if (status & 0x01) != 0 { return 0; }
-        timeout = timeout - 1;
-    }
-    if timeout == 0 { return 0; }
-
-    var i: i64 = 0;
-    while i < 256 {
-        var word: i64 = p_inw(0x1F0);
-        p_mem_write8(buf + i * 2, word & 0xFF);
-        p_mem_write8(buf + i * 2 + 1, (word >> 8) & 0xFF);
-        i = i + 1;
-    }
+    if ata_wait_data(ATA_PROBE_MS) != 0 { return 0; }
+    ata_take_data(buf);
     return 1;
 }
 
 // Read one 512-byte sector from the primary ATA disk via PIO.
 // buf must be at least 512 bytes. Returns 0 on success, -1 on error.
 pub fn ata_read_sector(lba: i64, buf: i64) -> i64 {
-    // Wait for BSY to clear
-    var timeout: i64 = 100000;
-    while timeout > 0 {
-        var status: i64 = p_inb(0x1F7);
-        if (status & 0x80) == 0 { break; }
-        timeout = timeout - 1;
-    }
-    if timeout == 0 { return -1; }
+    if ata_wait_ready(ATA_READY_MS) != 0 { return -1; }
 
     // Select drive (LBA mode, drive 0)
     p_outb(0x1F6, 0xE0 | ((lba >> 24) & 0x0F));
@@ -65,35 +187,17 @@ pub fn ata_read_sector(lba: i64, buf: i64) -> i64 {
     p_outb(0x1F7, 0x20);
 
     // Wait for DRQ (data ready)
-    timeout = 100000;
-    while timeout > 0 {
-        var status: i64 = p_inb(0x1F7);
-        if (status & 0x08) != 0 { break; }
-        if (status & 0x01) != 0 { return -1; }  // error
-        timeout = timeout - 1;
-    }
-    if timeout == 0 { return -1; }
-
-    // Read 256 16-bit words (512 bytes)
-    var i: i64 = 0;
-    while i < 256 {
-        var word: i64 = p_inw(0x1F0);
-        p_mem_write8(buf + i * 2, word & 0xFF);
-        p_mem_write8(buf + i * 2 + 1, (word >> 8) & 0xFF);
-        i = i + 1;
-    }
+    if ata_wait_data(ATA_CMD_MS) != 0 { return -1; }
+    ata_take_data(buf);
     return 0;
 }
 
-// Write one 512-byte sector to the primary ATA disk via PIO.
+// Write one 512-byte sector to the primary ATA disk via PIO. The sector is
+// on the medium, not only in the disk's cache, when this returns 0: the
+// write is waited for, then a flush of the cache is asked for and waited
+// for too. Returns 0 on success, -1 on error.
 pub fn ata_write_sector(lba: i64, buf: i64) -> i64 {
-    var timeout: i64 = 100000;
-    while timeout > 0 {
-        var status: i64 = p_inb(0x1F7);
-        if (status & 0x80) == 0 { break; }
-        timeout = timeout - 1;
-    }
-    if timeout == 0 { return -1; }
+    if ata_wait_ready(ATA_READY_MS) != 0 { return -1; }
 
     p_outb(0x1F6, 0xE0 | ((lba >> 24) & 0x0F));
     p_outb(0x1F2, 1);
@@ -102,14 +206,8 @@ pub fn ata_write_sector(lba: i64, buf: i64) -> i64 {
     p_outb(0x1F5, (lba >> 16) & 0xFF);
     p_outb(0x1F7, 0x30);  // WRITE SECTORS
 
-    timeout = 100000;
-    while timeout > 0 {
-        var status: i64 = p_inb(0x1F7);
-        if (status & 0x08) != 0 { break; }
-        if (status & 0x01) != 0 { return -1; }
-        timeout = timeout - 1;
-    }
-    if timeout == 0 { return -1; }
+    // Wait for DRQ: the disk's buffer is ready to take the sector
+    if ata_wait_data(ATA_CMD_MS) != 0 { return -1; }
 
     var i: i64 = 0;
     while i < 256 {
@@ -118,8 +216,63 @@ pub fn ata_write_sector(lba: i64, buf: i64) -> i64 {
         p_outw(0x1F0, lo | (hi << 8));
         i = i + 1;
     }
-    // Flush cache
+    // The data is in the disk's buffer: it is busy until it has written it
+    if ata_wait_ready(ATA_CMD_MS) != 0 { return -1; }
+    if ata_failed() != 0 { return -1; }
+
+    // Flush the cache, and wait until that is done as well
     p_outb(0x1F7, 0xE7);
+    if ata_wait_ready(ATA_CMD_MS) != 0 { return -1; }
+    if ata_failed() != 0 { return -1; }
+    return 0;
+}
+
+// ─── Commands of the disk's own family (disktool.fd) ─────────────────────
+
+// What the disk answered in its two cylinder registers after the last
+// command of ata_task (SMART's status, security's)
+pub var ata_task_file: i64 = 0;
+
+// A command with a feature byte and a parameter in the two cylinder
+// registers (SMART's 4F C2; security's 01): then the disk's 512 bytes read
+// into buf (to_disk 0), or buf's 512 bytes written (1); then waited for,
+// at most `ms` milliseconds (an erase takes minutes). Returns 0, or -1.
+pub fn ata_task(cmd: i64, feat: i64, params: i64, buf: i64, to_disk: i64, ms: i64) -> i64 {
+    return ata_task_data(cmd, feat, params, buf, to_disk, 512, ms);
+}
+
+// The same, with `bytes` of data (0: a command that moves none, such as
+// switching SMART on, or asking its verdict)
+pub fn ata_task_data(cmd: i64, feat: i64, params: i64, buf: i64, to_disk: i64, bytes: i64, ms: i64) -> i64 {
+    if p_inb(0x1F7) == 0xFF { return -1; }
+    if ata_wait_ready(ATA_READY_MS) != 0 { return -1; }
+    p_outb(0x1F6, 0xE0);            // drive 0, LBA mode
+    p_outb(0x1F1, feat & 0xFF);
+    p_outb(0x1F2, 1);
+    p_outb(0x1F3, 0);
+    p_outb(0x1F4, params & 0xFF);
+    p_outb(0x1F5, (params >> 8) & 0xFF);
+    p_outb(0x1F7, cmd);
+    if bytes == 0 {
+        if ata_wait_ready(ms) != 0 { return -1; }
+        ata_task_file = p_inb(0x1F4) | (p_inb(0x1F5) << 8);
+        if (p_inb(0x1F7) & 1) != 0 { return -1; }
+        return 0;
+    }
+    if ata_wait_data(ATA_CMD_MS) != 0 { return -1; }
+    if to_disk == 0 {
+        ata_take_data(buf);
+    } else {
+        var i: i64 = 0;
+        while i < 256 {
+            p_outw(0x1F0, p_mem_read8(buf + i * 2) | (p_mem_read8(buf + i * 2 + 1) << 8));
+            i = i + 1;
+        }
+    }
+    if ata_wait_ready(ms) != 0 { return -1; }
+    // The registers as the disk left them (read while it is not busy)
+    ata_task_file = p_inb(0x1F4) | (p_inb(0x1F5) << 8);
+    if (p_inb(0x1F7) & 1) != 0 { return -1; }
     return 0;
 }
 

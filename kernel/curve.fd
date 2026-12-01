@@ -1,0 +1,261 @@
+// kernel/curve.fd — X25519
+//
+// The key exchange of the TLS client (tlsclient.fd): RFC 7748. A field element is
+// 16 limbs of 16 bits (256 bits), always kept below 2^255 - 19; the sums are
+// plain limb sums, since two elements below the modulus cannot pass 2^256,
+// and a product is reduced by folding what passed 2^256 back at 38 (2^256 is
+// 38 above twice the modulus). The ladder is RFC 7748's own, with its
+// conditional swaps made without a branch on the secret.
+//
+// `tls test` checks the results against RFC 7748's vectors and to keys the
+// Python script made (scripts/tests/tls_vectors.py).
+
+module curve;
+
+use bignum;
+use crypt;
+
+// 2^255 - 19 into 16 limbs at `out`
+pub fn fe_p(out: i64) -> void {
+    // 2^255 - 19: 0x7FFF, then fourteen 0xFFFF, then 0xFFED
+    var i: i64 = 1;
+    while i < 15 {
+        p_mem_write16(out + i * 2, 0xFFFF);
+        i = i + 1;
+    }
+    p_mem_write16(out, 0xFFED);
+    p_mem_write16(out + 30, 0x7FFF);
+}
+
+// Whether the element at `a` is at least the modulus (the 16 limbs at `p`)
+fn fe_ge_p(a: i64, p: i64) -> i64 {
+    var i: i64 = 15;
+    while i >= 0 {
+        var x: i64 = p_mem_read16(a + i * 2);
+        var y: i64 = p_mem_read16(p + i * 2);
+        if x != y {
+            if x > y { return 1; }
+            return 0;
+        }
+        i = i - 1;
+    }
+    return 1;
+}
+
+// The modulus subtracted once (no borrow: a is at least p)
+fn fe_sub_p(a: i64, p: i64) -> void {
+    var borrow: i64 = 0;
+    var i: i64 = 0;
+    while i < 16 {
+        var d: i64 = p_mem_read16(a + i * 2) - p_mem_read16(p + i * 2) - borrow;
+        if d < 0 {
+            d = d + 65536;
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        p_mem_write16(a + i * 2, d);
+        i = i + 1;
+    }
+}
+
+// Below the modulus: it goes as often as it can (at most twice)
+fn fe_mod_p(a: i64, p: i64) -> void {
+    while fe_ge_p(a, p) == 1 {
+        fe_sub_p(a, p);
+    }
+}
+
+// out = a + b, each limb's carry going to the next (both below the
+// modulus: none can pass the last limb)
+pub fn fe_add(a: i64, b: i64, out: i64, p: i64) -> void {
+    var c: i64 = 0;
+    var i: i64 = 0;
+    while i < 16 {
+        var s: i64 = p_mem_read16(a + i * 2) + p_mem_read16(b + i * 2) + c;
+        p_mem_write16(out + i * 2, s & 0xFFFF);
+        c = s >> 16;
+        i = i + 1;
+    }
+    fe_mod_p(out, p);
+}
+
+// out = a - b: the modulus goes in first, so that nothing is negative
+pub fn fe_sub(a: i64, b: i64, out: i64, p: i64) -> void {
+    var c: i64 = 0;
+    var i: i64 = 0;
+    while i < 16 {
+        var s: i64 = p_mem_read16(a + i * 2) + p_mem_read16(p + i * 2) + c;
+        p_mem_write16(out + i * 2, s & 0xFFFF);
+        c = s >> 16;
+        i = i + 1;
+    }
+    var borrow: i64 = 0;
+    i = 0;
+    while i < 16 {
+        var d: i64 = p_mem_read16(out + i * 2) - p_mem_read16(b + i * 2) - borrow;
+        if d < 0 {
+            d = d + 65536;
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        p_mem_write16(out + i * 2, d);
+        i = i + 1;
+    }
+    fe_mod_p(out, p);
+}
+
+// out = a * b; `tmp` is 64 bytes of scratch (the product before its fold)
+pub fn fe_mul(a: i64, b: i64, out: i64, p: i64, tmp: i64) -> void {
+    bn_mul(a, 16, b, 16, tmp);
+    // The upper 128 bits count 38 times, into the lower ones
+    var c: i64 = 0;
+    var i: i64 = 0;
+    while i < 16 {
+        var s: i64 = p_mem_read16(tmp + i * 2) + p_mem_read16(tmp + 32 + i * 2) * 38 + c;
+        p_mem_write16(out + i * 2, s & 0xFFFF);
+        c = s >> 16;
+        i = i + 1;
+    }
+    // What passed 2^256 counts 38 times too (2^256 is 38 above 2 p)
+    while c > 0 {
+        var add: i64 = 38 * c;
+        c = 0;
+        i = 0;
+        while i < 16 && (add > 0 || c > 0) {
+            var s: i64 = p_mem_read16(out + i * 2) + (add & 0xFFFF) + c;
+            p_mem_write16(out + i * 2, s & 0xFFFF);
+            c = s >> 16;
+            add = add >> 16;
+            i = i + 1;
+        }
+    }
+    fe_mod_p(out, p);
+}
+
+// out = 1 / a: a to the power 2^255 - 21 (Fermat), square and multiply.
+// `scratch` is 160 bytes.
+pub fn fe_inv(a: i64, out: i64, p: i64, scratch: i64) -> void {
+    var r: i64 = scratch;
+    var t: i64 = scratch + 32;
+    var tmp: i64 = scratch + 64;
+    bn_zero(r, 16);
+    p_mem_write16(r, 1);
+    var i: i64 = 254;
+    while i >= 0 {
+        fe_mul(r, r, r, p, tmp);
+        // The bit i of 2^255 - 21 as 32 little-endian bytes: 0xEB in the first, 0xFF in the next thirty, 0x7F in the last
+        var byte: i64 = 0xFF;
+        if i < 8 { byte = 0xEB; }
+        if i >= 248 { byte = 0x7F; }
+        if ((byte >> (i & 7)) & 1) == 1 {
+            fe_mul(r, a, r, p, tmp);
+        }
+        i = i - 1;
+    }
+    bn_copy(r, out, 16);
+}
+
+// The two elements swapped when `swap` is 1, without a branch: a mask of
+// all ones or none, over every limb
+fn fe_cswap(swap: i64, a: i64, b: i64) -> void {
+    var mask: i64 = 0 - swap;
+    var i: i64 = 0;
+    while i < 16 {
+        var t: i64 = (p_mem_read16(a + i * 2) ^ p_mem_read16(b + i * 2)) & mask;
+        p_mem_write16(a + i * 2, p_mem_read16(a + i * 2) ^ t);
+        p_mem_write16(b + i * 2, p_mem_read16(b + i * 2) ^ t);
+        i = i + 1;
+    }
+}
+
+// The shared secret of the secret `k` (32 bytes, clamped as the RFC says)
+// and the other side's point `u` (32 bytes): 32 bytes at `out`. 0, or -1
+// when all zeroes came out (a point of a small order: refused). `scratch`
+// is 768 bytes and is wiped before the answer is given.
+pub fn x25519(k: i64, u: i64, out: i64, scratch: i64) -> i64 {
+    var p: i64 = scratch;
+    var x2: i64 = scratch + 32;
+    var z2: i64 = scratch + 64;
+    var x3: i64 = scratch + 96;
+    var z3: i64 = scratch + 128;
+    var x1: i64 = scratch + 160;
+    var t0: i64 = scratch + 192;
+    var t1: i64 = scratch + 224;
+    var t2: i64 = scratch + 256;
+    var t3: i64 = scratch + 288;
+    var t4: i64 = scratch + 320;
+    var t5: i64 = scratch + 352;
+    var t6: i64 = scratch + 384;
+    var t7: i64 = scratch + 416;
+    var t8: i64 = scratch + 448;
+    var kk: i64 = scratch + 480;
+    var a24: i64 = scratch + 512;
+    var tmp: i64 = scratch + 544;
+    var inv: i64 = scratch + 608;
+    bn_zero(scratch, 384);
+    fe_p(p);
+    // The secret, clamped; 121665 as an element
+    cr_copy(k, kk, 32);
+    p_mem_write8(kk, p_mem_read8(kk) & 248);
+    p_mem_write8(kk + 31, (p_mem_read8(kk + 31) & 127) | 64);
+    bn_zero(a24, 16);
+    p_mem_write16(a24, 121665 & 0xFFFF);
+    p_mem_write16(a24 + 2, 121665 >> 16);
+    // x1 = u with its top bit cleared; x2 = 1, z2 = 0, x3 = x1, z3 = 1
+    cr_copy(u, x1, 32);
+    p_mem_write8(x1 + 31, p_mem_read8(x1 + 31) & 0x7F);
+    bn_zero(x2, 16);
+    p_mem_write16(x2, 1);
+    bn_zero(z2, 16);
+    cr_copy(x1, x3, 32);
+    bn_zero(z3, 16);
+    p_mem_write16(z3, 1);
+    var swap: i64 = 0;
+    var t: i64 = 254;
+    while t >= 0 {
+        var kt: i64 = (p_mem_read8(kk + (t >> 3)) >> (t & 7)) & 1;
+        swap = swap ^ kt;
+        fe_cswap(swap, x2, x3);
+        fe_cswap(swap, z2, z3);
+        swap = kt;
+        // RFC 7748, 5.1: the ladder's step
+        fe_add(x2, z2, t0, p);                 // A = x2 + z2
+        fe_mul(t0, t0, t1, p, tmp);            // AA = A^2
+        fe_sub(x2, z2, t2, p);                 // B = x2 - z2
+        fe_mul(t2, t2, t3, p, tmp);            // BB = B^2
+        fe_sub(t1, t3, t4, p);                 // E = AA - BB
+        fe_add(x3, z3, t5, p);                 // C = x3 + z3
+        fe_sub(x3, z3, t6, p);                 // D = x3 - z3
+        fe_mul(t6, t0, t7, p, tmp);            // DA = D * A
+        fe_mul(t5, t2, t8, p, tmp);            // CB = C * B
+        fe_add(t7, t8, x3, p);                 // DA + CB
+        fe_mul(x3, x3, x3, p, tmp);            // x3 = (DA + CB)^2
+        fe_sub(t7, t8, t7, p);                 // DA - CB
+        fe_mul(t7, t7, t7, p, tmp);
+        fe_mul(x1, t7, z3, p, tmp);            // z3 = x1 * (DA - CB)^2
+        fe_mul(t1, t3, x2, p, tmp);            // x2 = AA * BB
+        fe_mul(t4, a24, t7, p, tmp);           // a24 * E
+        fe_add(t1, t7, t1, p);                 // AA + a24 * E
+        fe_mul(t4, t1, z2, p, tmp);            // z2 = E * (AA + a24 * E)
+        t = t - 1;
+    }
+    fe_cswap(swap, x2, x3);
+    fe_cswap(swap, z2, z3);
+    // x2 / z2
+    fe_inv(z2, t0, p, inv);
+    fe_mul(x2, t0, out, p, tmp);
+    bn_zero(scratch, 384);
+    var any: i64 = 0;
+    var i: i64 = 0;
+    while i < 32 {
+        any = any | p_mem_read8(out + i);
+        i = i + 1;
+    }
+    if any == 0 {
+        bn_zero(out, 16);
+        return -1;
+    }
+    return 0;
+}

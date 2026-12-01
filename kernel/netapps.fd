@@ -1,0 +1,261 @@
+// kernel/netapps.fd — Networking & Communications tools (Roadmap 93, 95, 99, 100)
+//
+//   chat <ip> <port>        interactive plain-TCP / IRC client (Esc disconnects)
+//   rss <file.xml>          parse <title> and <link> entries from an RSS/Atom file
+//   wol <AA:BB:CC:DD:EE:FF> send a 102-byte Wake-on-LAN magic packet (EtherType 0x0842)
+//   socksd [port]           local SOCKS5 TCP relay (IPv4 CONNECT, default port 1080)
+
+module netapps;
+
+use layout;
+use console;
+use keyboard;
+use tcpstream;
+use net;
+use fs;
+use vm;
+use user;
+use webget;
+
+fn na_wstart(at: i64, lim: i64) -> i64 {
+    while at < lim && p_mem_read8(INPUT_BUF_ADDR + at) == 32 { at = at + 1; }
+    return at;
+}
+
+fn na_wlen(at: i64, lim: i64) -> i64 {
+    var e: i64 = at;
+    while e < lim && p_mem_read8(INPUT_BUF_ADDR + e) != 32 { e = e + 1; }
+    return e - at;
+}
+
+fn na_num(at: i64, len: i64) -> i64 {
+    if len <= 0 || len > 5 { return -1; }
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(INPUT_BUF_ADDR + at + i);
+        if c < 48 || c > 57 { return -1; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn na_nib(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    return -1;
+}
+
+// 93. Interactive plain-TCP / IRC chat client
+pub fn cmd_chat(input_len: i64) -> void {
+    con_putc(10);
+    var s1: i64 = na_wstart(4, input_len); var l1: i64 = na_wlen(s1, input_len);
+    var s2: i64 = na_wstart(s1 + l1, input_len); var l2: i64 = na_wlen(s2, input_len);
+    if l1 == 0 || l2 == 0 { con_puts("usage: chat <ip> <port>   (Esc disconnects)\n"); return; }
+    var ip: i64 = ts_parse_ip(INPUT_BUF_ADDR + s1, l1);
+    var port: i64 = na_num(s2, l2);
+    if ip < 0 || port <= 0 || port > 65535 { con_puts("chat: invalid ip or port\n"); return; }
+    var sid: i64 = ts_connect(ip, port);
+    if sid < 0 { con_puts("chat: connection failed\n"); return; }
+    con_puts("chat: connected (type lines + Enter; Esc quits)\n"); con_flush();
+    var rx: i64 = LM_GAME_SCRATCH + 30720;     // 512 B
+    var tx: i64 = LM_GAME_SCRATCH + 31232;     // 256 B
+    var tlen: i64 = 0;
+    while ts_ended(sid) == 0 {
+        ts_pump(sid);
+        if ts_have(sid) > 0 {
+            var n: i64 = ts_read(sid, rx, 256, 10);
+            if n > 0 { con_putn(rx, n); con_flush(); }
+        }
+        var sc: i64 = kbd_poll_scancode();
+        if sc != 0 && (sc & 0xFF) < 0x80 {
+            if sc == 1 { break; }
+            if sc == 28 {
+                p_mem_write8(tx + tlen, 13);
+                p_mem_write8(tx + tlen + 1, 10);
+                ts_send(sid, tx, tlen + 2);
+                con_putc(10); con_flush();
+                tlen = 0;
+            } else if sc == 14 && tlen > 0 {
+                tlen = tlen - 1;
+                con_putc(8); con_putc(32); con_putc(8); con_flush();
+            } else {
+                var ch: i64 = scancode_to_ascii(sc & 0xFF);
+                if ch >= 32 && ch < 127 && tlen < 250 {
+                    p_mem_write8(tx + tlen, ch);
+                    tlen = tlen + 1;
+                    con_putc(ch); con_flush();
+                }
+            }
+        }
+    }
+    ts_close(sid);
+    con_puts("\nchat: disconnected.\n");
+}
+
+// 95. RSS / Atom XML feed reader
+fn na_match(buf: i64, pos: i64, lim: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while p_mem_read8(lit + i) != 0 {
+        if pos + i >= lim { return 0; }
+        if p_mem_read8(buf + pos + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    return i;
+}
+
+// Whether the text at `at` (its length `len`) begins with the literal
+fn na_starts(at: i64, len: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while p_mem_read8(lit + i) != 0 {
+        if i >= len || p_mem_read8(at + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// `rss <feed.xml | http(s)://...>`: a file of the volume, or a feed on the
+// Web (fetched as the browser fetches: through the proxy if one is set)
+pub fn cmd_rss(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = na_wstart(3, input_len); var l: i64 = na_wlen(s, input_len);
+    if l == 0 { con_puts("usage: rss <feed.xml>\n"); return; }
+    var buf: i64 = vm_alloc_pages(16);
+    if buf == 0 { con_puts("rss: out of memory\n"); return; }
+    var got: i64 = 0;
+    if na_starts(INPUT_BUF_ADDR + s, l, "http://" as i64) == 1 || na_starts(INPUT_BUF_ADDR + s, l, "https://" as i64) == 1 {
+        con_puts("rss: fetching the feed...\n");
+        con_flush();
+        if wg_get(INPUT_BUF_ADDR + s, l) != 0 {
+            var why: i64 = LM_GAME_SCRATCH + 31000;
+            var wl: i64 = wg_why_text(why);
+            con_puts("rss: the feed was not fetched (");
+            con_putn(why, wl);
+            con_puts(")\n");
+            var fw: i64 = 0;
+            while fw < 16 { vm_free_page(buf + fw * 4096); fw = fw + 1; }
+            return;
+        }
+        got = wg_len;
+        if got > 65536 { got = 65536; }
+        var ci: i64 = 0;
+        while ci < got {
+            p_mem_write8(buf + ci, p_mem_read8(wg_buf + ci));
+            ci = ci + 1;
+        }
+    } else {
+        user_lock = 1;
+        var k: i64 = fs_lookup(INPUT_BUF_ADDR + s, l);
+        user_lock = 0;
+        if k == FS_NONE {
+            con_puts("rss: file not found\n");
+            var f: i64 = 0;
+            while f < 16 { vm_free_page(buf + f * 4096); f = f + 1; }
+            return;
+        }
+        var ref: i64 = p_mem_read64(LM_FS_REF);
+        var sz: i64 = p_mem_read64(LM_FS_SIZE);
+        if sz > 65536 { sz = 65536; }
+        user_lock = 1;
+        got = fs_read_at(k, ref, sz, 0, buf, sz);
+        user_lock = 0;
+    }
+    con_puts("=== RSS / Atom Feed ===\n");
+    var p: i64 = 0;
+    var item: i64 = 0;
+    while p < got && item < 30 {
+        var m: i64 = na_match(buf, p, got, "<title>" as i64);
+        if m > 0 {
+            p = p + m;
+            var st: i64 = p;
+            while p < got && na_match(buf, p, got, "</title>" as i64) == 0 { p = p + 1; }
+            item = item + 1;
+            con_puts("  ["); print_dec(item); con_puts("] ");
+            con_putn(buf + st, p - st); con_putc(10);
+        } else {
+            p = p + 1;
+        }
+    }
+    if item == 0 { con_puts("  (no <title> entries found)\n"); }
+}
+
+// 99. Wake-on-LAN magic packet sender (EtherType 0x0842)
+pub fn cmd_wol(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = na_wstart(3, input_len); var l: i64 = na_wlen(s, input_len);
+    if l != 17 { con_puts("usage: wol <AA:BB:CC:DD:EE:FF>\n"); return; }
+    var mac: i64 = LM_GAME_SCRATCH + 31488;
+    var bcast: i64 = LM_GAME_SCRATCH + 31504;
+    var pkt: i64 = LM_GAME_SCRATCH + 31520; // 102 B
+    var i: i64 = 0;
+    while i < 6 {
+        var hi: i64 = na_nib(p_mem_read8(INPUT_BUF_ADDR + s + i * 3));
+        var lo: i64 = na_nib(p_mem_read8(INPUT_BUF_ADDR + s + i * 3 + 1));
+        if hi < 0 || lo < 0 { con_puts("wol: invalid MAC hex\n"); return; }
+        p_mem_write8(mac + i, (hi << 4) | lo);
+        p_mem_write8(bcast + i, 0xFF);
+        p_mem_write8(pkt + i, 0xFF);
+        i = i + 1;
+    }
+    var rep: i64 = 0;
+    while rep < 16 {
+        i = 0;
+        while i < 6 {
+            p_mem_write8(pkt + 6 + rep * 6 + i, p_mem_read8(mac + i));
+            i = i + 1;
+        }
+        rep = rep + 1;
+    }
+    var r: i64 = e1000_send_frame(bcast, 0x0842, pkt, 102);
+    if r >= 0 { con_puts("wol: magic packet sent (102 B, EtherType 0x0842)\n"); }
+    else { con_puts("wol: send failed (no active NIC)\n"); }
+}
+
+// 100. Local SOCKS5 TCP relay (IPv4 CONNECT)
+pub fn cmd_socksd(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = na_wstart(6, input_len); var l: i64 = na_wlen(s, input_len);
+    var port: i64 = 1080;
+    if l > 0 {
+        var p: i64 = na_num(s, l);
+        if p > 0 && p < 65536 { port = p; }
+    }
+    var sid: i64 = ts_listen(port);
+    if sid < 0 { con_puts("socksd: could not listen\n"); return; }
+    con_puts("socksd: listening on port "); print_dec(port); con_puts(" (Esc stops)\n"); con_flush();
+    var buf: i64 = LM_GAME_SCRATCH + 31744;
+    while 1 == 1 {
+        if kbd_poll_scancode() == 1 { break; }
+        ts_pump(sid);
+        if ts_open(sid) == 1 {
+            if ts_read_exact(sid, buf, 3, 2000) == 3 && p_mem_read8(buf) == 5 {
+                p_mem_write8(buf, 5); p_mem_write8(buf + 1, 0);
+                ts_send(sid, buf, 2);
+                if ts_read_exact(sid, buf, 10, 2000) == 10 && p_mem_read8(buf + 1) == 1 && p_mem_read8(buf + 3) == 1 {
+                    var dip: i64 = (p_mem_read8(buf + 4) << 24) | (p_mem_read8(buf + 5) << 16) |
+                                   (p_mem_read8(buf + 6) << 8) | p_mem_read8(buf + 7);
+                    var dport: i64 = (p_mem_read8(buf + 8) << 8) | p_mem_read8(buf + 9);
+                    var up: i64 = ts_connect(dip, dport);
+                    if up >= 0 {
+                        p_mem_write8(buf, 5); p_mem_write8(buf + 1, 0); p_mem_write8(buf + 2, 0); p_mem_write8(buf + 3, 1);
+                        var k: i64 = 4; while k < 10 { p_mem_write8(buf + k, 0); k = k + 1; }
+                        ts_send(sid, buf, 10);
+                        while ts_ended(sid) == 0 && ts_ended(up) == 0 && kbd_poll_scancode() != 1 {
+                            ts_pump(sid); ts_pump(up);
+                            if ts_have(sid) > 0 { var n: i64 = ts_read(sid, buf, 256, 5); if n > 0 { ts_send(up, buf, n); } }
+                            if ts_have(up) > 0 { var n: i64 = ts_read(up, buf, 256, 5); if n > 0 { ts_send(sid, buf, n); } }
+                        }
+                        ts_close(up);
+                    }
+                }
+            }
+            ts_close(sid);
+            sid = ts_listen(port);
+            if sid < 0 { break; }
+        }
+    }
+    if sid >= 0 { ts_close(sid); }
+    con_puts("socksd: stopped.\n");
+}

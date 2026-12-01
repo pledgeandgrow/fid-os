@@ -1,0 +1,124 @@
+// kernel/filecrypt.fd — Authenticated file encryption (ChaCha20-Poly1305)
+//
+//   encrypt <file> <passphrase>   writes <file>.ENC: ["FENC" | nonce(12) | tag(16) | ciphertext]
+//   decrypt <file.ENC> <pass>     verifies Poly1305 tag and writes <file.DEC>
+
+module filecrypt;
+
+use layout;
+use console;
+use fs;
+use vfs;
+use vm;
+use user;
+use crypt;
+use rng;
+
+fn fe_wstart(at: i64, lim: i64) -> i64 {
+    while at < lim && p_mem_read8(INPUT_BUF_ADDR + at) == 32 { at = at + 1; }
+    return at;
+}
+
+fn fe_wlen(at: i64, lim: i64) -> i64 {
+    var e: i64 = at;
+    while e < lim && p_mem_read8(INPUT_BUF_ADDR + e) != 32 { e = e + 1; }
+    return e - at;
+}
+
+pub fn cmd_encrypt(input_len: i64) -> void {
+    con_putc(10);
+    var s1: i64 = fe_wstart(7, input_len); var l1: i64 = fe_wlen(s1, input_len);
+    var s2: i64 = fe_wstart(s1 + l1, input_len); var l2: i64 = fe_wlen(s2, input_len);
+    if l1 == 0 || l2 == 0 { con_puts("usage: encrypt <file> <passphrase>\n"); return; }
+    if vfs_writable() != 1 { con_puts("encrypt: mount a writable volume first\n"); return; }
+    user_lock = 1;
+    var k: i64 = fs_lookup(INPUT_BUF_ADDR + s1, l1);
+    user_lock = 0;
+    if k == FS_NONE { con_puts("encrypt: file not found\n"); return; }
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    var sz: i64 = p_mem_read64(LM_FS_SIZE);
+    if sz > 1048576 { con_puts("encrypt: max 1 MB\n"); return; }
+    var total: i64 = 32 + sz;
+    var out: i64 = vm_alloc_pages((total + 4095) / 4096);
+    if out == 0 { con_puts("encrypt: out of memory\n"); return; }
+    // Header: "FENC" + 12-byte random nonce + 16-byte Poly1305 tag
+    p_mem_write8(out, 70); p_mem_write8(out + 1, 69); p_mem_write8(out + 2, 78); p_mem_write8(out + 3, 67);
+    var r1: i64 = random64(); var r2: i64 = random64();
+    var i: i64 = 0;
+    while i < 8 { p_mem_write8(out + 4 + i, (r1 >> (i * 8)) & 0xFF); i = i + 1; }
+    i = 0;
+    while i < 4 { p_mem_write8(out + 12 + i, (r2 >> (i * 8)) & 0xFF); i = i + 1; }
+    if sz > 0 {
+        user_lock = 1;
+        fs_read_at(k, ref, sz, 0, out + 32, sz);
+        user_lock = 0;
+    }
+    var key: i64 = LM_GAME_SCRATCH + 17408;      // 32 B
+    var pkey: i64 = LM_GAME_SCRATCH + 17440;     // 64 B
+    var pctx: i64 = LM_GAME_SCRATCH + 17504;     // 128 B
+    cr_pbkdf2(INPUT_BUF_ADDR + s2, l2, out + 4, 12, 1000, key);
+    cr_chacha_block(key, 0, out + 4, pkey);
+    cr_chacha_xor(key, 1, out + 4, out + 32, sz);
+    cr_poly_begin(pctx, pkey);
+    cr_poly_update(pctx, out + 32, sz);
+    cr_poly_end(pctx, out + 16);
+
+    var dname: i64 = LM_GAME_SCRATCH + 17664;
+    i = 0;
+    while i < l1 { p_mem_write8(dname + i, p_mem_read8(INPUT_BUF_ADDR + s1 + i)); i = i + 1; }
+    p_mem_write8(dname + l1, 46); p_mem_write8(dname + l1 + 1, 69);
+    p_mem_write8(dname + l1 + 2, 78); p_mem_write8(dname + l1 + 3, 67);
+    user_lock = 1;
+    var r: i64 = fs_write_file(dname, l1 + 4, out, total);
+    user_lock = 0;
+    if r == 0 { con_puts("encrypt: wrote "); con_putn(dname, l1 + 4); con_putc(10); }
+    else { con_puts("encrypt: write failed\n"); }
+}
+
+pub fn cmd_decrypt(input_len: i64) -> void {
+    con_putc(10);
+    var s1: i64 = fe_wstart(7, input_len); var l1: i64 = fe_wlen(s1, input_len);
+    var s2: i64 = fe_wstart(s1 + l1, input_len); var l2: i64 = fe_wlen(s2, input_len);
+    if l1 == 0 || l2 == 0 { con_puts("usage: decrypt <file.ENC> <passphrase>\n"); return; }
+    if vfs_writable() != 1 { con_puts("decrypt: mount a writable volume first\n"); return; }
+    user_lock = 1;
+    var k: i64 = fs_lookup(INPUT_BUF_ADDR + s1, l1);
+    user_lock = 0;
+    if k == FS_NONE { con_puts("decrypt: file not found\n"); return; }
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    var sz: i64 = p_mem_read64(LM_FS_SIZE);
+    if sz < 32 || sz > 1048608 { con_puts("decrypt: invalid encrypted file\n"); return; }
+    var buf: i64 = vm_alloc_pages((sz + 4095) / 4096);
+    if buf == 0 { con_puts("decrypt: out of memory\n"); return; }
+    user_lock = 1;
+    fs_read_at(k, ref, sz, 0, buf, sz);
+    user_lock = 0;
+    if p_mem_read8(buf) != 70 || p_mem_read8(buf + 1) != 69 || p_mem_read8(buf + 2) != 78 || p_mem_read8(buf + 3) != 67 {
+        con_puts("decrypt: not a FENC file\n");
+        return;
+    }
+    var key: i64 = LM_GAME_SCRATCH + 17408;
+    var pkey: i64 = LM_GAME_SCRATCH + 17440;
+    var pctx: i64 = LM_GAME_SCRATCH + 17504;
+    var tag: i64 = LM_GAME_SCRATCH + 17632;
+    cr_pbkdf2(INPUT_BUF_ADDR + s2, l2, buf + 4, 12, 1000, key);
+    cr_chacha_block(key, 0, buf + 4, pkey);
+    cr_poly_begin(pctx, pkey);
+    cr_poly_update(pctx, buf + 32, sz - 32);
+    cr_poly_end(pctx, tag);
+    if cr_eq_n(tag, buf + 16, 16) != 1 {
+        con_puts("decrypt: wrong passphrase or tampered file!\n");
+        return;
+    }
+    cr_chacha_xor(key, 1, buf + 4, buf + 32, sz - 32);
+    var dname: i64 = LM_GAME_SCRATCH + 17664;
+    var i: i64 = 0;
+    while i < l1 { p_mem_write8(dname + i, p_mem_read8(INPUT_BUF_ADDR + s1 + i)); i = i + 1; }
+    p_mem_write8(dname + l1, 46); p_mem_write8(dname + l1 + 1, 68);
+    p_mem_write8(dname + l1 + 2, 69); p_mem_write8(dname + l1 + 3, 67);
+    user_lock = 1;
+    var r: i64 = fs_write_file(dname, l1 + 4, buf + 32, sz - 32);
+    user_lock = 0;
+    if r == 0 { con_puts("decrypt: verified & wrote "); con_putn(dname, l1 + 4); con_putc(10); }
+    else { con_puts("decrypt: write failed\n"); }
+}

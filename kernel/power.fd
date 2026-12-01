@@ -1,0 +1,433 @@
+// kernel/power.fd — laptop power, battery, AC, lid, thermal, S3 sleep, and shutdown
+//
+// Uses acpi.fd and aml.fd to discover and evaluate standard ACPI power
+// methods dynamically across the loaded AML namespace (works on AMD/Intel
+// laptops regardless of whether devices live under \_SB.PCI0.LPC0.BAT1,
+// \_SB.PCI0.LPCB.EC.BAT0, \_TZ.TZ01, etc.):
+//   - Battery : _BST (status & remaining) + _BIF/_BIX (full capacity) + _STA
+//   - AC      : _PSR (0 = battery, 1 = AC online)
+//   - Lid     : _LID (0 = closed, 1 = open)
+//   - Thermal : _TMP (tenths of Kelvin -> Celsius)
+//   - Sleep   : flush disks + _PTS(3) + ACPI S3 (FACS wake vector 0x9000) + _WAK(3)
+//   - Power   : flush/unmount disks + _PTS(5) + acpi_power_off() / acpi_reset()
+//
+// Commands (dispatched via filecmds.fd):
+//   battery   - show battery, AC, lid, thermal, and S3 status
+//   sleep     - enter ACPI S3 suspend-to-RAM (suspend is an alias)
+//   poweroff  - flush/unmount disks and power off cleanly via ACPI S5
+//   reboot    - flush/unmount disks and restart cleanly
+
+module power;
+
+use layout;
+use console;
+use acpi;
+use aml;
+use vm;
+use vfs;
+use rofs;
+use block;
+use isr;
+use intr;
+
+var pw_buf: i64 = 0;
+
+// Layout inside pw_buf (4 KB):
+const PW_TMP: i64 = 0;       // 256 B: path returned by aml_find_named
+const PW_AC: i64 = 256;      // 256 B: discovered _PSR path
+const PW_BAT: i64 = 512;     // 256 B: discovered battery device prefix (without ._BST)
+const PW_LID: i64 = 768;     // 256 B: discovered _LID path
+const PW_THRM: i64 = 1024;   // 256 B: discovered _TMP path
+const PW_SUB: i64 = 1280;    // 256 B: <dev>._STA / _BST / _BIF / _BIX
+const PW_RES1: i64 = 1536;   // 128 B: aml_eval result 1
+const PW_RES2: i64 = 1664;   // 128 B: aml_eval result 2
+const PW_ARGS: i64 = 1792;   // 64 B: aml_eval args (count, arg0)
+
+pub var pw_bat_state: i64 = 0;
+pub var pw_bat_pct: i64 = -1;
+
+fn pw_ensure_aml() -> i64 {
+    if pw_buf == 0 {
+        pw_buf = vm_alloc_page();
+        if pw_buf == 0 { return -1; }
+        var z: i64 = 0;
+        while z < 4096 { p_mem_write8(pw_buf + z, 0); z = z + 1; }
+    }
+    if aml_table_count() == 0 {
+        aml_load_firmware();
+    }
+    return 0;
+}
+
+fn pw_zlen(p: i64) -> i64 {
+    var n: i64 = 0;
+    while p_mem_read8(p + n) != 0 && n < 254 { n = n + 1; }
+    return n;
+}
+
+fn pw_copyz(dst: i64, src: i64) -> void {
+    var i: i64 = 0;
+    while i < 254 {
+        var c: i64 = p_mem_read8(src + i);
+        p_mem_write8(dst + i, c);
+        if c == 0 { return; }
+        i = i + 1;
+    }
+    p_mem_write8(dst + 254, 0);
+}
+
+fn pw_make_child(dst: i64, dev: i64, suffix: i64) -> i64 {
+    var i: i64 = 0;
+    while i < 240 && p_mem_read8(dev + i) != 0 {
+        p_mem_write8(dst + i, p_mem_read8(dev + i));
+        i = i + 1;
+    }
+    p_mem_write8(dst + i, 46);
+    i = i + 1;
+    var j: i64 = 0;
+    while j < 4 && p_mem_read8(suffix + j) != 0 {
+        p_mem_write8(dst + i, p_mem_read8(suffix + j));
+        i = i + 1;
+        j = j + 1;
+    }
+    p_mem_write8(dst + i, 0);
+    return i;
+}
+
+fn pw_pkg_int(res: i64, idx: i64) -> i64 {
+    if p_mem_read32(res) != 3 { return -1; }
+    var cnt: i64 = p_mem_read32(res + 4);
+    if idx < 0 || idx >= cnt { return -1; }
+    var arr: i64 = p_mem_read64(res + 8);
+    if p_mem_read32(arr + idx * 16) != 0 { return -1; }
+    return p_mem_read64(arr + idx * 16 + 8);
+}
+
+fn pw_eval_pkg_z(path: i64, res: i64) -> i64 {
+    var len: i64 = pw_zlen(path);
+    if len == 0 { return -1; }
+    if aml_eval(path, len, 0, res) != 0 { return -1; }
+    if p_mem_read32(res) != 3 { return -1; }
+    return 0;
+}
+
+// Discover & read AC adapter _PSR (returns 0, 1, or -1 if unavailable)
+pub fn power_ac_online() -> i64 {
+    if pw_ensure_aml() != 0 { return -1; }
+    p_mem_write8(pw_buf + PW_AC, 0);
+    var cur: i64 = 1;
+    while true {
+        var node: i64 = aml_find_named("_PSR" as i64, cur, pw_buf + PW_TMP);
+        if node == 0 { return -1; }
+        if p_mem_read8(pw_buf + PW_AC) == 0 { pw_copyz(pw_buf + PW_AC, pw_buf + PW_TMP); }
+        var v: i64 = aml_eval_int(pw_buf + PW_TMP, pw_zlen(pw_buf + PW_TMP));
+        if v >= 0 {
+            pw_copyz(pw_buf + PW_AC, pw_buf + PW_TMP);
+            return v & 1;
+        }
+        cur = node + 1;
+    }
+    return -1;
+}
+
+// Discover & read Lid switch _LID (returns 0 closed, 1 open, or -1)
+pub fn power_lid_open() -> i64 {
+    if pw_ensure_aml() != 0 { return -1; }
+    p_mem_write8(pw_buf + PW_LID, 0);
+    var cur: i64 = 1;
+    while true {
+        var node: i64 = aml_find_named("_LID" as i64, cur, pw_buf + PW_TMP);
+        if node == 0 { return -1; }
+        if p_mem_read8(pw_buf + PW_LID) == 0 { pw_copyz(pw_buf + PW_LID, pw_buf + PW_TMP); }
+        var v: i64 = aml_eval_int(pw_buf + PW_TMP, pw_zlen(pw_buf + PW_TMP));
+        if v >= 0 {
+            pw_copyz(pw_buf + PW_LID, pw_buf + PW_TMP);
+            return v & 1;
+        }
+        cur = node + 1;
+    }
+    return -1;
+}
+
+// Discover & read ACPI thermal zone _TMP (returns Celsius, or -999)
+pub fn power_temp_c() -> i64 {
+    if pw_ensure_aml() != 0 { return -999; }
+    p_mem_write8(pw_buf + PW_THRM, 0);
+    var cur: i64 = 1;
+    while true {
+        var node: i64 = aml_find_named("_TMP" as i64, cur, pw_buf + PW_TMP);
+        if node == 0 { return -999; }
+        if p_mem_read8(pw_buf + PW_THRM) == 0 { pw_copyz(pw_buf + PW_THRM, pw_buf + PW_TMP); }
+        var v: i64 = aml_eval_int(pw_buf + PW_TMP, pw_zlen(pw_buf + PW_TMP));
+        if v > 2000 && v < 4500 {
+            pw_copyz(pw_buf + PW_THRM, pw_buf + PW_TMP);
+            return (v - 2732) / 10;
+        }
+        cur = node + 1;
+    }
+    return -999;
+}
+
+// Strip trailing "._BST" (5 bytes) from `src` into `dst`
+fn pw_parent_path(dst: i64, src: i64) -> i64 {
+    var l: i64 = pw_zlen(src);
+    if l <= 5 { return -1; }
+    var i: i64 = 0;
+    while i < l - 5 {
+        p_mem_write8(dst + i, p_mem_read8(src + i));
+        i = i + 1;
+    }
+    p_mem_write8(dst + l - 5, 0);
+    return l - 5;
+}
+
+// Discover battery presence via <dev>._STA (bit 4 = battery present)
+pub fn power_bat_present() -> i64 {
+    if pw_ensure_aml() != 0 { return -1; }
+    p_mem_write8(pw_buf + PW_BAT, 0);
+    var cur: i64 = 1;
+    while true {
+        var node: i64 = aml_find_named("_BST" as i64, cur, pw_buf + PW_TMP);
+        if node == 0 { return -1; }
+        if pw_parent_path(pw_buf + PW_BAT, pw_buf + PW_TMP) > 0 {
+            var slen: i64 = pw_make_child(pw_buf + PW_SUB, pw_buf + PW_BAT, "_STA" as i64);
+            var v: i64 = aml_eval_int(pw_buf + PW_SUB, slen);
+            if v >= 0 {
+                if (v & 16) != 0 { return 1; }
+                return 0;
+            }
+        }
+        cur = node + 1;
+    }
+    return -1;
+}
+
+// Discover battery _BST + _BIF/_BIX across the namespace
+pub fn power_bat_read() -> i64 {
+    if pw_ensure_aml() != 0 { return -1; }
+    pw_bat_state = 0;
+    pw_bat_pct = -1;
+    var r_bst: i64 = pw_buf + PW_RES1;
+    var r_bif: i64 = pw_buf + PW_RES2;
+    var cur: i64 = 1;
+    while true {
+        var node: i64 = aml_find_named("_BST" as i64, cur, pw_buf + PW_TMP);
+        if node == 0 { return -1; }
+        if p_mem_read8(pw_buf + PW_BAT) == 0 {
+            pw_parent_path(pw_buf + PW_BAT, pw_buf + PW_TMP);
+        }
+        if pw_eval_pkg_z(pw_buf + PW_TMP, r_bst) == 0 {
+            pw_parent_path(pw_buf + PW_BAT, pw_buf + PW_TMP);
+            pw_bat_state = pw_pkg_int(r_bst, 0);
+            var rem: i64 = pw_pkg_int(r_bst, 2);
+            var full: i64 = -1;
+            pw_make_child(pw_buf + PW_SUB, pw_buf + PW_BAT, "_BIF" as i64);
+            if pw_eval_pkg_z(pw_buf + PW_SUB, r_bif) == 0 {
+                full = pw_pkg_int(r_bif, 2);
+                if full <= 0 { full = pw_pkg_int(r_bif, 1); }
+            } else {
+                pw_make_child(pw_buf + PW_SUB, pw_buf + PW_BAT, "_BIX" as i64);
+                if pw_eval_pkg_z(pw_buf + PW_SUB, r_bif) == 0 {
+                    full = pw_pkg_int(r_bif, 3);
+                    if full <= 0 { full = pw_pkg_int(r_bif, 2); }
+                }
+            }
+            if rem >= 0 && full > 0 {
+                var pct: i64 = (rem * 100) / full;
+                if pct > 100 { pct = 100; }
+                pw_bat_pct = pct;
+            }
+            return 0;
+        }
+        cur = node + 1;
+    }
+    return -1;
+}
+
+// Read \_S3_ sleep type values via AML first, falling back to DSDT scan.
+// Returns typa | (typb << 8), or -1 if S3 is not present.
+pub fn power_s3_types() -> i64 {
+    if pw_ensure_aml() == 0 {
+        var r: i64 = pw_buf + PW_RES1;
+        if pw_eval_pkg_z("\\_S3_" as i64, r) == 0 {
+            var a: i64 = pw_pkg_int(r, 0);
+            var b: i64 = pw_pkg_int(r, 1);
+            if a >= 0 && a < 8 {
+                if b < 0 || b >= 8 { b = a; }
+                return a | (b << 8);
+            }
+        }
+    }
+    return acpi_s3();
+}
+
+fn pw_call_1arg(path: i64, arg0: i64) -> void {
+    if pw_buf == 0 || aml_table_count() == 0 { return; }
+    p_mem_write64(pw_buf + PW_ARGS, 1);
+    p_mem_write64(pw_buf + PW_ARGS + 8, arg0);
+    aml_eval(path, pw_zlen(path), pw_buf + PW_ARGS, pw_buf + PW_RES1);
+}
+
+fn pw_put_path(off: i64) -> void {
+    if pw_buf != 0 && p_mem_read8(pw_buf + off) != 0 {
+        con_puts(" [");
+        con_putz(pw_buf + off);
+        con_putc(93);
+    }
+}
+
+pub fn cmd_battery() -> void {
+    con_puts("\nPower & Sensors (ACPI):\n");
+    var ac: i64 = power_ac_online();
+    con_puts("  AC adapter : ");
+    if ac == 1 { con_puts("online (plugged in)"); }
+    else if ac == 0 { con_puts("offline (on battery)"); }
+    else { con_puts("not reported"); }
+    pw_put_path(PW_AC);
+    con_putc(10);
+
+    var bat: i64 = power_bat_present();
+    var bst_ok: i64 = power_bat_read();
+    con_puts("  Battery    : ");
+    if bst_ok == 0 {
+        if pw_bat_pct >= 0 {
+            print_dec(pw_bat_pct);
+            con_puts("% ");
+        }
+        if (pw_bat_state & 2) != 0 { con_puts("(charging)"); }
+        else if (pw_bat_state & 1) != 0 { con_puts("(discharging)"); }
+        else { con_puts("(full/idle)"); }
+        if (pw_bat_state & 4) != 0 { con_puts(" [CRITICAL]"); }
+    } else if bat == 1 { con_puts("present (no _BST reading)"); }
+    else if bat == 0 { con_puts("not installed"); }
+    else { con_puts("not reported"); }
+    pw_put_path(PW_BAT);
+    con_putc(10);
+
+    var lid: i64 = power_lid_open();
+    con_puts("  Lid switch : ");
+    if lid == 1 { con_puts("open"); }
+    else if lid == 0 { con_puts("closed"); }
+    else { con_puts("not reported"); }
+    pw_put_path(PW_LID);
+    con_putc(10);
+
+    var tc: i64 = power_temp_c();
+    con_puts("  Thermal    : ");
+    if tc > -999 {
+        print_dec(tc);
+        con_puts(" C");
+    } else {
+        con_puts("not reported");
+    }
+    pw_put_path(PW_THRM);
+    con_putc(10);
+
+    var s3: i64 = power_s3_types();
+    con_puts("  S3 sleep   : ");
+    if s3 >= 0 {
+        con_puts("available (SLP_TYP ");
+        print_dec(s3 & 0xFF);
+        con_putc(47);
+        print_dec((s3 >> 8) & 0xFF);
+        var facs: i64 = acpi_facs();
+        if facs != 0 {
+            con_puts(", FACS ");
+            print_hex(facs);
+        }
+        con_puts(")\n");
+    } else {
+        con_puts("not in ACPI tables\n");
+    }
+}
+
+pub fn cmd_sleep() -> void {
+    con_putc(10);
+    var s3: i64 = power_s3_types();
+    if s3 < 0 {
+        con_puts("sleep: no _S3_ sleep state in ACPI tables\n");
+        return;
+    }
+    var typa: i64 = s3 & 0xFF;
+    var typb: i64 = (s3 >> 8) & 0xFF;
+    vfs_put_away();
+    pw_call_1arg("\\_PTS" as i64, 3);
+    con_puts("Entering ACPI S3 sleep (SLP_TYP ");
+    print_dec(typa);
+    con_puts(")...\n");
+    con_flush();
+
+    var r: i64 = acpi_sleep_s3(typa, typb);
+    if r == 0 {
+        // Firmware/chipset reset hardware on S3 resume: re-enable UART, PIT,
+        // and restore 8042 PS/2 Set-2->Set-1 translation + IRQ1 BEFORE
+        // unmasking IOAPIC/LAPIC in intr_init() so the 0x20 read doesn't
+        // latch a spurious IRQ1
+        p_serial_init();
+        pit_init();
+        var drain0: i64 = 0;
+        while drain0 < 16 && (p_inb(0x64) & 1) != 0 {
+            p_inb(0x60);
+            drain0 = drain0 + 1;
+        }
+        var w: i64 = 0;
+        while w < 10000 && (p_inb(0x64) & 2) != 0 { w = w + 1; }
+        p_outb(0x64, 0x20);
+        w = 0;
+        while w < 10000 && (p_inb(0x64) & 1) == 0 { w = w + 1; }
+        var cb: i64 = p_inb(0x60);
+        cb = (cb | 0x41) & 0xEF;
+        w = 0;
+        while w < 10000 && (p_inb(0x64) & 2) != 0 { w = w + 1; }
+        p_outb(0x64, 0x60);
+        w = 0;
+        while w < 10000 && (p_inb(0x64) & 2) != 0 { w = w + 1; }
+        p_outb(0x60, cb);
+        var drain: i64 = 0;
+        while drain < 16 && (p_inb(0x64) & 1) != 0 {
+            p_inb(0x60);
+            drain = drain + 1;
+        }
+        p_mem_write8(KBD_SHIFT, 0);
+        p_mem_write8(KBD_CAPS, 0);
+        p_mem_write8(LM_KBD_EXTENDED, 0);
+        p_mem_write8(SCANCODE_HEAD, 0);
+        p_mem_write8(SCANCODE_TAIL, 0);
+        intr_init();
+        p_sti();
+        pw_call_1arg("\\_WAK" as i64, 3);
+        con_puts("\nResumed from ACPI S3 sleep.\n");
+        return;
+    }
+    p_sti();
+    if r == -2 { con_puts("sleep: no FADT or PM1a_CNT register\n"); }
+    else if r == -3 { con_puts("sleep: no FACS table for wake vector\n"); }
+    else { con_puts("sleep: the machine did not enter S3\n"); }
+}
+
+pub fn cmd_poweroff() -> void {
+    con_puts("\nFlushing disks...\nPowering off...\n");
+    con_flush();
+    vfs_put_away();
+    rofs_forget();
+    p_mem_write8(FAT_INITIALIZED, 0);
+    blk_unmount();
+    if pw_buf != 0 && aml_table_count() > 0 {
+        pw_call_1arg("\\_PTS" as i64, 5);
+    }
+    acpi_power_off();
+    con_puts("ACPI power-off did not halt the machine; safe to hold power button.\n");
+}
+
+pub fn cmd_reboot() -> void {
+    con_puts("\nFlushing disks...\nResetting...\n");
+    con_flush();
+    vfs_put_away();
+    rofs_forget();
+    p_mem_write8(FAT_INITIALIZED, 0);
+    blk_unmount();
+    acpi_reset();
+    // Fallback: 8042 keyboard controller pulse reset
+    p_outb(0x64, 0xFE);
+    con_puts("Reboot did not trigger; safe to press reset.\n");
+}

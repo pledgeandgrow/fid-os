@@ -1,0 +1,1586 @@
+// kernel/storops.fd — Filesystems, Storage & Recovery tools (Roadmap 33-40)
+//
+//   du [folder]                      what the folder holds: every file by
+//                                    size, and each folder's total (folders
+//                                    entered, eight deep at most)
+//   sync <src> <dst>                 a file, or a whole folder tree, copied to
+//                                    `dst` where the file is missing or
+//                                    differs (its size, or its SHA-256 when
+//                                    the sizes are equal); folders made as
+//                                    needed
+//   isoinfo <file.iso>               an ISO-9660 image: its name, its size,
+//                                    who made it and when
+//   lsiso <file.iso> [path]          what a folder of the image holds
+//   catiso <file.iso> <path> [out]   a file of the image copied out (32 MB at
+//                                    most)
+//   untar <file.tar|tar.gz|tgz>      a tar archive extracted: plain files and
+//                                    folders (ustar, long names, pax paths),
+//                                    gzip undone
+//   badblocks <disk> [start] [mb]    every sector read (from `start`, for so
+//                                    many MB: else to the end), the bad
+//                                    ranges listed; Esc stops
+//   gptinfo <disk>                   GPT header inspector (LBA 1) and its
+//                                    table, both CRCs checked
+
+module storops;
+
+use layout;
+use console;
+use fs;
+use vfs;
+use vm;
+use user;
+use block;
+use mkfs;
+use zip;
+use crypt;
+use keyboard;
+
+// Scratch (the tools' 32 KB area, from 0x6E00: what lies before is other
+// tools' and the encrypted stores' phrase). The lists of a walk and the
+// paths joined in it have pages of their own, one set a level.
+const ST_DIG: i64 = LM_GAME_SCRATCH + 0x6E00;     // 32: a file's digest
+const ST_CTX: i64 = LM_GAME_SCRATCH + 0x6E20;     // 256: a hash context
+const ST_SUB: i64 = LM_GAME_SCRATCH + 0x6F20;     // 1024: a path joined
+const ST_DST: i64 = LM_GAME_SCRATCH + 0x7320;     // 1024: the other path
+const ST_PATH: i64 = LM_GAME_SCRATCH + 0x7720;    // 384: an archive member
+const ST_VOL: i64 = LM_GAME_SCRATCH + 0x78A0;     // 48: the volume's name
+const ST_DNAME: i64 = LM_GAME_SCRATCH + 0x78D0;   // 112: a name as shown
+const ST_TXT: i64 = LM_GAME_SCRATCH + 0x7940;     // 160: a line being made
+const ST_NAME: i64 = LM_GAME_SCRATCH + 0x79E0;    // 208: a name carried
+const ST_LNAME: i64 = LM_GAME_SCRATCH + 0x7AB0;   // 256: a long name (tar)
+
+// A folder's entries: each 224 bytes, [0] a folder (1) or a file, [8] the
+// file's size, [16] its name (208 bytes at most, a 0 at its end). The list
+// of the level being read is at st_lb: each level of a walk has pages of
+// its own (16: 292 entries)
+const ST_STRIDE: i64 = 224;
+const ST_LIST_PAGES: i64 = 16;
+const ST_MAXE: i64 = ST_LIST_PAGES * 4096 / ST_STRIDE;
+var st_lb: i64 = 0;
+
+fn st2_free(at: i64, pages: i64) -> void {
+    var i: i64 = 0;
+    while i < pages {
+        vm_free_page(at + i * 4096);
+        i = i + 1;
+    }
+}
+
+fn st2_wstart(at: i64, lim: i64) -> i64 {
+    while at < lim && p_mem_read8(INPUT_BUF_ADDR + at) == 32 { at = at + 1; }
+    return at;
+}
+
+fn st2_wlen(at: i64, lim: i64) -> i64 {
+    var e: i64 = at;
+    while e < lim && p_mem_read8(INPUT_BUF_ADDR + e) != 32 { e = e + 1; }
+    return e - at;
+}
+
+// Whether the text at `at` (its length `len`) is the literal
+fn st2_eq(at: i64, len: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while p_mem_read8(lit + i) != 0 {
+        if i >= len { return 0; }
+        if p_mem_read8(at + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    if i != len { return 0; }
+    return 1;
+}
+
+// A decimal number of at most nine figures: its value, or -1
+fn st2_num(at: i64, len: i64) -> i64 {
+    if len <= 0 || len > 9 { return -1; }
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(at + i);
+        if c < 48 || c > 57 { return -1; }
+        v = v * 10 + c - 48;
+        i = i + 1;
+    }
+    return v;
+}
+
+// A file of the volume opened for reading: its kind, reference and size kept
+var st_k: i64 = 0;
+var st_ref: i64 = 0;
+var st_sz: i64 = 0;
+
+fn st2_open(name: i64, nlen: i64) -> i64 {
+    user_lock = 1;
+    st_k = fs_lookup(name, nlen);
+    user_lock = 0;
+    if st_k == FS_NONE { return -1; }
+    st_ref = p_mem_read64(LM_FS_REF);
+    st_sz = p_mem_read64(LM_FS_SIZE);
+    return 0;
+}
+
+fn st2_read(off: i64, buf: i64, max: i64) -> i64 {
+    user_lock = 1;
+    var got: i64 = fs_read_at(st_k, st_ref, st_sz, off, buf, max);
+    user_lock = 0;
+    return got;
+}
+
+// The folder's entries into the list of this level (st_lb, pages the caller
+// gave). How many, or -1 when it is not a folder. Every entry is taken
+// before any is used: what is done with a name replaces the buffer the
+// folder is walked in
+fn st2_list(dir: i64, dlen: i64) -> i64 {
+    var n: i64 = 0;
+    user_lock = 1;
+    var ok: i64 = fs_dir_open(dir, dlen);
+    user_lock = 0;
+    if ok != 0 { return -1; }
+    while n < ST_MAXE {
+        user_lock = 1;
+        var l: i64 = fs_dir_next(st_lb + n * ST_STRIDE + 16);
+        var isd: i64 = fs_entry_dir();
+        user_lock = 0;
+        if l <= 0 { break; }
+        if l > 200 { l = 200; }
+        p_mem_write8(st_lb + n * ST_STRIDE + 16 + l, 0);
+        p_mem_write64(st_lb + n * ST_STRIDE, isd);
+        var sz: i64 = 0;
+        if isd == 0 {
+            user_lock = 1;
+            var k: i64 = fs_lookup(st_lb + n * ST_STRIDE + 16, l);
+            if k != FS_NONE { sz = p_mem_read64(LM_FS_SIZE); }
+            user_lock = 0;
+        }
+        p_mem_write64(st_lb + n * ST_STRIDE + 8, sz);
+        n = n + 1;
+    }
+    return n;
+}
+
+// Whether a name is a folder (a folder can be opened)
+fn st2_is_dir(name: i64, nlen: i64) -> i64 {
+    user_lock = 1;
+    var ok: i64 = fs_dir_open(name, nlen);
+    user_lock = 0;
+    if ok == 0 { return 1; }
+    return 0;
+}
+
+// `dir` and `name` joined with a slash (one only; a dir that is only "."
+// adds nothing), at most `cap` characters: the length
+fn st2_join(out: i64, dir: i64, dlen: i64, name: i64, nlen: i64, cap: i64) -> i64 {
+    var p: i64 = 0;
+    var i: i64 = 0;
+    if dlen != 1 || p_mem_read8(dir) != 46 {
+        while i < dlen && p < cap - 2 {
+            p_mem_write8(out + p, p_mem_read8(dir + i));
+            p = p + 1;
+            i = i + 1;
+        }
+        if p > 0 && p_mem_read8(out + p - 1) != 47 {
+            p_mem_write8(out + p, 47);
+            p = p + 1;
+        }
+    }
+    i = 0;
+    while i < nlen && p < cap - 1 {
+        p_mem_write8(out + p, p_mem_read8(name + i));
+        p = p + 1;
+        i = i + 1;
+    }
+    p_mem_write8(out + p, 0);
+    return p;
+}
+
+// A name of a list entry copied to ST_NAME: its length
+fn st2_carry(e: i64) -> i64 {
+    var nl: i64 = 0;
+    while nl < 200 && p_mem_read8(e + 16 + nl) != 0 {
+        p_mem_write8(ST_NAME + nl, p_mem_read8(e + 16 + nl));
+        nl = nl + 1;
+    }
+    p_mem_write8(ST_NAME + nl, 0);
+    return nl;
+}
+
+// The SHA-256 of the file as opened (st_k, st_ref, st_sz) at `dig`: 0, or -1
+fn st2_digest(dig: i64) -> i64 {
+    var page: i64 = vm_alloc_page();
+    if page == 0 { return -1; }
+    cr_sha_begin(ST_CTX);
+    var off: i64 = 0;
+    while off < st_sz {
+        var g: i64 = st2_read(off, page, 4096);
+        if g <= 0 { break; }
+        cr_sha_update(ST_CTX, page, g);
+        off = off + g;
+    }
+    cr_sha_end(ST_CTX, dig);
+    vm_free_page(page);
+    return 0;
+}
+
+// Whether the two files hold the same bytes (1), differ (0), or the second
+// is missing (-1); -2 when the first is missing
+fn st2_same(src: i64, slen: i64, dst: i64, dlen: i64) -> i64 {
+    if st2_open(src, slen) != 0 { return -2; }
+    var sz1: i64 = st_sz;
+    var k1: i64 = st_k;
+    var r1: i64 = st_ref;
+    var d1: i64 = vm_alloc_page();
+    if d1 == 0 { return -1; }
+    if st2_digest(d1) != 0 {
+        vm_free_page(d1);
+        return -1;
+    }
+    user_lock = 1;
+    var k2: i64 = fs_lookup(dst, dlen);
+    user_lock = 0;
+    if k2 == FS_NONE {
+        vm_free_page(d1);
+        return -1;
+    }
+    var sz2: i64 = p_mem_read64(LM_FS_SIZE);
+    var r2: i64 = p_mem_read64(LM_FS_REF);
+    var same: i64 = 0;
+    if sz1 == sz2 {
+        st_k = k2;
+        st_ref = r2;
+        st_sz = sz2;
+        if st2_digest(ST_DIG) == 0 {
+            same = 1;
+            var i: i64 = 0;
+            while i < 32 {
+                if p_mem_read8(d1 + i) != p_mem_read8(ST_DIG + i) { same = 0; }
+                i = i + 1;
+            }
+        }
+        st_k = k1;
+        st_ref = r1;
+        st_sz = sz1;
+    }
+    vm_free_page(d1);
+    return same;
+}
+
+// The file `src` copied to `dst` (32 MB at most, whole in memory). 0, or -1
+fn st2_copy(src: i64, slen: i64, dst: i64, dlen: i64) -> i64 {
+    if st2_open(src, slen) != 0 { return -1; }
+    if st_sz > 33554432 { return -1; }
+    var pages: i64 = (st_sz + 4095) / 4096;
+    if pages < 1 { pages = 1; }
+    var buf: i64 = vm_alloc_pages(pages);
+    if buf == 0 { return -1; }
+    var got: i64 = st2_read(0, buf, st_sz);
+    var r: i64 = -1;
+    if got == st_sz {
+        user_lock = 1;
+        r = fs_write_file(dst, dlen, buf, st_sz);
+        user_lock = 0;
+        if r != 0 { r = -1; }
+    }
+    st2_free(buf, pages);
+    return r;
+}
+
+// Every folder of a path that is missing, made (the path is "a/b/c": "a"
+// and "a/b"; the last one is the caller's)
+fn st2_mkdirs(path: i64, plen: i64) -> void {
+    var i: i64 = 1;
+    while i < plen {
+        if p_mem_read8(path + i) == 47 {
+            var save: i64 = p_mem_read8(path + i);
+            p_mem_write8(path + i, 0);
+            if st2_is_dir(path, i) == 0 {
+                user_lock = 1;
+                cmd_mkdir(path, i);
+                user_lock = 0;
+            }
+            p_mem_write8(path + i, save);
+        }
+        i = i + 1;
+    }
+}
+
+// A number as text at `out`: its length
+fn st2_dec(out: i64, v: i64) -> i64 {
+    var tmp: i64 = ST_TXT + 120;
+    var n: i64 = 0;
+    var x: i64 = v;
+    while x >= 10 {
+        p_mem_write8(tmp + n, 48 + x % 10);
+        x = x / 10;
+        n = n + 1;
+    }
+    p_mem_write8(tmp + n, 48 + x);
+    n = n + 1;
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(out + i, p_mem_read8(tmp + n - 1 - i));
+        i = i + 1;
+    }
+    return n;
+}
+
+// A size as text at `out` (GB, MB, KB or B; two figures behind the point
+// for the large ones), spaces before it so that it ends at the 11th column
+// when it is shorter, a 0 after it: the length shown
+fn st2_size_text(out: i64, n: i64) -> i64 {
+    var p: i64 = 0;
+    if n >= 1073741824 {
+        p = st2_dec(out, n / 1073741824);
+        p_mem_write8(out + p, 46);
+        p = p + 1;
+        var f: i64 = (n % 1073741824) / 10737418;
+        if f > 99 { f = 99; }
+        if f < 10 { p_mem_write8(out + p, 48); p = p + 1; }
+        p = p + st2_dec(out + p, f);
+        p_mem_write8(out + p, 32); p_mem_write8(out + p + 1, 71); p_mem_write8(out + p + 2, 66);
+        p = p + 3;
+    } else if n >= 1048576 {
+        p = st2_dec(out, n / 1048576);
+        p_mem_write8(out + p, 46);
+        p = p + 1;
+        var f2: i64 = (n % 1048576) / 10485;
+        if f2 > 99 { f2 = 99; }
+        if f2 < 10 { p_mem_write8(out + p, 48); p = p + 1; }
+        p = p + st2_dec(out + p, f2);
+        p_mem_write8(out + p, 32); p_mem_write8(out + p + 1, 77); p_mem_write8(out + p + 2, 66);
+        p = p + 3;
+    } else if n >= 10240 {
+        p = st2_dec(out, n / 1024);
+        p_mem_write8(out + p, 32); p_mem_write8(out + p + 1, 75); p_mem_write8(out + p + 2, 66);
+        p = p + 3;
+    } else {
+        p = st2_dec(out, n);
+        p_mem_write8(out + p, 32); p_mem_write8(out + p + 1, 66);
+        p = p + 2;
+    }
+    if p < 11 {
+        var i: i64 = p;
+        while i > 0 {
+            i = i - 1;
+            p_mem_write8(out + 11 - p + i, p_mem_read8(out + i));
+        }
+        i = 0;
+        while i < 11 - p {
+            p_mem_write8(out + i, 32);
+            i = i + 1;
+        }
+        p = 11;
+    }
+    p_mem_write8(out + p, 0);
+    return p;
+}
+
+// ─── 40. What a folder holds ──────────────────────────────────────────────
+
+var st_files: i64 = 0;
+var st_dirs: i64 = 0;
+
+// Everything under the folder, in bytes: its files counted, its folders
+// entered (eight deep at most). The list of each level and the path joined
+// for the next have pages of their own
+fn st2_total(dir: i64, dlen: i64, depth: i64) -> i64 {
+    var save: i64 = st_lb;
+    var mine: i64 = vm_alloc_pages(ST_LIST_PAGES);
+    var pb: i64 = vm_alloc_page();
+    if mine == 0 || pb == 0 {
+        if mine != 0 { st2_free(mine, ST_LIST_PAGES); }
+        if pb != 0 { vm_free_page(pb); }
+        return 0;
+    }
+    st_lb = mine;
+    var n: i64 = st2_list(dir, dlen);
+    if n < 0 { n = 0; }
+    var total: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        var e: i64 = mine + i * ST_STRIDE;
+        var nl: i64 = st2_carry(e);
+        if p_mem_read64(e) == 1 {
+            st_dirs = st_dirs + 1;
+            if depth < 8 {
+                var sl: i64 = st2_join(pb, dir, dlen, ST_NAME, nl, 4000);
+                total = total + st2_total(pb, sl, depth + 1);
+            }
+        } else {
+            st_files = st_files + 1;
+            total = total + p_mem_read64(e + 8);
+        }
+        i = i + 1;
+    }
+    st2_free(mine, ST_LIST_PAGES);
+    vm_free_page(pb);
+    st_lb = save;
+    return total;
+}
+
+pub fn cmd_du(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = st2_wstart(2, input_len);
+    var l: i64 = st2_wlen(s, input_len);
+    var folder: i64 = INPUT_BUF_ADDR + s;
+    if l == 0 {
+        folder = "." as i64;
+        l = 1;
+    }
+    var pages: i64 = vm_alloc_pages(ST_LIST_PAGES);
+    var totals: i64 = vm_alloc_page();
+    if pages == 0 || totals == 0 {
+        if pages != 0 { st2_free(pages, ST_LIST_PAGES); }
+        if totals != 0 { vm_free_page(totals); }
+        con_puts("du: out of memory\n");
+        return;
+    }
+    st_lb = pages;
+    var n: i64 = st2_list(folder, l);
+    if n < 0 {
+        st2_free(pages, ST_LIST_PAGES);
+        vm_free_page(totals);
+        con_putn(folder, l);
+        con_puts(" is not a folder\n");
+        return;
+    }
+    con_puts("=== ");
+    con_putn(folder, l);
+    con_puts(" ===\n");
+    st_files = 0;
+    st_dirs = 0;
+    // Each entry with a total: a folder's total, a file's size
+    var i: i64 = 0;
+    while i < n {
+        var e: i64 = pages + i * ST_STRIDE;
+        var t: i64 = p_mem_read64(e + 8);
+        if p_mem_read64(e) == 1 {
+            var nl: i64 = st2_carry(e);
+            var sl: i64 = st2_join(ST_SUB, folder, l, ST_NAME, nl, 1000);
+            t = st2_total(ST_SUB, sl, 1);
+        } else {
+            st_files = st_files + 1;
+        }
+        p_mem_write64(totals + i * 8, t);
+        i = i + 1;
+    }
+    // The table by size, the largest first
+    var grand: i64 = 0;
+    var shown: i64 = 0;
+    while shown < n && shown < 40 {
+        var best: i64 = -1;
+        var best_t: i64 = -1;
+        var j: i64 = 0;
+        while j < n {
+            var t2: i64 = p_mem_read64(totals + j * 8);
+            if t2 >= 0 && (best < 0 || t2 > best_t) {
+                best_t = t2;
+                best = j;
+            }
+            j = j + 1;
+        }
+        if best < 0 { break; }
+        p_mem_write64(totals + best * 8, -1);
+        var e2: i64 = pages + best * ST_STRIDE;
+        con_puts("  ");
+        con_putn(ST_TXT, st2_size_text(ST_TXT, best_t));
+        con_putc(32);
+        con_putc(32);
+        var nl2: i64 = 0;
+        while nl2 < 200 && p_mem_read8(e2 + 16 + nl2) != 0 { nl2 = nl2 + 1; }
+        con_putn(e2 + 16, nl2);
+        if p_mem_read64(e2) == 1 { con_putc(47); }
+        con_putc(10);
+        grand = grand + best_t;
+        shown = shown + 1;
+    }
+    if n > 40 {
+        con_puts("  ... and ");
+        print_dec(n - 40);
+        con_puts(" more\n");
+    }
+    if n >= ST_MAXE {
+        con_puts("  (the folder holds more than ");
+        print_dec(ST_MAXE);
+        con_puts(" entries: the rest were not looked at)\n");
+    }
+    con_puts("total ");
+    mk_bytes(grand);
+    con_puts(" in ");
+    print_dec(st_files);
+    con_puts(" file(s), ");
+    print_dec(st_dirs);
+    con_puts(" folder(s)\n");
+    st2_free(pages, ST_LIST_PAGES);
+    vm_free_page(totals);
+}
+
+// ─── 39. Sync ─────────────────────────────────────────────────────────────
+
+var sy_copied: i64 = 0;
+var sy_skipped: i64 = 0;
+var sy_failed: i64 = 0;
+var sy_more: i64 = 0;
+
+// A folder tree copied to `dst` (made when missing), what differs only. The
+// list of each level and the paths joined for the next have pages of their
+// own
+fn st2_sync_folder(src: i64, slen: i64, dst: i64, dlen: i64, depth: i64) -> void {
+    var save: i64 = st_lb;
+    var mine: i64 = vm_alloc_pages(ST_LIST_PAGES);
+    var pb: i64 = vm_alloc_page();
+    if mine == 0 || pb == 0 {
+        if mine != 0 { st2_free(mine, ST_LIST_PAGES); }
+        if pb != 0 { vm_free_page(pb); }
+        sy_failed = sy_failed + 1;
+        return;
+    }
+    st_lb = mine;
+    var n: i64 = st2_list(src, slen);
+    if n < 0 {
+        st2_free(mine, ST_LIST_PAGES);
+        vm_free_page(pb);
+        st_lb = save;
+        sy_failed = sy_failed + 1;
+        return;
+    }
+    if n >= ST_MAXE { sy_more = 1; }
+    var i: i64 = 0;
+    while i < n {
+        var e: i64 = mine + i * ST_STRIDE;
+        var nl: i64 = st2_carry(e);
+        var s: i64 = pb;
+        var d: i64 = pb + 2048;
+        var sl2: i64 = st2_join(s, src, slen, ST_NAME, nl, 2000);
+        var dl2: i64 = st2_join(d, dst, dlen, ST_NAME, nl, 2000);
+        if p_mem_read64(e) == 1 {
+            if depth < 8 {
+                if st2_is_dir(d, dl2) == 0 {
+                    st2_mkdirs(d, dl2);
+                    user_lock = 1;
+                    cmd_mkdir(d, dl2);
+                    user_lock = 0;
+                }
+                st2_sync_folder(s, sl2, d, dl2, depth + 1);
+            } else {
+                sy_more = 1;
+            }
+        } else {
+            var same: i64 = st2_same(s, sl2, d, dl2);
+            if same == 1 {
+                sy_skipped = sy_skipped + 1;
+            } else {
+                if st2_copy(s, sl2, d, dl2) == 0 {
+                    sy_copied = sy_copied + 1;
+                    con_puts("  copied ");
+                    con_putn(s, sl2);
+                    con_putc(10);
+                } else {
+                    sy_failed = sy_failed + 1;
+                    con_puts("  FAILED ");
+                    con_putn(s, sl2);
+                    con_putc(10);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    st2_free(mine, ST_LIST_PAGES);
+    vm_free_page(pb);
+    st_lb = save;
+}
+
+pub fn cmd_sync(input_len: i64) -> void {
+    con_putc(10);
+    var s1: i64 = st2_wstart(4, input_len); var l1: i64 = st2_wlen(s1, input_len);
+    var s2: i64 = st2_wstart(s1 + l1, input_len); var l2: i64 = st2_wlen(s2, input_len);
+    if l1 == 0 || l2 == 0 { con_puts("usage: sync <src> <dst>   (a file, or a folder with everything in it)\n"); return; }
+    if vfs_writable() != 1 { con_puts("sync: mount a writable volume first\n"); return; }
+    sy_copied = 0;
+    sy_skipped = 0;
+    sy_failed = 0;
+    sy_more = 0;
+    var src: i64 = INPUT_BUF_ADDR + s1;
+    var dst: i64 = INPUT_BUF_ADDR + s2;
+    if st2_is_dir(src, l1) == 1 {
+        if st2_is_dir(dst, l2) == 0 {
+            st2_mkdirs(dst, l2);
+            user_lock = 1;
+            cmd_mkdir(dst, l2);
+            user_lock = 0;
+        }
+        st2_sync_folder(src, l1, dst, l2, 0);
+    } else {
+        var same: i64 = st2_same(src, l1, dst, l2);
+        if same == 1 {
+            sy_skipped = 1;
+        } else {
+            if st2_copy(src, l1, dst, l2) == 0 { sy_copied = 1; } else { sy_failed = 1; }
+        }
+    }
+    con_puts("sync: ");
+    print_dec(sy_copied);
+    con_puts(" copied, ");
+    print_dec(sy_skipped);
+    con_puts(" already the same");
+    if sy_failed > 0 {
+        con_puts(", ");
+        print_dec(sy_failed);
+        con_puts(" FAILED");
+    }
+    con_putc(10);
+    if sy_more == 1 {
+        con_puts("sync: some folders hold more than 292 entries, or lie deeper than eight levels: that part of the tree was not walked\n");
+    }
+}
+
+// ─── 36. Bad sectors ──────────────────────────────────────────────────────
+
+// The disk number typed at `at` (one figure, alone in its word), or -1
+fn st2_disk_arg(at: i64, lim: i64) -> i64 {
+    if at >= lim { return -1; }
+    var c: i64 = p_mem_read8(INPUT_BUF_ADDR + at);
+    if c < 48 || c > 57 { return -1; }
+    if at + 1 < lim && p_mem_read8(INPUT_BUF_ADDR + at + 1) != 32 { return -1; }
+    return c - 48;
+}
+
+pub fn cmd_badblocks(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = st2_wstart(9, input_len);
+    var d: i64 = st2_disk_arg(s, input_len);
+    if d < 0 || d >= blk_count() || blk_kind(d) == 0 { con_puts("usage: badblocks <disk> [start sector] [megabytes]\n"); return; }
+    var start: i64 = 0;
+    var mb: i64 = 0;
+    var s2: i64 = st2_wstart(s + 1, input_len);
+    if s2 < input_len {
+        var l2: i64 = st2_wlen(s2, input_len);
+        var v: i64 = st2_num(s2, l2);
+        if v >= 0 { start = v; }
+        var s3: i64 = st2_wstart(s2 + l2, input_len);
+        if s3 < input_len {
+            var v2: i64 = st2_num(s3, st2_wlen(s3, input_len));
+            if v2 >= 0 { mb = v2; }
+        }
+    }
+    var end: i64 = blk_blocks(d);
+    if mb > 0 {
+        end = start + mb * 2048;
+        if end > blk_blocks(d) { end = blk_blocks(d); }
+    }
+    if start >= end { con_puts("badblocks: nothing to read (the start is past the end)\n"); return; }
+    var buf: i64 = vm_alloc_pages(8);        // 32 KB: 64 sectors at a time
+    if buf == 0 { con_puts("badblocks: out of memory\n"); return; }
+    con_puts("badblocks: reading disk ");
+    print_dec(d);
+    con_puts(" from sector ");
+    print_dec(start);
+    con_puts(" to ");
+    print_dec(end);
+    con_puts(" (");
+    mk_bytes((end - start) * 512);
+    con_puts("); Esc stops\n");
+    var bad: i64 = 0;
+    var ranges: i64 = 0;
+    var range_start: i64 = -1;
+    var lba: i64 = start;
+    var stop: i64 = 0;
+    var next_report: i64 = start + 2097152;
+    while lba < end && stop == 0 {
+        if kbd_poll_scancode() == 1 { stop = 1; }
+        var want: i64 = 64;
+        if lba + want > end { want = end - lba; }
+        var got: i64 = blk_read_many(d, lba, want, buf);
+        if got != want {
+            // Which of them: one at a time
+            var i: i64 = 0;
+            while i < want {
+                if blk_read(d, lba + i, buf) != 0 {
+                    bad = bad + 1;
+                    if range_start < 0 {
+                        range_start = lba + i;
+                        ranges = ranges + 1;
+                        if ranges <= 64 {
+                            con_puts("  bad from sector ");
+                            print_dec(range_start);
+                        }
+                    }
+                } else {
+                    if range_start >= 0 {
+                        if ranges <= 64 {
+                            con_puts(" to ");
+                            print_dec(lba + i - 1);
+                            con_putc(10);
+                        }
+                        range_start = -1;
+                    }
+                }
+                i = i + 1;
+            }
+        }
+        lba = lba + want;
+        if lba >= next_report && lba < end {
+            con_puts("  checked ");
+            mk_bytes((lba - start) * 512);
+            con_putc(10);
+            next_report = next_report + 2097152;
+        }
+    }
+    if range_start >= 0 && ranges <= 64 {
+        con_puts(" to ");
+        print_dec(lba - 1);
+        con_putc(10);
+    }
+    if ranges > 64 { con_puts("  (the ranges after the 64th are counted only)\n"); }
+    st2_free(buf, 8);
+    con_puts("badblocks: ");
+    print_dec(bad);
+    con_puts(" bad sector(s) in ");
+    print_dec(ranges);
+    con_puts(" range(s)");
+    if stop == 1 { con_puts(" (stopped)"); }
+    con_putc(10);
+}
+
+// ─── 37. GPT header inspector ─────────────────────────────────────────────
+
+// A GUID as text at `out`: 36 characters (the first three fields read the
+// little-endian way, as the standard writes them)
+fn st2_guid(g: i64, out: i64) -> void {
+    var p: i64 = 0;
+    var i: i64 = 0;
+    // The bytes in the order they are shown
+    var order: i64 = ST_SUB;
+    p_mem_write64(order, 3); p_mem_write64(order + 8, 2); p_mem_write64(order + 16, 1);
+    p_mem_write64(order + 24, 0); p_mem_write64(order + 32, 5); p_mem_write64(order + 40, 4);
+    p_mem_write64(order + 48, 7); p_mem_write64(order + 56, 6); p_mem_write64(order + 64, 8);
+    p_mem_write64(order + 72, 9); p_mem_write64(order + 80, 10); p_mem_write64(order + 88, 11);
+    p_mem_write64(order + 96, 12); p_mem_write64(order + 104, 13); p_mem_write64(order + 112, 14);
+    p_mem_write64(order + 120, 15);
+    i = 0;
+    while i < 16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            p_mem_write8(out + p, 45);
+            p = p + 1;
+        }
+        var b: i64 = p_mem_read8(g + p_mem_read64(order + i * 8));
+        var hi: i64 = b >> 4;
+        var lo: i64 = b & 15;
+        if hi < 10 { p_mem_write8(out + p, 48 + hi); } else { p_mem_write8(out + p, 65 + hi - 10); }
+        p = p + 1;
+        if lo < 10 { p_mem_write8(out + p, 48 + lo); } else { p_mem_write8(out + p, 65 + lo - 10); }
+        p = p + 1;
+        i = i + 1;
+    }
+    p_mem_write8(out + p, 0);
+}
+
+// Bytes of a disk, from the byte `off`: `len` of them at `out` (a page is
+// used: a sector at a time). 0, or -1
+fn st2_read_bytes(d: i64, off: i64, out: i64, len: i64) -> i64 {
+    var sec: i64 = vm_alloc_page();
+    if sec == 0 { return -1; }
+    var done: i64 = 0;
+    while done < len {
+        var lba: i64 = (off + done) / 512;
+        var in: i64 = (off + done) % 512;
+        if blk_read(d, lba, sec) != 0 {
+            vm_free_page(sec);
+            return -1;
+        }
+        var n: i64 = 512 - in;
+        if n > len - done { n = len - done; }
+        var i: i64 = 0;
+        while i < n {
+            p_mem_write8(out + done + i, p_mem_read8(sec + in + i));
+            i = i + 1;
+        }
+        done = done + n;
+    }
+    vm_free_page(sec);
+    return 0;
+}
+
+// "ok" or "WRONG" by whether the CRC32 of a header (at `hdr`, `len` bytes,
+// the CRC at `at` in it) is the one it carries
+fn st2_crc_says(hdr: i64, len: i64, at: i64) -> i64 {
+    var copy_page: i64 = vm_alloc_page();
+    if copy_page == 0 { return -1; }
+    var i: i64 = 0;
+    while i < len {
+        p_mem_write8(copy_page + i, p_mem_read8(hdr + i));
+        i = i + 1;
+    }
+    var keep: i64 = p_mem_read32(hdr + at);
+    p_mem_write32(copy_page + at, 0);
+    var crc: i64 = z_crc32(copy_page, len);
+    vm_free_page(copy_page);
+    if crc == keep { return 1; }
+    return 0;
+}
+
+pub fn cmd_gptinfo(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = st2_wstart(7, input_len);
+    var d: i64 = st2_disk_arg(s, input_len);
+    if d < 0 || d >= blk_count() || blk_kind(d) == 0 { con_puts("usage: gptinfo <disk>\n"); return; }
+    var sec: i64 = vm_alloc_page();
+    if sec == 0 { con_puts("gptinfo: out of memory\n"); return; }
+    if blk_read(d, 1, sec) != 0 {
+        con_puts("gptinfo: read LBA 1 failed\n");
+        vm_free_page(sec);
+        return;
+    }
+    if p_mem_read8(sec) != 69 || p_mem_read8(sec + 1) != 70 || p_mem_read8(sec + 2) != 73 || p_mem_read8(sec + 3) != 32 {
+        con_puts("gptinfo: no GPT header (EFI PART) at LBA 1\n");
+        vm_free_page(sec);
+        return;
+    }
+    con_puts("GPT header (LBA 1):\n");
+    var hsize: i64 = p_mem_read32(sec + 12);
+    con_puts("  Revision         : ");
+    print_hex8(p_mem_read32(sec + 8));
+    con_putc(10);
+    con_puts("  Header size      : ");
+    print_dec(hsize);
+    con_putc(10);
+    con_puts("  Header CRC32     : ");
+    print_hex8(p_mem_read32(sec + 16));
+    if hsize >= 92 && hsize <= 4096 {
+        con_puts("  (");
+        if st2_crc_says(sec, hsize, 16) == 1 { con_puts("ok"); } else { con_puts("WRONG"); }
+        con_putc(41);
+    }
+    con_putc(10);
+    con_puts("  Current LBA      : ");
+    print_dec(p_mem_read64(sec + 24));
+    con_putc(10);
+    con_puts("  Backup LBA       : ");
+    print_dec(p_mem_read64(sec + 32));
+    con_putc(10);
+    con_puts("  First usable LBA : ");
+    print_dec(p_mem_read64(sec + 40));
+    con_putc(10);
+    con_puts("  Last usable LBA  : ");
+    print_dec(p_mem_read64(sec + 48));
+    con_putc(10);
+    st2_guid(sec + 56, ST_TXT);
+    con_puts("  Disk GUID        : ");
+    con_putn(ST_TXT, 36);
+    con_putc(10);
+    var table_lba: i64 = p_mem_read64(sec + 72);
+    var count: i64 = p_mem_read32(sec + 80);
+    var esize: i64 = p_mem_read32(sec + 84);
+    con_puts("  Table at LBA     : ");
+    print_dec(table_lba);
+    con_puts(", ");
+    print_dec(count);
+    con_puts(" entries of ");
+    print_dec(esize);
+    con_puts(" bytes, CRC32 ");
+    print_hex8(p_mem_read32(sec + 88));
+    if count > 256 { count = 256; }
+    if esize < 128 || esize > 512 {
+        con_putc(10);
+        con_puts("gptinfo: the entries are not 128 to 512 bytes long: the table is not shown\n");
+        vm_free_page(sec);
+        return;
+    }
+    var array_len: i64 = count * esize;
+    var apages: i64 = (array_len + 4095) / 4096;
+    var array: i64 = vm_alloc_pages(apages);
+    if array != 0 {
+        if st2_read_bytes(d, table_lba * 512, array, array_len) == 0 {
+            con_puts("  (");
+            if z_crc32(array, array_len) == p_mem_read32(sec + 88) { con_puts("ok"); } else { con_puts("WRONG"); }
+            con_putc(41);
+        } else {
+            con_puts("  (not read)");
+        }
+        st2_free(array, apages);
+    }
+    con_putc(10);
+    vm_free_page(sec);
+    con_puts("Partitions:\n");
+    var ent: i64 = vm_alloc_page();
+    if ent == 0 { return; }
+    var i: i64 = 0;
+    var number: i64 = 0;
+    while i < count {
+        if st2_read_bytes(d, table_lba * 512 + i * esize, ent, 128) != 0 { break; }
+        var zero: i64 = 1;
+        var j: i64 = 0;
+        while j < 16 {
+            if p_mem_read8(ent + j) != 0 { zero = 0; }
+            j = j + 1;
+        }
+        if zero == 0 {
+            number = number + 1;
+            con_puts("  ");
+            print_dec(number);
+            con_puts(". ");
+            st2_guid(ent, ST_TXT);
+            con_putn(ST_TXT, 36);
+            con_putc(10);
+            var first: i64 = p_mem_read64(ent + 32);
+            var last: i64 = p_mem_read64(ent + 40);
+            con_puts("     sectors ");
+            print_dec(first);
+            con_puts(" to ");
+            print_dec(last);
+            con_puts(" (");
+            con_putn(ST_TXT, st2_size_text(ST_TXT, (last + 1 - first) * 512));
+            con_puts(")");
+            if (last + 1) > first {
+                var pc: i64 = (last + 1 - first) * 100 / blk_blocks(d);
+                con_puts(" = ");
+                print_dec(pc);
+                con_putc(37);
+            }
+            con_puts(", attributes ");
+            print_hex8(p_mem_read32(ent + 48));
+            con_putc(10);
+            // The name: UTF-16, shown as the characters under 128
+            con_puts("     name: ");
+            j = 0;
+            while j < 36 && (p_mem_read8(ent + 56 + j * 2) != 0 || p_mem_read8(ent + 56 + j * 2 + 1) != 0) {
+                var lo: i64 = p_mem_read8(ent + 56 + j * 2);
+                var hi: i64 = p_mem_read8(ent + 56 + j * 2 + 1);
+                if hi == 0 && lo >= 32 && lo < 127 { con_putc(lo); } else { con_putc(63); }
+                j = j + 1;
+            }
+            con_putc(10);
+        }
+        i = i + 1;
+    }
+    if number == 0 { con_puts("  (none)\n"); }
+    vm_free_page(ent);
+}
+
+// ─── 33. ISO-9660 images ──────────────────────────────────────────────────
+
+// The volume's description (2048 bytes at 32768) read into `pvd`: 0, or -1
+// when the file is not an image
+fn st2_iso_pvd(pvd: i64) -> i64 {
+    if st_sz < 34816 { return -1; }
+    if st2_read(32768, pvd, 2048) != 2048 { return -1; }
+    if p_mem_read8(pvd) != 1 { return -1; }
+    if st2_eq(pvd + 1, 5, "CD001" as i64) == 0 { return -1; }
+    return 0;
+}
+
+// An identifier of the volume (so many characters, spaces left out) copied
+// to `out`: its length
+fn st2_iso_text(pvd: i64, at: i64, n: i64, out: i64) -> i64 {
+    while n > 0 && p_mem_read8(pvd + at + n - 1) == 32 { n = n - 1; }
+    if n > 80 { n = 80; }
+    var i: i64 = 0;
+    while i < n {
+        var c: i64 = p_mem_read8(pvd + at + i);
+        if c < 32 || c > 126 { c = 63; }
+        p_mem_write8(out + i, c);
+        i = i + 1;
+    }
+    p_mem_write8(out + n, 0);
+    return n;
+}
+
+// The volume's creation time (17 characters at 717: fourteen digits, a
+// hundredths figure and an offset from UTC in quarter hours) shown as
+// YYYY-MM-DD HH:MM:SS, "UTC" told when its offset is nought
+fn st2_iso_date(pvd: i64) -> void {
+    var at: i64 = pvd + 717;
+    var i: i64 = 0;
+    var digits: i64 = 1;
+    while i < 14 {
+        var c: i64 = p_mem_read8(at + i);
+        if c < 48 || c > 57 { digits = 0; }
+        i = i + 1;
+    }
+    if digits == 0 {
+        con_puts("(not given)");
+        return;
+    }
+    // A year of noughts: the standard's way of saying nothing
+    if p_mem_read8(at) == 48 && p_mem_read8(at + 1) == 48 && p_mem_read8(at + 2) == 48 && p_mem_read8(at + 3) == 48 {
+        con_puts("(not given)");
+        return;
+    }
+    con_putn(at, 4);
+    con_putc(45);
+    con_putn(at + 4, 2);
+    con_putc(45);
+    con_putn(at + 6, 2);
+    con_putc(32);
+    con_putn(at + 8, 2);
+    con_putc(58);
+    con_putn(at + 10, 2);
+    con_putc(58);
+    con_putn(at + 12, 2);
+    if p_mem_read8(at + 16) == 0 { con_puts(" UTC"); }
+}
+
+fn st2_iso_rec_extent(rec: i64) -> i64 {
+    return p_mem_read8(rec + 2) | (p_mem_read8(rec + 3) << 8) | (p_mem_read8(rec + 4) << 16) | (p_mem_read8(rec + 5) << 24);
+}
+
+fn st2_iso_rec_size(rec: i64) -> i64 {
+    return p_mem_read8(rec + 10) | (p_mem_read8(rec + 11) << 8) | (p_mem_read8(rec + 12) << 16) | (p_mem_read8(rec + 13) << 24);
+}
+
+// An entry's name as shown (";1" and what follows left out, a final "."
+// left out) copied to `out`: its length
+fn st2_iso_name(rec: i64, out: i64) -> i64 {
+    var nl: i64 = p_mem_read8(rec + 32);
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < nl && n < 100 {
+        var c: i64 = p_mem_read8(rec + 33 + i);
+        if c == 59 { break; }
+        if c < 32 || c > 126 { c = 63; }
+        p_mem_write8(out + n, c);
+        n = n + 1;
+        i = i + 1;
+    }
+    while n > 0 && p_mem_read8(out + n - 1) == 46 { n = n - 1; }
+    p_mem_write8(out + n, 0);
+    return n;
+}
+
+// What the last lookup found
+var st_iso_extent: i64 = 0;
+var st_iso_size: i64 = 0;
+var st_iso_flags: i64 = 0;
+var st_iso_hit: i64 = 0;
+var st_iso_dlen: i64 = 0;
+
+// One directory record: listed (wlen -1), or set as the entry looked for
+// (`want`, its length `wlen`; whatever the case, its version left out)
+fn st2_iso_one(rec: i64, want: i64, wlen: i64) -> void {
+    var nl: i64 = p_mem_read8(rec + 32);
+    if nl == 1 && (p_mem_read8(rec + 33) == 0 || p_mem_read8(rec + 33) == 1) {
+        // This folder, the one above
+        return;
+    }
+    if wlen < 0 {
+        if (p_mem_read8(rec + 25) & 2) != 0 {
+            con_puts("      <DIR> ");
+        } else {
+            con_putn(ST_TXT, st2_size_text(ST_TXT, st2_iso_rec_size(rec)));
+            con_putc(32);
+        }
+        con_putn(ST_TXT + 16, st2_iso_name(rec, ST_TXT + 16));
+        con_putc(10);
+        return;
+    }
+    // Looked for: the name as it is shown (its version and a final dot left
+    // out), whatever the case, the whole of it; a final dot typed is nothing
+    var wl: i64 = wlen;
+    while wl > 0 && p_mem_read8(want + wl - 1) == 46 { wl = wl - 1; }
+    var dl: i64 = st2_iso_name(rec, ST_DNAME);
+    if dl != wl { return; }
+    var i: i64 = 0;
+    var ok: i64 = 1;
+    while i < wl {
+        var a: i64 = p_mem_read8(ST_DNAME + i);
+        var b: i64 = p_mem_read8(want + i);
+        if a >= 97 && a <= 122 { a = a - 32; }
+        if b >= 97 && b <= 122 { b = b - 32; }
+        if a != b { ok = 0; break; }
+        i = i + 1;
+    }
+    if ok == 0 { return; }
+    st_iso_extent = st2_iso_rec_extent(rec);
+    st_iso_size = st2_iso_rec_size(rec);
+    st_iso_flags = p_mem_read8(rec + 25);
+    st_iso_dlen = dl;
+    st_iso_hit = 1;
+}
+
+// The folder of the image at `extent` (its `size` bytes) read: every record
+// shown (when `wlen` is -1: how many), or the entry `want` looked for (1
+// when found, what was found in st_iso_*). -1 when it could not be read.
+// Whole sectors at a time: a record never crosses one
+fn st2_iso_dir(extent: i64, size: i64, want: i64, wlen: i64) -> i64 {
+    var buf: i64 = vm_alloc_pages(8);        // 32 KB at a time
+    if buf == 0 { return -1; }
+    var off: i64 = 0;
+    var listed: i64 = 0;
+    var stop: i64 = 0;
+    var broken: i64 = 0;
+    // A lookup starts with nothing found, whatever an earlier one left
+    if wlen >= 0 { st_iso_hit = 0; }
+    while off < size && stop == 0 {
+        var ask: i64 = size - off;
+        if ask > 32768 { ask = 32768; }
+        if off + ask < size { ask = ask - ask % 2048; }
+        var got: i64 = st2_read(extent * 2048 + off, buf, ask);
+        if got <= 0 {
+            broken = 1;
+            break;
+        }
+        var p: i64 = 0;
+        while p < got && stop == 0 {
+            var rl: i64 = p_mem_read8(buf + p);
+            if rl == 0 {
+                // The rest of this sector is padding
+                p = p + (2048 - p % 2048);
+                continue;
+            }
+            if p + rl > got {
+                broken = 1;
+                break;
+            }
+            st2_iso_one(buf + p, want, wlen);
+            if wlen >= 0 && st_iso_hit == 1 { stop = 1; }
+            if wlen < 0 { listed = listed + 1; }
+            p = p + rl;
+        }
+        off = off + got;
+    }
+    st2_free(buf, 8);
+    if wlen >= 0 { return st_iso_hit; }
+    if broken == 1 { return -1; }
+    return listed;
+}
+
+// The folder of the image at `path` ("/" for the root): its extent and size
+// written to st_iso_extent and st_iso_size. 0, or -1
+fn st2_iso_walk(pvd: i64, path: i64, plen: i64) -> i64 {
+    st_iso_extent = st2_iso_rec_extent(pvd + 156);
+    st_iso_size = st2_iso_rec_size(pvd + 156);
+    st_iso_flags = p_mem_read8(pvd + 156 + 25);
+    var name: i64 = ST_NAME;
+    var i: i64 = 0;
+    while i < plen {
+        while i < plen && p_mem_read8(path + i) == 47 { i = i + 1; }
+        if i >= plen { break; }
+        var s: i64 = i;
+        while i < plen && p_mem_read8(path + i) != 47 { i = i + 1; }
+        var n: i64 = i - s;
+        if n > 200 { return -1; }
+        var k: i64 = 0;
+        while k < n {
+            p_mem_write8(name + k, p_mem_read8(path + s + k));
+            k = k + 1;
+        }
+        p_mem_write8(name + n, 0);
+        st_iso_hit = 0;
+        if st2_iso_dir(st_iso_extent, st_iso_size, name, n) != 1 { return -1; }
+        if (st_iso_flags & 2) == 0 { return -1; }
+    }
+    return 0;
+}
+
+// `isoinfo <file.iso>` and `lsiso <file.iso> [path]`
+pub fn cmd_isoinfo(input_len: i64) -> void {
+    con_putc(10);
+    var list: i64 = 0;
+    if st2_eq(0, 5, "lsiso" as i64) == 1 { list = 1; }
+    var s: i64 = st2_wstart(7, input_len); var l: i64 = st2_wlen(s, input_len);
+    if l == 0 {
+        con_puts("usage: isoinfo <file.iso> | lsiso <file.iso> [path] | catiso <file.iso> <path> [out]\n");
+        return;
+    }
+    if st2_open(INPUT_BUF_ADDR + s, l) != 0 { con_puts("isoinfo: file not found\n"); return; }
+    var pvd: i64 = vm_alloc_page();
+    if pvd == 0 { con_puts("isoinfo: out of memory\n"); return; }
+    if st2_iso_pvd(pvd) != 0 {
+        con_puts("isoinfo: not an ISO-9660 image (no volume description at 32768)\n");
+        vm_free_page(pvd);
+        return;
+    }
+    var vl: i64 = st2_iso_text(pvd, 40, 32, ST_VOL);
+    if list == 0 {
+        con_puts("ISO-9660 image: ");
+        con_putn(INPUT_BUF_ADDR + s, l);
+        con_putc(10);
+        con_puts("  volume           : ");
+        if vl == 0 { con_puts("(none)"); } else { con_putn(ST_VOL, vl); }
+        con_putc(10);
+        // The identifiers of the description: the publisher, who prepared
+        // the data, the program that made the image (each 128 characters)
+        var al: i64 = st2_iso_text(pvd, 478, 128, ST_NAME);
+        con_puts("  made with        : ");
+        if al == 0 { con_puts("(not told)"); } else { con_putn(ST_NAME, al); }
+        con_putc(10);
+        var pl: i64 = st2_iso_text(pvd, 222, 128, ST_NAME);
+        con_puts("  publisher        : ");
+        if pl == 0 { con_puts("(not told)"); } else { con_putn(ST_NAME, pl); }
+        con_putc(10);
+        con_puts("  created          : ");
+        st2_iso_date(pvd);
+        con_putc(10);
+        con_puts("  size             : ");
+        con_putn(ST_TXT, st2_size_text(ST_TXT, p_mem_read32(pvd + 80) * 2048));
+        con_puts(" (");
+        print_dec(p_mem_read32(pvd + 80));
+        con_puts(" blocks of 2048 bytes)\n");
+        con_puts("  root folder      : lsiso <image> /\n");
+        vm_free_page(pvd);
+        return;
+    }
+    var path: i64 = "/" as i64;
+    var plen: i64 = 1;
+    var s2: i64 = st2_wstart(s + l, input_len);
+    if s2 < input_len {
+        path = INPUT_BUF_ADDR + s2;
+        plen = st2_wlen(s2, input_len);
+    }
+    if st2_iso_walk(pvd, path, plen) != 0 {
+        con_putn(path, plen);
+        con_puts(": not a folder of the image\n");
+        vm_free_page(pvd);
+        return;
+    }
+    con_putn(path, plen);
+    con_puts(" of ");
+    con_putn(ST_VOL, vl);
+    con_putc(10);
+    var n: i64 = st2_iso_dir(st_iso_extent, st_iso_size, 0, -1);
+    if n < 0 { con_puts("lsiso: the folder could not be read whole\n"); }
+    if n == 0 { con_puts("  (empty)\n"); }
+    vm_free_page(pvd);
+}
+
+// `catiso <file.iso> <path> [out]`: a file of the image copied out
+pub fn cmd_catiso(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = st2_wstart(7, input_len); var l: i64 = st2_wlen(s, input_len);
+    var s2: i64 = st2_wstart(s + l, input_len); var l2: i64 = st2_wlen(s2, input_len);
+    var s3: i64 = st2_wstart(s2 + l2, input_len); var l3: i64 = st2_wlen(s3, input_len);
+    if l == 0 || l2 == 0 {
+        con_puts("usage: catiso <file.iso> <path in the image> [name of the copy]\n");
+        return;
+    }
+    if vfs_writable() != 1 { con_puts("catiso: mount a writable volume first\n"); return; }
+    if st2_open(INPUT_BUF_ADDR + s, l) != 0 { con_puts("catiso: file not found\n"); return; }
+    var pvd: i64 = vm_alloc_page();
+    if pvd == 0 { con_puts("catiso: out of memory\n"); return; }
+    if st2_iso_pvd(pvd) != 0 {
+        con_puts("catiso: not an ISO-9660 image\n");
+        vm_free_page(pvd);
+        return;
+    }
+    // The folder, then the file in it
+    var path: i64 = INPUT_BUF_ADDR + s2;
+    var plen: i64 = l2;
+    var cut: i64 = plen;
+    while cut > 0 && p_mem_read8(path + cut - 1) != 47 { cut = cut - 1; }
+    if st2_iso_walk(pvd, path, cut) != 0 {
+        con_puts("catiso: not a folder of the image\n");
+        vm_free_page(pvd);
+        return;
+    }
+    var name: i64 = path + cut;
+    var nl: i64 = plen - cut;
+    st_iso_hit = 0;
+    var size0: i64 = st_iso_size;
+    var ext0: i64 = st_iso_extent;
+    if st2_iso_dir(ext0, size0, name, nl) != 1 || (st_iso_flags & 2) != 0 {
+        con_puts("catiso: not a file of the image\n");
+        vm_free_page(pvd);
+        return;
+    }
+    var size: i64 = st_iso_size;
+    var extent: i64 = st_iso_extent;
+    var out: i64 = INPUT_BUF_ADDR + s3;
+    var ol: i64 = l3;
+    if ol == 0 {
+        // The file's name in the image, as shown
+        out = ST_DNAME;
+        ol = st_iso_dlen;
+    }
+    vm_free_page(pvd);
+    if size > 33554432 { con_puts("catiso: the file is larger than 32 MB\n"); return; }
+    var pages: i64 = (size + 4095) / 4096;
+    if pages < 1 { pages = 1; }
+    var buf: i64 = vm_alloc_pages(pages);
+    if buf == 0 { con_puts("catiso: out of memory\n"); return; }
+    var off: i64 = 0;
+    while off < size {
+        var ask: i64 = size - off;
+        if ask > 32768 { ask = 32768; }
+        var got: i64 = st2_read(extent * 2048 + off, buf + off, ask);
+        if got <= 0 { break; }
+        off = off + got;
+    }
+    var r: i64 = -1;
+    if off == size {
+        user_lock = 1;
+        r = fs_write_file(out, ol, buf, off);
+        user_lock = 0;
+    }
+    con_putn(out, ol);
+    con_puts(": ");
+    print_dec(off);
+    con_puts(" B");
+    if r != 0 { con_puts(" (not written)"); }
+    con_putc(10);
+    st2_free(buf, pages);
+}
+
+// ─── 34. Tar archives ─────────────────────────────────────────────────────
+
+fn st2_octal(p: i64, n: i64) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        var c: i64 = p_mem_read8(p + i);
+        if c >= 48 && c <= 55 { v = v * 8 + (c - 48); }
+        i = i + 1;
+    }
+    return v;
+}
+
+// Whether the path has a part that is "..", or begins with a slash: not
+// extracted then
+fn st2_unsafe(path: i64, plen: i64) -> i64 {
+    if plen > 0 && p_mem_read8(path) == 47 { return 1; }
+    var i: i64 = 0;
+    while i < plen {
+        var s: i64 = i;
+        while i < plen && p_mem_read8(path + i) != 47 { i = i + 1; }
+        if i - s == 2 && p_mem_read8(path + s) == 46 && p_mem_read8(path + s + 1) == 46 { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+var st_gz_at: i64 = 0;
+
+// A file in gzip: where its deflate data begins (st_gz_at) and how long
+// what it makes (the trailer tells): -1 when it is not gzip, or broken
+fn st2_gz_parse(src: i64, slen: i64) -> i64 {
+    if slen < 20 { return -1; }
+    if p_mem_read8(src) != 31 || p_mem_read8(src + 1) != 139 || p_mem_read8(src + 2) != 8 { return -1; }
+    var flags: i64 = p_mem_read8(src + 3);
+    var at: i64 = 10;
+    if (flags & 4) != 0 {
+        if at + 2 > slen { return -1; }
+        at = at + 2 + p_mem_read8(src + at) + (p_mem_read8(src + at + 1) << 8);
+    }
+    if (flags & 8) != 0 {
+        while at < slen && p_mem_read8(src + at) != 0 { at = at + 1; }
+        at = at + 1;
+    }
+    if (flags & 16) != 0 {
+        while at < slen && p_mem_read8(src + at) != 0 { at = at + 1; }
+        at = at + 1;
+    }
+    if (flags & 2) != 0 { at = at + 2; }
+    if at >= slen - 8 { return -1; }
+    var size: i64 = p_mem_read8(src + slen - 4) | (p_mem_read8(src + slen - 3) << 8) | (p_mem_read8(src + slen - 2) << 16) | (p_mem_read8(src + slen - 1) << 24);
+    st_gz_at = at;
+    return size;
+}
+
+// Deflate data of a gzip file undone into `out` (`size` bytes): its length,
+// or -1
+fn st2_gunzip(src: i64, slen: i64, out: i64, size: i64) -> i64 {
+    var scratch: i64 = vm_alloc_pages(2);
+    if scratch == 0 { return -1; }
+    var n: i64 = z_inflate(src + st_gz_at, slen - st_gz_at - 8, out, size, scratch);
+    st2_free(scratch, 2);
+    if n != size { return -1; }
+    return n;
+}
+
+// `untar <file>`: the archive (a tar, or one in gzip) read whole (16 MB at
+// most), and its folders and plain files written to the current folder
+pub fn cmd_untar(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = st2_wstart(5, input_len); var l: i64 = st2_wlen(s, input_len);
+    if l == 0 { con_puts("usage: untar <file.tar | file.tar.gz | file.tgz>\n"); return; }
+    if vfs_writable() != 1 { con_puts("untar: mount a writable volume first\n"); return; }
+    if st2_open(INPUT_BUF_ADDR + s, l) != 0 { con_puts("untar: file not found\n"); return; }
+    if st_sz > 16777216 { con_puts("untar: the archive is larger than 16 MB\n"); return; }
+    var pages: i64 = (st_sz + 4095) / 4096 + 1;
+    var buf: i64 = vm_alloc_pages(pages);
+    if buf == 0 { con_puts("untar: out of memory\n"); return; }
+    var got: i64 = st2_read(0, buf, st_sz);
+    var tar: i64 = buf;
+    var tlen: i64 = got;
+    var upages: i64 = 0;
+    if got > 3 && p_mem_read8(buf) == 31 && p_mem_read8(buf + 1) == 139 {
+        // In gzip: undone into pages of its own
+        var size: i64 = st2_gz_parse(buf, got);
+        if size < 0 || size > 16777216 {
+            con_puts("untar: the gzip data is broken, or larger than 16 MB\n");
+            st2_free(buf, pages);
+            return;
+        }
+        upages = (size + 4095) / 4096 + 1;
+        var out: i64 = vm_alloc_pages(upages);
+        if out == 0 {
+            con_puts("untar: out of memory\n");
+            st2_free(buf, pages);
+            return;
+        }
+        if st2_gunzip(buf, got, out, size) < 0 {
+            con_puts("untar: the gzip data could not be undone\n");
+            st2_free(out, upages);
+            st2_free(buf, pages);
+            return;
+        }
+        tar = out;
+        tlen = size;
+        con_puts("untar: gzip undone to ");
+        print_dec(size);
+        con_puts(" bytes\n");
+    }
+    var pos: i64 = 0;
+    var files: i64 = 0;
+    var dirs: i64 = 0;
+    var skipped: i64 = 0;
+    var path: i64 = ST_PATH;
+    var plen: i64 = 0;
+    var long_len: i64 = -1;
+    while pos + 512 <= tlen {
+        var hdr: i64 = tar + pos;
+        // The end: a block of noughts (two, as the standard says; one here)
+        if p_mem_read8(hdr) == 0 {
+            var all_zero: i64 = 1;
+            var z: i64 = 0;
+            while z < 512 {
+                if p_mem_read8(hdr + z) != 0 { all_zero = 0; }
+                z = z + 1;
+            }
+            if all_zero == 1 { break; }
+        }
+        var size: i64 = st2_octal(hdr + 124, 12);
+        if size > 16777216 { break; }
+        var typ: i64 = p_mem_read8(hdr + 156);
+        pos = pos + 512;
+        if pos + size > tlen { break; }
+        var data: i64 = tar + pos;
+        if typ == 76 && size > 0 && size < 250 {
+            // 'L': a long name for what comes (GNU)
+            var i: i64 = 0;
+            while i < size && p_mem_read8(data + i) != 0 { i = i + 1; }
+            if i > 0 {
+                var k: i64 = 0;
+                while k < i { p_mem_write8(ST_LNAME + k, p_mem_read8(data + k)); k = k + 1; }
+                long_len = i;
+            }
+            pos = pos + ((size + 511) / 512) * 512;
+            continue;
+        }
+        if typ == 120 || typ == 103 || typ == 88 {
+            // 'x', 'g': a pax header; 'K': a long link name (left alone).
+            // A "path=" line of pax names what comes
+            if typ != 88 {
+                var i: i64 = 0;
+                while i + 6 < size {
+                    // A line: its length, a space, "key=value", a new line
+                    var ls: i64 = i;
+                    while i < size && p_mem_read8(data + i) >= 48 && p_mem_read8(data + i) <= 57 { i = i + 1; }
+                    var line_len: i64 = st2_num(data + ls, i - ls);
+                    if i >= size || p_mem_read8(data + i) != 32 { break; }
+                    i = i + 1;
+                    var le: i64 = ls + line_len;
+                    if line_len <= 0 || le > size { break; }
+                    var is_path: i64 = 1;
+                    var k: i64 = 0;
+                    while k < 5 {
+                        if i + k >= size || p_mem_read8(data + i + k) != p_mem_read8("path=" as i64 + k) { is_path = 0; }
+                        k = k + 1;
+                    }
+                    if is_path == 1 {
+                        var v: i64 = i + 5;
+                        var vl: i64 = le - v;
+                        if vl > 0 && vl < 250 {
+                            var k2: i64 = 0;
+                            while k2 < vl {
+                                var c: i64 = p_mem_read8(data + v + k2);
+                                if c == 10 { break; }
+                                p_mem_write8(ST_LNAME + k2, c);
+                                k2 = k2 + 1;
+                            }
+                            long_len = k2;
+                        }
+                    }
+                    i = le;
+                }
+            }
+            pos = pos + ((size + 511) / 512) * 512;
+            continue;
+        }
+        var was_slash: i64 = 0;
+        if long_len >= 0 {
+            plen = long_len;
+            var c2: i64 = 0;
+            while c2 < plen { p_mem_write8(path + c2, p_mem_read8(ST_LNAME + c2)); c2 = c2 + 1; }
+            p_mem_write8(path + plen, 0);
+            long_len = -1;
+        } else {
+            // The prefix (ustar), a slash, the name
+            var pl: i64 = 0;
+            while pl < 155 && p_mem_read8(hdr + 345 + pl) != 0 { pl = pl + 1; }
+            var nl: i64 = 0;
+            while nl < 100 && p_mem_read8(hdr + nl) != 0 { nl = nl + 1; }
+            var p: i64 = 0;
+            var i: i64 = 0;
+            while i < pl && p < 270 { p_mem_write8(path + p, p_mem_read8(hdr + 345 + i)); p = p + 1; i = i + 1; }
+            if pl > 0 && p < 380 { p_mem_write8(path + p, 47); p = p + 1; }
+            i = 0;
+            while i < nl && p < 380 { p_mem_write8(path + p, p_mem_read8(hdr + i)); p = p + 1; i = i + 1; }
+            p_mem_write8(path + p, 0);
+            plen = p;
+        }
+        if plen > 0 && p_mem_read8(path + plen - 1) == 47 { was_slash = 1; }
+        while plen > 1 && p_mem_read8(path + plen - 1) == 47 {
+            plen = plen - 1;
+            p_mem_write8(path + plen, 0);
+        }
+        if typ == 53 || was_slash == 1 {
+            // A folder
+            if st2_unsafe(path, plen) == 0 {
+                st2_mkdirs(path, plen);
+                if st2_is_dir(path, plen) == 0 {
+                    user_lock = 1;
+                    cmd_mkdir(path, plen);
+                    user_lock = 0;
+                }
+                dirs = dirs + 1;
+            } else {
+                skipped = skipped + 1;
+            }
+        } else if typ == 48 || typ == 0 {
+            if st2_unsafe(path, plen) == 0 {
+                var cut: i64 = plen;
+                while cut > 0 && p_mem_read8(path + cut - 1) != 47 { cut = cut - 1; }
+                st2_mkdirs(path, cut);
+                user_lock = 1;
+                var r: i64 = fs_write_file(path, plen, data, size);
+                user_lock = 0;
+                if r == 0 {
+                    files = files + 1;
+                } else {
+                    con_puts("  not written: ");
+                    con_putn(path, plen);
+                    con_putc(10);
+                }
+            } else {
+                skipped = skipped + 1;
+            }
+        } else {
+            skipped = skipped + 1;
+        }
+        pos = pos + ((size + 511) / 512) * 512;
+    }
+    con_puts("untar: ");
+    print_dec(files);
+    con_puts(" file(s) and ");
+    print_dec(dirs);
+    con_puts(" folder(s) extracted");
+    if skipped > 0 {
+        con_puts("; ");
+        print_dec(skipped);
+        con_puts(" left out (links, devices, or names that leave the folder)");
+    }
+    con_putc(10);
+    if tar != buf {
+        st2_free(tar, upages);
+    }
+    st2_free(buf, pages);
+}

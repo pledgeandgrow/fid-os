@@ -1,0 +1,301 @@
+// kernel/edit.fd — full-screen keyboard text editor
+//
+// `edit <file>` opens a text file (up to 64 KB) from the mounted volume
+// (FAT32 or exFAT) or starts a new file:
+//   Arrows    : move cursor
+//   Enter     : new line
+//   Backspace : delete previous character
+//   F2        : save file
+//   Esc       : quit (press twice if modified)
+
+module edit;
+
+use layout;
+use vga;
+use console;
+use keyboard;
+use fs;
+use vfs;
+use vm;
+use user;
+use clipboard;
+
+const ED_PAGES: i64 = 16;          // 64 KB buffer
+const ED_MAX: i64 = 65500;
+const ED_NAME: i64 = LM_GAME_SCRATCH + 6144; // 256 bytes
+
+var ed_buf: i64 = 0;
+var ed_len: i64 = 0;
+var ed_cur: i64 = 0;
+var ed_top: i64 = 0;
+var ed_dirty: i64 = 0;
+var ed_nlen: i64 = 0;
+
+fn ed_line_of(pos: i64) -> i64 {
+    var ln: i64 = 0;
+    var i: i64 = 0;
+    while i < pos && i < ed_len {
+        if p_mem_read8(ed_buf + i) == 10 { ln = ln + 1; }
+        i = i + 1;
+    }
+    return ln;
+}
+
+fn ed_col_of(pos: i64) -> i64 {
+    var i: i64 = pos;
+    while i > 0 && p_mem_read8(ed_buf + i - 1) != 10 { i = i - 1; }
+    return pos - i;
+}
+
+fn ed_line_start(target_ln: i64) -> i64 {
+    var ln: i64 = 0;
+    var i: i64 = 0;
+    while i < ed_len && ln < target_ln {
+        if p_mem_read8(ed_buf + i) == 10 { ln = ln + 1; }
+        i = i + 1;
+    }
+    return i;
+}
+
+fn ed_draw(msg: i64) -> void {
+    vga_clear();
+    con_puts("=== Fides Edit: ");
+    con_putn(ED_NAME, ed_nlen);
+    con_puts(" (");
+    print_dec(ed_len);
+    con_puts(" B)");
+    if ed_dirty == 1 { con_puts(" [modified]"); }
+    con_puts(" ===\n");
+    con_puts("------------------------------------------------------------------------\n");
+
+    var cur_ln: i64 = ed_line_of(ed_cur);
+    var rows: i64 = 18;
+    if cur_ln < ed_top { ed_top = cur_ln; }
+    if cur_ln >= ed_top + rows { ed_top = cur_ln - rows + 1; }
+
+    var p: i64 = ed_line_start(ed_top);
+    var r: i64 = 0;
+    while r < rows {
+        var c: i64 = 0;
+        while p < ed_len && c < 76 {
+            if p == ed_cur { con_putc(124); } // '|' cursor marker
+            var ch: i64 = p_mem_read8(ed_buf + p);
+            p = p + 1;
+            if ch == 10 { break; }
+            if ch >= 32 && ch < 127 { con_putc(ch); }
+            else if ch == 9 { con_puts("  "); }
+            c = c + 1;
+        }
+        if p == ed_cur && (p == ed_len || p_mem_read8(ed_buf + p) == 10) {
+            con_putc(124);
+        }
+        con_putc(10);
+        // Skip rest of long line if needed
+        while p < ed_len && p_mem_read8(ed_buf + p - 1) != 10 && c >= 76 {
+            p = p + 1;
+            if p_mem_read8(ed_buf + p - 1) == 10 { break; }
+        }
+        r = r + 1;
+        if p >= ed_len { break; }
+    }
+    while r < rows {
+        con_putc(10);
+        r = r + 1;
+    }
+    con_puts("------------------------------------------------------------------------\n");
+    con_puts("F2: Save | Esc: Quit | Ln ");
+    print_dec(cur_ln + 1);
+    con_puts(", Col ");
+    print_dec(ed_col_of(ed_cur) + 1);
+    if msg != 0 {
+        con_puts("  -- ");
+        con_putz(msg);
+    }
+    con_flush();
+}
+
+fn ed_insert(ch: i64) -> void {
+    if ed_len >= ED_MAX { return; }
+    var i: i64 = ed_len;
+    while i > ed_cur {
+        p_mem_write8(ed_buf + i, p_mem_read8(ed_buf + i - 1));
+        i = i - 1;
+    }
+    p_mem_write8(ed_buf + ed_cur, ch);
+    ed_len = ed_len + 1;
+    ed_cur = ed_cur + 1;
+    ed_dirty = 1;
+}
+
+fn ed_backspace() -> void {
+    if ed_cur <= 0 { return; }
+    var i: i64 = ed_cur - 1;
+    while i + 1 < ed_len {
+        p_mem_write8(ed_buf + i, p_mem_read8(ed_buf + i + 1));
+        i = i + 1;
+    }
+    ed_len = ed_len - 1;
+    ed_cur = ed_cur - 1;
+    ed_dirty = 1;
+}
+
+pub fn edit_file(name: i64, nlen: i64) -> void {
+    if ed_buf == 0 {
+        ed_buf = vm_alloc_pages(ED_PAGES);
+        if ed_buf == 0 {
+            con_puts("edit: out of memory\n");
+            return;
+        }
+    }
+    ed_nlen = nlen;
+    if ed_nlen > 250 { ed_nlen = 250; }
+    var i: i64 = 0;
+    while i < ed_nlen {
+        p_mem_write8(ED_NAME + i, p_mem_read8(name + i));
+        i = i + 1;
+    }
+    p_mem_write8(ED_NAME + ed_nlen, 0);
+
+    ed_len = 0;
+    ed_cur = 0;
+    ed_top = 0;
+    ed_dirty = 0;
+
+    user_lock = 1;
+    var k: i64 = fs_lookup(ED_NAME, ed_nlen);
+    if k != FS_NONE && k != FS_PROC {
+        var ref: i64 = p_mem_read64(LM_FS_REF);
+        var sz: i64 = p_mem_read64(LM_FS_SIZE);
+        if sz > ED_MAX { sz = ED_MAX; }
+        if sz > 0 {
+            var got: i64 = fs_read_at(k, ref, sz, 0, ed_buf, sz);
+            if got > 0 { ed_len = got; }
+        }
+    }
+    user_lock = 0;
+
+    var msg: i64 = 0;
+    var esc_warn: i64 = 0;
+    while 1 == 1 {
+        ed_draw(msg);
+        msg = 0;
+        var sc: i64 = -1;
+        while sc < 0 || (sc & 0xFF) >= 0x80 {
+            sc = kbd_poll_scancode();
+            if sc >= 0 { sc = kbd_process_modifiers(sc); }
+            // A Control key pressed or let go: kept by the clipboard, no key here
+            if clip_ctrl_key(sc) == 1 { sc = -1; }
+        }
+        if clip_is_paste(sc) == 1 {
+            // Control+V: the clipboard inserted at the cursor
+            var ci: i64 = 0;
+            while ci < clip_len() {
+                ed_insert(p_mem_read8(clip_buf() + ci));
+                ci = ci + 1;
+            }
+            continue;
+        }
+        if clip_is_copy(sc) == 1 || clip_is_cut(sc) == 1 {
+            // Control+C, Control+X: the line of the cursor copied (X: cut out)
+            var ls: i64 = ed_line_start(ed_line_of(ed_cur));
+            var le: i64 = ls;
+            while le < ed_len && p_mem_read8(ed_buf + le) != 10 { le = le + 1; }
+            clip_set(ed_buf + ls, le - ls);
+            msg = "Line copied." as i64;
+            if clip_is_cut(sc) == 1 {
+                var n: i64 = le - ls;
+                if le < ed_len { n = n + 1; }
+                var si: i64 = ls;
+                while si + n < ed_len {
+                    p_mem_write8(ed_buf + si, p_mem_read8(ed_buf + si + n));
+                    si = si + 1;
+                }
+                ed_len = ed_len - n;
+                ed_cur = ls;
+                ed_dirty = 1;
+                msg = "Line cut." as i64;
+            }
+            continue;
+        }
+        if sc == 1 {
+            // Esc
+            if ed_dirty == 1 && esc_warn == 0 {
+                msg = "Unsaved changes! Press F2 to save or Esc again to discard." as i64;
+                esc_warn = 1;
+                continue;
+            }
+            vga_clear();
+            return;
+        }
+        esc_warn = 0;
+        if sc == 0x3C {
+            // F2: save
+            if vfs_writable() != 1 {
+                msg = "Volume is read-only (mount rw first)." as i64;
+                continue;
+            }
+            user_lock = 1;
+            var r: i64 = fs_write_file(ED_NAME, ed_nlen, ed_buf, ed_len);
+            user_lock = 0;
+            if r == 0 {
+                ed_dirty = 0;
+                msg = "Saved." as i64;
+            } else {
+                msg = "Save failed." as i64;
+            }
+            continue;
+        }
+        if sc == 0x14B {
+            if ed_cur > 0 { ed_cur = ed_cur - 1; }
+            continue;
+        }
+        if sc == 0x14D {
+            if ed_cur < ed_len { ed_cur = ed_cur + 1; }
+            continue;
+        }
+        if sc == 0x148 {
+            var ln: i64 = ed_line_of(ed_cur);
+            if ln > 0 {
+                var col: i64 = ed_col_of(ed_cur);
+                var p: i64 = ed_line_start(ln - 1);
+                var c: i64 = 0;
+                while p < ed_len && p_mem_read8(ed_buf + p) != 10 && c < col {
+                    p = p + 1;
+                    c = c + 1;
+                }
+                ed_cur = p;
+            }
+            continue;
+        }
+        if sc == 0x150 {
+            var ln: i64 = ed_line_of(ed_cur);
+            var col: i64 = ed_col_of(ed_cur);
+            var p: i64 = ed_line_start(ln + 1);
+            if p <= ed_len {
+                var c: i64 = 0;
+                while p < ed_len && p_mem_read8(ed_buf + p) != 10 && c < col {
+                    p = p + 1;
+                    c = c + 1;
+                }
+                ed_cur = p;
+            }
+            continue;
+        }
+        if sc == 28 { ed_insert(10); continue; }
+        if sc == 14 { ed_backspace(); continue; }
+        var ch: i64 = scancode_to_ascii(sc & 0xFF);
+        if ch >= 32 && ch < 127 { ed_insert(ch); }
+    }
+}
+
+pub fn cmd_edit(input_len: i64) -> void {
+    var s: i64 = 4;
+    while s < input_len && p_mem_read8(INPUT_BUF_ADDR + s) == 32 { s = s + 1; }
+    var e: i64 = input_len;
+    while e > s && p_mem_read8(INPUT_BUF_ADDR + e - 1) == 32 { e = e - 1; }
+    if e <= s {
+        con_puts("\nusage: edit <file>\n");
+        return;
+    }
+    edit_file(INPUT_BUF_ADDR + s, e - s);
+}

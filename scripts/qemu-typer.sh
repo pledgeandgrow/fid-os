@@ -6,10 +6,12 @@
 #   QEMU is closed> [QEMU arguments...]
 # Boots the kernel with the serial port written to the log. QEMU's monitor,
 # on a FIFO, types each command line at the PS/2 keyboard once the shell's
-# prompt "> " is at the end of the log, and waits for the log to stop
-# growing before the next one.
+# prompt "> " is at the end of the log, and waits for the prompt to come
+# back before the next one.
 #
 # A line of the command file is typed as a shell command, unless it starts
+# with "~" (a command that never returns to the prompt, a server or a game:
+# what is waited for is the log going still) or
 # with "@" (it goes to QEMU's monitor as it is: mouse_move, mouse_button,
 # screendump ...; "@BUILD" in it names the directory of the log; "@sleep N"
 # waits N seconds; "@run PROGRAM" runs PROGRAM next to QEMU — a client of
@@ -59,6 +61,8 @@ for arg in "$@"; do
         *) if copy_in "$path" "$local_dir/"; then
              arg="file=$local_dir/$(basename "$path")"
              if [ "$rest" != "$path" ]; then arg="$arg,$rest"; fi
+             # (where it came from, for WRITEBACK)
+             printf '%s %s\n' "$local_dir/$(basename "$path")" "$path" >> "$argfile.origins"
            fi ;;
       esac ;;
   esac
@@ -111,16 +115,37 @@ still() {
   done
   return 1
 }
+# Is the prompt "> " the last thing in the log? — the kernel shell's, or the
+# UEFI firmware's own shell's, which follows it with terminal control
+# sequences (ESC [ ...), left out of the comparison
+at_prompt() {
+  [ -f "$log" ] || return 1
+  [ "$(tail -c 16 "$log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' | tail -c 2)" = "> " ]
+}
 prompt() {
   i=0
-  # A prompt ends in "> " — the kernel shell's and the UEFI firmware's own
-  # shell's, which follows it with terminal control sequences (ESC [ ...),
-  # left out of the comparison
   while [ $i -lt $bq ]; do
     alive || return 1
-    if [ -f "$log" ] && [ "$(tail -c 16 "$log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' | tail -c 2)" = "> " ]; then
-      return 0
-    fi
+    at_prompt && return 0
+    sleep 0.25; i=$((i + 1))
+  done
+  return 1
+}
+# After a command was typed ($before: the log's size before its first key):
+# until the kernel has taken it, then until the prompt is back — the command
+# has ended. A busy kernel that has said nothing for a while is not an idle
+# one: keys typed into it overflow its keyboard buffer and are lost (a long
+# listing on a slow host once lost a whole command line that way)
+back() {
+  i=0
+  while [ $i -lt 40 ] && [ "$(size)" = "$before" ]; do
+    alive || return 1
+    sleep 0.25; i=$((i + 1))
+  done
+  i=0
+  while [ $i -lt $1 ]; do
+    alive || return 1
+    at_prompt && return 0
     sleep 0.25; i=$((i + 1))
   done
   return 1
@@ -174,7 +199,8 @@ type_line() {
           # A client of the kernel's servers, on this side of QEMU. The
           # line after it waits until the program has ended (the kernel's
           # answer is what it waits for)
-          QEMU_LOG=$log sh -c "${line#@run }" </dev/null >> "$hostlog.clients" 2>&1 &
+          # (cmd is the line without its "@" and with @BUILD replaced)
+          QEMU_LOG=$log sh -c "${cmd#run }" </dev/null >> "$hostlog.clients" 2>&1 &
           cpid=$!
           while alive && kill -0 $cpid 2>/dev/null; do sleep 0.25; done
           still $sq ;;
@@ -186,9 +212,19 @@ type_line() {
           still $((sq * 4))
           type_line; echo "sendkey ret"
           still $((sq * 4)) ;;
-        *)
+        '~'*)
+          # A command that never returns to the prompt (a server, a game):
+          # only the log going still says it has started. (The tilde is
+          # quoted: bare, the shell would expand it to a home directory.)
+          line="${line#\~}"
+          before=$(size)
           type_line; echo "sendkey ret"
           still $bq
+          alive || break ;;
+        *)
+          before=$(size)
+          type_line; echo "sendkey ret"
+          back $bq
           alive || break ;;
       esac
     done < "$cmds"
@@ -211,6 +247,14 @@ if [ -f "$hostlog.clients" ]; then
   } >> "$hostlog"
 fi
 rm -f "$hostlog.clients"
+# WRITEBACK=1: the disk images the arguments named go back to where they came
+# from, written as the guest left them (to be read by something else). Without
+# it the guest's writes are dropped with the directory.
+if [ "${WRITEBACK:-0}" = 1 ] && [ -f "$argfile.origins" ]; then
+  while read -r staged origin; do
+    [ -f "$staged" ] && cp "$staged" "$origin" 2>/dev/null
+  done < "$argfile.origins"
+fi
 rm -rf "$local_dir"
 rm -f "$log" "$qlog"
 exit 0

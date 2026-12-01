@@ -1,0 +1,1579 @@
+// kernel/webdoc.fd — HTML to a display list: the layout engine of the browser
+//
+// webdoc_parse() reads a page and lays it out as a list of things to draw,
+// each with its place in pixels: a run of text (kind 1), an image (2), a
+// rule (3), the outline of an image that could not be shown (4). The browser
+// (browser.fd) draws what is visible and scrolls.
+//
+// What it lays out: paragraphs, headings (h1 at twice the size, h2 to h6
+// bold), line breaks, rules, lists with their marks and an indent by depth,
+// quotations (gray), program text (kept as it is), tables as rows of cells
+// with a bar between them, links (kept in a table with their addresses),
+// images (a table of their sources: their size is set once they are loaded,
+// and the page is laid out again), the title, and names to jump to.
+// Script, style, text areas, templates, SVG and MathML are left out. The
+// kernel's font has ASCII only: other characters are written as their
+// nearest ASCII (accents dropped, quotes and dashes as ASCII), and what has
+// no near form as a question mark.
+//
+// The design was tried first in Python (the same functions) on a written
+// page, on a broken one, and on a generated page of 485 KB.
+//
+// Each entry of the display list is 56 bytes:
+//   [0] x  [8] y  [16] width  [24] height  [32] offset  [40] length
+//   [48] kind | scale << 8 | style << 16 | (link + 1) << 32
+// style: 1 bold, 2 underlined, colour (bits 4 to 7): 0 text, 1 link,
+// 2 the document's own words (list marks), 3 gray, 4 program text, 5 heading.
+// For an image the offset is its number in the image table.
+
+module webdoc;
+
+use vm;
+
+pub const WD_TEXT: i64 = 1;
+pub const WD_IMAGE: i64 = 2;
+pub const WD_RULE: i64 = 3;
+pub const WD_BOX: i64 = 4;
+pub const WD_FIELD: i64 = 5;     // a text field of a form: a box whose entry has the field's number
+
+const WD_EENTRY: i64 = 56;
+const WD_EMAX: i64 = 65536;
+const WD_EPAGES: i64 = 896;
+const WD_TPAGES: i64 = 256;
+const WD_TCAP: i64 = WD_TPAGES * 4096;
+const WD_UPAGES: i64 = 32;
+const WD_UCAP: i64 = WD_UPAGES * 4096;
+const WD_LMAX: i64 = 2048;
+const WD_IMAX: i64 = 64;
+const WD_AMAX: i64 = 64;
+const WD_LINE_H: i64 = 20;
+const WD_MARGIN: i64 = 16;
+
+// The tables: entries, the arena of text, the arena of addresses, the links
+// (2048 x 16), the images (64 x 64 bytes), and one page for the rest (the
+// title at 0, 256 bytes; the anchors at 256: 64 x 8 offsets, and at 768
+// their lengths; at 1280 their entry numbers; at 1792 a scratch of 512
+// bytes; at 2048 the base address the page names (offset and length)
+pub var wd_e: i64 = 0;
+pub var wd_t: i64 = 0;
+pub var wd_u: i64 = 0;
+pub var wd_l: i64 = 0;
+pub var wd_m: i64 = 0;
+pub var wd_s: i64 = 0;
+
+pub var wd_ecount: i64 = 0;
+pub var wd_tlen: i64 = 0;
+pub var wd_ulen: i64 = 0;
+pub var wd_links: i64 = 0;
+pub var wd_images: i64 = 0;
+pub var wd_anchors: i64 = 0;
+pub var wd_title_len: i64 = 0;
+pub var wd_truncated: i64 = 0;      // 1: the page would not fit in the tables
+
+// The layout's state
+var wd_x: i64 = 0;
+var wd_y: i64 = 0;
+var wd_left: i64 = 0;
+var wd_line_h: i64 = WD_LINE_H;
+var wd_line_has: i64 = 0;
+var wd_pending: i64 = 0;
+var wd_word_at: i64 = -1;
+var wd_word_len: i64 = 0;
+var wd_h: i64 = 0;                  // the heading open (1 to 6)
+var wd_pre: i64 = 0;
+var wd_bold: i64 = 0;
+var wd_under: i64 = 0;
+var wd_code: i64 = 0;
+var wd_quote: i64 = 0;
+var wd_th: i64 = 0;
+var wd_link: i64 = -1;
+var wd_own: i64 = -1;               // the colour of a word of the document's own
+var wd_intitle: i64 = 0;
+var wd_lk: i64 = 0;                 // a bit a depth: 1 an ordered list
+var wd_ln: i64 = 0;                 // a byte a depth: the number of the item
+var wd_ld: i64 = 0;                 // how deep in lists
+var wd_width: i64 = 0;
+var wd_limit: i64 = 0;
+
+// The pages, once. 0, or -1 when some could not be had (none is kept then)
+// Forms: their text fields, and the buttons that send them
+const WD_FMAX: i64 = 32;         // text fields in a page
+var wd_fields: i64 = 0;      // a page: the fields, 128 bytes each ([0] the name's offset in
+                             // the arena of addresses, [8] its length, [16] the value (96
+                             // bytes), [112] its length, [120] the entry that shows it)
+var wd_nfields: i64 = 0;
+var wd_form_on: i64 = 0;     // inside a form
+var wd_form_act: i64 = 0;    // the action's offset in the arena of addresses, and its length
+var wd_form_actlen: i64 = 0;
+var wd_form_first: i64 = 0;  // the form's first field, and how many it has
+var wd_form_count: i64 = 0;
+var wd_fsub: i64 = 0;        // a page: for each link, 1 + the first field of the form a
+                             // button sends (0: not a button)
+var wd_fcnt: i64 = 0;        // a page: for each link, how many fields that form has
+
+pub fn wd_alloc() -> i64 {
+    if wd_e != 0 { return 0; }
+    var e: i64 = vm_alloc_pages(WD_EPAGES);
+    var t: i64 = vm_alloc_pages(WD_TPAGES);
+    var u: i64 = vm_alloc_pages(WD_UPAGES);
+    var l: i64 = vm_alloc_pages(8);
+    var m: i64 = vm_alloc_page();
+    var s: i64 = vm_alloc_page();
+    var f: i64 = vm_alloc_page();
+    var fsp: i64 = vm_alloc_page();
+    var fcp: i64 = vm_alloc_page();
+    if e == 0 || t == 0 || u == 0 || l == 0 || m == 0 || s == 0 || f == 0 || fsp == 0 || fcp == 0 { return -1; }
+    wd_e = e;
+    wd_t = t;
+    wd_u = u;
+    wd_l = l;
+    wd_m = m;
+    wd_s = s;
+    wd_fields = f;
+    wd_fsub = fsp;
+    wd_fcnt = fcp;
+    return 0;
+}
+
+// ─── small readings ───────────────────────────────────────────────────────
+
+fn wd_c(at: i64) -> i64 {
+    return p_mem_read8(at);
+}
+
+fn wd_ws(c: i64) -> i64 {
+    if c == 32 || c == 9 || c == 10 || c == 12 || c == 13 { return 1; }
+    return 0;
+}
+
+fn wd_lower(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; }
+    return c;
+}
+
+// Whether the text at `at` (its length `len`) is the literal, letters' case aside
+fn wd_eqi(at: i64, len: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while p_mem_read8(lit + i) != 0 {
+        if i >= len { return 0; }
+        if wd_lower(p_mem_read8(at + i)) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    if i != len { return 0; }
+    return 1;
+}
+
+// The first place at or after `from` where the text `lit` (its length `llen`)
+// is, letters' case aside; -1 when it is not
+fn wd_find(at: i64, len: i64, from: i64, lit: i64, llen: i64) -> i64 {
+    var i: i64 = from;
+    while i + llen <= len {
+        var j: i64 = 0;
+        var same: i64 = 1;
+        while j < llen {
+            if wd_lower(p_mem_read8(at + i + j)) != wd_lower(p_mem_read8(lit + j)) { same = 0; break; }
+            j = j + 1;
+        }
+        if same == 1 { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// ─── the layout ───────────────────────────────────────────────────────────
+
+// A page begun, to be laid out `width` pixels wide
+pub fn wd_begin(width: i64) -> void {
+    wd_width = width;
+    wd_limit = width - WD_MARGIN;
+    wd_ecount = 0;
+    wd_tlen = 0;
+    wd_ulen = 0;
+    wd_links = 0;
+    wd_nfields = 0;
+    wd_form_on = 0;
+    wd_anchors = 0;
+    wd_title_len = 0;
+    wd_truncated = 0;
+    p_mem_write64(wd_s + 2056, 0);
+    wd_x = WD_MARGIN;
+    wd_left = WD_MARGIN;
+    wd_y = WD_MARGIN;
+    wd_line_h = WD_LINE_H;
+    wd_line_has = 0;
+    wd_pending = 0;
+    wd_word_at = -1;
+    wd_word_len = 0;
+    wd_h = 0;
+    wd_pre = 0;
+    wd_bold = 0;
+    wd_under = 0;
+    wd_code = 0;
+    wd_quote = 0;
+    wd_th = 0;
+    wd_link = -1;
+    wd_own = -1;
+    wd_intitle = 0;
+    wd_lk = 0;
+    wd_ln = 0;
+    wd_ld = 0;
+    // The images loaded before are kept; none is met in this page yet
+    var i: i64 = 0;
+    while i < wd_images {
+        p_mem_write64(wd_m + i * 64 + 32, p_mem_read64(wd_m + i * 64 + 32) & 0xFF);
+        i = i + 1;
+    }
+}
+
+// What has been laid out is this high
+pub fn wd_height() -> i64 {
+    return wd_y + wd_line_h + WD_MARGIN;
+}
+
+// The line being laid out ended (a gap of `gap` pixels under it). The page
+// is ended with it too
+pub fn wd_newline(gap: i64) -> void {
+    wd_end_word();
+    if wd_line_has == 1 {
+        wd_y = wd_y + wd_line_h + gap;
+    }
+    wd_left = WD_MARGIN + 16 * wd_ld;
+    wd_x = wd_left;
+    wd_line_h = WD_LINE_H;
+    wd_line_has = 0;
+    wd_pending = 0;
+}
+
+// An entry of the display list. -1 when the list is full (and the page is
+// cut there: wd_truncated says so)
+fn wd_entry_put(kind: i64, x: i64, y: i64, w: i64, h: i64, off: i64, len: i64, scale: i64, style: i64, link: i64) -> i64 {
+    if wd_ecount >= WD_EMAX {
+        wd_truncated = 1;
+        return -1;
+    }
+    var e: i64 = wd_e + wd_ecount * WD_EENTRY;
+    p_mem_write64(e, x);
+    p_mem_write64(e + 8, y);
+    p_mem_write64(e + 16, w);
+    p_mem_write64(e + 24, h);
+    p_mem_write64(e + 32, off);
+    p_mem_write64(e + 40, len);
+    p_mem_write64(e + 48, kind | (scale << 8) | (style << 16) | ((link + 1) << 32));
+    wd_ecount = wd_ecount + 1;
+    wd_line_has = 1;
+    return 0;
+}
+
+// The word being gathered, put on its line (or split over lines)
+fn wd_end_word() -> void {
+    if wd_word_len == 0 { return; }
+    var scale: i64 = 1;
+    if wd_h == 1 { scale = 2; }
+    var style: i64 = 0;
+    if wd_bold > 0 || wd_h > 0 || wd_th > 0 { style = style | 1; }
+    if wd_under > 0 { style = style | 2; }
+    var color: i64 = 0;
+    if wd_link >= 0 {
+        color = 1;
+        style = style | 2;
+    } else if wd_h > 0 {
+        color = 5;
+    } else if wd_pre > 0 || wd_code > 0 {
+        color = 4;
+    } else if wd_quote > 0 {
+        color = 3;
+    }
+    if wd_own >= 0 { color = wd_own; }
+    style = style | (color << 4);
+    var cw: i64 = 8 * scale;
+    var at: i64 = wd_word_at;
+    var len: i64 = wd_word_len;
+    var link: i64 = wd_link;
+    wd_word_at = -1;
+    wd_word_len = 0;
+    var room: i64 = wd_limit - wd_x;
+    var need: i64 = wd_pending * cw + len * cw;
+    if need > room && wd_line_has == 1 {
+        wd_newline(0);
+        room = wd_limit - wd_x;
+    }
+    if wd_pending > 0 {
+        wd_x = wd_x + wd_pending * cw;
+        wd_pending = 0;
+        room = wd_limit - wd_x;
+    }
+    while len > 0 {
+        var fit: i64 = room / cw;
+        if fit <= 0 {
+            wd_newline(0);
+            room = wd_limit - wd_x;
+            fit = room / cw;
+        }
+        var n: i64 = fit;
+        if n > len { n = len; }
+        if wd_entry_put(WD_TEXT, wd_x, wd_y, n * cw, 16 * scale, at, n, scale, style, link) != 0 { return; }
+        wd_x = wd_x + n * cw;
+        if 16 * scale + 4 > wd_line_h { wd_line_h = 16 * scale + 4; }
+        at = at + n;
+        len = len - n;
+        room = wd_limit - wd_x;
+        if len > 0 {
+            wd_newline(0);
+            room = wd_limit - wd_x;
+        }
+    }
+}
+
+fn wd_tput(c: i64) -> void {
+    if wd_tlen < WD_TCAP {
+        p_mem_write8(wd_t + wd_tlen, c);
+        wd_tlen = wd_tlen + 1;
+    }
+}
+
+// One ASCII character of the page's text
+fn wd_char(c: i64) -> void {
+    if wd_intitle == 1 {
+        if wd_title_len < 200 && c >= 32 && c < 127 {
+            p_mem_write8(wd_s + wd_title_len, c);
+            wd_title_len = wd_title_len + 1;
+        }
+        return;
+    }
+    if wd_pre > 0 {
+        if c == 10 {
+            wd_newline(0);
+        } else if c == 32 || c == 9 {
+            wd_end_word();
+            wd_pending = wd_pending + 1;
+        } else {
+            if wd_word_len == 0 { wd_word_at = wd_tlen; }
+            wd_tput(c);
+            wd_word_len = wd_word_len + 1;
+        }
+        return;
+    }
+    if wd_ws(c) == 1 {
+        wd_end_word();
+        wd_pending = 1;
+        return;
+    }
+    if wd_word_len == 0 { wd_word_at = wd_tlen; }
+    wd_tput(c);
+    wd_word_len = wd_word_len + 1;
+}
+
+// A word of the document's own, in the colour said: a list's mark, a cell's bar
+fn wd_literal(text: i64, tlen: i64, color: i64) -> void {
+    var save_bold: i64 = wd_bold;
+    var save_under: i64 = wd_under;
+    var save_code: i64 = wd_code;
+    var save_link: i64 = wd_link;
+    var save_own: i64 = wd_own;
+    var save_th: i64 = wd_th;
+    wd_end_word();
+    var at: i64 = wd_tlen;
+    var i: i64 = 0;
+    while i < tlen {
+        wd_tput(p_mem_read8(text + i));
+        i = i + 1;
+    }
+    wd_word_at = at;
+    wd_word_len = tlen;
+    wd_bold = 0;
+    wd_th = 0;
+    wd_link = -1;
+    wd_own = color;
+    wd_end_word();
+    wd_bold = save_bold;
+    wd_under = save_under;
+    wd_code = save_code;
+    wd_link = save_link;
+    wd_own = save_own;
+    wd_th = save_th;
+}
+
+fn wd_rule() -> void {
+    wd_end_word();
+    if wd_line_has == 1 { wd_y = wd_y + wd_line_h; }
+    wd_y = wd_y + 8;
+    wd_entry_put(WD_RULE, WD_MARGIN, wd_y, wd_limit - WD_MARGIN, 2, 0, 0, 1, 0, -1);
+    wd_y = wd_y + 14;
+    wd_x = wd_left;
+    wd_line_h = WD_LINE_H;
+    wd_line_has = 0;
+    wd_pending = 0;
+}
+
+// The image whose source is the text, among those loaded; -1 when none
+fn wd_image_find(src: i64, slen: i64) -> i64 {
+    var i: i64 = 0;
+    while i < wd_images {
+        var m: i64 = wd_m + i * 64;
+        if (p_mem_read64(m + 32) & 1) == 1 && p_mem_read64(m + 8) == slen {
+            var j: i64 = 0;
+            var same: i64 = 1;
+            while j < slen {
+                if p_mem_read8(wd_u + p_mem_read64(m) + j) != p_mem_read8(src + j) { same = 0; break; }
+                j = j + 1;
+            }
+            if same == 1 { return i; }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// An image met in the page: its place is kept for it, as large as it is
+// known to be (a box with its alternate text until it is loaded)
+fn wd_image(src: i64, slen: i64, alt: i64, alen: i64) -> void {
+    wd_end_word();
+    if wd_line_has == 1 { wd_y = wd_y + wd_line_h + 8; }
+    var idx: i64 = wd_image_find(src, slen);
+    if idx < 0 && wd_images < WD_IMAX {
+        idx = wd_images;
+        var m: i64 = wd_m + idx * 64;
+        p_mem_write64(m, src - wd_u);
+        p_mem_write64(m + 8, slen);
+        p_mem_write64(m + 16, 0);
+        p_mem_write64(m + 24, 0);
+        p_mem_write64(m + 32, 256);
+        p_mem_write64(m + 40, 0);
+        p_mem_write64(m + 48, 0);
+        p_mem_write64(m + 56, 0);
+        wd_images = wd_images + 1;
+    }
+    if idx < 0 {
+        // No room for it: said in a word
+        wd_literal("[image]" as i64, 7, 3);
+        return;
+    }
+    var m2: i64 = wd_m + idx * 64;
+    p_mem_write64(m2 + 32, p_mem_read64(m2 + 32) | 256);
+    var max_w: i64 = wd_limit - WD_MARGIN;
+    if (p_mem_read64(m2 + 32) & 1) == 1 && p_mem_read64(m2 + 40) > 0 && p_mem_read64(m2 + 48) > 0 {
+        var w: i64 = p_mem_read64(m2 + 40);
+        var h: i64 = p_mem_read64(m2 + 48);
+        if w > max_w {
+            h = h * max_w / w;
+            w = max_w;
+        }
+        if h > 600 {
+            w = w * 600 / h;
+            h = 600;
+        }
+        wd_entry_put(WD_IMAGE, WD_MARGIN, wd_y, w, h, idx, 0, 1, 0, -1);
+        wd_y = wd_y + h + 8;
+    } else {
+        // The box: the alternate text in it, as ASCII
+        var lab: i64 = wd_tlen;
+        var i2: i64 = 0;
+        var part: i64 = "[image]" as i64;
+        var n: i64 = 0;
+        if alen > 0 {
+            part = "[image: " as i64;
+            while p_mem_read8(part + i2) != 0 { wd_tput(p_mem_read8(part + i2)); i2 = i2 + 1; }
+            while n < alen && n < 80 && wd_tlen < WD_TCAP - 16 {
+                var c: i64 = p_mem_read8(alt + n);
+                if c >= 32 && c < 127 { wd_tput(c); } else { wd_tput(63); }
+                n = n + 1;
+            }
+            wd_tput(93);
+        } else {
+            while p_mem_read8(part + i2) != 0 { wd_tput(p_mem_read8(part + i2)); i2 = i2 + 1; }
+        }
+        var lw: i64 = (wd_tlen - lab) * 8 + 16;
+        wd_entry_put(WD_BOX, WD_MARGIN, wd_y, lw, 24, idx, 0, 1, 0, -1);
+        wd_entry_put(WD_TEXT, WD_MARGIN + 8, wd_y + 4, (wd_tlen - lab) * 8, 16, lab, wd_tlen - lab, 1, 3 << 4, -1);
+        wd_y = wd_y + 32;
+    }
+    wd_x = wd_left;
+    wd_line_h = WD_LINE_H;
+    wd_line_has = 0;
+    wd_pending = 0;
+}
+
+// The image's size once it is loaded: `buf` holds its pixels, three bytes
+// each, `w` by `h`, as it is to be shown (already made the right size)
+pub fn wd_image_set(idx: i64, w: i64, h: i64, buf: i64) -> void {
+    if idx < 0 || idx >= wd_images { return; }
+    var m: i64 = wd_m + idx * 64;
+    p_mem_write64(m + 32, p_mem_read64(m + 32) | 1);
+    p_mem_write64(m + 40, w);
+    p_mem_write64(m + 48, h);
+    p_mem_write64(m + 56, buf);
+}
+
+// An image's record: 0 its source's offset in the arena of addresses, 8 its
+// length, 16 its alternate text's offset (in the arena of text), 24 its
+// length, 32 its state (1 loaded, 256 met in the page being laid out),
+// 40 its width, 48 its height, 56 its pixels
+pub fn wd_image_rec(idx: i64) -> i64 {
+    return wd_m + idx * 64;
+}
+
+// ─── characters beyond ASCII ──────────────────────────────────────────────
+
+// A character (as a code point) as ASCII
+fn wd_put_code(v: i64) -> void {
+    if v == 0xA0 || v == 0x202F || v == 0x2007 || v == 0x2060 || v == 32 || v == 9 || v == 10 || v == 13 || v == 12 {
+        wd_char(32);
+        return;
+    }
+    if (v >= 0xC0 && v <= 0xC5) || v == 0x100 || v == 0x102 { wd_char(65); return; }
+    if v == 0xC6 { wd_char(65); wd_char(69); return; }
+    if v == 0xC7 || v == 0x10C { wd_char(67); return; }
+    if (v >= 0xC8 && v <= 0xCB) || v == 0x116 { wd_char(69); return; }
+    if (v >= 0xCC && v <= 0xCF) || v == 0x126 { wd_char(73); return; }
+    if v == 0xD0 { wd_char(68); return; }
+    if v == 0xD1 { wd_char(78); return; }
+    if (v >= 0xD2 && v <= 0xD6) || v == 0xD8 { wd_char(79); return; }
+    if v == 0xD7 { wd_char(120); return; }
+    if (v >= 0xD9 && v <= 0xDC) || v == 0x168 { wd_char(85); return; }
+    if v == 0xDD || v == 0x177 || v == 0xFF { wd_char(89); return; }
+    if v == 0xDE { wd_char(84); wd_char(104); return; }
+    if v == 0xDF { wd_char(115); wd_char(115); return; }
+    if (v >= 0xE0 && v <= 0xE5) || v == 0x101 || v == 0x103 { wd_char(97); return; }
+    if v == 0xE6 { wd_char(97); wd_char(101); return; }
+    if v == 0xE7 || v == 0x10D { wd_char(99); return; }
+    if (v >= 0xE8 && v <= 0xEB) || v == 0x117 { wd_char(101); return; }
+    if (v >= 0xEC && v <= 0xEF) || v == 0x127 { wd_char(105); return; }
+    if v == 0xF0 { wd_char(100); return; }
+    if v == 0xF1 { wd_char(110); return; }
+    if (v >= 0xF2 && v <= 0xF6) || v == 0xF8 { wd_char(111); return; }
+    if v == 0xF7 { wd_char(47); return; }
+    if (v >= 0xF9 && v <= 0xFC) || v == 0x169 { wd_char(117); return; }
+    if v == 0xFE { wd_char(116); wd_char(104); return; }
+    if v == 0x2018 || v == 0x2019 || v == 0x201B || v == 0x2032 || v == 0xB4 { wd_char(39); return; }
+    if v == 0x201A { wd_char(44); return; }
+    if v == 0x201C || v == 0x201D || v == 0x201E || v == 0x2033 { wd_char(34); return; }
+    if v == 0x2013 { wd_char(45); return; }
+    if v == 0x2014 { wd_char(45); wd_char(45); return; }
+    if v == 0x2020 || v == 0x2021 { wd_char(43); return; }
+    if v == 0x2022 { wd_char(42); return; }
+    if v == 0x2026 { wd_char(46); wd_char(46); wd_char(46); return; }
+    if v == 0x2039 { wd_char(60); return; }
+    if v == 0x203A { wd_char(62); return; }
+    if v == 0x2044 { wd_char(47); return; }
+    if v == 0x20AC { wd_char(69); wd_char(85); wd_char(82); return; }
+    if v == 0x2122 { wd_char(40); wd_char(116); wd_char(109); wd_char(41); return; }
+    if v == 0x2190 { wd_char(60); wd_char(45); return; }
+    if v == 0x2191 { wd_char(94); return; }
+    if v == 0x2192 { wd_char(45); wd_char(62); return; }
+    if v == 0x2193 { wd_char(118); return; }
+    if v == 0xA9 { wd_char(40); wd_char(99); wd_char(41); return; }
+    if v == 0xAE { wd_char(40); wd_char(114); wd_char(41); return; }
+    if v == 0xAB { wd_char(60); wd_char(60); return; }
+    if v == 0xBB { wd_char(62); wd_char(62); return; }
+    if v == 0xA1 { wd_char(33); return; }
+    if v == 0xBF { wd_char(63); return; }
+    wd_char(63);
+}
+
+// The bytes at `at` from `i` that make one character in UTF-8, as ASCII.
+// How many bytes it took. A byte that is not UTF-8 is taken as Latin-1.
+fn wd_utf8(at: i64, len: i64, i: i64) -> i64 {
+    var b: i64 = p_mem_read8(at + i);
+    var n: i64 = 0;
+    var v: i64 = 0;
+    if b >= 0xC2 && b <= 0xDF {
+        n = 1;
+        v = b & 0x1F;
+    } else if b >= 0xE0 && b <= 0xEF {
+        n = 2;
+        v = b & 0x0F;
+    } else if b >= 0xF0 && b <= 0xF4 {
+        n = 3;
+        v = b & 0x07;
+    }
+    if n > 0 && i + n < len {
+        var k: i64 = 1;
+        var ok: i64 = 1;
+        while k <= n {
+            var cb: i64 = p_mem_read8(at + i + k);
+            if cb < 0x80 || cb > 0xBF {
+                ok = 0;
+            } else {
+                v = (v << 6) | (cb & 0x3F);
+            }
+            k = k + 1;
+        }
+        if ok == 1 {
+            wd_put_code(v);
+            return n + 1;
+        }
+    }
+    if b >= 0xA0 { wd_put_code(b); } else { wd_char(63); }
+    return 1;
+}
+
+// ─── entities ─────────────────────────────────────────────────────────────
+// Each record: a name in 8 bytes and what it stands for in 8 bytes, both
+// padded with spaces; "~" in the second field is a space (a padded space
+// would read as nothing). WD_NAMED records, each exactly 16 characters.
+
+const WD_NAMED: i64 = 51;
+
+fn wd_named_tab() -> i64 {
+    return "amp     &       lt      <       gt      >       quot    \"       apos    '       nbsp    ~       copy    (c)     reg     (r)     trade   (tm)    mdash   --      ndash   -       hellip  ...     laquo   <<      raquo   >>      deg     o       plusmn  +-      times   x       divide  /       euro    EUR     pound   L       yen     Y       cent    c       sect    S       para    P       middot  .       bull    *       rarr    ->      larr    <-      uarr    ^       darr    v       lsquo   '       rsquo   '       ldquo   \"       rdquo   \"       sbquo   '       bdquo   \"       acute   '       micro   u       frac12  1/2     frac14  1/4     frac34  3/4     sup2    2       sup3    3       shy             ensp    ~       emsp    ~       thinsp  ~       zwsp            zwnj            zwj             nel     ~       " as i64;
+}
+
+// The entity whose body is at `body` (without & and ;), as text. 1 when
+// known, 0 when it is to be left as it is
+fn wd_entity(body: i64, blen: i64) -> i64 {
+    if blen <= 0 || blen > 10 { return 0; }
+    var scr: i64 = wd_s + 1792;
+    if p_mem_read8(body) == 35 {
+        // A number: decimal, or hexadecimal after x
+        var v: i64 = 0;
+        var i: i64 = 1;
+        var hex: i64 = 0;
+        var digits: i64 = 0;
+        if blen > 1 && (p_mem_read8(body + 1) == 120 || p_mem_read8(body + 1) == 88) {
+            hex = 1;
+            i = 2;
+        }
+        while i < blen {
+            var c: i64 = p_mem_read8(body + i);
+            var d: i64 = -1;
+            if c >= 48 && c <= 57 { d = c - 48; }
+            else if hex == 1 && c >= 97 && c <= 102 { d = c - 87; }
+            else if hex == 1 && c >= 65 && c <= 70 { d = c - 55; }
+            if d < 0 { return 0; }
+            if hex == 1 { v = v * 16 + d; } else { v = v * 10 + d; }
+            if v > 0x10FFFF { return 0; }
+            digits = digits + 1;
+            i = i + 1;
+        }
+        if digits == 0 { return 0; }
+        wd_put_code(v);
+        return 1;
+    }
+    if blen > 7 { return 0; }
+    var k: i64 = 0;
+    while k < 8 {
+        p_mem_write8(scr + k, 32);
+        k = k + 1;
+    }
+    k = 0;
+    while k < blen {
+        p_mem_write8(scr + k, wd_lower(p_mem_read8(body + k)));
+        k = k + 1;
+    }
+    var want: i64 = p_mem_read64(scr);
+    var tab: i64 = wd_named_tab();
+    var r: i64 = 0;
+    while r < WD_NAMED {
+        if p_mem_read64(tab + r * 16) == want {
+            var rep: i64 = tab + r * 16 + 8;
+            var j: i64 = 0;
+            while j < 8 {
+                var c2: i64 = p_mem_read8(rep + j);
+                if c2 == 32 { break; }
+                if c2 == 126 { c2 = 32; }
+                wd_char(c2);
+                j = j + 1;
+            }
+            return 1;
+        }
+        r = r + 1;
+    }
+    return 0;
+}
+
+// A text of the page (between tags), its entities decoded and its
+// characters beyond ASCII written as ASCII
+fn wd_text(at: i64, len: i64) -> void {
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(at + i);
+        if c == 38 {
+            var j: i64 = i + 1;
+            while j < len && j - i <= 10 && p_mem_read8(at + j) != 59 { j = j + 1; }
+            if j < len && j > i + 1 {
+                if wd_entity(at + i + 1, j - i - 1) == 1 {
+                    i = j + 1;
+                    continue;
+                }
+            }
+            wd_char(38);
+            i = i + 1;
+        } else if c >= 128 {
+            i = i + wd_utf8(at, len, i);
+        } else {
+            wd_char(c);
+            i = i + 1;
+        }
+    }
+}
+
+// An address, its entities decoded, into `dst` (at most `max` bytes): how
+// many it took. Other bytes are kept as they are
+fn wd_udecode_buf(at: i64, len: i64, dst: i64, max: i64) -> i64 {
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < len && n < max {
+        var c: i64 = p_mem_read8(at + i);
+        if c == 38 {
+            var j: i64 = i + 1;
+            while j < len && j - i <= 10 && p_mem_read8(at + j) != 59 { j = j + 1; }
+            if j < len && j > i + 1 {
+                var one: i64 = wd_entity_byte(at + i + 1, j - i - 1);
+                if one >= 0 {
+                    p_mem_write8(dst + n, one);
+                    n = n + 1;
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        p_mem_write8(dst + n, c);
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+// The same, appended to the arena of addresses: its offset there
+fn wd_udecode(at: i64, len: i64) -> i64 {
+    var off: i64 = wd_ulen;
+    wd_ulen = wd_ulen + wd_udecode_buf(at, len, wd_u + wd_ulen, WD_UCAP - 2048 - wd_ulen);
+    return off;
+}
+
+// The one byte an entity stands for in an address (&amp; &#38; &lt; ...), or
+// -1 when it is not one of them
+fn wd_entity_byte(body: i64, blen: i64) -> i64 {
+    if p_mem_read8(body) == 35 {
+        var v: i64 = 0;
+        var i: i64 = 1;
+        var hex: i64 = 0;
+        var digits: i64 = 0;
+        if blen > 1 && (p_mem_read8(body + 1) == 120 || p_mem_read8(body + 1) == 88) {
+            hex = 1;
+            i = 2;
+        }
+        while i < blen {
+            var d: i64 = p_mem_read8(body + i);
+            var dd: i64 = -1;
+            if d >= 48 && d <= 57 { dd = d - 48; }
+            else if hex == 1 && d >= 97 && d <= 102 { dd = d - 87; }
+            else if hex == 1 && d >= 65 && d <= 70 { dd = d - 55; }
+            if dd < 0 { return -1; }
+            if hex == 1 { v = v * 16 + dd; } else { v = v * 10 + dd; }
+            digits = digits + 1;
+            i = i + 1;
+        }
+        if digits == 0 || v >= 128 { return -1; }
+        return v;
+    }
+    if wd_eqi(body, blen, "amp" as i64) == 1 { return 38; }
+    if wd_eqi(body, blen, "lt" as i64) == 1 { return 60; }
+    if wd_eqi(body, blen, "gt" as i64) == 1 { return 62; }
+    if wd_eqi(body, blen, "quot" as i64) == 1 { return 34; }
+    if wd_eqi(body, blen, "apos" as i64) == 1 { return 39; }
+    return -1;
+}
+
+// ─── tags ─────────────────────────────────────────────────────────────────
+
+// Whether an attribute named `name` is among those at `a` (`alen` bytes): its
+// value's place written to `vat` and `vlen`
+fn wd_attr(a: i64, alen: i64, name: i64, nlen: i64, vat: i64, vlen: i64) -> i64 {
+    var i: i64 = 0;
+    var end: i64 = alen;
+    while i < end {
+        while i < end && wd_ws(p_mem_read8(a + i)) == 1 { i = i + 1; }
+        if i >= end || p_mem_read8(a + i) == 47 { return 0; }
+        var a0: i64 = i;
+        while i < end {
+            var c: i64 = p_mem_read8(a + i);
+            if c == 61 || c == 47 || wd_ws(c) == 1 { break; }
+            i = i + 1;
+        }
+        var k0: i64 = a0;
+        var klen: i64 = i - a0;
+        while i < end && wd_ws(p_mem_read8(a + i)) == 1 { i = i + 1; }
+        var v0: i64 = i;
+        var vl: i64 = 0;
+        if i < end && p_mem_read8(a + i) == 61 {
+            i = i + 1;
+            while i < end && wd_ws(p_mem_read8(a + i)) == 1 { i = i + 1; }
+            v0 = i;
+            if i < end && (p_mem_read8(a + i) == 34 || p_mem_read8(a + i) == 39) {
+                var q: i64 = p_mem_read8(a + i);
+                i = i + 1;
+                v0 = i;
+                while i < end && p_mem_read8(a + i) != q { i = i + 1; }
+                vl = i - v0;
+                i = i + 1;
+            } else {
+                while i < end && wd_ws(p_mem_read8(a + i)) == 0 { i = i + 1; }
+                vl = i - v0;
+            }
+        }
+        if klen == nlen {
+            var same: i64 = 1;
+            var j: i64 = 0;
+            while j < nlen {
+                if wd_lower(p_mem_read8(k0 + j)) != p_mem_read8(name + j) { same = 0; break; }
+                j = j + 1;
+            }
+            if same == 1 {
+                p_mem_write64(vat, v0);
+                p_mem_write64(vlen, vl);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// The space before and after a block of this name; -1 when it is not one
+fn wd_gap(at: i64, len: i64) -> i64 {
+    if wd_eqi(at, len, "p" as i64) == 1 { return 12; }
+    if wd_eqi(at, len, "div" as i64) == 1 { return 4; }
+    if wd_eqi(at, len, "h1" as i64) == 1 { return 20; }
+    if wd_eqi(at, len, "h2" as i64) == 1 { return 16; }
+    if wd_eqi(at, len, "h3" as i64) == 1 { return 14; }
+    if wd_eqi(at, len, "h4" as i64) == 1 { return 12; }
+    if wd_eqi(at, len, "h5" as i64) == 1 { return 12; }
+    if wd_eqi(at, len, "h6" as i64) == 1 { return 12; }
+    if wd_eqi(at, len, "ul" as i64) == 1 || wd_eqi(at, len, "ol" as i64) == 1 || wd_eqi(at, len, "dl" as i64) == 1 { return 10; }
+    if wd_eqi(at, len, "table" as i64) == 1 { return 10; }
+    if wd_eqi(at, len, "blockquote" as i64) == 1 { return 10; }
+    if wd_eqi(at, len, "pre" as i64) == 1 { return 10; }
+    if wd_eqi(at, len, "section" as i64) == 1 || wd_eqi(at, len, "article" as i64) == 1 { return 4; }
+    if wd_eqi(at, len, "header" as i64) == 1 || wd_eqi(at, len, "footer" as i64) == 1 { return 4; }
+    if wd_eqi(at, len, "main" as i64) == 1 || wd_eqi(at, len, "aside" as i64) == 1 || wd_eqi(at, len, "nav" as i64) == 1 { return 4; }
+    if wd_eqi(at, len, "form" as i64) == 1 { return 10; }
+    if wd_eqi(at, len, "figure" as i64) == 1 { return 10; }
+    if wd_eqi(at, len, "figcaption" as i64) == 1 { return 4; }
+    if wd_eqi(at, len, "fieldset" as i64) == 1 { return 10; }
+    if wd_eqi(at, len, "address" as i64) == 1 { return 10; }
+    if wd_eqi(at, len, "center" as i64) == 1 { return 4; }
+    if wd_eqi(at, len, "details" as i64) == 1 { return 8; }
+    if wd_eqi(at, len, "dir" as i64) == 1 || wd_eqi(at, len, "menu" as i64) == 1 { return 10; }
+    if wd_eqi(at, len, "caption" as i64) == 1 { return 6; }
+    if wd_eqi(at, len, "tbody" as i64) == 1 || wd_eqi(at, len, "thead" as i64) == 1 || wd_eqi(at, len, "tfoot" as i64) == 1 { return 0; }
+    if wd_eqi(at, len, "noscript" as i64) == 1 { return 4; }
+    if wd_eqi(at, len, "dialog" as i64) == 1 { return 10; }
+    if wd_eqi(at, len, "hgroup" as i64) == 1 { return 10; }
+    if wd_eqi(at, len, "search" as i64) == 1 { return 4; }
+    if wd_eqi(at, len, "legend" as i64) == 1 { return 6; }
+    return -1;
+}
+
+// Whether the element's content is not shown (script, style, ...)
+fn wd_skipped(at: i64, len: i64) -> i64 {
+    if wd_eqi(at, len, "script" as i64) == 1 { return 1; }
+    if wd_eqi(at, len, "style" as i64) == 1 { return 1; }
+    if wd_eqi(at, len, "textarea" as i64) == 1 { return 1; }
+    if wd_eqi(at, len, "template" as i64) == 1 { return 1; }
+    if wd_eqi(at, len, "svg" as i64) == 1 { return 1; }
+    if wd_eqi(at, len, "math" as i64) == 1 { return 1; }
+    if wd_eqi(at, len, "iframe" as i64) == 1 { return 1; }
+    if wd_eqi(at, len, "select" as i64) == 1 { return 1; }
+    if wd_eqi(at, len, "xmp" as i64) == 1 { return 1; }
+    return 0;
+}
+
+fn wd_heading_level(at: i64, len: i64) -> i64 {
+    if len != 2 { return 0; }
+    if p_mem_read8(at) != 104 && p_mem_read8(at) != 72 { return 0; }
+    var d: i64 = wd_lower(p_mem_read8(at + 1));
+    if d >= 49 && d <= 54 { return d - 48; }
+    return 0;
+}
+
+fn wd_anchor_put(name: i64, nlen: i64) -> void {
+    if wd_anchors >= WD_AMAX || nlen <= 0 || nlen > 64 { return; }
+    var off: i64 = wd_ulen;
+    var i: i64 = 0;
+    while i < nlen && wd_ulen < WD_UCAP - 1 {
+        p_mem_write8(wd_u + wd_ulen, p_mem_read8(name + i));
+        wd_ulen = wd_ulen + 1;
+        i = i + 1;
+    }
+    p_mem_write64(wd_s + 256 + wd_anchors * 8, off);
+    p_mem_write64(wd_s + 768 + wd_anchors * 8, wd_ulen - off);
+    p_mem_write64(wd_s + 1280 + wd_anchors * 8, wd_ecount);
+    wd_anchors = wd_anchors + 1;
+}
+
+// The entry a name was given to; -1 when the page has none
+pub fn wd_anchor_find(name: i64, nlen: i64) -> i64 {
+    var i: i64 = 0;
+    while i < wd_anchors {
+        var l: i64 = p_mem_read64(wd_s + 768 + i * 8);
+        if l == nlen {
+            var off: i64 = p_mem_read64(wd_s + 256 + i * 8);
+            var j: i64 = 0;
+            var same: i64 = 1;
+            while j < nlen {
+                if p_mem_read8(wd_u + off + j) != p_mem_read8(name + j) { same = 0; break; }
+                j = j + 1;
+            }
+            if same == 1 { return p_mem_read64(wd_s + 1280 + i * 8); }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// The i-th link's address: its offset in the arena of addresses, and its
+// length at `out`
+pub fn wd_link_url(i: i64, out: i64) -> i64 {
+    if i < 0 || i >= wd_links { return -1; }
+    p_mem_write64(out, p_mem_read64(wd_l + i * 16 + 8));
+    return p_mem_read64(wd_l + i * 16);
+}
+
+// One tag. `at` is its name (lower-case or not), `a` its attributes (the text
+// between the name and the tag's end)
+fn wd_tag(at: i64, len: i64, a: i64, alen: i64, is_end: i64) -> void {
+    if wd_intitle == 1 {
+        if is_end == 1 && wd_eqi(at, len, "title" as i64) == 1 { wd_intitle = 0; }
+        return;
+    }
+    wd_end_word();
+    var scr: i64 = wd_s + 1792;
+    if wd_eqi(at, len, "b" as i64) == 1 || wd_eqi(at, len, "strong" as i64) == 1 {
+        if is_end == 1 { wd_bold = wd_bold - 1; } else { wd_bold = wd_bold + 1; }
+        if wd_bold < 0 { wd_bold = 0; }
+        return;
+    }
+    if wd_eqi(at, len, "u" as i64) == 1 {
+        if is_end == 1 { wd_under = wd_under - 1; } else { wd_under = wd_under + 1; }
+        if wd_under < 0 { wd_under = 0; }
+        return;
+    }
+    if wd_eqi(at, len, "code" as i64) == 1 || wd_eqi(at, len, "kbd" as i64) == 1 || wd_eqi(at, len, "samp" as i64) == 1 || wd_eqi(at, len, "tt" as i64) == 1 {
+        if is_end == 1 { wd_code = wd_code - 1; } else { wd_code = wd_code + 1; }
+        if wd_code < 0 { wd_code = 0; }
+        return;
+    }
+    if wd_eqi(at, len, "blockquote" as i64) == 1 {
+        if is_end == 1 { wd_quote = wd_quote - 1; } else { wd_quote = wd_quote + 1; }
+        if wd_quote < 0 { wd_quote = 0; }
+        wd_newline(10);
+        return;
+    }
+    if wd_eqi(at, len, "pre" as i64) == 1 {
+        if is_end == 1 { wd_pre = 0; } else { wd_pre = 1; }
+        wd_newline(10);
+        return;
+    }
+    var level: i64 = wd_heading_level(at, len);
+    if level > 0 {
+        if is_end == 1 {
+            wd_newline(12);
+            wd_h = 0;
+        } else {
+            wd_newline(wd_gap(at, len));
+            wd_h = level;
+        }
+        return;
+    }
+    if wd_eqi(at, len, "a" as i64) == 1 {
+        if is_end == 1 {
+            wd_link = -1;
+        } else {
+            wd_link = -1;
+            if wd_attr(a, alen, "href" as i64, 4, scr, scr + 8) == 1 && wd_links < WD_LMAX {
+                var vl: i64 = p_mem_read64(scr + 8);
+                var off: i64 = wd_udecode(a + p_mem_read64(scr), vl);
+                p_mem_write64(wd_l + wd_links * 16, off);
+                p_mem_write64(wd_l + wd_links * 16 + 8, wd_ulen - off);
+                wd_link = wd_links;
+                wd_links = wd_links + 1;
+            }
+        }
+        if is_end == 0 && wd_attr(a, alen, "name" as i64, 4, scr, scr + 8) == 1 {
+            var nl: i64 = wd_udecode_buf(a + p_mem_read64(scr), p_mem_read64(scr + 8), scr + 128, 64);
+            wd_anchor_put(scr + 128, nl);
+        }
+        return;
+    }
+    if is_end == 0 && wd_eqi(at, len, "img" as i64) == 1 {
+        var s0: i64 = 0;
+        var sl: i64 = 0;
+        var a0: i64 = 0;
+        var al: i64 = 0;
+        if wd_attr(a, alen, "src" as i64, 3, scr, scr + 8) == 1 {
+            s0 = p_mem_read64(scr);
+            sl = p_mem_read64(scr + 8);
+        }
+        if wd_attr(a, alen, "alt" as i64, 3, scr + 16, scr + 24) == 1 {
+            a0 = p_mem_read64(scr + 16);
+            al = p_mem_read64(scr + 24);
+        }
+        // The alternate text as ASCII, in the arena of text; the source
+        // entity-decoded, in the arena of addresses
+        var aoff: i64 = wd_tlen;
+        var i: i64 = 0;
+        while i < al && i < 80 && wd_tlen < WD_TCAP - 16 {
+            var c: i64 = p_mem_read8(a + a0 + i);
+            if c >= 32 && c < 127 { wd_tput(c); } else { wd_tput(63); }
+            i = i + 1;
+        }
+        var soff: i64 = wd_udecode(a + s0, sl);
+        wd_image(wd_u + soff, wd_ulen - soff, wd_t + aoff, wd_tlen - aoff);
+        return;
+    }
+    if is_end == 0 && wd_eqi(at, len, "hr" as i64) == 1 {
+        wd_rule();
+        return;
+    }
+    if is_end == 0 && wd_eqi(at, len, "br" as i64) == 1 {
+        wd_newline(0);
+        return;
+    }
+    if is_end == 0 && wd_eqi(at, len, "wbr" as i64) == 1 {
+        wd_end_word();
+        wd_pending = 1;
+        return;
+    }
+    if wd_eqi(at, len, "li" as i64) == 1 {
+        wd_newline(0);
+        if is_end == 0 && wd_ld > 0 {
+            if ((wd_lk >> (wd_ld - 1)) & 1) == 0 {
+                wd_literal("* " as i64, 2, 2);
+            } else {
+                var num: i64 = ((wd_ln >> ((wd_ld - 1) * 8)) & 0xFF) + 1;
+                wd_ln = (wd_ln & ~(0xFF << ((wd_ld - 1) * 8))) | (num << ((wd_ld - 1) * 8));
+                // "N. " written as the document's own word
+                var nb: i64 = scr + 64;
+                var d1: i64 = num / 100;
+                var d2: i64 = (num / 10) % 10;
+                var d3: i64 = num % 10;
+                var nl: i64 = 0;
+                if num >= 100 { p_mem_write8(nb + nl, 48 + d1); nl = nl + 1; }
+                if num >= 10 { p_mem_write8(nb + nl, 48 + d2); nl = nl + 1; }
+                p_mem_write8(nb + nl, 48 + d3);
+                p_mem_write8(nb + nl + 1, 46);
+                p_mem_write8(nb + nl + 2, 32);
+                wd_literal(nb, nl + 3, 2);
+            }
+        }
+        return;
+    }
+    if wd_eqi(at, len, "ul" as i64) == 1 || wd_eqi(at, len, "ol" as i64) == 1 || wd_eqi(at, len, "dir" as i64) == 1 || wd_eqi(at, len, "menu" as i64) == 1 {
+        if is_end == 1 {
+            if wd_ld > 0 { wd_ld = wd_ld - 1; }
+        } else {
+            if wd_ld < 8 {
+                if wd_eqi(at, len, "ol" as i64) == 1 {
+                    wd_lk = wd_lk | (1 << wd_ld);
+                } else {
+                    wd_lk = wd_lk & ~(1 << wd_ld);
+                }
+                wd_ln = wd_ln & ~(0xFF << (wd_ld * 8));
+                wd_ld = wd_ld + 1;
+            }
+        }
+        wd_newline(8);
+        return;
+    }
+    if wd_eqi(at, len, "td" as i64) == 1 || wd_eqi(at, len, "th" as i64) == 1 {
+        if wd_eqi(at, len, "th" as i64) == 1 {
+            if is_end == 1 { wd_th = wd_th - 1; } else { wd_th = wd_th + 1; }
+            if wd_th < 0 { wd_th = 0; }
+        }
+        if is_end == 1 {
+            wd_literal(" |" as i64, 2, 2);
+        }
+        return;
+    }
+    if wd_eqi(at, len, "tr" as i64) == 1 {
+        wd_newline(2);
+        return;
+    }
+    if wd_eqi(at, len, "dt" as i64) == 1 {
+        wd_newline(8);
+        return;
+    }
+    if wd_eqi(at, len, "dd" as i64) == 1 {
+        wd_newline(0);
+        return;
+    }
+    // Forms: a form's action kept, its text fields shown as boxes to fill,
+    // and its buttons made links that send it
+    if wd_eqi(at, len, "form" as i64) == 1 {
+        if is_end == 1 {
+            wd_form_on = 0;
+        } else {
+            wd_form_on = 1;
+            wd_form_first = wd_nfields;
+            wd_form_count = 0;
+            wd_form_act = 0;
+            wd_form_actlen = 0;
+            if wd_attr(a, alen, "action" as i64, 6, scr, scr + 8) == 1 {
+                wd_form_act = wd_udecode(a + p_mem_read64(scr), p_mem_read64(scr + 8));
+                wd_form_actlen = wd_ulen - wd_form_act;
+            }
+        }
+        wd_newline(8);
+        return;
+    }
+    if wd_eqi(at, len, "button" as i64) == 1 {
+        if is_end == 1 {
+            wd_link = -1;
+        } else {
+            if wd_form_on == 1 { wd_form_button(a, alen, scr); }
+        }
+        return;
+    }
+    if is_end == 0 && wd_eqi(at, len, "input" as i64) == 1 && wd_form_on == 1 {
+        wd_form_input(a, alen, scr);
+        return;
+    }
+    if is_end == 1 { return; }
+    if wd_attr(a, alen, "id" as i64, 2, scr, scr + 8) == 1 {
+        var nl3: i64 = wd_udecode_buf(a + p_mem_read64(scr), p_mem_read64(scr + 8), scr + 128, 64);
+        wd_anchor_put(scr + 128, nl3);
+    }
+    if wd_eqi(at, len, "title" as i64) == 1 {
+        wd_intitle = 1;
+        wd_title_len = 0;
+        return;
+    }
+    if wd_eqi(at, len, "base" as i64) == 1 {
+        // The browser reads it at wd_s + 2048
+        if wd_attr(a, alen, "href" as i64, 4, scr, scr + 8) == 1 {
+            var off4: i64 = wd_udecode(a + p_mem_read64(scr), p_mem_read64(scr + 8));
+            p_mem_write64(wd_s + 2048, off4);
+            p_mem_write64(wd_s + 2056, wd_ulen - off4);
+        }
+        return;
+    }
+    var gap: i64 = wd_gap(at, len);
+    if gap >= 0 {
+        wd_newline(gap);
+    }
+}
+
+// The base address the page names (<base href>), none before it: its offset
+// in the arena of addresses at `out`, and its length
+pub fn wd_base(out: i64) -> i64 {
+    if wd_s == 0 { return 0; }
+    var l: i64 = p_mem_read64(wd_s + 2056);
+    p_mem_write64(out, p_mem_read64(wd_s + 2048));
+    return l;
+}
+
+// ─── the page ─────────────────────────────────────────────────────────────
+
+// The text from `i` up to the next tag: shown. How many bytes it took
+fn wd_plain(at: i64, len: i64, i: i64) -> i64 {
+    var j: i64 = i;
+    while j < len && p_mem_read8(at + j) != 60 { j = j + 1; }
+    wd_text(at + i, j - i);
+    return j - i;
+}
+
+// Where the content of an element that is not shown ends: after its end
+// tag's '>', or the end of the page
+fn wd_skip_to(at: i64, len: i64, from: i64, name: i64, nlen: i64) -> i64 {
+    var i: i64 = from;
+    while i < len {
+        if p_mem_read8(at + i) == 60 && i + 1 < len && p_mem_read8(at + i + 1) == 47 {
+            if i + 2 + nlen <= len {
+                var j: i64 = 0;
+                var same: i64 = 1;
+                while j < nlen {
+                    if wd_lower(p_mem_read8(at + i + 2 + j)) != wd_lower(p_mem_read8(name + j)) { same = 0; break; }
+                    j = j + 1;
+                }
+                if same == 1 {
+                    var k: i64 = i + 2 + nlen;
+                    while k < len && p_mem_read8(at + k) != 62 { k = k + 1; }
+                    if k >= len { return len; }
+                    return k + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return len;
+}
+
+fn wd_alpha(c: i64) -> i64 {
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { return 1; }
+    return 0;
+}
+
+fn wd_namechar(c: i64) -> i64 {
+    if wd_alpha(c) == 1 { return 1; }
+    if c >= 48 && c <= 57 { return 1; }
+    if c == 45 || c == 58 || c == 95 { return 1; }
+    return 0;
+}
+
+// A page laid out (wd_begin first). Cut where the tables are full
+pub fn wd_parse(at: i64, len: i64) -> void {
+    var i: i64 = 0;
+    while i < len && wd_truncated == 0 {
+        if p_mem_read8(at + i) != 60 {
+            i = i + wd_plain(at, len, i);
+            continue;
+        }
+        var j: i64 = i + 1;
+        if j < len && p_mem_read8(at + j) == 33 {
+            // "<!": a comment, character data, or a declaration
+            if wd_find(at, len, j, "!--" as i64, 3) == j {
+                var k: i64 = wd_find(at, len, j + 3, "-->" as i64, 3);
+                if k < 0 { return; }
+                i = k + 3;
+            } else if wd_find(at, len, j, "![CDATA[" as i64, 8) == j {
+                var k2: i64 = wd_find(at, len, j + 8, "]]>" as i64, 3);
+                if k2 < 0 {
+                    wd_text(at + j + 8, len - j - 8);
+                    return;
+                }
+                wd_text(at + j + 8, k2 - j - 8);
+                i = k2 + 3;
+            } else {
+                var k3: i64 = wd_find(at, len, j, ">" as i64, 1);
+                if k3 < 0 { return; }
+                i = k3 + 1;
+            }
+            continue;
+        }
+        if j < len && p_mem_read8(at + j) == 63 {
+            // "<?": a declaration, to its '>'
+            var k4: i64 = wd_find(at, len, j, ">" as i64, 1);
+            if k4 < 0 { return; }
+            i = k4 + 1;
+            continue;
+        }
+        if j >= len || (wd_alpha(p_mem_read8(at + j)) == 0 && p_mem_read8(at + j) != 47) {
+            // A "<" that opens no tag: a character of the text
+            wd_char(60);
+            i = i + 1;
+            continue;
+        }
+        var is_end: i64 = 0;
+        if p_mem_read8(at + j) == 47 {
+            is_end = 1;
+            j = j + 1;
+        }
+        var n0: i64 = j;
+        while j < len && wd_namechar(p_mem_read8(at + j)) == 1 { j = j + 1; }
+        if j == n0 {
+            wd_char(60);
+            i = i + 1;
+            continue;
+        }
+        // The tag's end: a '>' outside quotes
+        var k: i64 = j;
+        while k < len {
+            var c: i64 = p_mem_read8(at + k);
+            if c == 62 { break; }
+            if c == 34 || c == 39 {
+                k = k + 1;
+                while k < len && p_mem_read8(at + k) != c { k = k + 1; }
+            }
+            k = k + 1;
+        }
+        if k >= len { return; }
+        var e: i64 = k;
+        while e > j && wd_ws(p_mem_read8(at + e - 1)) == 1 { e = e - 1; }
+        var selfc: i64 = 0;
+        if e > j && p_mem_read8(at + e - 1) == 47 {
+            selfc = 1;
+            e = e - 1;
+            while e > j && wd_ws(p_mem_read8(at + e - 1)) == 1 { e = e - 1; }
+        }
+        wd_tag(at + n0, j - n0, at + j, e - j, is_end);
+        i = k + 1;
+        if is_end == 0 && selfc == 0 {
+            if wd_skipped(at + n0, j - n0) == 1 {
+                i = wd_skip_to(at, len, i, at + n0, j - n0);
+            }
+        }
+    }
+}
+
+// ─── Forms ────────────────────────────────────────────────────────────────
+
+// A link that sends the form (the action as its address, what it sends kept
+// beside the link): made current, so that the words up to the button's end
+// are its label
+fn wd_form_button(a: i64, alen: i64, scr: i64) -> void {
+    if wd_attr(a, alen, "type" as i64, 4, scr, scr + 8) == 1 {
+        var t0: i64 = p_mem_read64(scr);
+        var tl: i64 = p_mem_read64(scr + 8);
+        if wd_eqi(a + t0, tl, "reset" as i64) == 1 || wd_eqi(a + t0, tl, "button" as i64) == 1 { return; }
+    }
+    wd_form_link();
+}
+
+fn wd_form_link() -> void {
+    if wd_links >= WD_LMAX { return; }
+    p_mem_write64(wd_l + wd_links * 16, wd_form_act);
+    p_mem_write64(wd_l + wd_links * 16 + 8, wd_form_actlen);
+    p_mem_write64(wd_fsub + wd_links * 8, 1 + wd_form_first);
+    p_mem_write64(wd_fcnt + wd_links * 8, wd_form_count);
+    wd_link = wd_links;
+    wd_links = wd_links + 1;
+}
+
+// A word as the link current: a button's label
+fn wd_link_word(text: i64, tlen: i64) -> void {
+    wd_end_word();
+    var at: i64 = wd_tlen;
+    var i: i64 = 0;
+    while i < tlen {
+        wd_tput(p_mem_read8(text + i));
+        i = i + 1;
+    }
+    wd_word_at = at;
+    wd_word_len = tlen;
+    wd_end_word();
+}
+
+// A field shown: its name, then a box as wide as `cap` characters holding
+// as much of its value; the box's entry has the field's number
+fn wd_field_show(idx: i64, cap: i64) -> void {
+    var f: i64 = wd_fields + idx * 128;
+    var nl: i64 = p_mem_read64(f + 8);
+    if nl > 0 && nl < 200 { wd_literal(wd_u + p_mem_read64(f), nl, 3); }
+    wd_literal(": " as i64, 2, 3);
+    var cw: i64 = cap * 8 + 12;
+    if wd_x + cw > wd_limit { wd_newline(0); }
+    // The value's place in the arena of text: `cap` characters of room
+    var off: i64 = wd_tlen;
+    var i: i64 = 0;
+    while i < cap {
+        wd_tput(32);
+        i = i + 1;
+    }
+    var vl: i64 = p_mem_read64(f + 112);
+    if vl > cap { vl = cap; }
+    i = 0;
+    while i < vl {
+        p_mem_write8(wd_t + off + i, p_mem_read8(f + 16 + i));
+        i = i + 1;
+    }
+    var te: i64 = wd_ecount + 1;
+    wd_entry_put(WD_FIELD, wd_x, wd_y, cw, wd_line_h, idx, cap, 1, 0, -1);
+    wd_entry_put(WD_TEXT, wd_x + 6, wd_y + 2, cw - 12, 16, off, vl, 1, 0, -1);
+    p_mem_write64(f + 120, te);
+    wd_x = wd_x + cw + 12;
+}
+
+// One field of the form, by an <input> tag
+fn wd_form_input(a: i64, alen: i64, scr: i64) -> void {
+    var t0: i64 = 0;
+    var tl: i64 = 0;
+    var n0: i64 = 0;
+    var nl: i64 = 0;
+    var v0: i64 = 0;
+    var vl: i64 = 0;
+    if wd_attr(a, alen, "type" as i64, 4, scr, scr + 8) == 1 {
+        t0 = p_mem_read64(scr);
+        tl = p_mem_read64(scr + 8);
+    }
+    if wd_attr(a, alen, "name" as i64, 4, scr + 16, scr + 24) == 1 {
+        n0 = p_mem_read64(scr + 16);
+        nl = p_mem_read64(scr + 24);
+    }
+    if wd_attr(a, alen, "value" as i64, 5, scr + 32, scr + 40) == 1 {
+        v0 = p_mem_read64(scr + 32);
+        vl = p_mem_read64(scr + 40);
+    }
+    // What sends the form: a link whose label is its value, or "Submit"
+    if wd_eqi(a + t0, tl, "submit" as i64) == 1 || wd_eqi(a + t0, tl, "image" as i64) == 1 {
+        var lab: i64 = scr + 192;
+        var ll: i64 = 0;
+        var i: i64 = 0;
+        while i < vl && i < 40 {
+            var c: i64 = p_mem_read8(a + v0 + i);
+            if c < 32 || c > 126 { c = 32; }
+            p_mem_write8(lab + ll, c);
+            ll = ll + 1;
+            i = i + 1;
+        }
+        if ll == 0 {
+            var part: i64 = "Submit" as i64;
+            while p_mem_read8(part + ll) != 0 {
+                p_mem_write8(lab + ll, p_mem_read8(part + ll));
+                ll = ll + 1;
+            }
+        }
+        wd_form_link();
+        wd_link_word(lab, ll);
+        wd_link = -1;
+        return;
+    }
+    if wd_eqi(a + t0, tl, "reset" as i64) == 1 || wd_eqi(a + t0, tl, "button" as i64) == 1 {
+        wd_literal("[button]" as i64, 8, 3);
+        return;
+    }
+    if wd_eqi(a + t0, tl, "checkbox" as i64) == 1 || wd_eqi(a + t0, tl, "radio" as i64) == 1 {
+        wd_literal("[ ]" as i64, 3, 3);
+        if nl > 0 && nl < 100 { wd_link_word(a + n0, nl); }
+        return;
+    }
+    if wd_eqi(a + t0, tl, "password" as i64) == 1 {
+        // Not kept: a password is not typed into a browser that would show it
+        wd_literal("[password field: not kept]" as i64, 26, 3);
+        return;
+    }
+    if nl == 0 { return; }
+    if wd_nfields >= WD_FMAX {
+        wd_literal("[field]" as i64, 7, 3);
+        return;
+    }
+    var idx: i64 = wd_nfields;
+    wd_nfields = wd_nfields + 1;
+    wd_form_count = wd_form_count + 1;
+    var f: i64 = wd_fields + idx * 128;
+    var noff: i64 = wd_udecode(a + n0, nl);
+    p_mem_write64(f, noff);
+    p_mem_write64(f + 8, wd_ulen - noff);
+    var kept: i64 = vl;
+    if kept > 90 { kept = 90; }
+    var k: i64 = 0;
+    while k < 96 {
+        var c2: i64 = 0;
+        if k < kept {
+            c2 = p_mem_read8(a + v0 + k);
+            if c2 < 32 || c2 > 126 { c2 = 32; }
+        }
+        p_mem_write8(f + 16 + k, c2);
+        k = k + 1;
+    }
+    p_mem_write64(f + 112, kept);
+    p_mem_write64(f + 120, -1);
+    var cap: i64 = 20;
+    if wd_attr(a, alen, "size" as i64, 4, scr + 48, scr + 56) == 1 {
+        var s0: i64 = p_mem_read64(scr + 48);
+        var sl: i64 = p_mem_read64(scr + 56);
+        var v: i64 = 0;
+        var d: i64 = 0;
+        while d < sl && d < 3 {
+            var c3: i64 = p_mem_read8(a + s0 + d);
+            if c3 < 48 || c3 > 57 { d = sl; } else { v = v * 10 + c3 - 48; }
+            d = d + 1;
+        }
+        if v >= 4 { cap = v; }
+    }
+    if cap > 40 { cap = 40; }
+    if wd_eqi(a + t0, tl, "hidden" as i64) == 1 { return; }
+    wd_field_show(idx, cap);
+}
+
+// Whether the link is a button that sends a form: 1 + the number of its
+// first field, or 0
+pub fn wd_link_submit(i: i64) -> i64 {
+    if i < 0 || i >= wd_links { return 0; }
+    return p_mem_read64(wd_fsub + i * 8);
+}
+
+// How many fields the form a button sends has
+pub fn wd_link_submit_count(i: i64) -> i64 {
+    if i < 0 || i >= wd_links { return 0; }
+    return p_mem_read64(wd_fcnt + i * 8);
+}
+
+// One character as a URL writes it at `out`: how many bytes
+fn wd_url_put(out: i64, c: i64) -> i64 {
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 46 || c == 126 {
+        p_mem_write8(out, c);
+        return 1;
+    }
+    if c == 32 {
+        p_mem_write8(out, 43);
+        return 1;
+    }
+    var hi: i64 = c >> 4;
+    var lo: i64 = c & 15;
+    if hi < 10 { p_mem_write8(out + 1, 48 + hi); } else { p_mem_write8(out + 1, 55 + hi); }
+    if lo < 10 { p_mem_write8(out + 2, 48 + lo); } else { p_mem_write8(out + 2, 55 + lo); }
+    p_mem_write8(out, 37);
+    return 3;
+}
+
+// The fields from `first`, `count` of them, as a query ("name=value&...",
+// each as a URL writes it) at `out`: its length, or -1 when it does not fit
+pub fn wd_form_query(first: i64, count: i64, out: i64, max: i64) -> i64 {
+    var p: i64 = 0;
+    var i: i64 = 0;
+    while i < count {
+        if first + i < 0 || first + i >= wd_nfields { return -1; }
+        var f: i64 = wd_fields + (first + i) * 128;
+        var nl: i64 = p_mem_read64(f + 8);
+        var vl: i64 = p_mem_read64(f + 112);
+        var j: i64 = 0;
+        while j < nl && p + 4 <= max {
+            p = p + wd_url_put(out + p, p_mem_read8(wd_u + p_mem_read64(f) + j));
+            j = j + 1;
+        }
+        if p + 1 > max { return -1; }
+        p_mem_write8(out + p, 61);
+        p = p + 1;
+        j = 0;
+        while j < vl && p + 4 <= max {
+            p = p + wd_url_put(out + p, p_mem_read8(f + 16 + j));
+            j = j + 1;
+        }
+        i = i + 1;
+        if i < count {
+            if p + 1 > max { return -1; }
+            p_mem_write8(out + p, 38);
+            p = p + 1;
+        }
+    }
+    if p + 1 > max { return -1; }
+    p_mem_write8(out + p, 0);
+    return p;
+}
+
+// Where a field's value is kept (96 bytes at most), and how long it is
+pub fn wd_field_value(i: i64) -> i64 {
+    if i < 0 || i >= wd_nfields { return 0; }
+    return wd_fields + i * 128 + 16;
+}
+
+pub fn wd_field_vlen(i: i64) -> i64 {
+    if i < 0 || i >= wd_nfields { return 0; }
+    return p_mem_read64(wd_fields + i * 128 + 112);
+}
+
+// A field given a new value: kept whole (96 bytes at most), and shown as
+// much of it as its box holds
+pub fn wd_field_set(i: i64, text: i64, len: i64) -> void {
+    if i < 0 || i >= wd_nfields { return; }
+    var f: i64 = wd_fields + i * 128;
+    var n: i64 = len;
+    if n > 90 { n = 90; }
+    var k: i64 = 0;
+    while k < 96 {
+        var c: i64 = 0;
+        if k < n {
+            c = p_mem_read8(text + k);
+            if c < 32 || c > 126 { c = 32; }
+        }
+        p_mem_write8(f + 16 + k, c);
+        k = k + 1;
+    }
+    p_mem_write64(f + 112, n);
+    var te: i64 = p_mem_read64(f + 120);
+    if te >= 1 && te <= wd_ecount {
+        var e: i64 = wd_e + te * 56;
+        var cap: i64 = p_mem_read64(wd_e + (te - 1) * 56 + 40);
+        var off: i64 = p_mem_read64(e + 32);
+        var shown: i64 = n;
+        if shown > cap { shown = cap; }
+        var j: i64 = 0;
+        while j < cap {
+            var c2: i64 = 32;
+            if j < shown { c2 = p_mem_read8(f + 16 + j); }
+            p_mem_write8(wd_t + off + j, c2);
+            j = j + 1;
+        }
+        p_mem_write64(e + 40, shown);
+    }
+}

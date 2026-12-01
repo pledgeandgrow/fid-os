@@ -18,17 +18,65 @@ pub const CAPTURE_LEN: i64 = LM_CAPTURE_LEN;      // 8 bytes: current capture le
 pub const CAPTURE_MAX: i64 = 8192;
 
 // ─── Console Output ─────────────────────────────────────────────────────
+//
+// Two kinds of context write here. The shell's context (the scheduler's -1:
+// the shell itself, and a program it runs in the foreground) writes
+// straight out, as it always did: a typed key must be echoed at once, and a
+// prompt is not the end of a line. A kernel thread (0..15, a program beside
+// the shell) gathers what it says in a line buffer of its own, and the line
+// goes out whole. The timer may move from one context to another between
+// any two characters: before, two lines came out interleaved, each a
+// character at a time ("...exited with 4forkt2est (1) exited with 0").
+//
+// A line of a thread is held back while the shell has a line begun and not
+// ended (con_open): it goes out as soon as that line ends. What a context
+// has begun goes out at once by con_flush, which the shell calls before it
+// waits for a key, and a thread before it waits for anything.
 
-pub fn con_putc(c: i64) -> void {
-    // Check if capture is active
-    if p_mem_read8(CAPTURE_FLAG) == 1 {
-        var len: i64 = p_mem_read64(CAPTURE_LEN);
-        if len < CAPTURE_MAX {
-            p_mem_write8(CAPTURE_BUF + len, c);
-            p_mem_write64(CAPTURE_LEN, len + 1);
-        }
-        return;
+// One line buffer per kernel thread: [characters, 252][length: 4][held: 4][digits: 64]
+pub const CON_LINE_BLOCK: i64 = 320;
+pub const CON_LINE_MAX: i64 = 252;
+const CON_LINE_LEN: i64 = 252;
+const CON_LINE_HELD: i64 = 256;
+const CON_LINE_DIGITS: i64 = 260;
+const CON_THREADS: i64 = 16;
+// The running context, as sched.fd keeps it (-1, as 0xFFFFFFFF, is the shell)
+const CON_CURRENT: i64 = LM_SCHED_STATE + 4;
+
+// A line is being written out: irq0 must not switch to another context now
+// (isr.fd looks at this), or the line would be cut after all
+pub var con_busy: i64 = 0;
+// The shell's line has begun and not ended
+pub var con_open: i64 = 0;
+// The scheduler's contexts exist (sched_init says so): until then everything
+// is written straight out
+pub var con_threads_on: i64 = 0;
+
+pub fn con_init() -> void {
+    var i: i64 = 0;
+    while i < CON_THREADS * CON_LINE_BLOCK {
+        p_mem_write8(LM_CON_LINES + i, 0);
+        i = i + 1;
     }
+    con_busy = 0;
+    con_open = 0;
+}
+
+// The thread that is running, or -1 (the shell, an interrupt before the
+// scheduler, anything else)
+fn con_thread() -> i64 {
+    if con_threads_on == 0 { return -1; }
+    var cur: i64 = p_mem_read32(CON_CURRENT);
+    if cur >= CON_THREADS { return -1; }
+    return cur;
+}
+
+fn con_block(tid: i64) -> i64 {
+    return LM_CON_LINES + tid * CON_LINE_BLOCK;
+}
+
+// One character to the screen and the serial port
+fn con_char(c: i64) -> void {
     vga_putc(c);
     serial_putc(c);
     // Mirror to the graphics screen when a framebuffer mode is active and
@@ -38,6 +86,110 @@ pub fn con_putc(c: i64) -> void {
             fb_putc(c);
         }
     }
+}
+
+// Characters from memory, straight out
+fn con_out(addr: i64, len: i64) -> void {
+    var i: i64 = 0;
+    while i < len {
+        con_char(p_mem_read8(addr + i));
+        i = i + 1;
+    }
+}
+
+// The lines threads held back while the shell's line was open: out now, in
+// the order of the threads (called with con_busy set)
+fn con_held_out() -> void {
+    var tid: i64 = 0;
+    while tid < CON_THREADS {
+        var b: i64 = con_block(tid);
+        if p_mem_read32(b + CON_LINE_HELD) == 1 {
+            con_out(b, p_mem_read32(b + CON_LINE_LEN));
+            p_mem_write32(b + CON_LINE_LEN, 0);
+            p_mem_write32(b + CON_LINE_HELD, 0);
+        }
+        tid = tid + 1;
+    }
+}
+
+// What the running context has begun to say goes out now. From the shell's
+// context it also ends the shell's line, and what threads held back since
+// it began follows it.
+pub fn con_flush() -> void {
+    var tid: i64 = con_thread();
+    if tid < 0 {
+        con_busy = 1;
+        con_open = 0;
+        con_held_out();
+        con_busy = 0;
+        return;
+    }
+    var b: i64 = con_block(tid);
+    var len: i64 = p_mem_read32(b + CON_LINE_LEN);
+    if len == 0 { return; }
+    if con_open == 1 {
+        p_mem_write32(b + CON_LINE_HELD, 1);
+        return;
+    }
+    con_busy = 1;
+    con_out(b, len);
+    con_busy = 0;
+    p_mem_write32(b + CON_LINE_LEN, 0);
+    p_mem_write32(b + CON_LINE_HELD, 0);
+}
+
+// Out at any price: after a kernel fault, before a halt, when a thread is
+// ended with its line unsaid. The fault may have been inside a line being
+// written, so the busy mark is taken as stale.
+pub fn con_flush_hard() -> void {
+    var tid: i64 = con_thread();
+    con_busy = 1;
+    if tid >= 0 {
+        var b: i64 = con_block(tid);
+        con_out(b, p_mem_read32(b + CON_LINE_LEN));
+        p_mem_write32(b + CON_LINE_LEN, 0);
+        p_mem_write32(b + CON_LINE_HELD, 0);
+    }
+    con_open = 0;
+    con_held_out();
+    con_busy = 0;
+}
+
+pub fn con_putc(c: i64) -> void {
+    var tid: i64 = con_thread();
+    if tid < 0 {
+        // Check if capture is active (the output of the shell's command:
+        // what a program beside the shell says is not captured with it)
+        if p_mem_read8(CAPTURE_FLAG) == 1 {
+            var len: i64 = p_mem_read64(CAPTURE_LEN);
+            if len < CAPTURE_MAX {
+                p_mem_write8(CAPTURE_BUF + len, c);
+                p_mem_write64(CAPTURE_LEN, len + 1);
+            }
+            return;
+        }
+        con_busy = 1;
+        con_char(c);
+        if c == 10 {
+            con_open = 0;
+            con_held_out();
+        } else {
+            con_open = 1;
+        }
+        con_busy = 0;
+        return;
+    }
+    // A thread: its line, whole
+    var b: i64 = con_block(tid);
+    var len: i64 = p_mem_read32(b + CON_LINE_LEN);
+    if len >= CON_LINE_MAX {
+        // A line that will not end: what there is goes out as it is
+        con_flush_hard();
+        len = 0;
+    }
+    p_mem_write8(b + len, c);
+    p_mem_write32(b + CON_LINE_LEN, len + 1);
+    if c == 10 { con_flush(); }
 }
 
 // Print a fixed-length string from memory (no null terminator needed)
@@ -170,9 +322,16 @@ pub fn input_prefix8(s0: i64, s1: i64, s2: i64, s3: i64, s4: i64, s5: i64, s6: i
 
 // ─── Print Utilities ────────────────────────────────────────────────────
 
-// 16 bytes where print_dec and print_hex build their digits (no stack
-// buffers in bare mode, and it must not share with a packet buffer)
+// Where print_dec and print_hex build their digits (no stack buffers in
+// bare mode, and it must not share with a packet buffer): the context's
+// own, as the timer may move to a context that prints a number in between
 pub const PRINT_BUF: i64 = LM_PRINT_BUF;
+
+fn con_digits() -> i64 {
+    var tid: i64 = con_thread();
+    if tid < 0 { return PRINT_BUF; }
+    return con_block(tid) + CON_LINE_DIGITS;
+}
 
 // Print a decimal integer
 pub fn print_dec(n: i64) -> void {
@@ -184,7 +343,7 @@ pub fn print_dec(n: i64) -> void {
         m = 0 - m;
     }
     // Extract digits into a buffer
-    var buf: i64 = PRINT_BUF;
+    var buf: i64 = con_digits();
     var i: i64 = 0;
     while m > 0 {
         p_mem_write8(buf + i, 48 + (m % 10));
@@ -201,7 +360,7 @@ pub fn print_dec(n: i64) -> void {
 // Print a hex integer (64-bit, with 0x prefix)
 pub fn print_hex(n: i64) -> void {
     con_putc(48); con_putc(120);
-    var buf: i64 = PRINT_BUF;
+    var buf: i64 = con_digits();
     var i: i64 = 0;
     var tmp: i64 = n;
     while i < 16 {

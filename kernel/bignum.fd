@@ -1,0 +1,327 @@
+// kernel/bignum.fd — big numbers
+//
+// RSA's signatures (RFC 8017), which the TLS client checks a server's
+// certificate with (tlsclient.fd), need arithmetic beyond the 64 bits the language
+// has: a number of 2048 bits or more raised to a power, modulo another. A
+// number here is an array of 16-bit limbs, the least significant first, each
+// in its own 64-bit word. The sums are made so that nothing comes near an
+// overflow of 64 bits, which the language's + and * stop on.
+//
+//   - the product of two numbers, and a number's power modulo another, by
+//     Montgomery's method (the modulus odd, as RSA's are).
+//
+// `tls test` runs both against answers made by Python's integers
+// (scripts/tests/tls_vectors.py).
+
+module bignum;
+
+// ─── Limbs ────────────────────────────────────────────────────────────────
+
+// The limb i of the number at `a`
+fn bn_limb(a: i64, i: i64) -> i64 {
+    return p_mem_read16(a + i * 2);
+}
+
+fn bn_put(a: i64, i: i64, v: i64) -> void {
+    p_mem_write16(a + i * 2, v);
+}
+
+// n limbs of 0 at `at`
+pub fn bn_zero(at: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write16(at + i * 2, 0);
+        i = i + 1;
+    }
+}
+
+// n limbs from `from` to `to`
+pub fn bn_copy(from: i64, to: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write16(to + i * 2, p_mem_read16(from + i * 2));
+        i = i + 1;
+    }
+}
+
+// The number its bytes give, the first the most significant (as RSA and DER
+// write them): `len` bytes at `src` into len / 2 limbs at `out`, rounded up
+pub fn bn_from_be(src: i64, len: i64, out: i64) -> void {
+    var j: i64 = 0;
+    while 2 * j < len {
+        var v: i64 = p_mem_read8(src + len - 1 - 2 * j);
+        if len - 2 - 2 * j >= 0 {
+            v = v | (p_mem_read8(src + len - 2 - 2 * j) << 8);
+        }
+        p_mem_write16(out + j * 2, v);
+        j = j + 1;
+    }
+}
+
+// The other way: n limbs at `a` as len bytes, the first the most significant
+pub fn bn_to_be(a: i64, n: i64, len: i64, out: i64) -> void {
+    var i: i64 = 0;
+    while i < len {
+        var limb: i64 = p_mem_read16(a + ((len - 1 - i) / 2) * 2);
+        var v: i64 = limb & 0xFF;
+        if ((len - 1 - i) % 2) == 1 { v = limb >> 8; }
+        p_mem_write8(out + i, v);
+        i = i + 1;
+    }
+}
+
+// The n limbs at `a` and at `b`: a >= b?
+pub fn bn_ge(a: i64, b: i64, n: i64) -> i64 {
+    var i: i64 = n - 1;
+    while i >= 0 {
+        var x: i64 = p_mem_read16(a + i * 2);
+        var y: i64 = p_mem_read16(b + i * 2);
+        if x != y {
+            if x > y { return 1; }
+            return 0;
+        }
+        i = i - 1;
+    }
+    return 1;
+}
+
+// out (na + nb limbs) = a * b
+pub fn bn_mul(a: i64, na: i64, b: i64, nb: i64, out: i64) -> void {
+    bn_zero(out, na + nb);
+    var i: i64 = 0;
+    while i < na {
+        var ai: i64 = bn_limb(a, i);
+        if ai != 0 {
+            var carry: i64 = 0;
+            var j: i64 = 0;
+            while j < nb {
+                var s: i64 = bn_limb(out, i + j) + ai * bn_limb(b, j) + carry;
+                bn_put(out, i + j, s & 0xFFFF);
+                carry = s >> 16;
+                j = j + 1;
+            }
+            bn_put(out, i + nb, bn_limb(out, i + nb) + carry);
+        }
+        i = i + 1;
+    }
+}
+
+// ─── Montgomery's product ─────────────────────────────────────────────────
+// Numbers are held times R (R = 2^(16 n)) modulo m: in that form a product
+// is cheap, since dividing by R is then only dropping limbs. bn_mont gives
+// a * b * R^-1 modulo m, for numbers a and b below R and an odd m; `ninv`
+// is -1/m modulo 2^16 (bn_ninv); `t` is n + 1 limbs of scratch.
+
+// -1 / m modulo 2^16 for an odd m (only its first limb matters), looked for
+// among the 65536 candidates
+pub fn bn_ninv(m: i64) -> i64 {
+    var m0: i64 = p_mem_read16(m);
+    var x: i64 = 1;
+    while x < 65536 {
+        if ((m0 * x) & 0xFFFF) == 1 { return (65536 - x) & 0xFFFF; }
+        x = x + 1;
+    }
+    return 0;
+}
+
+// R - m for the n-limb m: what a doubling that passed R adds
+pub fn bn_neg(m: i64, n: i64, out: i64) -> void {
+    var borrow: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        var t: i64 = bn_limb(m, i) + borrow;
+        var v: i64 = 0;
+        if t != 0 {
+            v = 65536 - t;
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        bn_put(out, i, v);
+        i = i + 1;
+    }
+}
+
+// a = 2a modulo m (a below m, both n limbs): a doubling that passed R adds
+// R - m (at `mm`), which is below m; otherwise m goes once it can
+pub fn bn_dbl(a: i64, m: i64, mm: i64, n: i64) -> void {
+    var c: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        var s: i64 = 2 * bn_limb(a, i) + c;
+        bn_put(a, i, s & 0xFFFF);
+        c = s >> 16;
+        i = i + 1;
+    }
+    if c == 1 {
+        bn_add(a, mm, n);
+    } else if bn_ge(a, m, n) == 1 {
+        bn_sub(a, m, n);
+    }
+}
+
+// a += b, n limbs (no carry can pass the last: the caller sees to it)
+pub fn bn_add(a: i64, b: i64, n: i64) -> void {
+    var c: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        var s: i64 = bn_limb(a, i) + bn_limb(b, i) + c;
+        bn_put(a, i, s & 0xFFFF);
+        c = s >> 16;
+        i = i + 1;
+    }
+}
+
+// a -= b, n limbs (no borrow can pass the last: a is at least b)
+pub fn bn_sub(a: i64, b: i64, n: i64) -> void {
+    var borrow: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        var d: i64 = bn_limb(a, i) - bn_limb(b, i) - borrow;
+        if d < 0 {
+            d = d + 65536;
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        bn_put(a, i, d);
+        i = i + 1;
+    }
+}
+
+// a * b * R^-1 modulo m into `out` (n limbs), in Montgomery's own way: the
+// two products are added limb by limb, and m is added as many times as makes
+// the first limb 0, which is the division by R
+pub fn bn_mont(a: i64, b: i64, m: i64, n: i64, ninv: i64, out: i64, t: i64) -> void {
+    bn_zero(t, n + 1);
+    var i: i64 = 0;
+    while i < n {
+        var bi: i64 = bn_limb(b, i);
+        var c: i64 = 0;
+        var j: i64 = 0;
+        while j < n {
+            var s: i64 = bn_limb(t, j) + bn_limb(a, j) * bi + c;
+            bn_put(t, j, s & 0xFFFF);
+            c = s >> 16;
+            j = j + 1;
+        }
+        var s1: i64 = bn_limb(t, n) + c;
+        bn_put(t, n, s1 & 0xFFFF);
+        var top: i64 = s1 >> 16;
+        // What m must be added, to clear the first limb
+        var mi: i64 = (bn_limb(t, 0) * ninv) & 0xFFFF;
+        var s2: i64 = bn_limb(t, 0) + mi * bn_limb(m, 0);
+        c = s2 >> 16;
+        j = 1;
+        while j < n {
+            var s3: i64 = bn_limb(t, j) + mi * bn_limb(m, j) + c;
+            bn_put(t, j - 1, s3 & 0xFFFF);
+            c = s3 >> 16;
+            j = j + 1;
+        }
+        var s4: i64 = bn_limb(t, n) + c;
+        bn_put(t, n - 1, s4 & 0xFFFF);
+        bn_put(t, n, top + (s4 >> 16));
+        i = i + 1;
+    }
+    // The n + 1 limbs hold less than 2m: m goes once if it can
+    var take: i64 = bn_limb(t, n);
+    if take == 0 && bn_ge(t, m, n) == 1 { take = 1; }
+    if take == 1 {
+        bn_sub(t, m, n);
+    }
+    bn_copy(t, out, n);
+}
+
+// ─── A power modulo m ─────────────────────────────────────────────────────
+// base^exp modulo m, into `out` (n limbs). The base is `blen` bytes and the
+// exponent `elen` bytes, both with their first byte the most significant;
+// m has n limbs (odd), and the base is below m. `scratch` is 7 n + 3 limbs
+// (bytes: 14 n + 6), none of it the base, the exponent, m or out.
+
+pub fn bn_pow(base: i64, blen: i64, exp: i64, elen: i64, m: i64, n: i64, out: i64, scratch: i64) -> void {
+    var ninv: i64 = bn_ninv(m);
+    var r2: i64 = scratch;
+    var a: i64 = scratch + 2 * n;
+    var acc: i64 = scratch + 4 * n;
+    var mm: i64 = scratch + 6 * n;
+    var one: i64 = scratch + 8 * n;
+    var t: i64 = scratch + 10 * n;
+    var b: i64 = scratch + 14 * n + 4;
+    bn_zero(scratch, 7 * n + 3);
+    bn_neg(m, n, mm);
+    p_mem_write16(one, 1);
+    // R^2 modulo m: 2^(32 n) from 1 by 32 n doublings
+    p_mem_write16(r2, 1);
+    var i: i64 = 0;
+    while i < 32 * n {
+        bn_dbl(r2, m, mm, n);
+        i = i + 1;
+    }
+    // The base and the 1, both into the form times R
+    bn_from_be(base, blen, b);
+    bn_mont(b, r2, m, n, ninv, a, t);
+    bn_mont(one, r2, m, n, ninv, acc, t);
+    // The exponent's first byte that is not 0: its bits are walked from there
+    var first: i64 = -1;
+    i = 0;
+    while i < elen && first < 0 {
+        if p_mem_read8(exp + i) != 0 { first = i; }
+        i = i + 1;
+    }
+    if first < 0 {
+        bn_copy(one, out, n);
+        return;
+    }
+    // Bits are numbered from the first byte's top (0) to the last byte's bottom
+    var bit: i64 = first * 8;
+    while ((p_mem_read8(exp + first) >> (7 - (bit & 7))) & 1) == 0 {
+        bit = bit + 1;
+    }
+    while bit < elen * 8 {
+        var on: i64 = (p_mem_read8(exp + (bit >> 3)) >> (7 - (bit & 7))) & 1;
+        bn_mont(acc, acc, m, n, ninv, acc, t);
+        if on == 1 {
+            bn_mont(acc, a, m, n, ninv, acc, t);
+        }
+        bit = bit + 1;
+    }
+    // Out of the form times R
+    bn_mont(acc, one, m, n, ninv, out, t);
+}
+
+// a * b modulo m, into `out` as 2 n bytes (the first the most significant):
+// a and b as their bytes (below m), m as n limbs. `scratch` is 6 n + 1 limbs
+// (bytes: 12 n + 2), none of it a, b, m or out.
+pub fn bn_mulmod(a: i64, alen: i64, b: i64, blen: i64, m: i64, n: i64, out: i64, scratch: i64) -> void {
+    var ninv: i64 = bn_ninv(m);
+    var r2: i64 = scratch;
+    var x: i64 = scratch + 2 * n;
+    var y: i64 = scratch + 4 * n;
+    var mm: i64 = scratch + 6 * n;
+    var one: i64 = scratch + 8 * n;
+    var t: i64 = scratch + 10 * n;
+    bn_zero(scratch, 6 * n + 1);
+    bn_neg(m, n, mm);
+    p_mem_write16(one, 1);
+    // R^2 modulo m: 2^(32 n) from 1 by 32 n doublings
+    p_mem_write16(r2, 1);
+    var i: i64 = 0;
+    while i < 32 * n {
+        bn_dbl(r2, m, mm, n);
+        i = i + 1;
+    }
+    bn_from_be(a, alen, x);
+    bn_mont(x, r2, m, n, ninv, x, t);
+    bn_from_be(b, blen, y);
+    bn_mont(y, r2, m, n, ninv, y, t);
+    bn_mont(x, y, m, n, ninv, x, t);
+    // Out of the form times R
+    bn_mont(x, one, m, n, ninv, x, t);
+    bn_to_be(x, n, 2 * n, out);
+}
+
+// How many limbs a number of `len` bytes takes
+pub fn bn_limbs(len: i64) -> i64 {
+    return (len + 1) / 2;
+}

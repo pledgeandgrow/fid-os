@@ -1,9 +1,12 @@
 // kernel/net.fd — E1000 network driver + a small TCP/IP stack
 //
 // QEMU's E1000 NIC (vendor 0x8086, device 0x100e): BAR0 is the MMIO register
-// block; TX and RX use legacy descriptor rings. Everything is polled: the
-// NIC raises no interrupt, and net_poll() (called by the commands that wait
-// for the network) receives at most one frame per call.
+// block; TX and RX use legacy descriptor rings. The frames are taken by
+// polling — net_poll() (called by the commands that wait for the network)
+// receives at most one frame per call — and the card's interrupt (vector
+// 0x34: a frame came, the link changed) wakes whoever sleeps waiting, so
+// nothing waits longer than it needs to. The interrupt says the cause
+// taken and touches nothing else: a frame is handled outside it.
 //
 // Stack: Ethernet → ARP → IPv4 → ICMP, UDP (send only), TCP (active open)
 // Addresses: kernel/layout.fd ("E1000 and the network stack").
@@ -18,6 +21,12 @@ use capability;
 use vm;
 use isr;
 use rtl;
+use rtl8139;
+use ipv6;
+use wait;
+use intr;
+use netfilter;
+use pcapture;
 
 // ─── 16-bit memory access helpers (bare-metal has no p_mem_write16) ─────
 fn mem_write16(addr: i64, val: i64) {
@@ -140,6 +149,9 @@ pub var DNS_IP: i64 = 0x0A000203;        // 10.0.2.3
 
 pub var e1000_mmio_base: i64 = 0;
 pub var e1000_initialized: i64 = 0;
+var e1000_bus: i64 = 0;      // where the card is on the bus (for its interrupt)
+var e1000_dev: i64 = 0;
+var e1000_func: i64 = 0;
 pub var tx_next: i64 = 0;  // next TX descriptor to use
 pub var rx_next: i64 = 0;  // next RX descriptor to read
 
@@ -166,6 +178,9 @@ pub fn e1000_find() -> i64 {
             var bus: i64 = (packed_val >> 16) & 0xFF;
             var dev: i64 = (packed_val >> 8) & 0xFF;
             var func: i64 = packed_val & 0xFF;
+            e1000_bus = bus;
+            e1000_dev = dev;
+            e1000_func = func;
             // Read BAR0 (MMIO registers)
             var bar0: i64 = pci_config_read(bus, dev, func, 0x10);
             e1000_mmio_base = bar0 & 0xFFFFFFF0;  // mask type bits (memory BAR)
@@ -302,8 +317,14 @@ pub fn e1000_init() -> i64 {
     e1000_write_reg(E1000_REG_TDH0, 0);
     e1000_write_reg(E1000_REG_TDT0, 0);
 
+    // The address the card answers to: the one read from the EEPROM, written
+    // into the first receive-address register. From here on the card takes a
+    // unicast frame only when it is to this address, the broadcast, and the
+    // multicast groups. (UPE, "every unicast frame", is not set: macspoof
+    // changes this register, and that has to change what the card takes.)
+    e1000_set_rar0(E1000_MAC_ADDR);
     // Re-enable RX after ring is set up
-    e1000_write_reg(E1000_REG_RCTRL, E1000_RCTL_EN | E1000_RCTL_UPE | E1000_RCTL_MPE | E1000_RCTL_BAM | E1000_RCTL_SECRC);
+    e1000_write_reg(E1000_REG_RCTRL, E1000_RCTL_EN | E1000_RCTL_MPE | E1000_RCTL_BAM | E1000_RCTL_SECRC);
 
     tx_next = 0;
     rx_next = 0;
@@ -317,7 +338,11 @@ pub fn e1000_init() -> i64 {
 
 pub fn e1000_send_frame(dst_mac: i64, ethertype: i64, data: i64, data_len: i64) -> i64 {
     if e1000_initialized == 0 { return -1; }
+    // The firewall and the kill-switch (netfilter.fd): asked of every frame,
+    // whichever card sends it
+    if nf_frame_ok(ethertype) == 0 { return -1; }
     if e1000_initialized == 2 { return rtl_send_frame(dst_mac, ethertype, data, data_len); }
+    if e1000_initialized == 3 { return rtl8139_send_frame(dst_mac, ethertype, data, data_len); }
 
     var desc_off: i64 = E1000_TX_DESC_ADDR + tx_next * TX_DESC_SIZE;
     var buf_addr: i64 = E1000_TX_BUF_ADDR + tx_next * TX_BUFFER_SIZE;
@@ -344,6 +369,8 @@ pub fn e1000_send_frame(dst_mac: i64, ethertype: i64, data: i64, data_len: i64) 
         p_mem_write8(buf_addr + 14 + i, p_mem_read8(data + i));
         i = i + 1;
     }
+    // Kept if a capture runs (pcapture.fd): the frame as it goes out
+    pc_hook_out(buf_addr, total_len);
 
     // Pad to minimum frame size (60 bytes, 64 with CRC which NIC adds)
     while total_len < 60 {
@@ -397,6 +424,12 @@ pub fn e1000_poll_rx() -> i64 {
         rx_frame_len = rtl_rx_length();
         return 0;
     }
+    if e1000_initialized == 3 {
+        if rtl8139_poll_rx() != 0 { return -1; }
+        rx_frame_buf = rtl8139_rx_buffer();
+        rx_frame_len = rtl8139_rx_length();
+        return 0;
+    }
 
     var desc_off: i64 = E1000_RX_DESC_ADDR + rx_next * RX_DESC_SIZE;
     var status: i64 = p_mem_read8(desc_off + 12);
@@ -419,6 +452,53 @@ pub fn e1000_poll_rx() -> i64 {
     rx_next = (rx_next + 1) % NUM_RX_DESC;
 
     return 0;
+}
+
+// ─── The card's interrupt ─────────────────────────────────────────────────
+//
+// Whichever card the stack sends through (1: the E1000, 2: the RTL8168, 3:
+// the RTL8139C+) raises an interrupt — vector 0x34 — when a frame came, one
+// was sent, or the link changed. Here its cause is said taken (a card on a
+// line would raise it again at once otherwise), and whoever sleeps waiting
+// for the network is woken (wait.fd's count). The frame itself is taken by
+// the next poll: the stack is not run from an interrupt.
+
+pub var net_irqs: i64 = 0;            // how many came, for `net`
+pub var net_irq_how: i64 = 0;         // how they come: 0 none, 1 a message
+                                      // (MSI), 2 a message of a table's
+                                      // (MSI-X), 3 the card's line
+pub var net_irq_cause: i64 = 0;       // what the E1000 said last
+
+@interrupt(0x34) fn net_irq_handler() -> void {
+    net_irqs = net_irqs + 1;
+    if e1000_initialized == 1 {
+        // The cause, read: which clears it and lets the line go
+        net_irq_cause = e1000_read_reg(E1000_REG_ICR);
+    }
+    if e1000_initialized == 2 { rtl_ack(); }
+    if e1000_initialized == 3 { rtl8139_ack(); }
+    wait_wakes = wait_wakes + 1;
+    intr_eoi();
+}
+
+// The card's interrupts switched on, once the stack is ready to take them:
+// what the card is to say of is let through, and as it can it writes a
+// message to the processor (MSI, MSI-X) or raises its line, which intr.fd
+// routes (the line: the number the firmware left it, level through the I/O
+// APIC)
+fn net_irq_start() -> void {
+    var how: i64 = 0;
+    if e1000_initialized == 1 {
+        how = intr_device_enable(e1000_bus, e1000_dev, e1000_func, INTR_VEC_NIC);
+        if how >= 0 {
+            // Said of: a frame came (bit 0), the link changed (2), few
+            // buffers are left (4), a frame was lost for none (6)
+            e1000_write_reg(E1000_REG_IMS, 0x55);
+        }
+    }
+    if e1000_initialized == 2 { how = rtl_irq_start(); }
+    if e1000_initialized == 3 { how = rtl8139_irq_start(); }
+    net_irq_how = how;
 }
 
 // ─── ARP (Address Resolution Protocol) ──────────────────────────────────
@@ -596,6 +676,9 @@ pub fn ipv4_send(dst_ip: i64, proto: i64, data: i64, data_len: i64) -> i64 {
 // The same with the source address given (a DHCP exchange starts from
 // no address at all)
 pub fn ipv4_send_from(src_ip: i64, dst_ip: i64, proto: i64, data: i64, data_len: i64) -> i64 {
+    // The firewall and the kill-switch (netfilter.fd): asked before anything
+    // goes on the wire for this packet, an ARP request included
+    if nf_ipv4_ok(proto, data, dst_ip) == 0 { return -1; }
     // The destination MAC: broadcast for a broadcast address; else the ARP
     // cache's entry for the address that gets the packet next — the
     // destination itself when it is on our network, the gateway when it
@@ -631,7 +714,7 @@ pub fn ipv4_send_from(src_ip: i64, dst_ip: i64, proto: i64, data: i64, data_len:
     p_mem_write8(hdr + 3, total_len & 0xFF);
     p_mem_write8(hdr + 4, 0); p_mem_write8(hdr + 5, 0);  // ID
     p_mem_write8(hdr + 6, 0x40); p_mem_write8(hdr + 7, 0);  // flags: don't fragment
-    p_mem_write8(hdr + 8, 64);  // TTL
+    p_mem_write8(hdr + 8, ip_ttl_out);  // TTL (64, or what traceroute asks for)
     p_mem_write8(hdr + 9, proto);  // protocol
     p_mem_write8(hdr + 10, 0); p_mem_write8(hdr + 11, 0);  // checksum (fill later)
     // Source IP (big-endian)
@@ -662,6 +745,10 @@ pub fn ipv4_send_from(src_ip: i64, dst_ip: i64, proto: i64, data: i64, data_len:
 
 // ─── ICMP (Internet Control Message Protocol) ───────────────────────────
 // ICMP echo request/reply for ping
+
+// The time to live of the packets sent: 64, or 1, 2, 3... while traceroute
+// works (netapps2.fd)
+pub var ip_ttl_out: i64 = 64;
 
 pub fn icmp_send_echo(dst_ip: i64, seq: i64) -> i64 {
     // Build ICMP packet (8 bytes header + 32 bytes data)
@@ -697,11 +784,31 @@ pub fn icmp_send_echo(dst_ip: i64, seq: i64) -> i64 {
 // ICMP echo ID value (constant)
 pub const ICMP_ECHO_ID_VAL: i64 = 0x0001;
 
+// The last ICMP answer that came (11: a router saying a packet went too
+// far; 0: the echo's answer), who sent it, which sequence number it is
+// about, and the tick it came at: what traceroute waits for
+pub var icmp_last_type: i64 = -1;
+pub var icmp_last_src: i64 = 0;
+pub var icmp_last_seq: i64 = -1;
+pub var icmp_last_tick: i64 = 0;
+
 // Process received ICMP packet
 pub fn icmp_handle(buf: i64, len: i64) -> i64 {
     // Skip Ethernet (14) + IPv4 (20) headers
     var icmp: i64 = buf + 34;
     var icmp_type: i64 = p_mem_read8(icmp);
+
+    // Kept for traceroute (netapps2.fd)
+    if icmp_type == 0 || icmp_type == 11 {
+        var lseq: i64 = (p_mem_read8(icmp + 6) << 8) | p_mem_read8(icmp + 7);
+        // "Too far" carries the packet that was dropped: its sequence number
+        // is 8 (the message) + 20 (its header) + 6 from the message's start
+        if icmp_type == 11 && len >= 76 { lseq = (p_mem_read8(icmp + 34) << 8) | p_mem_read8(icmp + 35); }
+        icmp_last_type = icmp_type;
+        icmp_last_src = (p_mem_read8(buf + 26) << 24) | (p_mem_read8(buf + 27) << 16) | (p_mem_read8(buf + 28) << 8) | p_mem_read8(buf + 29);
+        icmp_last_seq = lseq;
+        icmp_last_tick = timer_ticks32();
+    }
 
     if icmp_type == 0 {
         // ICMP Echo Reply — ping reply received!
@@ -813,6 +920,10 @@ fn udp_keep(udp: i64, len: i64, src_ip: i64) -> void {
         if udp_ring == 0 { return; }
     }
     if len < 8 { return; }
+    // The firewall keeps where this datagram came from, so that the answer
+    // to it may go out (netfilter.fd)
+    nf_udp_in((p_mem_read8(udp + 2) << 8) | p_mem_read8(udp + 3), src_ip,
+              (p_mem_read8(udp) << 8) | p_mem_read8(udp + 1), 0);
     var n: i64 = len - 8;
     if n > 512 { n = 512; }
     if udp_ring_count >= UDP_RING_MAX {
@@ -931,6 +1042,8 @@ pub const TCP_ACK: i64 = 0x10;
 
 pub fn eth_handle_frame(buf: i64, len: i64) -> i64 {
     if len < 14 { return -1; }
+    // Kept if a capture runs (pcapture.fd)
+    pc_hook_in(buf, len);
 
     // Check ethertype (bytes 12-13, big-endian)
     var ethertype: i64 = (p_mem_read8(buf + 12) << 8) | p_mem_read8(buf + 13);
@@ -938,6 +1051,11 @@ pub fn eth_handle_frame(buf: i64, len: i64) -> i64 {
     if ethertype == 0x0806 {
         // ARP packet
         return arp_handle(buf, len);
+    }
+
+    if ethertype == 0x86DD {
+        // An IPv6 packet (ipv6.fd)
+        return ip6_handle_frame(buf, len);
     }
 
     if ethertype == 0x0800 {
@@ -1026,6 +1144,9 @@ pub fn net_idle_poll() -> void {
             more = 0;
         }
     }
+    // IPv6's own clock work: the watch for a duplicate address, a router
+    // asked again, an echo reply that waits (ipv6.fd)
+    ip6_idle_poll();
 }
 
 // ─── Ping: send ICMP echo and wait for reply ─────────────────────────────
@@ -1035,12 +1156,25 @@ pub fn net_idle_poll() -> void {
 pub fn net_ready() -> i64 {
     if e1000_initialized == 0 {
         if e1000_init() != 0 {
-            // No Intel card: a Realtek one, if that is what the machine
-            // has (marked 2: the rest of the stack asks the right one)
-            if rtl_init() != 0 { return -1; }
-            e1000_initialized = 2;
+            // No Intel card: a Realtek 8139C+ (marked 3), else the RTL8168
+            // (marked 2: the rest of the stack asks the right one)
+            if rtl8139_start() == 0 {
+                e1000_initialized = 3;
+            } else {
+                if rtl_init() != 0 { return -1; }
+                e1000_initialized = 2;
+            }
+        }
+        // The card is up: its interrupts can be taken now
+        net_irq_start();
+        // Asked for in STARTUP.TXT (`privacy yes`): another address for this start
+        if nf_boot_mac == 1 {
+            var p: i64 = nf_boot_mac_buf();
+            if p != 0 { net_set_mac(p); }
         }
     }
+    // The kill-switch was closed before the card came up: stopped again at once
+    if nf_mode == 2 { net_card_stop(); }
     return 0;
 }
 
@@ -1183,6 +1317,8 @@ pub fn cmd_net() -> void {
     if skip_net == 0 {
     if e1000_initialized == 2 {
         con_puts("Realtek RTL8168 (rtl says more about it)");
+    } else if e1000_initialized == 3 {
+        con_puts("Realtek RTL8139C+ (rtl8139 says more about it)");
     } else {
         con_putc(69); con_putc(49); con_putc(48); con_putc(48); con_putc(48); // "E1000"
         con_putc(32);
@@ -1200,7 +1336,7 @@ pub fn cmd_net() -> void {
     con_putc(77); con_putc(65); con_putc(67); con_putc(58); con_putc(32); // "MAC: "
     var i: i64 = 0;
     while i < 6 {
-        print_hex(p_mem_read8(E1000_MAC_ADDR + i));
+        print_hex8(p_mem_read8(E1000_MAC_ADDR + i));
         if i < 5 { con_putc(58); }  // ':'
         i = i + 1;
     }
@@ -1223,6 +1359,19 @@ pub fn cmd_net() -> void {
     con_puts("  Name server: ");
     print_ip(DNS_IP);
     con_putc(10);
+    if net_irq_how > 0 {
+        con_puts("Interrupts: ");
+        if net_irq_how == 1 { con_puts("a message (MSI)"); }
+        if net_irq_how == 2 { con_puts("a message of a table's (MSI-X)"); }
+        if net_irq_how == 3 { con_puts("the card's line, through the I/O APIC"); }
+        con_puts(" from the card wake the waits; ");
+        print_dec(net_irqs);
+        con_puts(" came so far\n");
+    } else {
+        con_puts("Interrupts: none from the card (why ");
+        print_dec(msi_why);
+        con_puts(")\n");
+    }
     }
 }
 
@@ -1457,6 +1606,14 @@ pub fn tcp_send_checked(dst_ip: i64, src_port: i64, dst_port: i64, seq: i64, ack
     return ipv4_send(dst_ip, 6, pkt, total_len);
 }
 
+// The address a packet for `ip` goes to next: the address itself when it is
+// on our network, the gateway's when it is not (ipv4_send's rule, for a
+// caller that has to resolve it first)
+pub fn net_next_hop(ip: i64) -> i64 {
+    if (ip & NETMASK) != (OUR_IP & NETMASK) { return GATEWAY_IP; }
+    return ip;
+}
+
 // Connect to a remote host (3-way handshake)
 pub fn tcp_connect(sid: i64, remote_ip: i64, remote_port: i64) -> i64 {
     if sid < 0 || sid >= TCP_SOCKET_MAX { return -1; }
@@ -1466,8 +1623,9 @@ pub fn tcp_connect(sid: i64, remote_ip: i64, remote_port: i64) -> i64 {
     p_mem_write32(base + 12, remote_port);
     p_mem_write32(base + 16, TCP_SYN_SENT);
     p_mem_write8(TCP_CONNECT_FLAG, 0);
-    // The SYN needs the destination's MAC: resolve it first
-    if net_resolve(remote_ip) == 0 {
+    // The SYN needs a MAC to go to: the destination's when it is on our
+    // network, the gateway's when it is not (ipv4_send's rule). Resolved first
+    if net_resolve(net_next_hop(remote_ip)) == 0 {
         p_mem_write32(base + 16, TCP_CLOSED);
         return -1;
     }
@@ -1628,6 +1786,17 @@ pub fn tcp_handle(buf: i64, len: i64, src_ip: i64) -> i64 {
                     if state == TCP_ESTABLISHED {
                         // Handle data
                         if data_len > 0 {
+                            // Only what is next in order is taken: a segment
+                            // the card lost on the way and the other side sent
+                            // again comes after what followed it, and so does
+                            // a repeat of one taken; neither is kept, and the
+                            // acknowledgement they wait for is sent back. Nor
+                            // is one taken while the one before it is still
+                            // unread (the buffer holds one): it comes again.
+                            if seq != p_mem_read32(base + 24) || p_mem_read8(TCP_RECV_FLAG) == 1 {
+                                tcp_send_checked(remote_ip, local_port, remote_port, p_mem_read32(base + 20), p_mem_read32(base + 24), TCP_ACK, 0, 0);
+                                return 0;
+                            }
                             // Store received data in the socket's recv buffer
                             var recv_buf: i64 = p_mem_read32(base + 28);
                             var copy_len: i64 = data_len;
@@ -1823,4 +1992,70 @@ pub fn cmd_capnet() -> void {
     con_putc(114); con_putc(101); con_putc(118); con_putc(61);
     print_dec(r4);
     con_putc(10);
+}
+
+// ─── The card's address, and the kill-switch ──────────────────────────────
+
+// The first receive-address register (RAL0, RAH0) set to the six bytes at
+// `mac`: the address the card answers to. The low word holds the first four
+// bytes; the high word the last two, and the bit that makes it valid.
+fn e1000_set_rar0(mac: i64) -> void {
+    var lo: i64 = p_mem_read8(mac) | (p_mem_read8(mac + 1) << 8) | (p_mem_read8(mac + 2) << 16) | (p_mem_read8(mac + 3) << 24);
+    var hi: i64 = p_mem_read8(mac + 4) | (p_mem_read8(mac + 5) << 8) | 0x80000000;
+    e1000_write_reg(E1000_REG_RAL0, lo);
+    e1000_write_reg(E1000_REG_RAH0, hi);
+}
+
+// The card's address changed (0), when it is an E1000 that is up; else -1
+pub fn e1000_set_mac(mac: i64) -> i64 {
+    if e1000_initialized != 1 { return -1; }
+    e1000_set_rar0(mac);
+    return 0;
+}
+
+// Which card sends for the stack: 0 none, 1 the E1000, 2 the RTL8168, 3 the 8139
+pub fn net_card_present() -> i64 {
+    return e1000_initialized;
+}
+
+// The address of the card that sends, and the stack's own copy of it
+// (LM_NET_MAC: what frames are given as their source), changed together.
+// 0, or -1 when no card is up or the card would not take it.
+pub fn net_set_mac(mac: i64) -> i64 {
+    var r: i64 = -1;
+    if e1000_initialized == 1 { r = e1000_set_mac(mac); }
+    else if e1000_initialized == 2 { r = rtl_set_mac(mac); }
+    else if e1000_initialized == 3 { r = rtl8139_set_mac(mac); }
+    if r != 0 { return r; }
+    var i: i64 = 0;
+    while i < 6 {
+        p_mem_write8(LM_NET_MAC + i, p_mem_read8(mac + i));
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The kill-switch at the card: its transmitter and receiver stopped, so that
+// nothing leaves and nothing enters, whichever way it is asked. And started
+// again. Nothing is done for a card that is not up.
+pub fn net_card_stop() -> void {
+    if e1000_initialized == 1 {
+        e1000_write_reg(E1000_REG_RCTRL, e1000_read_reg(E1000_REG_RCTRL) & ~E1000_RCTL_EN);
+        e1000_write_reg(E1000_REG_TCTRL, e1000_read_reg(E1000_REG_TCTRL) & ~E1000_TCTL_EN);
+    } else if e1000_initialized == 2 {
+        rtl_stop();
+    } else if e1000_initialized == 3 {
+        rtl8139_stop();
+    }
+}
+
+pub fn net_card_start() -> void {
+    if e1000_initialized == 1 {
+        e1000_write_reg(E1000_REG_RCTRL, e1000_read_reg(E1000_REG_RCTRL) | E1000_RCTL_EN);
+        e1000_write_reg(E1000_REG_TCTRL, e1000_read_reg(E1000_REG_TCTRL) | E1000_TCTL_EN);
+    } else if e1000_initialized == 2 {
+        rtl_start();
+    } else if e1000_initialized == 3 {
+        rtl8139_resume();
+    }
 }

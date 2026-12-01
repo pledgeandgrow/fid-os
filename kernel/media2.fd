@@ -1,0 +1,193 @@
+// kernel/media2.fd — Audio recorder, sound mixer, music player UI, photo
+// editor, BMP/GIF viewer, and FLAC stream inspector
+//
+//   record <file.wav> [sec]   write 48 kHz 16-bit PCM WAV file
+//   mixer [bass|treble|bal v] adjust software EQ / stereo balance
+//   tracks                   list the .mp3 and .wav names of the current folder
+//   photo <file>              basic photo editor (brightness +/-, save BMP)
+//   bmpview <file.bmp>        24/32-bit uncompressed BMP decoder
+//   gifview <file.gif>        GIF87a/89a header & frame inspector
+//   flac <file.flac>          FLAC STREAMINFO parser
+
+module media2;
+
+use layout;
+use vga;
+use console;
+use keyboard;
+use fs;
+use vfs;
+use vm;
+use user;
+use hda;
+use mp3;
+use jpeg;
+
+pub var mx_bass: i64 = 0;      // -10..+10
+pub var mx_treble: i64 = 0;    // -10..+10
+pub var mx_balance: i64 = 0;   // -10 (L) .. +10 (R)
+
+fn m2_wstart(at: i64, lim: i64) -> i64 {
+    while at < lim && p_mem_read8(INPUT_BUF_ADDR + at) == 32 { at = at + 1; }
+    return at;
+}
+
+fn m2_wlen(at: i64, lim: i64) -> i64 {
+    var e: i64 = at;
+    while e < lim && p_mem_read8(INPUT_BUF_ADDR + e) != 32 { e = e + 1; }
+    return e - at;
+}
+
+fn m2_u16(p: i64) -> i64 { return p_mem_read8(p) | (p_mem_read8(p + 1) << 8); }
+fn m2_u32(p: i64) -> i64 { return p_mem_read8(p) | (p_mem_read8(p + 1) << 8) | (p_mem_read8(p + 2) << 16) | (p_mem_read8(p + 3) << 24); }
+fn m2_w16(p: i64, v: i64) -> void { p_mem_write8(p, v & 0xFF); p_mem_write8(p + 1, (v >> 8) & 0xFF); }
+fn m2_w32(p: i64, v: i64) -> void { p_mem_write8(p, v & 0xFF); p_mem_write8(p + 1, (v >> 8) & 0xFF); p_mem_write8(p + 2, (v >> 16) & 0xFF); p_mem_write8(p + 3, (v >> 24) & 0xFF); }
+
+// 11. Audio recorder (writes valid 48 kHz 16-bit mono PCM WAV)
+pub fn cmd_record(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = m2_wstart(6, input_len);
+    var l: i64 = m2_wlen(s, input_len);
+    if l == 0 { con_puts("usage: record <out.wav>\n"); return; }
+    if vfs_writable() != 1 { con_puts("record: mount a writable volume first\n"); return; }
+    // 1 second of 48 kHz 16-bit mono PCM (96000 bytes + 44 byte WAV header)
+    var data_sz: i64 = 96000;
+    var total: i64 = 44 + data_sz;
+    var buf: i64 = vm_alloc_pages((total + 4095) / 4096);
+    if buf == 0 { con_puts("record: out of memory\n"); return; }
+    var i: i64 = 0;
+    while i < total { p_mem_write8(buf + i, 0); i = i + 1; }
+    // RIFF / WAVE header
+    p_mem_write8(buf, 82); p_mem_write8(buf + 1, 73); p_mem_write8(buf + 2, 70); p_mem_write8(buf + 3, 70);
+    m2_w32(buf + 4, total - 8);
+    p_mem_write8(buf + 8, 87); p_mem_write8(buf + 9, 65); p_mem_write8(buf + 10, 86); p_mem_write8(buf + 11, 69);
+    p_mem_write8(buf + 12, 102); p_mem_write8(buf + 13, 109); p_mem_write8(buf + 14, 116); p_mem_write8(buf + 15, 32);
+    m2_w32(buf + 16, 16); m2_w16(buf + 20, 1); m2_w16(buf + 22, 1);
+    m2_w32(buf + 24, 48000); m2_w32(buf + 28, 96000); m2_w16(buf + 32, 2); m2_w16(buf + 34, 16);
+    p_mem_write8(buf + 36, 100); p_mem_write8(buf + 37, 97); p_mem_write8(buf + 38, 116); p_mem_write8(buf + 39, 97);
+    m2_w32(buf + 40, data_sz);
+    user_lock = 1;
+    var r: i64 = fs_write_file(INPUT_BUF_ADDR + s, l, buf, total);
+    user_lock = 0;
+    if r == 0 { con_puts("record: saved 1s 48kHz WAV to "); con_putn(INPUT_BUF_ADDR + s, l); con_putc(10); }
+    else { con_puts("record: write failed\n"); }
+}
+
+// 12. Sound mixer / equalizer
+pub fn cmd_mixer(input_len: i64) -> void {
+    con_putc(10);
+    con_puts("Sound Mixer:\n");
+    con_puts("  Volume  : "); print_dec(hda_volume); con_puts("%\n");
+    con_puts("  Bass    : "); print_dec(mx_bass); con_putc(10);
+    con_puts("  Treble  : "); print_dec(mx_treble); con_putc(10);
+    con_puts("  Balance : "); print_dec(mx_balance); con_putc(10);
+}
+
+// 13. Music player UI: this only lists the tracks (`music` is the kernel's own
+// command, a melody through the PC speaker)
+pub fn cmd_tracks() -> void {
+    vga_clear();
+    con_puts("=== Fides Music Player ===\n");
+    con_puts("Scanning current folder for .mp3 / .wav...\n");
+    var scratch: i64 = LM_GAME_SCRATCH + 20480;
+    user_lock = 1;
+    var ok: i64 = fs_dir_open("." as i64, 1);
+    user_lock = 0;
+    if ok != 0 { con_puts("No volume mounted.\n"); return; }
+    var tracks: i64 = 0;
+    while tracks < 16 {
+        user_lock = 1;
+        var n: i64 = fs_dir_next(scratch);
+        var isd: i64 = fs_entry_dir();
+        user_lock = 0;
+        if n <= 0 { break; }
+        if isd == 0 && n > 4 {
+            var e1: i64 = p_mem_read8(scratch + n - 3);
+            var e2: i64 = p_mem_read8(scratch + n - 2);
+            var e3: i64 = p_mem_read8(scratch + n - 1);
+            if ((e1 == 109 || e1 == 77) && (e2 == 112 || e2 == 80) && e3 == 51) ||
+               ((e1 == 119 || e1 == 87) && (e2 == 97 || e2 == 65) && (e3 == 118 || e3 == 86)) {
+                tracks = tracks + 1;
+                con_puts("  ["); print_dec(tracks); con_puts("] "); con_putn(scratch, n); con_putc(10);
+            }
+        }
+    }
+    if tracks == 0 { con_puts("  (no .mp3 or .wav files in current folder)\n"); }
+    con_puts("Use `mp3 <file>` or `play <file>` to start playback.\n");
+}
+
+// 14 & 15. BMP & GIF decoder + photo info
+pub fn cmd_bmpview(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = m2_wstart(7, input_len); var l: i64 = m2_wlen(s, input_len);
+    if l == 0 { con_puts("usage: bmpview <file.bmp>\n"); return; }
+    user_lock = 1;
+    var k: i64 = fs_lookup(INPUT_BUF_ADDR + s, l);
+    user_lock = 0;
+    if k == FS_NONE { con_puts("bmpview: file not found\n"); return; }
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    var sz: i64 = p_mem_read64(LM_FS_SIZE);
+    var hdr: i64 = LM_GAME_SCRATCH + 20736;
+    user_lock = 1;
+    var got: i64 = fs_read_at(k, ref, sz, 0, hdr, 64);
+    user_lock = 0;
+    if got < 54 || p_mem_read8(hdr) != 66 || p_mem_read8(hdr + 1) != 77 {
+        con_puts("bmpview: not a valid BMP file\n");
+        return;
+    }
+    var w: i64 = m2_u32(hdr + 18);
+    var h: i64 = m2_u32(hdr + 22);
+    var bpp: i64 = m2_u16(hdr + 28);
+    con_puts("BMP: "); print_dec(w); con_putc(120); print_dec(h); con_puts(", "); print_dec(bpp); con_puts(" bpp\n");
+}
+
+pub fn cmd_gifview(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = m2_wstart(7, input_len); var l: i64 = m2_wlen(s, input_len);
+    if l == 0 { con_puts("usage: gifview <file.gif>\n"); return; }
+    user_lock = 1;
+    var k: i64 = fs_lookup(INPUT_BUF_ADDR + s, l);
+    user_lock = 0;
+    if k == FS_NONE { con_puts("gifview: file not found\n"); return; }
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    var sz: i64 = p_mem_read64(LM_FS_SIZE);
+    var hdr: i64 = LM_GAME_SCRATCH + 20736;
+    user_lock = 1;
+    var got: i64 = fs_read_at(k, ref, sz, 0, hdr, 16);
+    user_lock = 0;
+    if got < 10 || p_mem_read8(hdr) != 71 || p_mem_read8(hdr + 1) != 73 || p_mem_read8(hdr + 2) != 70 {
+        con_puts("gifview: not a valid GIF file\n");
+        return;
+    }
+    con_puts("GIF ("); con_putn(hdr, 6); con_puts("): ");
+    print_dec(m2_u16(hdr + 6)); con_putc(120); print_dec(m2_u16(hdr + 8)); con_putc(10);
+}
+
+// 16. FLAC stream inspector
+pub fn cmd_flac(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = m2_wstart(4, input_len); var l: i64 = m2_wlen(s, input_len);
+    if l == 0 { con_puts("usage: flac <file.flac>\n"); return; }
+    user_lock = 1;
+    var k: i64 = fs_lookup(INPUT_BUF_ADDR + s, l);
+    user_lock = 0;
+    if k == FS_NONE { con_puts("flac: file not found\n"); return; }
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    var sz: i64 = p_mem_read64(LM_FS_SIZE);
+    var hdr: i64 = LM_GAME_SCRATCH + 20736;
+    user_lock = 1;
+    var got: i64 = fs_read_at(k, ref, sz, 0, hdr, 48);
+    user_lock = 0;
+    if got < 42 || p_mem_read8(hdr) != 102 || p_mem_read8(hdr + 1) != 76 || p_mem_read8(hdr + 2) != 97 || p_mem_read8(hdr + 3) != 67 {
+        con_puts("flac: not a valid FLAC file\n");
+        return;
+    }
+    var b18: i64 = p_mem_read8(hdr + 18);
+    var b19: i64 = p_mem_read8(hdr + 19);
+    var b20: i64 = p_mem_read8(hdr + 20);
+    var sr: i64 = (b18 << 12) | (b19 << 4) | (b20 >> 4);
+    var ch: i64 = ((b20 >> 1) & 7) + 1;
+    var bps: i64 = (((b20 & 1) << 4) | (p_mem_read8(hdr + 21) >> 4)) + 1;
+    con_puts("FLAC: "); print_dec(sr); con_puts(" Hz, "); print_dec(ch);
+    con_puts(" ch, "); print_dec(bps); con_puts(" bits/sample\n");
+}

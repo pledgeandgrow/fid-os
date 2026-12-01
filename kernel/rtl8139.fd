@@ -1,0 +1,688 @@
+// kernel/rtl8139.fd -- Realtek RTL8139C+ Ethernet, in its "C+" mode
+//
+// The 8139C+ (PCI 10EC:8139) is the Realtek card QEMU has a model of. Its
+// registers are a window of 256 I/O ports (its first BAR).
+//
+// In C+ mode the card works much as the RTL8168 does (rtl.fd): two rings of
+// 16-byte descriptors in memory, one of frames to send, one of buffers for
+// frames received. A descriptor has an "owner" bit: software sets it to hand
+// a descriptor to the card, the card clears it when it is done.
+//
+// What the card does, as QEMU's model of it (hw/net/rtl8139.c, v8.2.2) has it:
+//
+//   Sending. The ring's address is in TSAD0 and TSAD1 (0x20 and 0x24: the
+//   low and the high word). A descriptor is [flags:4][VLAN tag:4][buffer
+//   address:8]; the flags are OWN, EOR (the end of the ring), FS and LS (the
+//   first and the last segment of a frame) and the frame's length in bits
+//   0-15. A write of 0x40 to TxPoll (0xD9) makes the card walk the ring from
+//   where it stopped, sending a frame for each descriptor that has OWN and
+//   clearing OWN, until it finds one without. It needs the transmitter on
+//   (ChipCmd, 0x37, bit 2) and the C+ transmitter on (CpCmd, 0xE0, bit 0);
+//   and a transmit configuration written while the transmitter is off is
+//   not taken at all.
+//
+//   Receiving. The ring's address is in RDSAR (0xE4 and 0xE8: the low and
+//   the high word). There are no head and tail registers as on the RTL8168
+//   and no status header before a packet: the card walks the ring by itself
+//   and wraps at the descriptor that has EOR. A receive descriptor is
+//   [OWN, EOR, the buffer's size in bits 0-12:4][VLAN:4][buffer address:8].
+//   For a frame the card writes the frame and a 4-byte checksum after it
+//   into the buffer, writes the descriptor back without OWN but with FS, LS
+//   and a length that counts the checksum, and moves on to the next one. A
+//   frame that finds its descriptor without OWN, or with too small a
+//   buffer, is dropped (RxMissed counts it): a descriptor must be handed
+//   back before the card comes round to it again.
+//
+//   C+ mode is on once CpCmd has its bit 1 (the C+ receiver); the receiver
+//   needs ChipCmd bit 3 as well. With ChipCmd bit 3 on and the C+ receiver
+//   off, the card receives the old way, into one buffer whose address is 0
+//   after a reset: so the C+ bits come first.
+//
+// The stack polls this driver for what it asks of a card: send a frame, say
+// whether one arrived. The card's interrupt (a frame came, one was sent,
+// the link changed) is let through too, when its line can be routed: net.fd
+// takes it, and it wakes whoever sleeps waiting for the network. It takes no
+// page of the page pool: its rings and buffers are in LM_RTL8139.
+//
+// Verified in QEMU's rtl8139: the whole IPv4 stack over it (DHCP, DNS, ping,
+// TCP, UDP). Not run on a real card. The steps the emulator does not model
+// are marked "not in the emulator" below. `rtl8139` says what the card
+// answered at each step, which is the first thing to read on real hardware.
+
+module rtl8139;
+
+use layout;
+use console;
+use pci;
+use wait;
+use intr;
+
+// Registers (offsets from the base of the ports)
+const r8_MAC: i64 = 0x00;             // the address, 6 bytes
+const r8_MAR: i64 = 0x08;             // the multicast hash, 8 bytes
+const r8_TXADDR: i64 = 0x20;          // the send ring's address: low word, then high (0x24)
+const r8_CHIPCMD: i64 = 0x37;
+const r8_INTRMASK: i64 = 0x3C;        // 16 bits
+const r8_INTRSTATUS: i64 = 0x3E;      // 16 bits: a write of 1 clears a bit
+const r8_TXCONFIG: i64 = 0x40;
+const r8_RXCONFIG: i64 = 0x44;
+const r8_RXMISSED: i64 = 0x4C;        // 24 bits: a write clears them
+const r8_CFG9346: i64 = 0x50;         // 0xC0 lets the configuration be written, 0x00 locks it
+const r8_CONFIG1: i64 = 0x52;
+const r8_HLTCLK: i64 = 0x5B;          // 'R' runs the clock, 'H' halts it
+const r8_REVISION: i64 = 0x5E;        // 0x20 and up: a C+
+const r8_BMCR: i64 = 0x62;            // the PHY's control, 16 bits
+const r8_BMSR: i64 = 0x64;            // the PHY's status, 16 bits
+const r8_NWAYADVERT: i64 = 0x66;      // what the PHY offers, 16 bits
+const r8_TXPOLL: i64 = 0xD9;          // 0x40: go and look at the send ring
+const r8_CPCMD: i64 = 0xE0;           // the C+ command, 16 bits
+const r8_RXRING: i64 = 0xE4;          // the receive ring's address: low word, then high (0xE8)
+
+// The chip's command byte
+const r8_CMD_RESET: i64 = 0x10;       // a write: everything as after power-on (the bit clears itself)
+const r8_CMD_RX: i64 = 0x08;
+const r8_CMD_TX: i64 = 0x04;
+// The C+ command
+const r8_CPLUS_TX: i64 = 0x0001;
+const r8_CPLUS_RX: i64 = 0x0002;
+// A descriptor's first word
+const r8_OWN: i64 = 0x80000000;       // the card's until it clears it
+const r8_EOR: i64 = 0x40000000;
+const r8_FS: i64 = 0x20000000;
+const r8_LS: i64 = 0x10000000;
+const r8_RX_CRC: i64 = 0x00040000;    // received with a wrong checksum
+const r8_RX_RUNT: i64 = 0x00080000;   // received shorter than 64 bytes
+const r8_RX_LEN: i64 = 0x1FFF;        // received: the length, checksum included
+const r8_TX_ERR: i64 = 0x03F00000;    // sent with an error (bits 20-25)
+// What says it is a C+: bits 30-26 and 23 of the transmit configuration,
+// their pattern as the Linux driver reads it: HW_REVID(1, 1, 1, 0, 1, 1, 0)
+const r8_VERSION_MASK: i64 = 0x7C800000;
+const r8_VERSION_CPLUS: i64 = 0x74800000;
+// The PHY's status: the link is up, the negotiation is over
+const r8_PHY_LINK: i64 = 0x0024;
+
+// How long the card may take, in milliseconds
+const r8_RESET_MS: i64 = 100;         // its reset to end
+const r8_TX_MS: i64 = 1000;           // a frame to be sent
+const r8_LINK_MS: i64 = 3000;         // its PHY to settle on a link
+
+// The rings and their buffers, in the driver's own range (kernel/layout.fd)
+const r8_RX_RING: i64 = LM_RTL8139;          // 32 descriptors of 16 bytes
+const r8_TX_RING: i64 = LM_RTL8139 + 0x400;  // 8 descriptors of 16 bytes
+const r8_TX_BUFS: i64 = LM_RTL8139 + 0x800;  // 8 frames of 1536 bytes
+const r8_MACBUF: i64 = LM_RTL8139 + 0x3800;  // 6 bytes: the address as the card gives it
+const r8_RX_BUFS: i64 = LM_RTL8139 + 0x4000; // 32 frames of 1536 bytes, to the range's end
+const r8_RX_DESCS: i64 = 32;
+const r8_TX_DESCS: i64 = 8;
+const r8_BUF_SIZE: i64 = 1536;        // a longest frame, the checksum, and room to spare
+
+pub var r8_ready: i64 = 0;            // 1: the card is up
+pub var r8_why: i64 = 0;              // the step where the start stopped, for `rtl8139`
+var r8_last: i64 = 0;                 // what a register read when it stopped
+var r8_bus: i64 = 0;
+var r8_dev: i64 = 0;
+var r8_func: i64 = 0;
+var r8_io: i64 = 0;                   // the base of its ports
+var r8_rev: i64 = 0;                  // its PCI revision
+var r8_attached: i64 = 0;             // the stack sends through it
+var r8_tx_cur: i64 = 0;               // the next send descriptor (the card keeps the same count)
+var r8_rx_cur: i64 = 0;               // the next receive descriptor to look at
+var r8_rx_holding: i64 = 0;           // 1: the frame of descriptor r8_rx_held is out
+var r8_rx_held: i64 = 0;
+var r8_rx_len: i64 = 0;
+var r8_rx_buf: i64 = 0;
+var r8_tx_ok: i64 = 0;
+var r8_tx_late: i64 = 0;              // frames the card did not send in time
+var r8_tx_err: i64 = 0;               // frames it sent with an error
+var r8_rx_ok: i64 = 0;
+var r8_rx_bad: i64 = 0;               // frames that came in wrong
+
+// The registers are of 8, 16 and 32 bits
+fn r8_w8(reg: i64, value: i64) -> void { p_outb(r8_io + reg, value); }
+fn r8_r8(reg: i64) -> i64 { return p_inb(r8_io + reg); }
+fn r8_w16(reg: i64, value: i64) -> void { p_outw(r8_io + reg, value); }
+fn r8_r16(reg: i64) -> i64 { return p_inw(r8_io + reg); }
+fn r8_w32(reg: i64, value: i64) -> void { p_outl(r8_io + reg, value); }
+fn r8_r32(reg: i64) -> i64 { return p_inl(r8_io + reg); }
+
+fn r8_copy(dst: i64, src: i64, len: i64) -> void {
+    var i: i64 = 0;
+    while i < len {
+        p_mem_write8(dst + i, p_mem_read8(src + i));
+        i = i + 1;
+    }
+}
+
+fn r8_zero(at: i64, len: i64) -> void {
+    var i: i64 = 0;
+    while i < len {
+        p_mem_write8(at + i, 0);
+        i = i + 1;
+    }
+}
+
+// ─── Start ───────────────────────────────────────────────────────────────
+
+// Find the card in the PCI table (pci.fd). 0, or -1.
+fn r8_find() -> i64 {
+    var i: i64 = 0;
+    while i < pci_device_count {
+        var idx: i64 = i * 16;
+        if p_mem_read64(PCI_TABLE + idx) == 0x10EC {
+            var packed_val: i64 = p_mem_read64(PCI_TABLE + idx + 8);
+            if ((packed_val >> 48) & 0xFFFF) == 0x8139 {
+                r8_bus = (packed_val >> 16) & 0xFF;
+                r8_dev = (packed_val >> 8) & 0xFF;
+                r8_func = packed_val & 0xFF;
+                return 0;
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// Out of a sleep state the system that ran before may have left the card in:
+// the power-management capability (its id is 1) has a control register whose
+// low two bits are the state, 0 awake. (Not in the emulator: its card has no
+// capabilities, and nothing of this runs there.)
+fn r8_wake() -> void {
+    // Bit 4 of the status word says there is a capability list; the byte at
+    // 0x34 says where the first one is (0: there is none)
+    if (pci_config_read(r8_bus, r8_dev, r8_func, 6) & 0x10) == 0 { return; }
+    var at: i64 = pci_config_read(r8_bus, r8_dev, r8_func, 0x34) & 0xFC;
+    var steps: i64 = 0;
+    while at >= 0x40 && steps < 48 {
+        var head: i64 = pci_config_read(r8_bus, r8_dev, r8_func, at);
+        if (head & 0xFF) == 1 {
+            var control: i64 = pci_config_read(r8_bus, r8_dev, r8_func, at + 4);
+            if (control & 3) != 0 {
+                pci_config_write(r8_bus, r8_dev, r8_func, at + 4, control & 0xFFFFFFFC);
+                // The change of state takes its time
+                wait_ms(10);
+            }
+        }
+        at = (head >> 8) & 0xFC;
+        steps = steps + 1;
+    }
+}
+
+// The card's I/O window (its first BAR) and bus mastering. 0, or -1.
+fn r8_pci() -> i64 {
+    var bar: i64 = pci_config_read(r8_bus, r8_dev, r8_func, 0x10);
+    r8_last = bar;
+    // Bit 0 says I/O; bit 1 is reserved
+    if (bar & 1) == 0 { return -1; }
+    r8_io = bar & 0xFFFFFFFC;
+    if r8_io == 0 { return -1; }
+    var command: i64 = pci_config_read(r8_bus, r8_dev, r8_func, 4);
+    // The window is open to the ports, and the card may be a bus master
+    pci_config_write(r8_bus, r8_dev, r8_func, 4, command | 0x05);
+    r8_last = pci_config_read(r8_bus, r8_dev, r8_func, 4);
+    if (r8_last & 0x05) != 0x05 { return -1; }
+    // A bus master whose latency timer the firmware left at 0 gets 64 clock
+    // cycles (the second byte of the word at 0x0C)
+    var timers: i64 = pci_config_read(r8_bus, r8_dev, r8_func, 0x0C);
+    if ((timers >> 8) & 0xFF) == 0 {
+        pci_config_write(r8_bus, r8_dev, r8_func, 0x0C, timers | (64 << 8));
+    }
+    return 0;
+}
+
+// Hand receive descriptor `idx` to the card: the owner bit, the end-of-ring
+// mark on the last one, the buffer's size and its address.
+fn r8_rx_arm(idx: i64) -> void {
+    var d: i64 = r8_RX_RING + idx * 16;
+    var flags: i64 = r8_OWN | r8_BUF_SIZE;
+    if idx == r8_RX_DESCS - 1 { flags = flags | r8_EOR; }
+    p_mem_write32(d + 4, 0);
+    p_mem_write32(d + 8, r8_RX_BUFS + idx * r8_BUF_SIZE);
+    p_mem_write32(d + 12, 0);
+    // The flags last: with them the descriptor is the card's
+    p_mem_write32(d, flags);
+}
+
+// Both rings as the card is to find them: every send descriptor the host's,
+// every receive one handed over
+fn r8_rings() -> void {
+    var i: i64 = 0;
+    while i < r8_TX_DESCS {
+        p_mem_write64(r8_TX_RING + i * 16, 0);
+        p_mem_write64(r8_TX_RING + i * 16 + 8, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < r8_RX_DESCS {
+        r8_rx_arm(i);
+        i = i + 1;
+    }
+}
+
+// The link. If the PHY has not settled (it may have been left asleep), it is
+// asked to negotiate again, and waited for up to three seconds.
+fn r8_link() -> void {
+    // The register's bits are latched low: a first read, then the one that counts
+    r8_r16(r8_BMSR);
+    if (r8_r16(r8_BMSR) & r8_PHY_LINK) == r8_PHY_LINK { return; }
+    // Everything the PHY can do, then: negotiate again
+    r8_w16(r8_NWAYADVERT, 0x05E1);
+    r8_w16(r8_BMCR, 0x1200);
+    var dl: i64 = wait_begin(r8_LINK_MS);
+    while (r8_r16(r8_BMSR) & r8_PHY_LINK) != r8_PHY_LINK {
+        if wait_step(dl) != 0 { return; }
+    }
+}
+
+// Everything after the reset, up to going: the rings, the PHY, the
+// configuration. 0, or -1 when a register did not keep what it was given.
+fn r8_setup() -> i64 {
+    r8_w8(r8_CFG9346, 0xC0);
+    // No power management of its own, no data from its serial ROM
+    r8_w8(r8_CONFIG1, r8_r8(r8_CONFIG1) & 0xFC);
+    r8_rings();
+    r8_tx_cur = 0;
+    r8_rx_cur = 0;
+    r8_rx_holding = 0;
+    r8_link();
+    // Every multicast group let through (the filter is a hash: all ones)
+    var i: i64 = 0;
+    while i < 8 {
+        r8_w8(r8_MAR + i, 0xFF);
+        i = i + 1;
+    }
+    r8_w32(r8_TXADDR, r8_TX_RING);
+    r8_w32(r8_TXADDR + 4, 0);
+    r8_w32(r8_RXRING, r8_RX_RING);
+    r8_w32(r8_RXRING + 4, 0);
+    // The transmitter on first: off, it would not take its configuration
+    r8_w8(r8_CHIPCMD, r8_CMD_TX);
+    // Sending: the longest gap between frames (9.6 us, the standard's),
+    // as much as the FIFO takes at a time, eight retries
+    r8_w32(r8_TXCONFIG, (3 << 24) | (7 << 8) | (8 << 4));
+    // Receiving: whole frames in the FIFO, the same bursts; for frames to
+    // this address, to the broadcast address and to the multicast groups
+    r8_w32(r8_RXCONFIG, (7 << 13) | (7 << 8) | 0x0E);
+    // Go: the C+ transmitter and receiver first, then the receiver itself
+    r8_w16(r8_CPCMD, r8_CPLUS_TX | r8_CPLUS_RX);
+    r8_w8(r8_CHIPCMD, r8_CMD_TX | r8_CMD_RX);
+    r8_w8(r8_CFG9346, 0x00);
+    r8_w16(r8_INTRSTATUS, 0xFFFF);
+    r8_w32(r8_RXMISSED, 0);
+    // Did it all stay?
+    if (r8_r8(r8_CHIPCMD) & (r8_CMD_TX | r8_CMD_RX)) != (r8_CMD_TX | r8_CMD_RX) { return -1; }
+    if r8_r16(r8_CPCMD) != (r8_CPLUS_TX | r8_CPLUS_RX) { return -1; }
+    if r8_r32(r8_TXADDR) != r8_TX_RING { return -1; }
+    if r8_r32(r8_TXADDR + 4) != 0 { return -1; }
+    if r8_r32(r8_RXRING) != r8_RX_RING { return -1; }
+    if r8_r32(r8_RXRING + 4) != 0 { return -1; }
+    return 0;
+}
+
+// Find the card, reset it, and start it with its rings. Returns 0, or -1
+// with `r8_why` saying where:
+//   1  there is no such card
+//   2  its I/O window could not be opened
+//   3  its reset did not end
+//   4  it is not a C+
+//   5  a register did not keep what it was given
+pub fn rtl8139_init() -> i64 {
+    if r8_ready == 1 { return 0; }
+    r8_ready = 0;
+    r8_attached = 0;
+    r8_why = 0;
+    if r8_find() != 0 { r8_why = 1; return -1; }
+    r8_wake();
+    if r8_pci() != 0 { r8_why = 2; return -1; }
+    // Its revision is the first byte at 0x08 (the class code follows it)
+    r8_rev = pci_config_read(r8_bus, r8_dev, r8_func, 8) & 0xFF;
+    // Reset, and waited for (the bit clears itself)
+    r8_w8(r8_CHIPCMD, r8_CMD_RESET);
+    var dl: i64 = wait_begin(r8_RESET_MS);
+    r8_last = r8_r8(r8_CHIPCMD);
+    while (r8_last & r8_CMD_RESET) != 0 {
+        if wait_step(dl) != 0 { r8_why = 3; return -1; }
+        r8_last = r8_r8(r8_CHIPCMD);
+    }
+    // Every status cleared; none let through yet (rtl8139_irq_start lets
+    // them through once the stack is ready for the interrupt). The clock runs
+    r8_w16(r8_INTRMASK, 0);
+    r8_w16(r8_INTRSTATUS, 0xFFFF);
+    r8_w8(r8_HLTCLK, 0x52);
+    // The address, from the card
+    var i: i64 = 0;
+    while i < 6 {
+        p_mem_write8(r8_MACBUF + i, r8_r8(r8_MAC + i));
+        i = i + 1;
+    }
+    // A C+ or not: the version bits of the transmit configuration say
+    r8_last = r8_r32(r8_TXCONFIG);
+    if (r8_last & r8_VERSION_MASK) != r8_VERSION_CPLUS { r8_why = 4; return -1; }
+    if r8_setup() != 0 {
+        // Left as quiet as it was found
+        r8_w8(r8_CHIPCMD, 0);
+        r8_why = 5;
+        return -1;
+    }
+    r8_ready = 1;
+    return 0;
+}
+
+// The card for the stack (net.fd): started, and its address made the
+// stack's own. Returns 0, or -1.
+pub fn rtl8139_start() -> i64 {
+    if rtl8139_init() != 0 { return -1; }
+    r8_copy(LM_NET_MAC, r8_MACBUF, 6);
+    r8_attached = 1;
+    return 0;
+}
+
+// ─── Its interrupt ────────────────────────────────────────────────────────
+
+// The card's interrupts switched on, once the stack is ready to take them.
+// The card cannot write a message, so its line is routed by intr.fd (the
+// number the firmware left it, through the I/O APIC); and what it is to say
+// of is let through. Returns how the interrupt comes (intr.fd's way of
+// saying: 3 is the line), or -1: none (the stack goes on polling, as before).
+pub fn rtl8139_irq_start() -> i64 {
+    if r8_ready == 0 { return -1; }
+    var how: i64 = intr_device_enable(r8_bus, r8_dev, r8_func, INTR_VEC_NIC);
+    if how >= 0 {
+        // Said of: a frame came (bit 0), came in wrong (1), one was sent
+        // (2), sent wrong (3), a frame was lost for no buffer (4), the link
+        // changed (5)
+        r8_w16(r8_INTRMASK, 0x003F);
+    }
+    return how;
+}
+
+// The interrupt said taken: what the card says happened is written back to
+// it, which clears it (otherwise it would raise its line again at once)
+pub fn rtl8139_ack() -> void {
+    if r8_io == 0 { return; }
+    var status: i64 = r8_r16(r8_INTRSTATUS);
+    if status != 0 { r8_w16(r8_INTRSTATUS, status); }
+}
+
+// ─── Frames ──────────────────────────────────────────────────────────────
+
+// Is the send descriptor at `d` the host's again (the card cleared its owner
+// bit)? Waited for up to r8_TX_MS. 0 if so, -1 if the card kept it.
+fn r8_tx_done(d: i64) -> i64 {
+    var dl: i64 = wait_begin(r8_TX_MS);
+    while (p_mem_read32(d) & r8_OWN) != 0 {
+        if wait_step(dl) != 0 { return -1; }
+    }
+    return 0;
+}
+
+// One frame in `buf`: the header to `dst_mac` (6 bytes), of type
+// `ethertype`, with `data` (data_len bytes) after it, and nothing after
+// that up to the least length of a frame (the card adds the checksum).
+// Returns the frame's length.
+fn r8_frame(buf: i64, dst_mac: i64, ethertype: i64, data: i64, data_len: i64) -> i64 {
+    r8_copy(buf, dst_mac, 6);
+    r8_copy(buf + 6, r8_MACBUF, 6);
+    p_mem_write8(buf + 12, (ethertype >> 8) & 0xFF);
+    p_mem_write8(buf + 13, ethertype & 0xFF);
+    r8_copy(buf + 14, data, data_len);
+    var total: i64 = 14 + data_len;
+    if total < 60 {
+        r8_zero(buf + total, 60 - total);
+        total = 60;
+    }
+    return total;
+}
+
+// Send one frame: to `dst_mac` (6 bytes), of type `ethertype`, with `data`
+// (data_len bytes) in it. Returns its length once the card has sent it, or
+// -1 (nothing goes out later from under the caller).
+pub fn rtl8139_send_frame(dst_mac: i64, ethertype: i64, data: i64, data_len: i64) -> i64 {
+    if r8_ready == 0 { return -1; }
+    if data_len < 0 || data_len > 1500 { return -1; }
+    // The next descriptor in the ring, which is the one the card will look
+    // at: it is the host's again once the card has done with it
+    var idx: i64 = r8_tx_cur;
+    var d: i64 = r8_TX_RING + idx * 16;
+    if r8_tx_done(d) != 0 {
+        r8_tx_late = r8_tx_late + 1;
+        // A card that is slow is asked again; the frame stays its own
+        r8_w8(r8_TXPOLL, 0x40);
+        return -1;
+    }
+    var total: i64 = r8_frame(r8_TX_BUFS + idx * r8_BUF_SIZE, dst_mac, ethertype, data, data_len);
+    var flags: i64 = r8_OWN | r8_FS | r8_LS | total;
+    if idx == r8_TX_DESCS - 1 { flags = flags | r8_EOR; }
+    p_mem_write32(d + 4, 0);
+    p_mem_write32(d + 8, r8_TX_BUFS + idx * r8_BUF_SIZE);
+    p_mem_write32(d + 12, 0);
+    p_mem_write32(d, flags);
+    r8_w8(r8_TXPOLL, 0x40);
+    r8_tx_cur = idx + 1;
+    if r8_tx_cur >= r8_TX_DESCS { r8_tx_cur = 0; }
+    // Until the card has sent it (it clears the owner bit)
+    if r8_tx_done(d) != 0 {
+        r8_tx_late = r8_tx_late + 1;
+        return -1;
+    }
+    if (p_mem_read32(d) & r8_TX_ERR) != 0 {
+        r8_tx_err = r8_tx_err + 1;
+        return -1;
+    }
+    r8_tx_ok = r8_tx_ok + 1;
+    return total;
+}
+
+// The frame received, once rtl8139_poll_rx has said there is one
+pub fn rtl8139_rx_length() -> i64 { return r8_rx_len; }
+pub fn rtl8139_rx_buffer() -> i64 { return r8_rx_buf; }
+
+// The next descriptor the card has filled, past the frames that came in
+// wrong (each is handed back at once: nobody looks at its buffer).
+// 0 if a frame is waiting, -1 if there is none.
+fn r8_rx_take() -> i64 {
+    var n: i64 = 0;
+    while n < r8_RX_DESCS {
+        var d: i64 = r8_RX_RING + r8_rx_cur * 16;
+        var w0: i64 = p_mem_read32(d);
+        // Still the card's: nothing has come into it
+        if (w0 & r8_OWN) != 0 { return -1; }
+        var idx: i64 = r8_rx_cur;
+        r8_rx_cur = idx + 1;
+        if r8_rx_cur >= r8_RX_DESCS { r8_rx_cur = 0; }
+        // The checksum after the frame is not data
+        var len: i64 = (w0 & r8_RX_LEN) - 4;
+        if r8_frame_bad(w0, len) == 1 {
+            r8_rx_bad = r8_rx_bad + 1;
+            r8_rx_arm(idx);
+        } else {
+            r8_rx_buf = r8_RX_BUFS + idx * r8_BUF_SIZE;
+            r8_rx_len = len;
+            r8_rx_held = idx;
+            r8_rx_holding = 1;
+            r8_rx_ok = r8_rx_ok + 1;
+            return 0;
+        }
+        n = n + 1;
+    }
+    return -1;
+}
+
+// Is the frame a descriptor describes (its first word, and the length
+// without the checksum) one to keep? 1 if not: not one whole frame, marked
+// wrong, or of no length a frame has.
+fn r8_frame_bad(w0: i64, len: i64) -> i64 {
+    if (w0 & (r8_FS | r8_LS)) != (r8_FS | r8_LS) { return 1; }
+    if (w0 & (r8_RX_CRC | r8_RX_RUNT)) != 0 { return 1; }
+    if len < 14 { return 1; }
+    if len > 1518 { return 1; }
+    return 0;
+}
+
+// Is a frame waiting? 0 if one is (then in rtl8139_rx_buffer,
+// rtl8139_rx_length bytes long, until the next call), -1 if not.
+pub fn rtl8139_poll_rx() -> i64 {
+    if r8_ready == 0 { return -1; }
+    // The frame of the last call has been read by now: its buffer is the
+    // card's again
+    if r8_rx_holding == 1 {
+        r8_rx_arm(r8_rx_held);
+        r8_rx_holding = 0;
+    }
+    return r8_rx_take();
+}
+
+// ─── `rtl8139` ───────────────────────────────────────────────────────────
+
+// Why the start stopped
+fn r8_show_why() -> void {
+    if r8_why == 1 {
+        con_puts("none found (no Realtek 10ec:8139 on the PCI bus)\n");
+    } else if r8_why == 2 {
+        con_puts("found, but no I/O window opens (last read ");
+        print_hex(r8_last);
+        con_puts(")\n");
+    } else if r8_why == 3 {
+        con_puts("found, but its reset did not end (ChipCmd ");
+        print_hex(r8_last);
+        con_puts(")\n");
+    } else if r8_why == 4 {
+        con_puts("found, but it is not a C+ (TxConfig ");
+        print_hex(r8_last);
+        con_puts(")\n");
+    } else {
+        con_puts("found, but it did not keep its registers (ChipCmd ");
+        print_hex(r8_r8(r8_CHIPCMD));
+        con_puts(" CpCmd ");
+        print_hex(r8_r16(r8_CPCMD));
+        con_puts(" TxAddr ");
+        print_hex(r8_r32(r8_TXADDR));
+        con_puts(" RxRing ");
+        print_hex(r8_r32(r8_RXRING));
+        con_puts(")\n");
+    }
+}
+
+fn r8_show_link() -> void {
+    con_puts("  MAC ");
+    var i: i64 = 0;
+    while i < 6 {
+        print_hex8(r8_r8(r8_MAC + i));
+        if i < 5 { con_putc(58); }
+        i = i + 1;
+    }
+    con_puts("  link ");
+    var bmsr: i64 = r8_r16(r8_BMSR);
+    if (bmsr & 0x04) != 0 {
+        con_puts("up");
+    } else {
+        con_puts("down");
+    }
+    if (bmsr & 0x20) == 0 {
+        con_puts(", the PHY is still negotiating");
+    }
+    con_puts(" (BMSR ");
+    print_hex(bmsr);
+    con_puts(")\n");
+}
+
+fn r8_show_regs() -> void {
+    con_puts("  ChipCmd ");
+    print_hex(r8_r8(r8_CHIPCMD));
+    con_puts("  CpCmd ");
+    print_hex(r8_r16(r8_CPCMD));
+    con_puts("  TxConfig ");
+    print_hex(r8_r32(r8_TXCONFIG));
+    con_puts("  RxConfig ");
+    print_hex(r8_r32(r8_RXCONFIG));
+    con_putc(10);
+    con_puts("  IntrMask ");
+    print_hex(r8_r16(r8_INTRMASK));
+    con_puts("  IntrStatus ");
+    print_hex(r8_r16(r8_INTRSTATUS));
+    con_puts("  RxMissed ");
+    print_dec(r8_r32(r8_RXMISSED) & 0xFFFFFF);
+    con_puts("  revision register ");
+    print_hex8(r8_r8(r8_REVISION));
+    con_putc(10);
+}
+
+fn r8_show_counts() -> void {
+    con_puts("  frames: sent ");
+    print_dec(r8_tx_ok + r8_tx_late + r8_tx_err);
+    con_puts(" (");
+    print_dec(r8_tx_late);
+    con_puts(" not done in time, ");
+    print_dec(r8_tx_err);
+    con_puts(" with an error), received ");
+    print_dec(r8_rx_ok + r8_rx_bad);
+    con_puts(" (");
+    print_dec(r8_rx_bad);
+    con_puts(" bad)\n");
+    if r8_attached == 1 {
+        con_puts("  the stack sends through it (net says more)\n");
+    } else {
+        con_puts("  the stack does not use it (net, or rtl, has another card)\n");
+    }
+}
+
+// `rtl8139`: the card, its link, and what became of the start
+pub fn cmd_rtl8139() -> void {
+    con_putc(10);
+    con_puts("Realtek RTL8139C+: ");
+    // The card is started when the network first needs it: unless it was,
+    // it is started now, to be asked about
+    if r8_ready == 0 {
+        rtl8139_init();
+    }
+    if r8_ready == 0 {
+        r8_show_why();
+        return;
+    }
+    con_puts("up at ");
+    print_dec(r8_bus);
+    con_putc(58);
+    print_dec(r8_dev);
+    con_putc(46);
+    print_dec(r8_func);
+    con_puts(", revision ");
+    print_hex(r8_rev);
+    con_puts(", ports ");
+    print_hex(r8_io);
+    con_puts(", PCI command ");
+    print_hex(pci_config_read(r8_bus, r8_dev, r8_func, 4) & 0xFFFF);
+    con_putc(10);
+    r8_show_link();
+    r8_show_regs();
+    r8_show_counts();
+}
+
+// ─── The card's address, and the kill-switch ──────────────────────────────
+
+// The card's address changed: the six bytes at 0, as the C+ driver of Linux
+// writes them, and the copy the frames are given as their source. 0, or -1
+// when the card is not up.
+pub fn rtl8139_set_mac(mac: i64) -> i64 {
+    if r8_ready == 0 { return -1; }
+    var i: i64 = 0;
+    while i < 6 {
+        r8_w8(r8_MAC + i, p_mem_read8(mac + i));
+        p_mem_write8(r8_MACBUF + i, p_mem_read8(mac + i));
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The kill-switch at the card: sending and receiving stopped, and started
+// again. Nothing is done for a card that is not up. (Not named
+// rtl8139_start: that is the one that gives the card to the stack, and two of
+// a name in one module sent the stack's call into this one, without the
+// address copied — the card then asked with an address of zeroes.)
+pub fn rtl8139_stop() -> void {
+    if r8_ready == 0 { return; }
+    r8_w8(r8_CHIPCMD, 0);
+}
+
+pub fn rtl8139_resume() -> void {
+    if r8_ready == 0 { return; }
+    r8_w8(r8_CHIPCMD, r8_CMD_TX | r8_CMD_RX);
+}

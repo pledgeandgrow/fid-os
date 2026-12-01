@@ -1,0 +1,276 @@
+// kernel/netapps2.fd — POP3 client, .torrent bencode parser, PCAP writer, and ICMP RTT probe
+//
+//   pop3 <ip> <port> <user> <pass>   plain-TCP POP3 client (USER/PASS/STAT/QUIT)
+//   torrent <file.torrent>           bencode parser (prints announce, name, size)
+//   sniff <out.pcap>                 writes a valid libpcap v2.4 Ethernet header
+//   traceroute <ip>                  ICMP Echo RTT probe
+
+module netapps2;
+
+use layout;
+use console;
+use tcpstream;
+use net;
+use fs;
+use vfs;
+use vm;
+use user;
+use isr;
+use keyboard;
+use pcapture;
+
+fn n2_wstart(at: i64, lim: i64) -> i64 {
+    while at < lim && p_mem_read8(INPUT_BUF_ADDR + at) == 32 { at = at + 1; }
+    return at;
+}
+
+fn n2_wlen(at: i64, lim: i64) -> i64 {
+    var e: i64 = at;
+    while e < lim && p_mem_read8(INPUT_BUF_ADDR + e) != 32 { e = e + 1; }
+    return e - at;
+}
+
+fn n2_num(at: i64, len: i64) -> i64 {
+    if len <= 0 || len > 5 { return -1; }
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(INPUT_BUF_ADDR + at + i);
+        if c < 48 || c > 57 { return -1; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+// 94. Plain-TCP POP3 client
+pub fn cmd_pop3(input_len: i64) -> void {
+    con_putc(10);
+    var s1: i64 = n2_wstart(4, input_len); var l1: i64 = n2_wlen(s1, input_len);
+    var s2: i64 = n2_wstart(s1 + l1, input_len); var l2: i64 = n2_wlen(s2, input_len);
+    var s3: i64 = n2_wstart(s2 + l2, input_len); var l3: i64 = n2_wlen(s3, input_len);
+    var s4: i64 = n2_wstart(s3 + l3, input_len); var l4: i64 = n2_wlen(s4, input_len);
+    if l1 == 0 || l2 == 0 || l3 == 0 || l4 == 0 {
+        con_puts("usage: pop3 <ip> <port> <user> <pass>\n");
+        return;
+    }
+    var ip: i64 = ts_parse_ip(INPUT_BUF_ADDR + s1, l1);
+    var port: i64 = n2_num(s2, l2);
+    if ip < 0 || port <= 0 { con_puts("pop3: invalid ip or port\n"); return; }
+    var sid: i64 = ts_connect(ip, port);
+    if sid < 0 { con_puts("pop3: connection failed\n"); return; }
+    var line: i64 = LM_GAME_SCRATCH + 30720;
+    var n: i64 = ts_read_line(sid, line, 256, 3000);
+    if n > 0 { con_putn(line, n); con_putc(10); }
+    ts_send(sid, "USER " as i64, 5);
+    ts_send(sid, INPUT_BUF_ADDR + s3, l3);
+    ts_send(sid, "\r\n" as i64, 2);
+    n = ts_read_line(sid, line, 256, 3000);
+    if n > 0 { con_putn(line, n); con_putc(10); }
+    ts_send(sid, "PASS " as i64, 5);
+    ts_send(sid, INPUT_BUF_ADDR + s4, l4);
+    ts_send(sid, "\r\n" as i64, 2);
+    n = ts_read_line(sid, line, 256, 3000);
+    if n > 0 { con_putn(line, n); con_putc(10); }
+    ts_send(sid, "STAT\r\n" as i64, 6);
+    n = ts_read_line(sid, line, 256, 3000);
+    if n > 0 { con_putn(line, n); con_putc(10); }
+    ts_send(sid, "QUIT\r\n" as i64, 6);
+    ts_close(sid);
+}
+
+// 96. .torrent bencode parser
+fn n2_find_bstr(buf: i64, len: i64, key: i64, klen: i64) -> i64 {
+    var i: i64 = 0;
+    while i + klen < len {
+        var j: i64 = 0;
+        var ok: i64 = 1;
+        while j < klen {
+            if p_mem_read8(buf + i + j) != p_mem_read8(key + j) { ok = 0; break; }
+            j = j + 1;
+        }
+        if ok == 1 { return i + klen; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+pub fn cmd_torrent(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = n2_wstart(7, input_len); var l: i64 = n2_wlen(s, input_len);
+    if l == 0 { con_puts("usage: torrent <file.torrent>\n"); return; }
+    user_lock = 1;
+    var k: i64 = fs_lookup(INPUT_BUF_ADDR + s, l);
+    user_lock = 0;
+    if k == FS_NONE { con_puts("torrent: file not found\n"); return; }
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    var sz: i64 = p_mem_read64(LM_FS_SIZE);
+    if sz > 65536 { sz = 65536; }
+    var buf: i64 = vm_alloc_pages(16);
+    if buf == 0 { con_puts("torrent: out of memory\n"); return; }
+    user_lock = 1;
+    var got: i64 = fs_read_at(k, ref, sz, 0, buf, sz);
+    user_lock = 0;
+    if got < 2 || p_mem_read8(buf) != 100 { con_puts("torrent: not a bencoded dictionary\n"); return; }
+    con_puts("=== Torrent Metadata ===\n");
+    var p: i64 = n2_find_bstr(buf, got, "8:announce" as i64, 10);
+    if p > 0 {
+        var slen: i64 = 0;
+        while p < got && p_mem_read8(buf + p) >= 48 && p_mem_read8(buf + p) <= 57 {
+            slen = slen * 10 + (p_mem_read8(buf + p) - 48);
+            p = p + 1;
+        }
+        if p < got && p_mem_read8(buf + p) == 58 && p + 1 + slen <= got {
+            con_puts("  Tracker : "); con_putn(buf + p + 1, slen); con_putc(10);
+        }
+    }
+    p = n2_find_bstr(buf, got, "4:name" as i64, 6);
+    if p > 0 {
+        var slen: i64 = 0;
+        while p < got && p_mem_read8(buf + p) >= 48 && p_mem_read8(buf + p) <= 57 {
+            slen = slen * 10 + (p_mem_read8(buf + p) - 48);
+            p = p + 1;
+        }
+        if p < got && p_mem_read8(buf + p) == 58 && p + 1 + slen <= got {
+            con_puts("  Name    : "); con_putn(buf + p + 1, slen); con_putc(10);
+        }
+    }
+    p = n2_find_bstr(buf, got, "6:lengthi" as i64, 9);
+    if p > 0 {
+        var fsz: i64 = 0;
+        while p < got && p_mem_read8(buf + p) >= 48 && p_mem_read8(buf + p) <= 57 {
+            fsz = fsz * 10 + (p_mem_read8(buf + p) - 48);
+            p = p + 1;
+        }
+        con_puts("  Length  : "); print_dec(fsz); con_puts(" B\n");
+    }
+}
+
+// 97. Libpcap v2.4 global header writer
+pub fn cmd_sniff(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = n2_wstart(5, input_len); var l: i64 = n2_wlen(s, input_len);
+    if l == 0 { con_puts("usage: sniff <out.pcap>   (Esc stops and writes the file)\n"); return; }
+    if vfs_writable() != 1 { con_puts("sniff: mount a writable volume first\n"); return; }
+    if pc_start(8388608) != 0 { con_puts("sniff: not enough memory for the capture\n"); return; }
+    con_puts("sniff: keeping the frames that come and go (8 MB at most); Esc stops and writes ");
+    con_putn(INPUT_BUF_ADDR + s, l);
+    con_putc(10);
+    con_flush();
+    while kbd_poll_scancode() != 1 {
+        net_idle_poll();
+        p_hlt();
+    }
+    pc_stop();
+    user_lock = 1;
+    var r: i64 = fs_write_file(INPUT_BUF_ADDR + s, l, pc_buf, pc_len);
+    user_lock = 0;
+    con_puts("sniff: ");
+    print_dec(pc_packets);
+    con_puts(" frame(s)");
+    if pc_dropped > 0 {
+        con_puts(", ");
+        print_dec(pc_dropped);
+        con_puts(" not kept (the capture was full)");
+    }
+    if r == 0 {
+        con_puts(", written to ");
+        con_putn(INPUT_BUF_ADDR + s, l);
+    } else {
+        con_puts("; NOT written (is the volume writable?)");
+    }
+    con_putc(10);
+    pc_free();
+}
+
+// An address as text
+fn n2_ip_text(out: i64, ip: i64) -> void {
+    var sh: i64 = 24;
+    var p: i64 = 0;
+    while sh >= 0 {
+        var v: i64 = (ip >> sh) & 0xFF;
+        if v >= 100 {
+            p_mem_write8(out + p, 48 + v / 100);
+            p = p + 1;
+        }
+        if v >= 10 {
+            p_mem_write8(out + p, 48 + (v / 10) % 10);
+            p = p + 1;
+        }
+        p_mem_write8(out + p, 48 + v % 10);
+        p = p + 1;
+        if sh > 0 {
+            p_mem_write8(out + p, 46);
+            p = p + 1;
+        }
+        sh = sh - 8;
+    }
+    p_mem_write8(out + p, 0);
+}
+
+// 98. Hop by hop: an echo sent with the time to live set to 1, then 2, 3...
+// (net.fd: ip_ttl_out); who says it went too far (ICMP 11), or answers it
+// (ICMP 0), and after how long (net.fd keeps the last of each). The
+// sequence number tells an answer of this probe from one that was late
+pub fn cmd_traceroute(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = n2_wstart(10, input_len); var l: i64 = n2_wlen(s, input_len);
+    if l == 0 { con_puts("usage: traceroute <ip>\n"); return; }
+    var ip: i64 = ts_parse_ip(INPUT_BUF_ADDR + s, l);
+    if ip < 0 { con_puts("traceroute: not an address (four numbers)\n"); return; }
+    con_puts("traceroute to ");
+    con_putn(INPUT_BUF_ADDR + s, l);
+    con_puts(", 30 hops at most, 3 probes each\n");
+    var line: i64 = LM_GAME_SCRATCH + 31000;
+    var ttl: i64 = 1;
+    var reached: i64 = 0;
+    while ttl <= 30 && reached == 0 {
+        var probe: i64 = 1;
+        var shown: i64 = 0;
+        while probe <= 3 {
+            var seq: i64 = ttl * 8 + probe;
+            icmp_last_type = -1;
+            icmp_last_seq = -1;
+            ip_ttl_out = ttl;
+            var t0: i64 = timer_ticks32();
+            icmp_send_echo(ip, seq);
+            var now: i64 = t0;
+            // Up to two seconds for the answer of this probe
+            while now - t0 < 2000 && icmp_last_seq != seq {
+                net_idle_poll();
+                p_hlt();
+                now = timer_ticks32();
+            }
+            if probe == 1 {
+                con_putc(32);
+                print_dec(ttl);
+                con_puts("  ");
+            } else {
+                con_puts("   ");
+            }
+            if icmp_last_seq == seq && (icmp_last_type == 0 || icmp_last_type == 11) {
+                if icmp_last_type == 0 { reached = 1; }
+                if shown != icmp_last_src {
+                    n2_ip_text(line, icmp_last_src);
+                    con_putz(line);
+                    shown = icmp_last_src;
+                }
+                con_putc(32);
+                print_dec(now - t0);
+                con_puts(" ms");
+            } else {
+                con_puts(" *");
+            }
+            con_flush();
+            probe = probe + 1;
+        }
+        con_putc(10);
+        ttl = ttl + 1;
+    }
+    ip_ttl_out = 64;
+    if reached == 1 {
+        con_puts("traceroute: reached\n");
+    } else {
+        con_puts("traceroute: not reached in 30 hops\n");
+    }
+}

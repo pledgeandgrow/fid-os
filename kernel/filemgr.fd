@@ -1,0 +1,319 @@
+// kernel/filemgr.fd — interactive file manager
+//
+// `files` opens a keyboard-driven browser for the mounted volume (FAT32,
+// exFAT, ext4, or NTFS):
+//   Up / Down : select entry
+//   Enter     : open folder, view image (.jpg/.png), play audio (.wav/.mp3),
+//               or preview a text file
+//   Backspace : go to parent folder (..)
+//   n         : new folder
+//   r         : rename selected entry
+//   m         : move selected entry to another path
+//   d         : delete selected file or folder (asks for confirmation)
+//   q / Esc   : exit
+
+module filemgr;
+
+use layout;
+use vga;
+use console;
+use keyboard;
+use fs;
+use vfs;
+use rofs;
+use vm;
+use user;
+use mkfs;
+use guides;
+use jpeg;
+use wav;
+use mp3;
+
+const FM_MAX: i64 = 128;
+const FM_STRIDE: i64 = 128;   // [0] is_dir, [8] size, [16] nlen, [24..127] name
+const FM_PAGES: i64 = 4;      // 16 KB
+
+var fm_buf: i64 = 0;
+var fm_count: i64 = 0;
+var fm_sel: i64 = 0;
+var fm_top: i64 = 0;
+
+const FM_SCRATCH: i64 = LM_GAME_SCRATCH + 2048;  // 512 bytes for input/path
+const FM_PREV: i64 = LM_GAME_SCRATCH + 2560;     // 2048 bytes for text preview
+
+fn fm_entry(i: i64) -> i64 { return fm_buf + i * FM_STRIDE; }
+
+fn fm_lower(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; }
+    return c;
+}
+
+fn fm_ends(name: i64, nlen: i64, ext: i64, elen: i64) -> i64 {
+    if nlen < elen { return 0; }
+    var i: i64 = 0;
+    while i < elen {
+        if fm_lower(p_mem_read8(name + nlen - elen + i)) != p_mem_read8(ext + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn fm_load() -> void {
+    fm_count = 0;
+    user_lock = 1;
+    var ok: i64 = fs_dir_open("." as i64, 1);
+    user_lock = 0;
+    if ok != 0 { return; }
+    while fm_count < FM_MAX {
+        user_lock = 1;
+        var n: i64 = fs_dir_next(FM_SCRATCH);
+        var isdir: i64 = fs_entry_dir();
+        user_lock = 0;
+        if n <= 0 { break; }
+        // Skip "."
+        if n == 1 && p_mem_read8(FM_SCRATCH) == 46 { continue; }
+        var e: i64 = fm_entry(fm_count);
+        p_mem_write64(e, isdir);
+        if n > 100 { n = 100; }
+        p_mem_write64(e + 16, n);
+        var i: i64 = 0;
+        while i < n {
+            p_mem_write8(e + 24 + i, p_mem_read8(FM_SCRATCH + i));
+            i = i + 1;
+        }
+        p_mem_write8(e + 24 + n, 0);
+        // Look up size for files
+        var sz: i64 = 0;
+        if isdir == 0 {
+            user_lock = 1;
+            var k: i64 = fs_lookup(e + 24, n);
+            user_lock = 0;
+            if k != FS_NONE { sz = p_mem_read64(LM_FS_SIZE); }
+        }
+        p_mem_write64(e + 8, sz);
+        fm_count = fm_count + 1;
+    }
+    if fm_sel >= fm_count { fm_sel = fm_count - 1; }
+    if fm_sel < 0 { fm_sel = 0; }
+    if fm_top > fm_sel { fm_top = fm_sel; }
+}
+
+fn fm_draw() -> void {
+    vga_clear();
+    con_puts("=== Fides File Manager ===");
+    if p_mem_read8(FAT_INITIALIZED) == 1 || rofs_mounted() == 1 {
+        con_puts("   Free: ");
+        var fr: i64 = vfs_free_bytes();
+        if fr < 0 { con_putc(63); } else { mk_bytes(fr); }
+        con_puts(" / ");
+        mk_bytes(vfs_total_bytes());
+    }
+    con_puts("\nPath: ");
+    if rofs_mounted() == 1 { rofs_pwd(); } else { cmd_pwd(); }
+    con_puts("------------------------------------------------------------------------\n");
+    if fm_count == 0 {
+        con_puts("  (empty folder)\n");
+    } else {
+        var rows: i64 = 16;
+        if fm_sel < fm_top { fm_top = fm_sel; }
+        if fm_sel >= fm_top + rows { fm_top = fm_sel - rows + 1; }
+        var i: i64 = fm_top;
+        while i < fm_count && i < fm_top + rows {
+            var e: i64 = fm_entry(i);
+            if i == fm_sel { con_puts(" > "); } else { con_puts("   "); }
+            var isdir: i64 = p_mem_read64(e);
+            var nlen: i64 = p_mem_read64(e + 16);
+            if isdir == 1 { con_puts("[DIR] "); } else { con_puts("      "); }
+            con_putn(e + 24, nlen);
+            if isdir == 0 {
+                con_puts("  (");
+                mk_bytes(p_mem_read64(e + 8));
+                con_putc(41);
+            }
+            con_putc(10);
+            i = i + 1;
+        }
+    }
+    con_puts("------------------------------------------------------------------------\n");
+    con_puts("Up/Down: select | Enter: open | Bksp: up | n: mkdir | r: ren | m: mv | d: del | q: quit\n");
+    con_flush();
+}
+
+fn fm_wait_key() -> void {
+    con_puts("\n[Press any key to return]");
+    con_flush();
+    while 1 == 1 {
+        var sc: i64 = kbd_poll_scancode();
+        if sc != 0 && (sc & 0xFF) < 0x80 { return; }
+    }
+}
+
+fn fm_open_selected() -> void {
+    if fm_count == 0 { return; }
+    var e: i64 = fm_entry(fm_sel);
+    var isdir: i64 = p_mem_read64(e);
+    var name: i64 = e + 24;
+    var nlen: i64 = p_mem_read64(e + 16);
+    if isdir == 1 {
+        if rofs_mounted() == 1 { rofs_cd(name, nlen); } else { cmd_cd(name, nlen); }
+        fm_sel = 0;
+        fm_top = 0;
+        fm_load();
+        return;
+    }
+    // Check image
+    if fm_ends(name, nlen, ".jpg" as i64, 4) == 1 || fm_ends(name, nlen, ".jpeg" as i64, 5) == 1 || fm_ends(name, nlen, ".png" as i64, 4) == 1 {
+        p_mem_write8(INPUT_BUF_ADDR, 118); p_mem_write8(INPUT_BUF_ADDR + 1, 105);
+        p_mem_write8(INPUT_BUF_ADDR + 2, 101); p_mem_write8(INPUT_BUF_ADDR + 3, 119);
+        p_mem_write8(INPUT_BUF_ADDR + 4, 32);
+        var i: i64 = 0;
+        while i < nlen { p_mem_write8(INPUT_BUF_ADDR + 5 + i, p_mem_read8(name + i)); i = i + 1; }
+        p_mem_write8(INPUT_BUF_ADDR + 5 + nlen, 0);
+        cmd_view(5 + nlen);
+        return;
+    }
+    // Check MP3
+    if fm_ends(name, nlen, ".mp3" as i64, 4) == 1 {
+        vga_clear();
+        con_puts("Playing MP3: "); con_putn(name, nlen); con_puts("\n"); con_flush();
+        mp3_play_file(name, nlen);
+        return;
+    }
+    // Check WAV
+    if fm_ends(name, nlen, ".wav" as i64, 4) == 1 {
+        p_mem_write8(INPUT_BUF_ADDR, 112); p_mem_write8(INPUT_BUF_ADDR + 1, 108);
+        p_mem_write8(INPUT_BUF_ADDR + 2, 97); p_mem_write8(INPUT_BUF_ADDR + 3, 121);
+        p_mem_write8(INPUT_BUF_ADDR + 4, 32);
+        var i: i64 = 0;
+        while i < nlen { p_mem_write8(INPUT_BUF_ADDR + 5 + i, p_mem_read8(name + i)); i = i + 1; }
+        p_mem_write8(INPUT_BUF_ADDR + 5 + nlen, 0);
+        vga_clear();
+        cmd_play(5 + nlen);
+        return;
+    }
+    // Otherwise preview up to 1500 bytes of text
+    vga_clear();
+    con_puts("=== "); con_putn(name, nlen); con_puts(" ===\n\n");
+    user_lock = 1;
+    var k: i64 = fs_lookup(name, nlen);
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    var sz: i64 = p_mem_read64(LM_FS_SIZE);
+    var got: i64 = 0;
+    if k != FS_NONE { got = fs_read_at(k, ref, sz, 0, FM_PREV, 1500); }
+    user_lock = 0;
+    var i: i64 = 0;
+    while i < got {
+        var c: i64 = p_mem_read8(FM_PREV + i);
+        if c == 10 || (c >= 32 && c < 127) { con_putc(c); }
+        i = i + 1;
+    }
+    fm_wait_key();
+}
+
+pub fn cmd_files() -> void {
+    if p_mem_read8(FAT_INITIALIZED) == 0 && rofs_mounted() == 0 {
+        con_puts("\nfiles: no volume is mounted (use disks and mount <disk> <part> [rw])\n");
+        return;
+    }
+    if fm_buf == 0 {
+        fm_buf = vm_alloc_pages(FM_PAGES);
+        if fm_buf == 0 {
+            con_puts("\nfiles: out of memory\n");
+            return;
+        }
+    }
+    fm_sel = 0;
+    fm_top = 0;
+    fm_load();
+    while 1 == 1 {
+        fm_draw();
+        var sc: i64 = -1;
+        while sc < 0 || (sc & 0xFF) >= 0x80 {
+            sc = kbd_poll_scancode();
+            if sc >= 0 { sc = kbd_process_modifiers(sc); }
+        }
+        if sc == 1 || sc == 16 {
+            // Esc or 'q'
+            vga_clear();
+            return;
+        }
+        if sc == 0x148 {
+            if fm_sel > 0 { fm_sel = fm_sel - 1; }
+            continue;
+        }
+        if sc == 0x150 {
+            if fm_sel + 1 < fm_count { fm_sel = fm_sel + 1; }
+            continue;
+        }
+        if sc == 28 {
+            fm_open_selected();
+            continue;
+        }
+        if sc == 14 {
+            // Backspace -> parent directory ".."
+            if rofs_mounted() == 1 {
+                rofs_cd(".." as i64, 2);
+            } else {
+                cmd_cd(".." as i64, 2);
+            }
+            fm_sel = 0;
+            fm_top = 0;
+            fm_load();
+            continue;
+        }
+        if sc == 49 {
+            // 'n' -> new folder
+            con_puts("\nNew folder name: ");
+            con_flush();
+            var l: i64 = g_read_line(FM_SCRATCH, 64);
+            if l > 0 && vfs_writable() == 1 {
+                if rofs_mounted() == 1 {
+                    rofs_make_dir(FM_SCRATCH, l);
+                } else {
+                    cmd_mkdir(FM_SCRATCH, l);
+                }
+                fm_load();
+            }
+            continue;
+        }
+        if (sc == 19 || sc == 50) && fm_count > 0 {
+            // 'r' rename or 'm' move
+            var e: i64 = fm_entry(fm_sel);
+            if sc == 19 { con_puts("\nNew name: "); } else { con_puts("\nMove to path: "); }
+            con_flush();
+            var l: i64 = g_read_line(FM_SCRATCH, 96);
+            if l > 0 && vfs_writable() == 1 {
+                user_lock = 1;
+                vfs_rename(e + 24, p_mem_read64(e + 16), FM_SCRATCH, l);
+                user_lock = 0;
+                fm_load();
+            }
+            continue;
+        }
+        if sc == 32 && fm_count > 0 {
+            // 'd' delete
+            var e: i64 = fm_entry(fm_sel);
+            var isdir: i64 = p_mem_read64(e);
+            var name: i64 = e + 24;
+            var nlen: i64 = p_mem_read64(e + 16);
+            con_puts("\nDelete "); con_putn(name, nlen); con_puts("? (y/n): ");
+            con_flush();
+            var l: i64 = g_read_line(FM_SCRATCH, 8);
+            if l == 1 && (p_mem_read8(FM_SCRATCH) == 121 || p_mem_read8(FM_SCRATCH) == 89) && vfs_writable() == 1 {
+                user_lock = 1;
+                if isdir == 1 {
+                    vfs_delete_tree(name, nlen);
+                } else if rofs_mounted() == 1 {
+                    rofs_delete(name, nlen);
+                } else {
+                    user_lock = 0;
+                    cmd_rm(name, nlen);
+                    user_lock = 1;
+                }
+                user_lock = 0;
+                fm_load();
+            }
+            continue;
+        }
+    }
+}

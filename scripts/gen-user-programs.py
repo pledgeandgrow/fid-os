@@ -21,6 +21,9 @@ programs = [
     ('fuzz', 'thousands of system calls with hostile arguments; the kernel must stay up'),
     ('forktest', 'makes a copy of itself, waits for it, learns how it ended (spawn it)'),
     ('exectest', 'a copy of it becomes HELLO.BIN from the disk, keeping its number (spawn it)'),
+    ('bigheap', 'grows its heap 2 MB at a time until the memory is gone, every page checked; a copy checks its own (spawn it)'),
+    ('keyecho', 'asks for the keyboard and echoes it until Enter: a program beside the shell needs `focus N` first (spawn it)'),
+    ('socktest', 'a page fetched over TCP, a datagram answered, a connection served: sockets for a program beside the shell (spawn it, with the host side listening)'),
 ]
 
 # Two hex digits per byte. A Fid string is UTF-8, so writing a byte of 128 or

@@ -275,6 +275,32 @@ kernel threads should only print (as `kt`'s do) until those are guarded.
   of names and descriptions are one source for `help` and for Tab
   completion. `shell_script.fd`: variables, `$name` expansion, the pipe
   input buffer, command chaining.
+- Lines of two contexts never interleave (`console.fd`): the shell's
+  context writes straight out (a typed key is echoed at once, and a
+  prompt is not the end of a line), while each kernel thread — a program
+  beside the shell — gathers what it says in a line buffer of its own
+  (`LM_CON_LINES`, 16 × 320 bytes) and the line goes out whole. A thread's
+  line is held while the shell has a line begun and not ended
+  (`con_open`), and goes out as soon as that line ends. `con_flush` ends
+  the running context's line: the shell calls it before it waits for a
+  key, a thread before it waits for anything and at its end. irq0 does
+  not switch contexts while a line is being written (`con_busy`).
+
+- The start-up file (`shell.fd`): `STARTUP.TXT` in the root of the volume
+  mounted at boot is read before the loop starts. Its entries (a name and
+  a shell command) are kept in a page of the pool; the menu draws them
+  with the one pointed at marked, counts down `timeout` seconds, and takes
+  the arrows, Enter or a number (Esc: the shell). The command chosen is
+  run as if typed (`shell_run_line`: the line into the input buffer, then
+  the dispatch). With `loop yes` it is run again whenever it ends (a
+  pause of 2 s, in which Esc gives the shell back; a program ending at
+  once five times running gives it back too). `watchdog <seconds>` starts
+  a kernel thread per run that sleeps until the time is up and then asks
+  the foreground process to end (`PR_KILL`, as `end` does): the process
+  ends at its own next tick, from the frame of its own interrupt. Not an
+  Esc put in the keyboard's ring: the timer takes that in whichever
+  context ticks first and ends *that* context as if it were the program
+  (section 14).
 
 ## 6. Memory management (`kalloc.fd`, `vm.fd`)
 
@@ -285,26 +311,39 @@ kernel threads should only print (as `kt`'s do) until those are guarded.
 | `page_alloc` / `page_free` | 0x318000-0x31FFFF | 8 whole pages, one bitmap byte each |
 | buddy allocator | pages 0x400000-0x7FFFFF | orders 0-10 over 1024 pages; `buddy` tests it |
 | slab allocator | 0x1C0000-0x1C3FFF | four classes of 16, 32, 64 and 128 bytes; `slab` tests it |
-| `vm_alloc_page` / `vm_free_page` | 0x2000000-0x3FFFFFF | 8192 pages, blanked when given: the memory filesystem, the drivers' rings and buffers, the user programs' `mmap` |
+| `vm_alloc_page` / `vm_free_page` | 0x2000000-0x3FFFFFF, and the RAM from 2 GB to the top of what lies below 4 GB | the page pool, two extents, a bitmap a page (1: taken), and the first page that may be free remembered; blanked when given: the memory filesystem, the drivers' rings and buffers, the page tables of every address space, the kernel stacks of processes, the programs' pages |
 
 The page pool never gives out a page the firmware still holds
-(`boot.fd`); the buddy allocator's and the page-table pool's fixed ranges
-cannot move out of the firmware's way, and `boot` says when it lies on
-them.
+(`boot.fd`), and the RAM it takes is what the firmware let go of (the
+USB stick's loader's copy of the memory map) or what the Multiboot
+information says is available (`boot_ram_find`; nothing known, and the
+pool is the 32 MB it always was). The kernel's fixed tables below 64 MB
+cannot move out of the firmware's way: `boot` says when one lies on
+memory the firmware keeps, and so does the kernel once, when it starts
+(`boot_warn_fixed`). A pool of page-table pages used to sit at a fixed
+address (0x810000-0x8FFFFF); it is gone — a UEFI firmware (OVMF's) keeps
+its ACPI storage there, and the tables taken from the general pool instead
+were never given back.
+
+Why the pool takes nothing between 64 MB and 2 GB: the kernel reaches its
+memory at the address where it is, and a program's pages are mapped in the
+same tables, at the program's addresses (its heap from 64 MB, its `mmap`
+pages and its stack below 2 GB). A frame of the pool inside that range
+would be shadowed, in the tables of whichever program had a page at that
+address, by the program's page — and the kernel, going to its own, would
+find the program's. So no frame is.
 
 All mappings are 2 MB pages in the boot code's tables, which cover the
 first 4 GB. `vm_map_identity(addr, len)` maps a range beyond them (a
 display or device registers above 4 GB, where a machine with much memory
-puts them) with new tables: a page of the pool at `LM_PT_POOL_BASE`, or —
-when that pool is used up, or held by the firmware, as it is under OVMF —
-a page of the page pool. `vm_map` and `vm_unmap` change one PD entry of
-the kernel's tables and fail outside the 4 GB; `vm` remaps an unused page
-and back.
+puts them) with new tables, pages of the page pool. `vm_map` and
+`vm_unmap` change one PD entry of the kernel's tables and fail outside
+the 4 GB; `vm` remaps an unused page and back.
 
 A per-process address space is a PML4 copied from the kernel's lower half,
-allocated from the pool of page-table pages that `vm_destroy_address_space`
-returns. `vm_map_user` maps a user page into one, giving that address
-space private copies of the PDPT and PD it would otherwise share with the
+allocated from the page pool, which `vm_destroy_address_space` returns.
+`vm_map_user` maps a user page into one, giving that address space
+private copies of the PDPT and PD it would otherwise share with the
 kernel, so the page exists there only.
 
 Three protections of the processor are used, each switched on once at the
@@ -453,13 +492,13 @@ mapped passed a range check; `legacy_range_ok` now walks the tables).
   mounted read-only, written (`blk_read`, `blk_write`, up to 2048 at a
   time). The drivers are asked by kind: `ata.fd` (IDE), `ahci.fd` (SATA),
   `nvme.fd`, `xhci.fd` (USB sticks). What is on a disk is read from its
-  first blocks: a volume that starts there (FAT32's boot sector, or
-  ext4's superblock a kilobyte in), or a partition table (MBR: four
+  first blocks: a volume that starts there (FAT32's boot sector, NTFS's
+  or exFAT's, or ext4's superblock a kilobyte in), or a partition table (MBR: four
   entries at the end of the first block; EFI: a header in the second
   block and a list of entries after it). One partition is mounted at a
   time, read-only unless `mount <disk> <partition> rw` says otherwise;
   `fat32_automount` mounts the first volume `disk_fs_init` reads (FAT32,
-  or ext4), read-only. The tables are pages of the pool.
+  ext4, exFAT or NTFS), read-only. The tables are pages of the pool.
 - `ata.fd`: one sector at a time over the primary ATA channel in PIO mode
   (LBA28), its first drive only, with polling timeouts; `ata_identify`
   for the disk's size.
@@ -468,17 +507,19 @@ mapped passed a range check; `legacy_range_ok` now walks the tables).
   the BIOS hand-over), each port with a device stopped, identified and
   started with a command list and a command table of its own; reads and
   writes by DMA (`READ DMA EXT`, `WRITE DMA EXT`), one command at a time,
-  polled. `ahci` says where it stopped.
+  each ended by the port's interrupt. `ahci` says where it stopped.
 - `nvme.fd`: the first NVMe disk (class 01, subclass 08): its registers in
   BAR0, the admin queue (2 entries) for identify and for making one I/O
   queue pair (2 entries each), which takes the reads and writes. One
-  command at a time, polled.
+  command at a time, each ended by an interrupt the queue posts.
 - `xhci.fd`: USB mass storage as well as keyboards and mice (section 11).
 - `vfs.fd`: FAT32 with folders and paths: a path may be relative to the
   current directory and hold `.` and `..`; files of any size up to 16 MB
   are made, replaced and deleted, folders made and removed; names are
   matched by their short form (8.3, any case) and their long form where a
-  file has one. The volume's boot sector must be the first block of what
+  file has one (a file made here gets a short name only). A file too
+  large to hold is written through `fat_writer_begin`, `fat_writer_write`
+  and `fat_writer_end` as its data comes (`filetool.fd`, `vault.fd`). The volume's boot sector must be the first block of what
   is mounted, with 512-byte sectors and 1 to 8 sectors per cluster;
   `fat32_init` refuses anything else. Everything goes through one cluster
   buffer, so any read replaces what it holds. A file marked read-only on
@@ -503,13 +544,106 @@ mapped passed a range check; `legacy_range_ok` now walks the tables).
   the reader does not know are refused (`ext4_init`: compression, meta
   block groups, a file's data inside its inode, encryption, blocks in
   clusters), and `ext4` says so.
+- `rofs.fd`: the read-only file systems — ext4, exFAT, NTFS — are one
+  thing from here up. Each has the same face (an init that says of what is
+  mounted whether it is its own; a lookup answering a number that stands
+  for the file, with its size in a variable; a read from that number; the
+  commands `ls`, `cd`, `pwd`, `cat`; and a listing of a folder's names one
+  by one, for `copy`); `rofs_kind` says which is mounted, and the shell's
+  file commands and `fs.fd` ask here.
+- `exfat.fd`: exFAT, read-only, as Microsoft's specification lays it out
+  (checked against Linux's `exfat_raw.h`): the boot region and its
+  checksum, one FAT, the cluster heap, the up-case table, entry sets. The
+  name of a file is compared without regard to case as far as Latin-1.
+  Its buffers are fixed regions of the memory map (`LM_EXFAT`,
+  `LM_EXFAT_BUF`), the cluster buffer being the largest the kernel reads.
+- `ntfs.fd`: NTFS, read-only, as Linux's ntfs3 headers have the layouts.
+  The boot sector gives the cluster size, where the MFT begins and the
+  sizes of an MFT record and of an index block; the MFT's own runs are
+  found in its first record. A file is an MFT record: its unnamed `$DATA`
+  is resident (in the record) or a run list of mapping pairs; its
+  attributes may lie in other records through `$ATTRIBUTE_LIST` (the
+  lowest part of the stream is looked for there when the record has none).
+  Sparse files are runs with holes; compressed files are read unit by unit
+  (16 clusters) through an LZNT1 decoder written from Linux's `lznt.c`;
+  encrypted ones are refused. A folder is an index (`$I30`): its root is
+  resident in the record, the rest INDX blocks (with fix-ups like a
+  record) forming a B-tree; a name is searched through the tree by the
+  order of the keys (upper-case UTF-16 as far as Latin-1), and by a walk
+  through every name when the search finds nothing. Every buffer is
+  bounds-checked and every count taken from the disk is checked against
+  its extent before it is used; its pages are the pool's, made once the
+  sizes are known. `ntfs_why` and `ntfs_read_why` say where a volume or a
+  read was refused.
+- `filetool.fd`: `copy`. One volume is mounted at a time, so a copy from
+  a disk to another changes the mount for each stage (256 KB) it reads,
+  and again for each it writes, and mounts the source again afterwards;
+  the stages are two halves of `LM_CLONE_BUF`. A name that is not of the
+  short form gets one (`REPORT~1.TXT`, the number rising until it is
+  free). A folder is listed whole first (the names in pages of the pool,
+  the walk's place in `LM_TOOL_FILE`), for no listing survives a change of
+  mount; then its files are copied one by one down the tree, a folder
+  being made on the destination for each. Every copy is read back and
+  compared byte for byte.
+- `vault.fd`: an encrypted vault as two files of a FAT32 volume
+  (`VAULTA.VLT`, `VAULTB.VLT`), each a whole generation: a header (the
+  salt, the count of rounds), the directory sealed, then the files' records
+  in chunks of 64 KB sealed one by one. The key is PBKDF2-HMAC-SHA256 of
+  the passphrase and the salt (`crypt.fd`); the cipher ChaCha20 with a
+  Poly1305 tag; each sealing has a nonce of its own from the random
+  source, the directory's associated data being the header it goes with
+  and a chunk's its file's name, its number and whether it is the last.
+  `vault save` writes the next generation into the file not in use, so a
+  save cut short leaves the one before whole; `vault open` takes the later
+  generation whose directory opens. The passphrase is read from the
+  keyboard without being shown.
+- `crypt.fd`: SHA-256, HMAC, PBKDF2, ChaCha20, Poly1305 and the AEAD of
+  RFC 8439, written from the specifications and tested by `cipher` against
+  answers made elsewhere (twenty tests); `sha256 <file>` gives a file's
+  digest. The random source is the processor's RDRAND (RDSEED for the
+  state) when there is one, a ChaCha20 generator seeded by the clock's
+  jitter otherwise — unique in both cases, secret only in the first. The
+  two instructions are reached through short pieces of machine code.
+- `disktool.fd`, `memtest.fd`: the technician's stick. `identify`, `smart`
+  (ATA by its task file, through AHCI; NVMe by its log pages), `diskhash`,
+  `clone` (64 blocks at a time, the copy read back), `wipe` (passes of
+  zeroes, ones, a pattern and random bytes, each read back), `erase` (NVMe
+  Format NVM; ATA security erase is written but the emulator has no model
+  of it), and `memtest` (the memory above the kernel's own that the
+  firmware does not keep, quick or whole).
+- `jpeg.fd`: baseline JPEG (sequential, Huffman, 8 bits) decoded from
+  the file in memory: the segments up to the scan are checked against
+  their lengths before anything in them is used (a table's counts, a
+  component's sampling factors, the image's size); each block's
+  coefficients come through the canonical Huffman code (the smallest
+  and largest code of each length, and where its values start), are
+  dequantized, and go through a fixed-point inverse cosine transform in
+  two passes (a 16.16 basis); a component's samples are kept in a grid
+  of their own and read where the frame's sampling puts them. The data
+  ending early leaves the rest of the image grey, as the specification
+  says. `scripts/jpegref.py` is the same arithmetic in Python, written
+  from the specification: `view` prints the digest of the pixels for it.
+- `wav.fd`: a WAV file played through a stream of `hda.fd` that runs
+  for good over the ring of pages (16 pages of 1024 frames), a page
+  filled again as soon as the stream's position says it has been left
+  (always the page after the last filled, up to the one before the one
+  playing: at most 15 pages ahead). The file goes through 64 KB at a time,
+  each piece a whole number of frames and begun with the frame before it,
+  and is brought to the controller's one format (48 kHz, 16 bits, two
+  channels) by hand: linear between two of the file's frames where its
+  rate puts an output frame. When its data is all in the ring, the fifteen
+  pages after are made silent and the stream is stopped once it has left
+  the last page with sound (the codec's buffers are given 350 ms). A
+  folder's files are listed first, then played one by one.
 - `tmpfs.fd`: the memory filesystem: 64 files, each whole pages from the
   pool, up to 48 KB.
 - `fs.fd`: the name space. `/name` is a memory file, or one of
   `/proc/version`, `/proc/uptime`, `/proc/meminfo` (made when read); a
   name with no slash is on the disk, relative to the current folder —
-  through `vfs.fd` for a FAT32 volume, through `ext4.fd` when an ext4
-  volume is the one mounted (`disk_fs_init` tells which it is).
+  through `vfs.fd` for a FAT32 volume, through `rofs.fd` when a volume
+  of ext4, exFAT or NTFS is the one mounted (`disk_fs_init` tells which
+  it is). `fs_dir_open` and `fs_dir_next` give a folder's names one by
+  one, whichever is mounted.
   `write /file text` makes a memory file of one line.
 - `initrd.fd`: the RAM disk of `initrd/mkinitrd.c`, read from sector 10
   (one sector), listed by `ils` and `itree`, printed by `icat`.
@@ -532,11 +666,16 @@ mapped passed a range check; `legacy_range_ok` now walks the tables).
   the `fork`, `exec` and `wait` a program can really use are system calls
   13 to 15 (section 7).
 
-## 10. Network (`net.fd`, `netproto.fd`, `tcpstream.fd`, `smtp.fd`, `smpp.fd`)
+## 10. Network (`net.fd`, `netproto.fd`, `tcpstream.fd`, `smtp.fd`, `smpp.fd`, `tlsclient.fd`)
 
-- `net.fd`: polled E1000 (QEMU's default NIC): PCI discovery, BAR0 for the
-  registers, MAC from the EEPROM, 16 TX and 16 RX descriptors; the NIC
-  raises no interrupt. ARP with a 16-entry cache (`net_resolve` asks for
+- `net.fd`: the E1000 (QEMU's default NIC): PCI discovery, BAR0 for the
+  registers, MAC from the EEPROM, 16 TX and 16 RX descriptors; a frame's
+  arrival raises the card's interrupt (message-signalled through `intr.fd`),
+  which wakes whoever waits: the stack itself is not run from the interrupt,
+  the frame is taken by the next poll. The card's receive ring holds sixteen
+  frames, so a long burst loses some: the stack takes a segment only when it
+  is the next in sequence (and none while the previous is unread) and
+  acknowledges what it has, and the other side sends the rest again. ARP with a 16-entry cache (`net_resolve` asks for
   two and a half seconds, the request again every tenth of one: the
   emulator's card holds back what it receives for a second after it is
   started; who asks is remembered too). IPv4, ICMP echo (`ping <address>`,
@@ -570,6 +709,28 @@ mapped passed a range check; `legacy_range_ok` now walks the tables).
 - `smpp.fd`: `sms from to text` as UCS-2 (data coding 8), `smpp ip port`
   and `smppbind id password type` (10.0.2.2:2775, `fides`/`fides`).
 
+- `tlsclient.fd`: TLS 1.3 as a client (RFC 8446), one stream of
+  `tcpstream.fd` under it. X25519 (`curve.fd`) and two suites,
+  ChaCha20-Poly1305 (`crypt.fd`) and AES-128-GCM (`aesgcm.fd`); HKDF over
+  SHA-256 with the labels of the RFC; the server's certificates
+  (`x509.fd`) checked from its own up to one whose issuer is named in
+  `ROOTS.PEM` on the boot volume, each within its time, the first holding
+  the name or the address asked for; its signature in the handshake
+  (`rsa.fd`: RSA with SHA-256, PKCS #1 v1.5 or PSS) checked over the
+  running hash of the messages. Then HTTP/1.1: a page by its length, in
+  chunks, or up to the end of the stream; a redirection to another place,
+  on the same server or another TLS one, is followed (four times at most).
+  `fetch https://host[:port]/path [file]` writes the file on the volume
+  mounted, which must be mounted `rw`; `fetchv` prints what the handshake
+  derived, to compare with a server's key log. `tls test` runs every part
+  against `tlsvec.fd` (made by `scripts/tests/tls_vectors.py` from the
+  RFCs' and NIST's answers; RSA's confirmed by OpenSSL), and the servers of
+  `scripts/netlab.sh` (`scripts/mktlspki.py`) try the whole of it. Not:
+  SHA-384 or ECDSA (a certificate so signed is refused), sessions taken up
+  again, 0-RTT, client certificates, a second Hello; and the TCP layer
+  sends each buffer as one segment, so the client hands it a thousand
+  bytes at a time.
+
 ## 11. Devices
 
 `pci.fd` scans buses 0-255 with config cycles at `0xCF8`/`0xCFC` (256
@@ -592,7 +753,8 @@ device of the mass-storage class gets a ring for each of its bulk
 endpoints and speaks SCSI over USB only (the 31-byte command wrapper and
 its 13-byte status): capacity, reads and writes of up to 64 blocks, which
 `block.fd` asks for as for any disk. Commands and transfers are one at a
-time, polled; `xhci_poll` runs whenever a key or a move is looked for.
+time, each ended by the controller's interrupt; `xhci_poll` runs whenever
+a key or a move is looked for.
 A device of the hub class (9) is configured like any other and then
 asked, port by port, whether something is on it (`x_hub_status`: a class
 request to the hub itself); a device behind the hub has its port reset
@@ -630,7 +792,7 @@ in `fractal-vision.md`.
   `shell` under QEMU and checks COM1; `shell-input` types at the shell,
   `shell-user` runs three ring-3 programs there, `shell-spawn` one beside
   it. The compiler repository runs the same script as its own test.
-- `scripts/qemu-regress.sh`: the regression, thirteen cases, each one boot
+- `scripts/qemu-regress.sh`: the regression, thirty-three cases, each one boot
   in QEMU with its own devices (a FAT32 disk or an ext4 one; a network
   card, with the local test servers or with ports forwarded to the host;
   a USB controller with and without a hub; `-cpu max` for SMEP and SMAP;
@@ -639,7 +801,8 @@ in `fractal-vision.md`.
   serial log must hold what the case says (`has:`, `line:`, `nore:`,
   `qemu:`); a failing case lists every check it failed. `fuzz` runs the
   fuzzer in both memory layouts, `smap` the file, mail and SMS calls with
-  SMAP on. About 20 minutes for all thirteen on an idle machine (the
+  SMAP on, S3 sleep woken from the monitor. About 45 minutes for all
+  thirty-two on an idle machine (the
   emulator's serial port is the limit), more on a busy one; `-l` lists
   the cases, and names run only those.
 - `make check`: the sources in `extras/` type-check against the kernel.
@@ -672,8 +835,12 @@ in a shell command; tones recorded from `hda-duplex` and measured;
 `poweroff` and `reboot` on the `pc` and the `q35` machine. Since the
 afternoon of the 29th most of this is typed by `scripts/qemu-regress.sh`
 rather than by hand: all thirteen cases passed on November 29, 2026 (129
-checks, about 17 minutes on a host that was half busy). Not run: anything on hardware
-other than QEMU, and the Realtek chip (the emulator has no model of it).
+  checks, about 17 minutes on a host that was half busy). In the evening six
+  cases were added for the tools, NTFS, exFAT, the rescue copy, the start-up
+  file and the vault (their images made by `scripts/mkntfs.py`,
+  `scripts/mkexfat.py`, `scripts/mkdisk.py`, the digests compared against
+  what those makers computed): all twenty-nine ran together once on the final tree that night: 28 pass, 290 checks in them, and the one other than clean is `socks` — another session's case in progress, 18 of its 19 checks. On December 1, 2026, two cases were added (`users`, `tls`) and one more for S3 sleep (`sleep`), the exFAT writer was run for the first time and repaired (seven faults, each seen in the emulator), an ext4 writer was written, and `core`, `ext4`, `exfat`, `ntfs`, `tools`, `power`, `reset`, `sleep`, `users` and `tls` pass on the rebuilt tree. Not run: anything on hardware
+  other than QEMU, and the Realtek chip (the emulator has no model of it).
 
 Two habits came out of that day and are worth keeping:
 
@@ -690,21 +857,60 @@ Two habits came out of that day and are worth keeping:
 - A fault in the kernel ends a thread or a shell command, not the
   machine — but nothing is undone of what the faulting code had done,
   and a fault before the shell's loop starts, or in the handler itself,
-  is still the end. No interrupts for the disks, the USB controller, the
-  sound controller and the network cards: each poll has a bounded count
-  of tries (the network card is polled while the shell waits).
-- Four programs beside the shell, a forked copy included, each with a
-  16 MB heap and no keyboard. `fork` copies every page (nothing is
+  is still the end. The disks (ATA by its line, NVMe, SATA, USB), the sound
+  controller and the E1000 end each of their waits by interrupt (routed by
+  `intr.fd`), the processor halting meanwhile, and every wait is bounded in
+  time (`wait.fd`: a deadline in milliseconds and a pause between two reads
+  of a register); a driver not named here may still count reads.
+- Four programs beside the shell, a forked copy included, no keyboard for
+  any of them. A process's heap is as long as the memory allows (from
+  64 MB to the `mmap` area, mapped as `brk` needs it: 16 MB in pages of
+  4 KB, then pages of 2 MB), and so takes what the pool has — all of it,
+  if nothing stops the program; nothing is reserved for the kernel.
+  `fork` copies every page (nothing is
   shared, nothing is copied on write); `exec` reads its file into the
   one buffer every program is loaded from, 64 KB at most. No demand
   paging (a process's heap and `mmap` pages are mapped as `brk` and
   `mmap` ask, by the call); the kernel's side of a system call is not
-  pre-empted. The random source is not cryptographic, and only the
+  pre-empted. The random source is cryptographic only with a processor's
+  RDRAND (without one it is seeded by the clock's jitter: unique, not
+  secret against a replay), and only the
   stack, the heap and the mapped pages of a program move between runs:
   its code and data stay where they were linked.
-- FAT32, and ext4 read-only (no journal replay; a symlink is not
-  followed); the memory filesystem keeps 64 files and nothing across
-  boots; what is on a disk can be written only once it is mounted `rw`.
+- FAT32 (written files get 8.3 names only: long names are read, not
+  written), and ext4, exFAT and NTFS read-only (no journal replay on ext4;
+  a symlink is not followed; NTFS names are matched and shown as far as
+  Latin-1, `$UpCase` not being read; an NTFS volume Windows itself wrote
+  was never tried); the memory filesystem keeps 64 files and nothing
+  across boots; what is on a disk can be written only once it is mounted
+  `rw`.
+- `copy` changes the mount for every stage of 256 KB, and starts each
+  file's volume afresh: about 0.2 s for a small file, whichever it is. A
+  folder holds about 8000 names at once for it, 16 folders deep.
+- The vault keeps 100 entries of 63 letters; its key takes about 10 s per
+  20000 rounds in the emulator (60000 by default). A save cut short was
+  never tried, only the reading of the later file when it does not open.
+- An Esc in the keyboard's ring ends a foreground program from whichever
+  context the timer next ticks in — a kernel thread's, for instance — as
+  if that were the program: a real key press usually lands while the
+  program runs, so the shell's own Esc is safe in practice, but nothing
+  may put one there from a thread (the watchdog does not). The timer would
+  have to look at the frame it interrupted to make that right.
+- The watchdog ends `elf` processes by their time, never by a program's
+  silence (there is no heartbeat from a program); a program started with
+  `run` cannot be ended by it.
+- JPEG: baseline only (a progressive or arithmetic-coded file is refused,
+  and said so), the decode takes seconds in the emulator for a 320×240
+  image (a bit at a time through the Huffman codes), and the pages taken
+  for the largest image seen are never given back; restart intervals are
+  read as the specification says and were never run (no test image has
+  one). Sound from a file is WAV's plain PCM only (8, 16 or 24 bits,
+  one or two channels), at one volume, brought to 48 kHz by hand; the
+  stream's ring leaves about 320 ms for a page to be refilled, and no
+  controller interrupt is taken (the feeder looks at the position between
+  halts); the emulator's model moves the stream at about half its rate in
+  wall-clock time, so a file takes twice its length there, and nothing
+  was ever listened to.
 - The network stack is small: a 4-socket TCP table,
   retransmission for the first segment of a connection and for sends,
   pages of at most 16 MB served; no routing but through one gateway.

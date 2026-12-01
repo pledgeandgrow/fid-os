@@ -1,0 +1,1159 @@
+// kernel/jpeg.fd — JPEG images, read and shown
+//
+// A baseline JPEG (sequential, Huffman-coded, 8 bits a sample: what
+// cameras, phones and every picture program write by default) is decoded
+// from the file as it lies in memory, and its pixels are written to the
+// graphics screen by `view`, or one after another by `slideshow`.
+//
+// What is read: the quantization tables (8-bit), the Huffman tables, the
+// frame (1 to 4 components, any sampling factors up to 4), one scan of all
+// the components, restart intervals (written as the specification says;
+// none of the test images has one, so that path was never run). A component's
+// samples are taken as the frame's sampling says (a chroma component
+// sampled at half or a quarter of the luma's resolution), repeated to the
+// luma's grid; the colours come from the samples as JFIF says (the ranges
+// are full: Y, Cb and Cr as 8-bit numbers, less 128 for the two).
+//
+// What is refused, and said: a progressive or arithmetic-coded file, a
+// precision other than 8 bits, more than one scan, a component sampled at
+// more than four times the others, an image of more than 16 million
+// pixels, a file of more than 16 MB.
+//
+// The inverse transform is a fixed-point one in two passes (the cosine
+// basis in 16.16, as `scripts/jpegref.py` has it): that script is the
+// oracle, written from the specification (ITU T.81) with the same
+// arithmetic, and `view` prints the digest of the pixels it makes, to be
+// compared with the script's (the case `jpeg` of scripts/qemu-regress.sh
+// does, on eight images of scripts/tests/jpeg). The refusals that no test
+// image exercises (a progressive file, a scan not of every component, a
+// component sampled more than four times) were never run either.
+//
+// Buffers: the tables and a block's working space in LM_JPEG (64 KB); the
+// file, the components' samples and the pixels in pages of the pool, made
+// once and kept for the next image (more pages are taken when a larger
+// image comes; none is given back until the kernel restarts).
+
+module jpeg;
+
+use layout;
+use console;
+use vm;
+use fs;
+use crypt;
+use keyboard;
+use framebuffer;
+use png;
+use isr;
+use user;
+
+const J_QT: i64 = LM_JPEG;                  // 4 × 64: the quantization tables, in natural order
+const J_HT: i64 = LM_JPEG + 256;            // 8 × 768: the Huffman tables (DC 0-3, then AC 0-3)
+const J_COMP: i64 = LM_JPEG + 6400;         // 4 × 64: the frame's components
+const J_F: i64 = LM_JPEG + 6656;            // 64 × 8: a block's coefficients, dequantized
+const J_G: i64 = LM_JPEG + 7168;            // 64 × 8: the block after the first pass
+const J_BASIS: i64 = LM_JPEG + 7680;        // 64 × 4: the cosine basis, 16.16 fixed point
+const J_ZZ: i64 = LM_JPEG + 8192;           // 64: zigzag, each entry one more than its value
+const J_NAME: i64 = LM_JPEG + 8320;         // 512: a path being built
+const J_HT_SIZE: i64 = 768;
+const J_C_SIZE: i64 = 64;
+const J_MAX_FILE: i64 = 16777216;
+const J_MAX_PIXELS: i64 = 16777216;
+
+// An entry of a Huffman table (768 bytes): the counts of codes of each
+// length (17, from index 0), the values (256), then for each length its
+// smallest code, its largest, and where its values start
+const J_H_COUNTS: i64 = 0;
+const J_H_VALUES: i64 = 17;
+const J_H_MIN: i64 = 288;
+const J_H_MAX: i64 = 424;
+const J_H_PTR: i64 = 560;
+
+// The file as it lies
+var j_data: i64 = 0;                        // pages
+var j_file_pages: i64 = 0;                  // how many are kept
+var j_len: i64 = 0;
+var j_pos: i64 = 0;                         // the next byte of the entropy-coded data
+var j_cur: i64 = 0;                         // the byte being read bit by bit
+var j_left: i64 = 0;                        // its bits not yet read
+var j_bad: i64 = 0;                         // the data did not hold what was asked of it
+
+// The frame
+var j_w: i64 = 0;
+var j_h: i64 = 0;
+var j_nc: i64 = 0;
+var j_hmax: i64 = 1;
+var j_vmax: i64 = 1;
+var j_dri: i64 = 0;
+var j_planes: i64 = 0;                      // pages: every component's samples
+var j_plane_pages: i64 = 0;
+var j_rgb: i64 = 0;                         // pages: the pixels, three bytes each
+var j_rgb_pages: i64 = 0;
+var j_why: i64 = 0;                         // why a file was refused: 1 no JPEG, 2 a segment broken, 3 a form not read, 4 no pages, 5 a scan not of every component
+
+var j_tables: i64 = 0;
+var j_orient: i64 = 1;                       // how the camera held it (EXIF): 1 as stored, 2-8 turned or mirrored
+var j_list: i64 = 0;                         // pages: the names of a slideshow, each as [its length, its letters]
+
+// The cosine basis, 64 words of four bytes, each byte two characters (a
+// nibble each: a literal is kept as UTF-8, where a byte of a table above
+// 0x7F would be two); and zigzag, each one more than its value (a zero
+// byte would end a literal)
+const J_BASIS_TEXT: str = "05;5000005;5000005;5000005;5000005;5000005;5000005;5000005;5000015?;0000=;=400003:8>0000?13100000?<>????<671????252;????>;04????83><0000?8610000089>????7=13????7=13????089>?????861000083><0000=;=400000?<>????>;04????<671????3:8>000015?;0000?1310000252;????05;50000?;4:?????;4:????05;5000005;50000?;4:?????;4:????05;500003:8>0000>;04?????1310000=;=40000252;????0?<>????15?;0000<671?????86100007=13????83><0000089>????089>????83><00007=13?????8610000?1310000<671????=;=40000>;04????15?;0000252;????3:8>00000?<>????";
+const J_ZZ_TEXT: str = "\x01\x02\x09\x11\x0a\x03\x04\x0b\x12\x19\x21\x1a\x13\x0c\x05\x06\x0d\x14\x1b\x22\x29\x31\x2a\x23\x1c\x15\x0e\x07\x08\x0f\x16\x1d\x24\x2b\x32\x39\x3a\x33\x2c\x25\x1e\x17\x10\x18\x1f\x26\x2d\x34\x3b\x3c\x35\x2e\x27\x20\x28\x2f\x36\x3d\x3e\x37\x30\x38\x3f\x40";
+
+fn j_init_tables() -> void {
+    if j_tables == 1 { return; }
+    // A byte of the table: two characters of the literal, a nibble each
+    var i: i64 = 0;
+    while i < 256 {
+        p_mem_write8(J_BASIS + i, ((p_mem_read8(J_BASIS_TEXT as i64 + i * 2) - 48) << 4) | (p_mem_read8(J_BASIS_TEXT as i64 + i * 2 + 1) - 48));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 64 {
+        p_mem_write8(J_ZZ + i, p_mem_read8(J_ZZ_TEXT as i64 + i));
+        i = i + 1;
+    }
+    j_tables = 1;
+}
+
+// The basis at `i` (a row of eight for a frequency, a column for a place)
+fn j_basis(i: i64) -> i64 {
+    // The word is read unsigned: a negative entry comes as that and 2^32
+    var v: i64 = p_mem_read32(J_BASIS + i * 4);
+    if v >= 2147483648 { v = v - 4294967296; }
+    return v;
+}
+
+// `v` shifted right `n` bits, towards minus infinity for a negative `v`
+fn j_sar(v: i64, n: i64) -> i64 {
+    if v >= 0 { return v >> n; }
+    var m: i64 = -v;
+    var q: i64 = m >> n;
+    if (m & ((1 << n) - 1)) != 0 { q = q + 1; }
+    return -q;
+}
+
+fn j_u16(p: i64) -> i64 {
+    return (p_mem_read8(j_data + p) << 8) | p_mem_read8(j_data + p + 1);
+}
+
+fn j_clamp(v: i64) -> i64 {
+    if v < 0 { return 0; }
+    if v > 255 { return 255; }
+    return v;
+}
+
+// ─── The bits ─────────────────────────────────────────────────────────────
+
+// The next bit of the entropy-coded data: a byte of 0xFF is followed by a
+// 0x00 that is not data. A marker in the way ends the data (j_bad).
+fn j_getbit() -> i64 {
+    if j_left == 0 {
+        if j_pos >= j_len {
+            j_bad = 1;
+            return 0;
+        }
+        var b: i64 = p_mem_read8(j_data + j_pos);
+        j_pos = j_pos + 1;
+        if b == 0xFF {
+            if j_pos < j_len && p_mem_read8(j_data + j_pos) == 0 {
+                j_pos = j_pos + 1;
+            } else {
+                j_pos = j_pos - 1;
+                j_bad = 1;
+                return 0;
+            }
+        }
+        j_cur = b;
+        j_left = 8;
+    }
+    j_left = j_left - 1;
+    return (j_cur >> j_left) & 1;
+}
+
+// The `s` bits that follow, as the difference a code of `s` says (the
+// number itself from half of 2^s up, otherwise that many below)
+fn j_receive(s: i64) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < s {
+        v = (v << 1) | j_getbit();
+        i = i + 1;
+    }
+    if s > 0 && v < (1 << (s - 1)) {
+        v = v - (1 << s) + 1;
+    }
+    return v;
+}
+
+// A Huffman code from the data, through the table `t`: its value
+fn j_decode(t: i64) -> i64 {
+    var code: i64 = j_getbit();
+    var l: i64 = 1;
+    while l <= 16 && j_bad == 0 && code > p_mem_read64(t + J_H_MAX + l * 8) {
+        code = (code << 1) | j_getbit();
+        l = l + 1;
+    }
+    if j_bad != 0 { return 0; }
+    if l > 16 {
+        j_bad = 1;
+        return 0;
+    }
+    return p_mem_read8(t + J_H_VALUES + p_mem_read64(t + J_H_PTR + l * 8) + code - p_mem_read64(t + J_H_MIN + l * 8));
+}
+
+// ─── The segments ─────────────────────────────────────────────────────────
+
+// A Huffman table from the `n` counts and the values after them, into `t`;
+// 0, or -1 when more than 256 values are counted
+fn j_huff_build(t: i64) -> i64 {
+    var code: i64 = 0;
+    var k: i64 = 0;
+    var l: i64 = 1;
+    while l <= 16 {
+        var n: i64 = p_mem_read8(t + J_H_COUNTS + l);
+        p_mem_write64(t + J_H_MIN + l * 8, code);
+        p_mem_write64(t + J_H_MAX + l * 8, code + n - 1);
+        p_mem_write64(t + J_H_PTR + l * 8, k);
+        code = (code + n) << 1;
+        k = k + n;
+        l = l + 1;
+    }
+    if k > 256 { return -1; }
+    return 0;
+}
+
+// The file's segments up to the scan: 0, or -1 (j_why says why). Then the
+// data is at j_pos.
+fn j_parse() -> i64 {
+    var p: i64 = 2;
+    var go: i64 = 1;
+    var r: i64 = -1;
+    while go == 1 {
+        if p + 1 >= j_len {
+            j_why = 1;
+            return -1;
+        }
+        var m: i64 = j_u16(p);
+        p = p + 2;
+        if (m & 0xFF00) != 0xFF00 {
+            j_why = 1;
+            return -1;
+        }
+        if m == 0xFFD9 {
+            j_why = 1;
+            return -1;
+        }
+        if m == 0xFF01 || (m >= 0xFFD0 && m <= 0xFFD7) {
+            continue;
+        }
+        if m == 0xFFD8 {
+            continue;
+        }
+        if p + 2 > j_len {
+            j_why = 2;
+            return -1;
+        }
+        var seglen: i64 = j_u16(p);
+        if seglen < 2 || p + seglen > j_len {
+            j_why = 2;
+            return -1;
+        }
+        var end: i64 = p + seglen;
+        var q: i64 = p + 2;
+        // An application segment of the camera's own: which way is up
+        if m == 0xFFE1 {
+            j_exif(q, end);
+        }
+        if m == 0xFFDB {
+            // Quantization tables, in zigzag order in the file
+            while q + 65 <= end {
+                var pq: i64 = p_mem_read8(j_data + q) >> 4;
+                var tq: i64 = p_mem_read8(j_data + q) & 15;
+                if pq != 0 || tq > 3 {
+                    j_why = 3;
+                    return -1;
+                }
+                var i: i64 = 0;
+                while i < 64 {
+                    p_mem_write8(J_QT + tq * 64 + p_mem_read8(J_ZZ + i) - 1, p_mem_read8(j_data + q + 1 + i));
+                    i = i + 1;
+                }
+                q = q + 65;
+            }
+        } else {
+            if m == 0xFFC4 {
+                // Huffman tables
+                while q + 17 <= end {
+                    var tc: i64 = p_mem_read8(j_data + q) >> 4;
+                    var th: i64 = p_mem_read8(j_data + q) & 15;
+                    if tc > 1 || th > 3 {
+                        j_why = 3;
+                        return -1;
+                    }
+                    var t: i64 = J_HT + (tc * 4 + th) * J_HT_SIZE;
+                    cr_zero(t, J_HT_SIZE);
+                    var n: i64 = 0;
+                    var i: i64 = 1;
+                    while i <= 16 {
+                        p_mem_write8(t + J_H_COUNTS + i, p_mem_read8(j_data + q + i));
+                        n = n + p_mem_read8(j_data + q + i);
+                        i = i + 1;
+                    }
+                    if n > 256 || q + 17 + n > end {
+                        j_why = 2;
+                        return -1;
+                    }
+                    i = 0;
+                    while i < n {
+                        p_mem_write8(t + J_H_VALUES + i, p_mem_read8(j_data + q + 17 + i));
+                        i = i + 1;
+                    }
+                    j_huff_build(t);
+                    q = q + 17 + n;
+                }
+            } else {
+                if m == 0xFFDD {
+                    j_dri = j_u16(p + 2);
+                } else {
+                    if m == 0xFFC0 || m == 0xFFC1 {
+                        // The frame
+                        var prec: i64 = p_mem_read8(j_data + p + 2);
+                        j_h = j_u16(p + 3);
+                        j_w = j_u16(p + 5);
+                        j_nc = p_mem_read8(j_data + p + 7);
+                        if prec != 8 {
+                            j_why = 3;
+                            return -1;
+                        }
+                        if j_w < 1 || j_h < 1 || j_w * j_h > J_MAX_PIXELS {
+                            j_why = 2;
+                            return -1;
+                        }
+                        if j_nc < 1 || j_nc > 4 || p + 8 + j_nc * 3 > end {
+                            j_why = 2;
+                            return -1;
+                        }
+                        cr_zero(J_COMP, 4 * J_C_SIZE);
+                        j_hmax = 1;
+                        j_vmax = 1;
+                        var i: i64 = 0;
+                        while i < j_nc {
+                            var co: i64 = J_COMP + i * J_C_SIZE;
+                            var hv: i64 = p_mem_read8(j_data + p + 9 + i * 3);
+                            var hc: i64 = hv >> 4;
+                            var vc: i64 = hv & 15;
+                            var tq: i64 = p_mem_read8(j_data + p + 10 + i * 3) & 15;
+                            if hc < 1 || hc > 4 || vc < 1 || vc > 4 || tq > 3 {
+                                j_why = 2;
+                                return -1;
+                            }
+                            p_mem_write8(co, p_mem_read8(j_data + p + 8 + i * 3));
+                            p_mem_write8(co + 1, hc);
+                            p_mem_write8(co + 2, vc);
+                            p_mem_write8(co + 3, tq);
+                            if hc > j_hmax { j_hmax = hc; }
+                            if vc > j_vmax { j_vmax = vc; }
+                            i = i + 1;
+                        }
+                    } else {
+                        if m == 0xFFC2 || m == 0xFFC3 || (m >= 0xFFC5 && m <= 0xFFC7) || (m >= 0xFFC9 && m <= 0xFFCB) || (m >= 0xFFCD && m <= 0xFFCF) || m == 0xFFCC {
+                            // Progressive, lossless, arithmetic coding: not read
+                            j_why = 3;
+                            return -1;
+                        } else {
+                            if m == 0xFFDA {
+                                // The scan: every component at once, its tables
+                                var ns: i64 = p_mem_read8(j_data + p + 2);
+                                if ns != j_nc || p + 4 + ns * 2 > end {
+                                    j_why = 5;
+                                    return -1;
+                                }
+                                var i: i64 = 0;
+                                var found: i64 = 0;
+                                while i < ns {
+                                    var a: i64 = 0;
+                                    var k: i64 = 0;
+                                    while k < j_nc {
+                                        if p_mem_read8(J_COMP + k * J_C_SIZE) == p_mem_read8(j_data + p + 3 + i * 2) {
+                                            var ta: i64 = p_mem_read8(j_data + p + 4 + i * 2);
+                                            p_mem_write8(J_COMP + k * J_C_SIZE + 4, ta >> 4);
+                                            p_mem_write8(J_COMP + k * J_C_SIZE + 5, ta & 15);
+                                            found = found + 1;
+                                        }
+                                        k = k + 1;
+                                        a = a + 1;
+                                    }
+                                    i = i + 1;
+                                }
+                                if found != ns {
+                                    j_why = 5;
+                                    return -1;
+                                }
+                                j_pos = end;
+                                return 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        p = end;
+    }
+    return r;
+}
+
+// ─── The camera's note of which way is up ─────────────────────────────────
+//
+// The APP1 segment holds "Exif\0\0" and a TIFF file: a header saying which
+// byte order, where its first directory is, and the directory's entries
+// (a tag, a type, a count, a value). The entry of tag 0x0112 says how the
+// camera was held when the picture was made, 1 to 8: 1 as stored, 3 upside
+// down, 6 and 8 a quarter turn each way, 2, 4, 5, 7 mirrored. Phones store
+// the picture as the sensor saw it and this tag; a viewer turns it.
+
+// A 16-bit or 32-bit number at `at` in the segment's byte order (`be`)
+fn j_exif_num(at: i64, n: i64, be: i64) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        if be == 1 {
+            v = (v << 8) | p_mem_read8(j_data + at + i);
+        } else {
+            v = v | (p_mem_read8(j_data + at + i) << (i * 8));
+        }
+        i = i + 1;
+    }
+    return v;
+}
+
+fn j_exif(q: i64, end: i64) -> void {
+    if q + 8 + 8 > end { return; }
+    if p_mem_read8(j_data + q) != 69 || p_mem_read8(j_data + q + 1) != 120 || p_mem_read8(j_data + q + 2) != 105 ||
+       p_mem_read8(j_data + q + 3) != 102 || p_mem_read8(j_data + q + 4) != 0 || p_mem_read8(j_data + q + 5) != 0 { return; }
+    var t: i64 = q + 6;
+    var b0: i64 = p_mem_read8(j_data + t);
+    var be: i64 = 0;
+    if b0 == 0x4D && p_mem_read8(j_data + t + 1) == 0x4D { be = 1; } else {
+        if b0 != 0x49 || p_mem_read8(j_data + t + 1) != 0x49 { return; }
+    }
+    if j_exif_num(t + 2, 2, be) != 42 { return; }
+    var ifd: i64 = t + j_exif_num(t + 4, 4, be);
+    if ifd + 2 > end { return; }
+    var n: i64 = j_exif_num(ifd, 2, be);
+    var i: i64 = 0;
+    while i < n {
+        var e: i64 = ifd + 2 + i * 12;
+        if e + 12 > end { return; }
+        if j_exif_num(e, 2, be) == 0x0112 {
+            var v: i64 = 1;
+            var ty: i64 = j_exif_num(e + 2, 2, be);
+            if ty == 3 {
+                v = j_exif_num(e + 8, 2, be);
+            } else {
+                if ty == 4 { v = j_exif_num(e + 8, 4, be); }
+            }
+            if v >= 1 && v <= 8 { j_orient = v; }
+            return;
+        }
+        i = i + 1;
+    }
+}
+
+// ─── The blocks ───────────────────────────────────────────────────────────
+
+// The next block of component `c` into J_F (dequantized). When the data
+// ended, the block is grey: the file is shown as far as it goes.
+fn j_block(c: i64) -> void {
+    cr_zero(J_F, 512);
+    if j_bad != 0 { return; }
+    var co: i64 = J_COMP + c * J_C_SIZE;
+    var q: i64 = J_QT + p_mem_read8(co + 3) * 64;
+    var pred: i64 = p_mem_read64(co + 8) + j_receive(j_decode(J_HT + p_mem_read8(co + 4) * J_HT_SIZE));
+    p_mem_write64(co + 8, pred);
+    p_mem_write64(J_F, pred * p_mem_read8(q));
+    var k: i64 = 1;
+    while k < 64 && j_bad == 0 {
+        var rs: i64 = j_decode(J_HT + (4 + p_mem_read8(co + 5)) * J_HT_SIZE);
+        var r: i64 = rs >> 4;
+        var s: i64 = rs & 15;
+        if s == 0 {
+            if r == 15 {
+                k = k + 16;
+            } else {
+                k = 64;
+            }
+        } else {
+            k = k + r;
+            if k > 63 {
+                j_bad = 1;
+                return;
+            }
+            var nat: i64 = p_mem_read8(J_ZZ + k) - 1;
+            p_mem_write64(J_F + nat * 8, j_receive(s) * p_mem_read8(q + nat));
+            k = k + 1;
+        }
+    }
+}
+
+// J_F's block transformed and kept in component `c`'s samples at the
+// place (`px`, `py`) of its grid
+
+
+// The first pass, for the row `u` of the block and the line `y` of the
+// basis: the sum over the frequencies above (kept scaled by 65536)
+fn j_pass1(u: i64, y: i64) -> i64 {
+    var acc: i64 = 0x8000;
+    var v: i64 = 0;
+    while v < 8 {
+        acc = acc + j_basis(v * 8 + y) * p_mem_read64(J_F + (v * 8 + u) * 8);
+        v = v + 1;
+    }
+    return j_sar(acc, 16);
+}
+
+
+// The first pass over the whole block, into J_G
+fn j_transform1() -> void {
+    var u: i64 = 0;
+    while u < 8 {
+        var y: i64 = 0;
+        while y < 8 {
+            p_mem_write64(J_G + (u * 8 + y) * 8, j_pass1(u, y));
+            y = y + 1;
+        }
+        u = u + 1;
+    }
+}
+
+// The second pass for the pixel (`x`, `y`) of the block: its sample
+fn j_pass2(x: i64, y: i64) -> i64 {
+    var acc: i64 = 0x20000;
+    var u: i64 = 0;
+    while u < 8 {
+        acc = acc + j_basis(u * 8 + x) * p_mem_read64(J_G + (u * 8 + y) * 8);
+        u = u + 1;
+    }
+    return j_clamp(j_sar(acc, 18) + 128);
+}
+
+// The second pass over the whole block, into the component's samples
+fn j_transform2(plane: i64, stride: i64, px: i64, py: i64) -> void {
+    var y: i64 = 0;
+    while y < 8 {
+        var x: i64 = 0;
+        while x < 8 {
+            p_mem_write8(plane + (py + y) * stride + px + x, j_pass2(x, y));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+
+fn j_store(c: i64, px: i64, py: i64) -> void {
+    j_transform1();
+    var co: i64 = J_COMP + c * J_C_SIZE;
+    j_transform2(p_mem_read64(co + 16), p_mem_read64(co + 24), px, py);
+}
+
+// Component `c`'s sample for the pixel (`x`, `y`)
+fn j_sample(c: i64, x: i64, y: i64) -> i64 {
+    var co: i64 = J_COMP + c * J_C_SIZE;
+    var sx: i64 = x * p_mem_read8(co + 1) / j_hmax;
+    var sy: i64 = y * p_mem_read8(co + 2) / j_vmax;
+    return p_mem_read8(p_mem_read64(co + 16) + sy * p_mem_read64(co + 24) + sx);
+}
+
+// ─── The image ────────────────────────────────────────────────────────────
+
+// The frame decoded, its pixels as three bytes each at j_rgb. 0, or -1
+fn j_image() -> i64 {
+    // The samples' grids, in pages of the pool
+    var mcux: i64 = (j_w + 8 * j_hmax - 1) / (8 * j_hmax);
+    var mcuy: i64 = (j_h + 8 * j_vmax - 1) / (8 * j_vmax);
+    var total: i64 = 0;
+    var c: i64 = 0;
+    while c < j_nc {
+        var co: i64 = J_COMP + c * J_C_SIZE;
+        var stride: i64 = mcux * 8 * p_mem_read8(co + 1);
+        p_mem_write64(co + 24, stride);
+        total = total + stride * mcuy * 8 * p_mem_read8(co + 2);
+        c = c + 1;
+    }
+    var pages: i64 = (total + 4095) / 4096;
+    if pages > j_plane_pages {
+        var got: i64 = vm_alloc_pages(pages);
+        if got == 0 {
+            j_why = 4;
+            return -1;
+        }
+        j_planes = got;
+        j_plane_pages = pages;
+    }
+    var at: i64 = j_planes;
+    c = 0;
+    while c < j_nc {
+        var co: i64 = J_COMP + c * J_C_SIZE;
+        p_mem_write64(co + 16, at);
+        at = at + p_mem_read64(co + 24) * mcuy * 8 * p_mem_read8(co + 2);
+        c = c + 1;
+    }
+    // The blocks, an MCU at a time, with the restarts
+    var my: i64 = 0;
+    var since: i64 = 0;
+    var rst: i64 = 0;
+    while my < mcuy {
+        var mx: i64 = 0;
+        while mx < mcux {
+            c = 0;
+            while c < j_nc {
+                var co: i64 = J_COMP + c * J_C_SIZE;
+                var by: i64 = 0;
+                while by < p_mem_read8(co + 2) {
+                    var bx: i64 = 0;
+                    while bx < p_mem_read8(co + 1) {
+                        j_block(c);
+                                            j_store(c, (mx * p_mem_read8(co + 1) + bx) * 8, (my * p_mem_read8(co + 2) + by) * 8);
+                        bx = bx + 1;
+                    }
+                    by = by + 1;
+                }
+                c = c + 1;
+            }
+            if j_dri > 0 {
+                since = since + 1;
+                if since == j_dri && (mx + 1 < mcux || my + 1 < mcuy) {
+                    // To the marker, and over it
+                    j_left = 0;
+                    if j_pos + 1 < j_len && p_mem_read8(j_data + j_pos) == 0xFF && p_mem_read8(j_data + j_pos + 1) >= 0xD0 && p_mem_read8(j_data + j_pos + 1) <= 0xD7 {
+                        j_pos = j_pos + 2;
+                        j_bad = 0;
+                    } else {
+                        j_bad = 1;
+                    }
+                    c = 0;
+                    while c < j_nc {
+                        p_mem_write64(J_COMP + c * J_C_SIZE + 8, 0);
+                        c = c + 1;
+                    }
+                    since = 0;
+                    rst = rst + 1;
+                }
+            }
+            mx = mx + 1;
+        }
+        my = my + 1;
+    }
+    // The pixels
+    var rgbp: i64 = (j_w * j_h * 3 + 4095) / 4096;
+    if rgbp > j_rgb_pages {
+        var got: i64 = vm_alloc_pages(rgbp);
+        if got == 0 {
+            j_why = 4;
+            return -1;
+        }
+        j_rgb = got;
+        j_rgb_pages = rgbp;
+    }
+    var y: i64 = 0;
+    var o: i64 = j_rgb;
+    while y < j_h {
+        var x: i64 = 0;
+        while x < j_w {
+            var yy: i64 = j_sample(0, x, y);
+            var r: i64 = yy;
+            var g: i64 = yy;
+            var b: i64 = yy;
+            if j_nc >= 3 {
+                var cb: i64 = j_sample(1, x, y) - 128;
+                var cr: i64 = j_sample(2, x, y) - 128;
+                r = yy + j_sar(91881 * cr, 16);
+                g = yy - j_sar(22554 * cb + 46802 * cr, 16);
+                b = yy + j_sar(116130 * cb, 16);
+            }
+            p_mem_write8(o, j_clamp(r));
+            p_mem_write8(o + 1, j_clamp(g));
+            p_mem_write8(o + 2, j_clamp(b));
+            o = o + 3;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+
+// The file at `data` (`len` bytes) decoded: 0, or -1 (j_why says why)
+pub fn jpeg_decode(data: i64, len: i64) -> i64 {
+    j_init_tables();
+    j_data = data;
+    j_len = len;
+    j_why = 0;
+    j_orient = 1;
+    cr_zero(J_QT, 256);
+    cr_zero(J_HT, 8 * J_HT_SIZE);
+    if len < 4 || p_mem_read8(data) != 0xFF || p_mem_read8(data + 1) != 0xD8 {
+        j_why = 1;
+        return -1;
+    }
+    if j_parse() != 0 { return -1; }
+    j_cur = 0;
+    j_left = 0;
+    j_bad = 0;
+    var r: i64 = j_image();
+    if r != 0 { return -1; }
+    return 0;
+}
+
+fn j_say_why() -> void {
+    if j_why == 1 { con_puts("not a JPEG file"); return; }
+    if j_why == 2 { con_puts("a JPEG file with a segment that is broken, or an image too large"); return; }
+    if j_why == 3 { con_puts("a JPEG of a form not read here (progressive, arithmetic coding, a precision other than 8 bits, a 16-bit table)"); return; }
+    if j_why == 4 { con_puts("no pages of the pool for an image this large"); return; }
+    if j_why == 5 { con_puts("a JPEG whose scan is not of every component at once"); return; }
+    con_puts("not read");
+}
+
+// A file read whole into pages of the pool (kept for the next one): its
+// length, or -1
+fn j_read_file(kind: i64, ref: i64, size: i64) -> i64 {
+    if size < 1 || size > J_MAX_FILE {
+        con_puts("more than 16 MB, or empty\n");
+        return -1;
+    }
+    var pages: i64 = (size + 4095) / 4096;
+    if pages > j_file_pages {
+        var got: i64 = vm_alloc_pages(pages);
+        if got == 0 {
+            con_puts("no pages of the pool for the file\n");
+            return -1;
+        }
+        j_data = got;
+        j_file_pages = pages;
+    }
+    var at: i64 = 0;
+    while at < size {
+        var take: i64 = size - at;
+        if take > 65536 { take = 65536; }
+        if fs_read_at(kind, ref, size, at, j_data + at, take) != take {
+            con_puts("the file could not be read\n");
+            return -1;
+        }
+        at = at + take;
+    }
+    return size;
+}
+
+// Room for the pixels of an image `w` by `h`, three bytes each (kept for
+// the next image): their address, or 0 when there are no pages. For a
+// decoder of its own (png.fd); JPEG's own is in j_image.
+pub fn j_image_begin(w: i64, h: i64) -> i64 {
+    j_w = w;
+    j_h = h;
+    j_orient = 1;
+    var rgbp: i64 = (w * h * 3 + 4095) / 4096;
+    if rgbp > j_rgb_pages {
+        var got: i64 = vm_alloc_pages(rgbp);
+        if got == 0 { return 0; }
+        j_rgb = got;
+        j_rgb_pages = rgbp;
+    }
+    return j_rgb;
+}
+
+pub fn j_image_buf() -> i64 { return j_rgb; }
+
+// The image decoded: its size as stored, and how the camera held it (for
+// the browser, which scales images itself: browser.fd)
+pub fn j_width() -> i64 { return j_w; }
+pub fn j_height() -> i64 { return j_h; }
+pub fn j_orientation() -> i64 { return j_orient; }
+
+// The image at j_rgb (j_w by j_h, turned as j_orient says) on the graphics
+// screen: enlarged by a whole number when it is smaller than the screen,
+// else made smaller by one, and centred
+fn j_show() -> void {
+    if fb_active() == 0 {
+        con_puts("(no graphics screen to show it on)\n");
+        return;
+    }
+    var fa: i64 = fb_read64(FB_ADDR);
+    var pitch: i64 = fb_read64(FB_PITCH);
+    var bpp: i64 = fb_read64(FB_BPP);
+    var fw: i64 = fb_read64(FB_WIDTH);
+    var fh: i64 = fb_read64(FB_HEIGHT);
+    if fa == 0 || bpp != 32 || fw < 1 || fh < 1 { return; }
+    // The image as it is seen: a quarter turn makes it wide that was tall
+    var vw: i64 = j_w;
+    var vh: i64 = j_h;
+    if j_orient >= 5 {
+        vw = j_h;
+        vh = j_w;
+    }
+    var su: i64 = 1;
+    var sd: i64 = 1;
+    if vw <= fw && vh <= fh {
+        su = fw / vw;
+        if fh / vh < su { su = fh / vh; }
+        if su < 1 { su = 1; }
+    } else {
+        sd = (vw + fw - 1) / fw;
+        if (vh + fh - 1) / fh > sd { sd = (vh + fh - 1) / fh; }
+    }
+    var dw: i64 = vw * su / sd;
+    var dh: i64 = vh * su / sd;
+    fb_fillrect(0, 0, fw, fh, 0);
+    var y: i64 = 0;
+    while y < dh {
+        var vy: i64 = y * vh / dh;
+        if vy >= vh { vy = vh - 1; }
+        var x: i64 = 0;
+        while x < dw {
+            var vx: i64 = x * vw / dw;
+            if vx >= vw { vx = vw - 1; }
+            // Where the pixel seen at (vx, vy) is stored
+            var ix: i64 = vx;
+            var iy: i64 = vy;
+            if j_orient == 2 { ix = j_w - 1 - vx; }
+            if j_orient == 3 {
+                ix = j_w - 1 - vx;
+                iy = vh - 1 - vy;
+            }
+            if j_orient == 4 { iy = j_h - 1 - vy; }
+            if j_orient == 5 {
+                ix = vy;
+                iy = vx;
+            }
+            if j_orient == 6 {
+                ix = vy;
+                iy = vw - 1 - vx;
+            }
+            if j_orient == 7 {
+                ix = vh - 1 - vy;
+                iy = vw - 1 - vx;
+            }
+            if j_orient == 8 {
+                ix = vh - 1 - vy;
+                iy = vx;
+            }
+            var at: i64 = j_rgb + (iy * j_w + ix) * 3;
+            var color: i64 = (p_mem_read8(at) << 16) | (p_mem_read8(at + 1) << 8) | p_mem_read8(at + 2);
+            p_mem_write32(fa + ((fh - dh) / 2 + y) * pitch + ((fw - dw) / 2 + x) * 4, color);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+
+// The image's size as text for a line: what was stored, and as it is seen
+// when a turn stands between
+fn j_say_size() -> void {
+    print_dec(j_w);
+    con_putc(120);
+    print_dec(j_h);
+    if j_orient >= 5 {
+        con_puts(" (shown as ");
+        print_dec(j_h);
+        con_putc(120);
+        print_dec(j_w);
+        con_puts(": the camera's note of which way is up)");
+        return;
+    }
+    if j_orient != 1 { con_puts(" (turned, as the camera's note says)"); }
+}
+
+// A file's image decoded and shown, with its line said (`digest`: the
+// pixels' digest printed, as `view` does; a slide is shown without it).
+// 0, or -1
+fn j_view_file(path: i64, plen: i64, label: i64, llen: i64, digest: i64) -> i64 {
+    con_putn(label, llen);
+    con_puts(": ");
+    con_flush();
+    // The disk is read under the system-call lock; the image is decoded without it
+    user_lock = 1;
+    var kind: i64 = fs_lookup(path, plen);
+    var len: i64 = -1;
+    if kind == FS_NONE || kind == FS_PROC {
+        user_lock = 0;
+        con_puts("no such file\n");
+        return -1;
+    }
+    len = j_read_file(kind, p_mem_read64(LM_FS_REF), p_mem_read64(LM_FS_SIZE));
+    user_lock = 0;
+    if len < 0 { return -1; }
+    var data: i64 = j_data;
+    var r: i64 = -1;
+    if j_is_png_data(data, len) == 1 {
+        r = png_decode(data, len);
+        if r != 0 {
+            png_say_why();
+            con_putc(10);
+            return -1;
+        }
+    } else {
+        if jpeg_decode(data, len) != 0 {
+            j_say_why();
+            con_putc(10);
+            return -1;
+        }
+        if j_bad != 0 {
+            con_puts("the data ends early: the rest is shown grey, ");
+        }
+    }
+    j_say_size();
+    con_puts(" from ");
+    print_dec(len);
+    con_puts(" bytes");
+    if digest == 0 {
+        con_putc(10);
+        j_show();
+        return 0;
+    }
+    con_puts("; the pixels' digest ");
+    var hex: i64 = J_NAME + 300;
+    cr_sha_buf(j_rgb, j_w * j_h * 3, J_NAME + 256);
+    cr_hex(J_NAME + 256, 32, hex);
+    con_putn(hex, 64);
+    con_putc(10);
+    j_show();
+    return 0;
+}
+
+// `view <file>`: a JPEG or PNG image on the screen
+pub fn cmd_view(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = 5;
+    while s < input_len && input_get(s) == 32 { s = s + 1; }
+    if s >= input_len {
+        con_puts("view <file>: a JPEG or PNG image on the screen\n");
+        return;
+    }
+    var path: i64 = INPUT_BUF_ADDR + s;
+    var plen: i64 = input_len - s;
+    var i: i64 = 0;
+    while i < plen && i < 240 {
+        p_mem_write8(J_NAME + i, p_mem_read8(path + i));
+        i = i + 1;
+    }
+    j_view_file(J_NAME, i, J_NAME, i, 1);
+}
+
+/// Whether a name of `n` letters fits after a folder's path of `plen`
+// (a slash between): the path buffer is 512 bytes, the last a 0
+fn at2_room(path: i64, plen: i64, n: i64) -> i64 {
+    if n < 1 || n > 255 { return 0; }
+    var need: i64 = n + 1;
+    if plen > 0 { need = need + 1; }
+    if plen + need > 512 { return 0; }
+    return 1;
+}
+
+// Whether a name ends in .jpg or .jpeg, either case
+fn j_is_jpg(name: i64, len: i64) -> i64 {
+    if len < 4 { return 0; }
+    var at: i64 = name + len - 4;
+    var a: i64 = p_mem_read8(at + 1);
+    var b: i64 = p_mem_read8(at + 2);
+    var c: i64 = p_mem_read8(at + 3);
+    if a >= 97 && a <= 122 { a = a - 32; }
+    if b >= 97 && b <= 122 { b = b - 32; }
+    if c >= 97 && c <= 122 { c = c - 32; }
+    if p_mem_read8(at) == 46 && a == 74 && b == 80 && c == 71 { return 1; }
+    if len >= 5 {
+        a = p_mem_read8(name + len - 4);
+        b = p_mem_read8(name + len - 3);
+        c = p_mem_read8(name + len - 2);
+        var d: i64 = p_mem_read8(name + len - 1);
+        if a >= 97 && a <= 122 { a = a - 32; }
+        if b >= 97 && b <= 122 { b = b - 32; }
+        if c >= 97 && c <= 122 { c = c - 32; }
+        if d >= 97 && d <= 122 { d = d - 32; }
+        if p_mem_read8(name + len - 5) == 46 && a == 74 && b == 80 && c == 69 && d == 71 { return 1; }
+    }
+    return 0;
+}
+
+// Whether a name ends in .png, either case
+fn j_is_png(name: i64, len: i64) -> i64 {
+    if len < 4 { return 0; }
+    var at: i64 = name + len - 4;
+    var a: i64 = p_mem_read8(at + 1);
+    var b: i64 = p_mem_read8(at + 2);
+    var c: i64 = p_mem_read8(at + 3);
+    if a >= 97 && a <= 122 { a = a - 32; }
+    if b >= 97 && b <= 122 { b = b - 32; }
+    if c >= 97 && c <= 122 { c = c - 32; }
+    if p_mem_read8(at) == 46 && a == 80 && b == 78 && c == 71 { return 1; }
+    return 0;
+}
+
+// Whether a file's first bytes are a PNG's: 137 "PNG" 13 10 26 10
+pub fn j_is_png_data(data: i64, len: i64) -> i64 {
+    if len < 8 { return 0; }
+    if p_mem_read8(data) != 137 || p_mem_read8(data + 1) != 80 || p_mem_read8(data + 2) != 78 || p_mem_read8(data + 3) != 71 { return 0; }
+    if p_mem_read8(data + 4) != 13 || p_mem_read8(data + 5) != 10 || p_mem_read8(data + 6) != 26 || p_mem_read8(data + 7) != 10 { return 0; }
+    return 1;
+}
+
+// `slideshow [folder] [seconds]`: every JPEG and PNG of the folder on the screen in
+// turn, each for so many seconds (5); a key goes on to the next, Esc ends.
+// The names are taken first: showing an image reads the disk, and a
+// listing does not survive that.
+pub fn cmd_slideshow(input_len: i64) -> void {
+    con_putc(10);
+    var secs: i64 = 5;
+    var folder: i64 = 0;
+    var flen: i64 = 0;
+    // The words after the command
+    var at: i64 = 9;
+    while at < input_len {
+        while at < input_len && input_get(at) == 32 { at = at + 1; }
+        if at < input_len {
+            var s: i64 = at;
+            while at < input_len && input_get(at) != 32 { at = at + 1; }
+            var n: i64 = at - s;
+            var digits: i64 = 1;
+            var v: i64 = 0;
+            var i: i64 = 0;
+            while i < n {
+                var c: i64 = input_get(s + i);
+                if c < 48 || c > 57 { digits = 0; }
+                v = v * 10 + c - 48;
+                i = i + 1;
+            }
+            if digits == 1 && n < 4 && v >= 1 && v <= 3600 {
+                secs = v;
+            } else {
+                folder = INPUT_BUF_ADDR + s;
+                flen = n;
+            }
+        }
+    }
+    if folder != 0 {
+        con_puts("slideshow of ");
+        con_putn(folder, flen);
+    } else {
+        con_puts("slideshow of the current folder");
+    }
+    con_puts(", ");
+    print_dec(secs);
+    con_puts(" s each (a key: the next; Esc: the end)\n");
+    // The folder's path without what may end it, at J_NAME
+    var path: i64 = J_NAME;
+    var plen: i64 = 0;
+    while plen < flen && plen < 240 {
+        p_mem_write8(path + plen, p_mem_read8(folder + plen));
+        plen = plen + 1;
+    }
+    // What is listed: the folder's path, or "." for the current one
+    var open: i64 = "." as i64;
+    var olen: i64 = 1;
+    if plen > 0 {
+        while plen > 0 && p_mem_read8(path + plen - 1) == 47 { plen = plen - 1; }
+        if plen == 0 {
+            // Only slashes: the root
+            p_mem_write8(path, 47);
+            plen = 1;
+            open = path;
+            olen = 1;
+        } else {
+            open = path;
+            olen = plen;
+        }
+    }
+    user_lock = 1;
+    var opened: i64 = fs_dir_open(open, olen);
+    user_lock = 0;
+    if opened != 0 {
+        con_puts("the folder's names could not be read\n");
+        return;
+    }
+    if j_list == 0 { j_list = vm_alloc_pages(16); }
+    if j_list == 0 {
+        con_puts("no pages for the names\n");
+        return;
+    }
+    // The images' names, one by one
+    var count: i64 = 0;
+    var full: i64 = 0;
+    var broke: i64 = 0;
+    var keep: i64 = j_list;
+    while full == 0 && broke == 0 {
+        user_lock = 1;
+        var n: i64 = fs_dir_next(J_NAME + 400);
+        var isdir: i64 = fs_entry_dir();
+        user_lock = 0;
+        if n < 0 {
+            broke = 1;
+        } else {
+            if n == 0 {
+                full = 1;
+            } else {
+                if isdir == 0 && (j_is_jpg(J_NAME + 400, n) == 1 || j_is_png(J_NAME + 400, n) == 1) {
+                    if keep + 2 + n > j_list + 65536 || plen + 1 + n > 500 {
+                        // The rest does not fit: said below
+                        full = 1;
+                        broke = 2;
+                    } else {
+                        p_mem_write8(keep, n);
+                        var i: i64 = 0;
+                        while i < n {
+                            p_mem_write8(keep + 1 + i, p_mem_read8(J_NAME + 400 + i));
+                            i = i + 1;
+                        }
+                        keep = keep + 1 + n;
+                        count = count + 1;
+                    }
+                }
+            }
+        }
+    }
+    if broke == 1 { con_puts("(the listing broke)\n"); }
+    if broke == 2 { con_puts("(the rest of the folder is more than the list holds)\n"); }
+    // Each shown, and the pause, or a key
+    var at2: i64 = j_list;
+    var shown: i64 = 0;
+    var stop: i64 = 0;
+    while stop == 0 && at2 < keep && shown < count {
+        var n: i64 = p_mem_read8(at2);
+        var name_at: i64 = at2 + 1;
+        // The folder's path, a slash, the name
+        var end: i64 = plen;
+        if plen > 0 {
+            p_mem_write8(path + end, 47);
+            end = end + 1;
+        }
+        var i: i64 = 0;
+        while i < n {
+            p_mem_write8(path + end + i, p_mem_read8(name_at + i));
+            i = i + 1;
+        }
+        // The name, after the path, for the line said
+        var line_name: i64 = path + end;
+        if j_view_file(path, end + n, line_name, n, 0) == 0 { shown = shown + 1; }
+        var t0: i64 = timer_ticks32();
+        var go: i64 = 1;
+        while go == 1 && timer_ticks32() - t0 < secs * 1000 {
+            var sc: i64 = kbd_poll_scancode();
+            if sc == 0x01 {
+                go = 0;
+                stop = 1;
+            } else {
+                if sc >= 0 { go = 0; }
+            }
+            con_flush();
+            p_hlt();
+        }
+        con_flush();
+        at2 = at2 + 1 + n;
+    }
+    con_putc(10);
+    con_puts("slideshow: ");
+    print_dec(shown);
+    con_puts(" images shown");
+    if count > shown {
+        con_puts(" of ");
+        print_dec(count);
+    }
+    con_putc(10);
+}

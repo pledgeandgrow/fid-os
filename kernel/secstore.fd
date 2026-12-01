@@ -1,0 +1,283 @@
+// kernel/secstore.fd — small stores kept encrypted on the stick
+//
+// The to-do list, the address book and the journal are files of the volume
+// mounted, sealed with ChaCha20-Poly1305 (crypt.fd) under a master phrase:
+// the key is drawn from the phrase by PBKDF2 with HMAC-SHA-256 (1000 rounds)
+// over the file's own random nonce. The file:
+//
+//   "FDB1" (4)  nonce (12)  tag (16)  the clear text sealed
+//
+// The phrase is asked for once a session, the first time a store is opened
+// or saved (it is not echoed: a star a character), and kept in the kernel's
+// scratch area, which the wipe at power-off clears. A wrong phrase is told
+// by the tag: nothing is shown and nothing is changed.
+//
+//   ss_open(name, nlen, buf, max)   the clear text at `buf`; its length, or -1
+//   ss_save(name, nlen, buf, len)   0, or -1
+//   ss_why                          1 no such file; 2 the phrase was wrong or
+//                                   not given; 3 no memory; 4 the volume is
+//                                   read-only; 5 the store is larger than
+//                                   what was asked for
+
+module secstore;
+
+use layout;
+use console;
+use keyboard;
+use fs;
+use vfs;
+use vm;
+use user;
+use crypt;
+use rng;
+
+pub var ss_why: i64 = 0;
+
+// One page: the key (32), the one-time key of the tag (32), the tag's context
+// (256), the tag (16)
+var ss_m: i64 = 0;
+// The master phrase of this session, in the scratch area (27648, 512 bytes),
+// its mark (16 bytes before it) and its length (28144)
+const SS_PHRASE: i64 = LM_GAME_SCRATCH + 27648;
+const SS_PLEN: i64 = LM_GAME_SCRATCH + 28144;
+
+fn ss_ready() -> i64 {
+    if ss_m != 0 { return 0; }
+    ss_m = vm_alloc_page();
+    if ss_m == 0 { return -1; }
+    return 0;
+}
+
+// A line typed without being echoed. Its length, or -1 (Esc)
+fn ss_read_hidden(out: i64, max: i64) -> i64 {
+    var len: i64 = 0;
+    while 1 == 1 {
+        var sc: i64 = kbd_poll_scancode();
+        if sc < 0 { continue; }
+        if sc >= 0x80 && sc < 0x100 { continue; }
+        if sc == 1 {
+            con_putc(10);
+            return -1;
+        }
+        if sc == 28 {
+            con_putc(10);
+            p_mem_write8(out + len, 0);
+            return len;
+        }
+        if sc == 14 {
+            if len > 0 {
+                len = len - 1;
+                con_putc(8);
+                con_putc(32);
+                con_putc(8);
+            }
+            continue;
+        }
+        var ch: i64 = scancode_to_ascii(sc & 0xFF);
+        if ch >= 32 && ch < 127 && len < max - 1 {
+            p_mem_write8(out + len, ch);
+            len = len + 1;
+            con_putc(42);
+        }
+        con_flush();
+    }
+    return len;
+}
+
+// The master phrase: the session's, or one asked for now. Its length, or -1
+fn ss_phrase(why: i64) -> i64 {
+    var l: i64 = p_mem_read64(SS_PLEN);
+    if l > 0 {
+        // Kept from the use before: whole, unless another tool has written
+        // over the place since (the tools share this area)
+        if ss_check(l) == 1 { return l; }
+        ss_forget();
+    }
+    con_puts("The master phrase for the encrypted stores (");
+    con_putn(why_addr(), why_len());
+    con_puts("): ");
+    con_flush();
+    l = ss_read_hidden(SS_PHRASE, 500);
+    if l <= 0 {
+        ss_why = 2;
+        return -1;
+    }
+    p_mem_write64(SS_PLEN, l);
+    ss_mark(l);
+    return l;
+}
+
+// The phrase kept is marked (the 16 bytes before it): its length and a hash
+// of it, by which the next use tells whether it is still whole
+fn ss_hash(l: i64) -> i64 {
+    var h: i64 = 2166136261;
+    var i: i64 = 0;
+    while i < l {
+        h = ((h ^ p_mem_read8(SS_PHRASE + i)) * 16777619) & 0xFFFFFFFF;
+        i = i + 1;
+    }
+    return ((h ^ (l & 0xFF)) * 16777619) & 0xFFFFFFFF;
+}
+
+fn ss_mark(l: i64) -> void {
+    p_mem_write8(SS_PHRASE - 16, 80);
+    p_mem_write8(SS_PHRASE - 15, 83);
+    p_mem_write16(SS_PHRASE - 14, l & 0xFFFF);
+    p_mem_write32(SS_PHRASE - 12, ss_hash(l));
+}
+
+fn ss_check(l: i64) -> i64 {
+    if l > 500 { return 0; }
+    if p_mem_read8(SS_PHRASE - 16) != 80 || p_mem_read8(SS_PHRASE - 15) != 83 { return 0; }
+    if p_mem_read16(SS_PHRASE - 14) != l { return 0; }
+    if p_mem_read32(SS_PHRASE - 12) != ss_hash(l) { return 0; }
+    return 1;
+}
+
+// For the message: the name asked for, kept by ss_open/ss_save
+pub var ss_name: i64 = 0;
+pub var ss_name_len: i64 = 0;
+
+fn why_addr() -> i64 {
+    return ss_name;
+}
+
+fn why_len() -> i64 {
+    return ss_name_len;
+}
+
+// The phrase forgotten: asked for again at the next use
+pub fn ss_forget() -> void {
+    var i: i64 = 0;
+    while i < 512 { p_mem_write8(SS_PHRASE + i, 0); i = i + 1; }
+    while i < 528 { p_mem_write8(SS_PHRASE - 16 + i - 512, 0); i = i + 1; }
+    p_mem_write64(SS_PLEN, 0);
+}
+
+// The key of a store (32 bytes at `key`) from the phrase and its nonce
+fn ss_derive(nonce: i64, key: i64) -> i64 {
+    var pl: i64 = ss_phrase(0);
+    if pl < 0 { return -1; }
+    cr_pbkdf2(SS_PHRASE, pl, nonce, 12, 1000, key);
+    return 0;
+}
+
+// The store's clear text at `buf` (at most `max` bytes): its length, or -1
+// (ss_why says why)
+pub fn ss_open(name: i64, nlen: i64, buf: i64, max: i64) -> i64 {
+    ss_why = 0;
+    ss_name = name;
+    ss_name_len = nlen;
+    if ss_ready() != 0 {
+        ss_why = 3;
+        return -1;
+    }
+    user_lock = 1;
+    var k: i64 = fs_lookup(name, nlen);
+    user_lock = 0;
+    if k == FS_NONE {
+        ss_why = 1;
+        return -1;
+    }
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    var sz: i64 = p_mem_read64(LM_FS_SIZE);
+    if sz < 32 || sz > 1048576 {
+        ss_why = 5;
+        return -1;
+    }
+    var pages: i64 = (sz + 4095) / 4096;
+    var work: i64 = vm_alloc_pages(pages);
+    if work == 0 {
+        ss_why = 3;
+        return -1;
+    }
+    user_lock = 1;
+    var got: i64 = fs_read_at(k, ref, sz, 0, work, sz);
+    user_lock = 0;
+    if got != sz || p_mem_read8(work) != 70 || p_mem_read8(work + 1) != 68 || p_mem_read8(work + 2) != 66 || p_mem_read8(work + 3) != 49 {
+        ss_why = 5;
+    } else {
+        // The phrase: the session's, or asked for; a wrong one is told by the
+        // tag, and then asked for again (twice at most)
+        var attempt: i64 = 0;
+        var ok: i64 = 0;
+        while attempt < 2 && ok == 0 {
+            if ss_derive(work + 4, ss_m) != 0 { attempt = 2; break; }
+            cr_chacha_block(ss_m, 0, work + 4, ss_m + 32);
+            cr_poly_begin(ss_m + 64, ss_m + 32);
+            cr_poly_update(ss_m + 64, work + 32, sz - 32);
+            cr_poly_end(ss_m + 64, ss_m + 320);
+            if cr_eq_n(ss_m + 320, work + 16, 16) == 1 {
+                ok = 1;
+            } else {
+                ss_forget();
+                con_puts("The phrase does not open this store.\n");
+            }
+            attempt = attempt + 1;
+        }
+        if ok == 1 {
+            cr_chacha_xor(ss_m, 1, work + 4, work + 32, sz - 32);
+            var n: i64 = sz - 32;
+            if n > max { n = max; }
+            var i: i64 = 0;
+            while i < n {
+                p_mem_write8(buf + i, p_mem_read8(work + 32 + i));
+                i = i + 1;
+            }
+            var f: i64 = 0;
+            while f < pages { vm_free_page(work + f * 4096); f = f + 1; }
+            return n;
+        }
+        ss_why = 2;
+    }
+    var f2: i64 = 0;
+    while f2 < pages { vm_free_page(work + f2 * 4096); f2 = f2 + 1; }
+    return -1;
+}
+
+// The clear text at `buf` (its length `len`) sealed into the store. 0, or -1
+pub fn ss_save(name: i64, nlen: i64, buf: i64, len: i64) -> i64 {
+    ss_why = 0;
+    ss_name = name;
+    ss_name_len = nlen;
+    if vfs_writable() != 1 {
+        ss_why = 4;
+        return -1;
+    }
+    if ss_ready() != 0 {
+        ss_why = 3;
+        return -1;
+    }
+    var pages: i64 = (len + 32 + 4095) / 4096;
+    var work: i64 = vm_alloc_pages(pages);
+    if work == 0 {
+        ss_why = 3;
+        return -1;
+    }
+    var r: i64 = -1;
+    p_mem_write8(work, 70); p_mem_write8(work + 1, 68); p_mem_write8(work + 2, 66); p_mem_write8(work + 3, 49);
+    var i: i64 = 0;
+    while i < 8 { p_mem_write8(work + 4 + i, random64() & 0xFF); i = i + 1; }
+    while i < 12 { p_mem_write8(work + 4 + i, random64() & 0xFF); i = i + 1; }
+    var c: i64 = 0;
+    while c < len { p_mem_write8(work + 32 + c, p_mem_read8(buf + c)); c = c + 1; }
+    if ss_derive(work + 4, ss_m) == 0 {
+        cr_chacha_block(ss_m, 0, work + 4, ss_m + 32);
+        cr_poly_begin(ss_m + 64, ss_m + 32);
+        cr_poly_update(ss_m + 64, work + 32, len);
+        cr_poly_end(ss_m + 64, ss_m + 320);
+        i = 0;
+        while i < 16 { p_mem_write8(work + 16 + i, p_mem_read8(ss_m + 320 + i)); i = i + 1; }
+        cr_chacha_xor(ss_m, 1, work + 4, work + 32, len);
+        user_lock = 1;
+        r = fs_write_file(name, nlen, work, len + 32);
+        user_lock = 0;
+        if r != 0 { ss_why = 4; }
+    } else {
+        ss_why = 2;
+    }
+    var f: i64 = 0;
+    while f < pages { vm_free_page(work + f * 4096); f = f + 1; }
+    if r != 0 { return -1; }
+    return 0;
+}

@@ -18,8 +18,11 @@
 
 module acpi;
 
+use layout;
 use console;
 use boot;
+use s3_wake;
+use ramwipe;
 
 // ─── The tables ──────────────────────────────────────────────────────────
 
@@ -208,17 +211,35 @@ pub fn acpi_init() -> void {
 // which spares reading the whole of that language.
 
 // Offsets in the FADT
+const FADT_FACS: i64 = 36;
 const FADT_DSDT: i64 = 40;
 const FADT_SMI_CMD: i64 = 48;
 const FADT_ACPI_ENABLE: i64 = 52;
+const FADT_PM1A_EVT: i64 = 56;
 const FADT_PM1A_CNT: i64 = 64;
 const FADT_PM1B_CNT: i64 = 68;
-const FADT_FLAGS: i64 = 114;
-const FADT_RESET_REG: i64 = 118;      // a generic address: 12 bytes
-const FADT_RESET_VALUE: i64 = 130;
+const FADT_FLAGS: i64 = 112;
+const FADT_RESET_REG: i64 = 116;      // a generic address: 12 bytes
+const FADT_RESET_VALUE: i64 = 128;
+const FADT_X_FACS: i64 = 132;
+const FADT_X_DSDT: i64 = 140;
 
 pub fn acpi_fadt() -> i64 {
     return acpi_find("FACP" as i64);
+}
+
+// The FACS (Firmware ACPI Control Structure, holds Firmware_Waking_Vector), or 0
+pub fn acpi_facs() -> i64 {
+    var fadt: i64 = acpi_fadt();
+    if fadt == 0 { return 0; }
+    var facs: i64 = p_mem_read32(fadt + FADT_FACS);
+    if facs == 0 && p_mem_read32(fadt + 4) >= 140 {
+        var x: i64 = p_mem_read64(fadt + FADT_X_FACS);
+        if x > 0 && x < 0x100000000 { facs = x; }
+    }
+    if facs == 0 || facs >= 0x100000000 { return 0; }
+    if acpi_sig_is(facs, "FACS" as i64) != 1 { return 0; }
+    return facs;
 }
 
 // The DSDT (the code the tables are written against), or 0
@@ -226,6 +247,10 @@ fn acpi_dsdt() -> i64 {
     var fadt: i64 = acpi_fadt();
     if fadt == 0 { return 0; }
     var d: i64 = p_mem_read32(fadt + FADT_DSDT);
+    if d == 0 && p_mem_read32(fadt + 4) >= 148 {
+        var x: i64 = p_mem_read64(fadt + FADT_X_DSDT);
+        if x > 0 && x < 0x100000000 { d = x; }
+    }
     if d == 0 || d >= 0x100000000 { return 0; }
     return d;
 }
@@ -246,17 +271,17 @@ fn aml_const(at: i64) -> i64 {
     return -1;
 }
 
-// The two values of the package "_S5_" in the DSDT: the first in the low
-// byte, the second in the next one. -1 when they are not to be found.
-pub fn acpi_s5() -> i64 {
+// The two values of the package "_S<digit>_" in the DSDT (low byte: PM1a,
+// next byte: PM1b), or -1 if not found.
+fn acpi_sx(digit: i64) -> i64 {
     var dsdt: i64 = acpi_dsdt();
     if dsdt == 0 { return -1; }
     var end: i64 = dsdt + p_mem_read32(dsdt + 4) - 12;
     var at: i64 = dsdt + 36;
     while at < end {
-        // The name, then a package (0x12)
+        // The name "_S<digit>_", then a package (0x12)
         if p_mem_read8(at) == 0x5F && p_mem_read8(at + 1) == 0x53 &&
-           p_mem_read8(at + 2) == 0x35 && p_mem_read8(at + 3) == 0x5F && p_mem_read8(at + 4) == 0x12 {
+           p_mem_read8(at + 2) == digit && p_mem_read8(at + 3) == 0x5F && p_mem_read8(at + 4) == 0x12 {
             // Past the package's length (one to four bytes) and its count
             var p: i64 = at + 5;
             var b: i64 = p_mem_read8(p);
@@ -283,6 +308,77 @@ pub fn acpi_s5() -> i64 {
         at = at + 1;
     }
     return -1;
+}
+
+pub fn acpi_s5() -> i64 { return acpi_sx(0x35); }
+pub fn acpi_s3() -> i64 { return acpi_sx(0x33); }
+
+fn acpi_hex_nibble(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    return 0;
+}
+
+// Enter ACPI S3 sleep (suspend to RAM) using SLP_TYPa = `typa`, SLP_TYPb = `typb`.
+// Installs the real-mode resume trampoline at LM_S3_WAKE (0x9000), sets
+// FACS.Firmware_Waking_Vector, writes PM1a_CNT/PM1b_CNT with SLP_EN, and
+// returns 0 once resumed from S3 (with IF=0), -1 if hardware did not sleep,
+// -2 if no FADT/PM1a, -3 if no FACS.
+pub fn acpi_sleep_s3(typa: i64, typb: i64) -> i64 {
+    var fadt: i64 = acpi_fadt();
+    if fadt == 0 { return -2; }
+    var pm1a: i64 = p_mem_read32(fadt + FADT_PM1A_CNT);
+    var pm1b: i64 = p_mem_read32(fadt + FADT_PM1B_CNT);
+    var pm1a_evt: i64 = p_mem_read32(fadt + FADT_PM1A_EVT);
+    if pm1a == 0 { return -2; }
+    var facs: i64 = acpi_facs();
+    if facs == 0 { return -3; }
+
+    // Ensure ACPI mode is enabled (SCI_EN = bit 0 of PM1a_CNT)
+    if (p_inw(pm1a) & 1) == 0 {
+        var smi: i64 = p_mem_read32(fadt + FADT_SMI_CMD);
+        var enable: i64 = p_mem_read8(fadt + FADT_ACPI_ENABLE);
+        if smi != 0 && enable != 0 {
+            p_outb(smi, enable);
+            var w: i64 = 0;
+            while w < 100000 && (p_inw(pm1a) & 1) == 0 { w = w + 1; }
+        }
+    }
+
+    // Decode the S3 wake trampoline into LM_S3_WAKE (0x9000)
+    var src: i64 = S3_WAKE_BYTES as i64;
+    var i: i64 = 0;
+    while i < S3_WAKE_SIZE {
+        var hi: i64 = acpi_hex_nibble(p_mem_read8(src + i * 2));
+        var lo: i64 = acpi_hex_nibble(p_mem_read8(src + i * 2 + 1));
+        p_mem_write8(LM_S3_WAKE + i, (hi << 4) | lo);
+        i = i + 1;
+    }
+
+    // Point FACS.Firmware_Waking_Vector (32-bit real-mode) at 0x9000
+    p_mem_write32(facs + 12, LM_S3_WAKE);
+    if p_mem_read32(facs + 4) >= 32 {
+        p_mem_write64(facs + 24, 0);
+    }
+
+    // Fill PM1 parameters for s3_go
+    var val_a: i64 = (p_inw(pm1a) & 0xE3FF) | ((typa & 7) << 10) | 0x2000;
+    var val_b: i64 = 0;
+    if pm1b != 0 {
+        val_b = (p_inw(pm1b) & 0xE3FF) | ((typb & 7) << 10) | 0x2000;
+    }
+    p_mem_write16(LM_S3_WAKE + S3_PM1A_CNT, pm1a & 0xFFFF);
+    p_mem_write16(LM_S3_WAKE + S3_VAL_A, val_a & 0xFFFF);
+    p_mem_write16(LM_S3_WAKE + S3_PM1B_CNT, pm1b & 0xFFFF);
+    p_mem_write16(LM_S3_WAKE + S3_VAL_B, val_b & 0xFFFF);
+    p_mem_write16(LM_S3_WAKE + S3_PM1A_STS, pm1a_evt & 0xFFFF);
+
+    // Save BSP state, write PM1a_CNT, and resume here on wakeup
+    var go: i64 = LM_S3_WAKE + S3_GO_OFF;
+    var r: i64 = -1;
+    unsafe { r = asm!("call rcx", in("rcx") go, out("rax") r); }
+    return r;
 }
 
 // Soft off (S5), as the tables say it. Returns only if the machine did not
@@ -316,12 +412,17 @@ pub fn acpi_power_off() -> void {
                 p_outb(smi, enable);
             }
         }
+        // Before the machine goes: what it read and what it kept is wiped
+        // (ramwipe.fd). Interrupts are off from here, and stay off
+        ramwipe_all();
         // The sleep type is bits 10 to 12; bit 13 says "go"
         p_outw(pm1a, (p_inw(pm1a) & 0xFFFFE3FF) | (a << 10) | 0x2000);
     }
     if pm1b != 0 {
+        if pm1a == 0 { ramwipe_all(); }
         p_outw(pm1b, (p_inw(pm1b) & 0xFFFFE3FF) | (b << 10) | 0x2000);
     }
+    p_sti();
     con_puts("Still on: the machine did not take the S5 request");
     con_putc(10);
 }
@@ -329,11 +430,15 @@ pub fn acpi_power_off() -> void {
 // A reset: through the register the FADT names (ACPI 2.0 and later), else
 // through the keyboard controller. Returns only if neither was taken.
 pub fn acpi_reset() -> void {
+    // Before the machine starts again: what it read and what it kept is
+    // wiped (ramwipe.fd), interrupts off until the machine has gone, or has
+    // been seen not to go
+    ramwipe_all();
     var fadt: i64 = acpi_fadt();
-    if fadt != 0 && p_mem_read32(fadt + 4) >= 131 {
+    if fadt != 0 && p_mem_read32(fadt + 4) >= 129 {
         // The FADT's flags, bit 10: there is a reset register
         if (p_mem_read32(fadt + FADT_FLAGS) & (1 << 10)) != 0 {
-            var space: i64 = p_mem_read8(fadt + FADT_RESET_REG);          // 0: ports, 1: memory
+            var space: i64 = p_mem_read8(fadt + FADT_RESET_REG);          // 0: memory, 1: I/O ports
             var width: i64 = p_mem_read8(fadt + FADT_RESET_REG + 1);
             var access: i64 = p_mem_read8(fadt + FADT_RESET_REG + 3);      // 0: by the width, 1 byte, 2 word, 3 doubleword
             var addr: i64 = p_mem_read64(fadt + FADT_RESET_REG + 8);
@@ -343,7 +448,7 @@ pub fn acpi_reset() -> void {
                 if width == 8 { access = 1; }
                 if width == 16 { access = 2; }
             }
-            if space == 0 {
+            if space == 1 {
                 if access == 1 { p_outb(addr, value); }
                 if access == 2 { p_outw(addr, value); }
                 if access == 3 { p_outl(addr, value); }
@@ -352,6 +457,8 @@ pub fn acpi_reset() -> void {
     }
     // The keyboard controller's way
     p_outb(0x64, 0xFE);
+    // Still here: the machine did not reset, and can be talked to
+    p_sti();
 }
 
 pub fn cmd_acpi_reset() -> void {

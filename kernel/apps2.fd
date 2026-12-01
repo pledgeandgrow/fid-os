@@ -1,0 +1,595 @@
+// kernel/apps2.fd — the address book and the to-do list (encrypted on the
+// stick: secstore.fd), and the unit converter
+//
+//   contacts add <phone> <email> <name ...>   a contact
+//   contacts list                             all of them, in a table
+//   contacts find <text>                      those with the text in any field
+//   contacts del <n>                          the one with that number
+//   todo add <1-3> <yyyy-mm-dd|-> <text ...>  a task: its priority (1 first),
+//                                             when it is due (-: no date)
+//   todo list                                 by priority, then by date
+//   todo done <n>                             the one with that number
+//   convert <value> <from> <to>
+//
+// Both stores are sealed files of the volume mounted (CONTACTS.FDB,
+// TODO.FDB): the master phrase is asked for once a session.
+
+module apps2;
+
+use layout;
+use console;
+use fs;
+use vfs;
+use vm;
+use user;
+use clock;
+use secstore;
+
+const A2_PAGES: i64 = 8;                       // 32 KB for a store
+const A2_CAP: i64 = A2_PAGES * 4096 - 1024;
+const A2_REC: i64 = LM_GAME_SCRATCH + 0x6600;  // 600 bytes: a record being made
+const A2_ORDER: i64 = LM_GAME_SCRATCH + 0x6900; // 2048 bytes: the order the records were shown in
+const A2_LINE: i64 = LM_GAME_SCRATCH + 0x7100; // 1000 bytes: a line of the table
+const A2_FL: i64 = LM_GAME_SCRATCH + 0x7500;   // 300 bytes: a field being read
+const A2_CELLS: i64 = LM_GAME_SCRATCH + 0x7700; // 16 bytes: where a record is, and its length
+
+var a2_buf: i64 = 0;
+
+fn a2_wstart(at: i64, lim: i64) -> i64 {
+    while at < lim && p_mem_read8(INPUT_BUF_ADDR + at) == 32 { at = at + 1; }
+    return at;
+}
+
+fn a2_wlen(at: i64, lim: i64) -> i64 {
+    var e: i64 = at;
+    while e < lim && p_mem_read8(INPUT_BUF_ADDR + e) != 32 { e = e + 1; }
+    return e - at;
+}
+
+fn a2_eq(at: i64, len: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while p_mem_read8(lit + i) != 0 {
+        if i >= len { return 0; }
+        if p_mem_read8(at + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    if i != len { return 0; }
+    return 1;
+}
+
+fn a2_num(at: i64, len: i64) -> i64 {
+    var neg: i64 = 0;
+    var i: i64 = 0;
+    if len > 0 && p_mem_read8(at) == 45 { neg = 1; i = 1; }
+    var v: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(at + i);
+        if c < 48 || c > 57 { return 0; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    if neg == 1 { return -v; }
+    return v;
+}
+
+// A number written at `out` from `pos`: where it ends
+fn a2_put_num(out: i64, n: i64, pos: i64) -> i64 {
+    var digits: i64 = 1;
+    var p: i64 = 10;
+    while p <= n && digits < 10 { digits = digits + 1; p = p * 10; }
+    var v: i64 = n;
+    var i: i64 = pos + digits;
+    while i > pos {
+        i = i - 1;
+        p_mem_write8(out + i, 48 + (v % 10));
+        v = v / 10;
+    }
+    return pos + digits;
+}
+
+// Text from `at` (`len` characters) written at `out` from `pos` (at most
+// `max` in all): where it ends. What is not printable becomes a space
+fn a2_put(out: i64, at: i64, len: i64, pos: i64, max: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len && pos < max - 2 {
+        var c: i64 = p_mem_read8(at + i);
+        if c < 32 || c > 126 { c = 32; }
+        p_mem_write8(out + pos, c);
+        pos = pos + 1;
+        i = i + 1;
+    }
+    return pos;
+}
+
+fn a2_mem() -> i64 {
+    if a2_buf != 0 { return a2_buf; }
+    a2_buf = vm_alloc_pages(A2_PAGES);
+    return a2_buf;
+}
+
+// ─── records: lines of fields apart with '|' ───────────────────────────────
+
+// How many records (lines) in the store
+fn a2_count(len: i64) -> i64 {
+    var n: i64 = 0;
+    var i: i64 = 0;
+    var last: i64 = 10;
+    while i < len {
+        if p_mem_read8(a2_buf + i) == 10 { n = n + 1; }
+        last = p_mem_read8(a2_buf + i);
+        i = i + 1;
+    }
+    if last != 10 { n = n + 1; }
+    return n;
+}
+
+// Record `idx`: where it begins in the store and its length (its line's end
+// left out) written to A2_CELLS. 1, or 0 when there is no such record
+fn a2_record(idx: i64, len: i64) -> i64 {
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        var start: i64 = i;
+        while i < len && p_mem_read8(a2_buf + i) != 10 { i = i + 1; }
+        if n == idx {
+            p_mem_write64(A2_CELLS, start);
+            p_mem_write64(A2_CELLS + 8, i - start);
+            return 1;
+        }
+        n = n + 1;
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Field `f` (0, 1, ...) of the record at `rec` (its length `rlen`) copied to
+// A2_FL (299 characters at most): its length, or -1 when there is no such field
+fn a2_field(rec: i64, rlen: i64, f: i64) -> i64 {
+    var cur: i64 = 0;
+    var i: i64 = 0;
+    var start: i64 = 0;
+    while i <= rlen {
+        if i == rlen || p_mem_read8(rec + i) == 124 {
+            if cur == f {
+                var n: i64 = i - start;
+                if n > 299 { n = 299; }
+                var j: i64 = 0;
+                while j < n {
+                    p_mem_write8(A2_FL + j, p_mem_read8(rec + start + j));
+                    j = j + 1;
+                }
+                return n;
+            }
+            cur = cur + 1;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// Whether the text is in the record, whatever the case
+fn a2_has(rec: i64, rlen: i64, text: i64, tlen: i64) -> i64 {
+    if tlen == 0 { return 1; }
+    var i: i64 = 0;
+    while i + tlen <= rlen {
+        var j: i64 = 0;
+        var same: i64 = 1;
+        while j < tlen {
+            var a: i64 = p_mem_read8(rec + i + j);
+            var b: i64 = p_mem_read8(text + j);
+            if a >= 65 && a <= 90 { a = a + 32; }
+            if b >= 65 && b <= 90 { b = b + 32; }
+            if a != b { same = 0; break; }
+            j = j + 1;
+        }
+        if same == 1 { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Record `idx` taken out of the store (its line's end with it); the store's
+// new length
+fn a2_remove(idx: i64, len: i64) -> i64 {
+    if a2_record(idx, len) == 0 { return len; }
+    var at: i64 = p_mem_read64(A2_CELLS);
+    var end: i64 = at + p_mem_read64(A2_CELLS + 8);
+    if end < len && p_mem_read8(a2_buf + end) == 10 { end = end + 1; }
+    var i: i64 = at;
+    while end < len {
+        p_mem_write8(a2_buf + i, p_mem_read8(a2_buf + end));
+        i = i + 1;
+        end = end + 1;
+    }
+    return i;
+}
+
+// A record appended with its line's end; the store's new length
+fn a2_append(len: i64, rec: i64, rlen: i64) -> i64 {
+    if len > 0 && p_mem_read8(a2_buf + len - 1) != 10 {
+        p_mem_write8(a2_buf + len, 10);
+        len = len + 1;
+    }
+    var i: i64 = 0;
+    while i < rlen && len < A2_CAP - 2 {
+        p_mem_write8(a2_buf + len, p_mem_read8(rec + i));
+        len = len + 1;
+        i = i + 1;
+    }
+    p_mem_write8(a2_buf + len, 10);
+    return len + 1;
+}
+
+// Why a store could not be opened, said once for both stores
+fn a2_say_why(what: i64) -> void {
+    if ss_why == 1 { return; }
+    con_putn(what, a2_len(what));
+    con_puts(": the store could not be opened (");
+    if ss_why == 2 { con_puts("the phrase was not given, or is wrong"); }
+    else if ss_why == 3 { con_puts("no memory"); }
+    else { con_puts("it is not one of these stores"); }
+    con_puts(")\n");
+}
+
+fn a2_len(at: i64) -> i64 {
+    var n: i64 = 0;
+    while n < 40 && p_mem_read8(at + n) != 0 { n = n + 1; }
+    return n;
+}
+
+// ─── the address book ──────────────────────────────────────────────────────
+
+// The table: all the records, or those with the text
+fn a2_table(len: i64, text: i64, tlen: i64) -> void {
+    var shown: i64 = 0;
+    var idx: i64 = 0;
+    while a2_record(idx, len) == 1 {
+        var rec: i64 = a2_buf + p_mem_read64(A2_CELLS);
+        var rl: i64 = p_mem_read64(A2_CELLS + 8);
+        if tlen == 0 || a2_has(rec, rl, text, tlen) == 1 {
+            shown = shown + 1;
+            var p: i64 = 0;
+            if shown < 10 { p_mem_write8(A2_LINE + p, 32); p = p + 1; }
+            p = a2_put_num(A2_LINE, shown, p);
+            p_mem_write8(A2_LINE + p, 32); p = p + 1;
+            p_mem_write8(A2_LINE + p, 32); p = p + 1;
+            var l0: i64 = a2_field(rec, rl, 0);
+            if l0 >= 0 { p = a2_put(A2_LINE, A2_FL, l0, p, 990); }
+            while p < 34 { p_mem_write8(A2_LINE + p, 32); p = p + 1; }
+            var l1: i64 = a2_field(rec, rl, 1);
+            if l1 >= 0 { p = a2_put(A2_LINE, A2_FL, l1, p, 990); }
+            while p < 50 { p_mem_write8(A2_LINE + p, 32); p = p + 1; }
+            var l2: i64 = a2_field(rec, rl, 2);
+            if l2 >= 0 { p = a2_put(A2_LINE, A2_FL, l2, p, 990); }
+            p_mem_write8(A2_LINE + p, 10);
+            p_mem_write8(A2_LINE + p + 1, 0);
+            con_putz(A2_LINE);
+        }
+        idx = idx + 1;
+    }
+    if shown == 0 { con_puts("  (none)\n"); }
+}
+
+pub fn cmd_contacts(input_len: i64) -> void {
+    con_putc(10);
+    if a2_mem() == 0 { con_puts("contacts: out of memory\n"); return; }
+    var len: i64 = ss_open("CONTACTS.FDB" as i64, 12, a2_buf, A2_CAP);
+    if len < 0 {
+        if ss_why != 1 { a2_say_why("contacts" as i64); return; }
+        len = 0;
+    }
+    var s1: i64 = a2_wstart(8, input_len); var l1: i64 = a2_wlen(s1, input_len);
+    if l1 == 3 && a2_eq(s1, 3, "add" as i64) == 1 {
+        // The phone, the e-mail, then the name (all of the line that is left)
+        var s2: i64 = a2_wstart(s1 + l1, input_len); var l2: i64 = a2_wlen(s2, input_len);
+        var s3: i64 = a2_wstart(s2 + l2, input_len); var l3: i64 = a2_wlen(s3, input_len);
+        var s4: i64 = a2_wstart(s3 + l3, input_len);
+        var l4: i64 = input_len - s4;
+        while l4 > 0 && p_mem_read8(INPUT_BUF_ADDR + s4 + l4 - 1) == 32 { l4 = l4 - 1; }
+        if l2 == 0 || l3 == 0 || l4 == 0 {
+            con_puts("usage: contacts add <phone> <e-mail> <name>\n");
+            return;
+        }
+        var p: i64 = a2_put(A2_REC, INPUT_BUF_ADDR + s4, l4, 0, 580);
+        p_mem_write8(A2_REC + p, 124); p = p + 1;
+        p = a2_put(A2_REC, INPUT_BUF_ADDR + s2, l2, p, 580);
+        p_mem_write8(A2_REC + p, 124); p = p + 1;
+        p = a2_put(A2_REC, INPUT_BUF_ADDR + s3, l3, p, 580);
+        len = a2_append(len, A2_REC, p);
+        if ss_save("CONTACTS.FDB" as i64, 12, a2_buf, len) != 0 {
+            con_puts("contacts: the store could not be written (is the volume writable?)\n");
+            return;
+        }
+        con_puts("contacts: saved.\n");
+        return;
+    }
+    if (l1 == 4 && a2_eq(s1, 4, "list" as i64) == 1) || l1 == 0 {
+        con_puts("=== Contacts (");
+        print_dec(a2_count(len));
+        con_puts(", sealed in CONTACTS.FDB) ===\n");
+        a2_table(len, 0, 0);
+        return;
+    }
+    if l1 == 4 && a2_eq(s1, 4, "find" as i64) == 1 {
+        var s2: i64 = a2_wstart(s1 + l1, input_len); var l2: i64 = a2_wlen(s2, input_len);
+        if l2 == 0 { con_puts("usage: contacts find <text>\n"); return; }
+        a2_table(len, INPUT_BUF_ADDR + s2, l2);
+        return;
+    }
+    if l1 == 3 && a2_eq(s1, 3, "del" as i64) == 1 {
+        var s2: i64 = a2_wstart(s1 + l1, input_len); var l2: i64 = a2_wlen(s2, input_len);
+        var n: i64 = a2_num(s2, l2);
+        if l2 == 0 || n < 1 || n > a2_count(len) {
+            con_puts("usage: contacts del <number as listed>\n");
+            return;
+        }
+        len = a2_remove(n - 1, len);
+        if ss_save("CONTACTS.FDB" as i64, 12, a2_buf, len) != 0 {
+            con_puts("contacts: the store could not be written\n");
+            return;
+        }
+        con_puts("contacts: removed.\n");
+        return;
+    }
+    con_puts("usage: contacts add <phone> <e-mail> <name> | contacts list | contacts find <text> | contacts del <n>\n");
+}
+
+// ─── the to-do list ────────────────────────────────────────────────────────
+
+// The date of a task as one number (20261205), 0 when none; -1 when it is
+// not a date
+fn a2_date(at: i64, len: i64) -> i64 {
+    if len == 1 && p_mem_read8(at) == 45 { return 0; }
+    if len != 10 { return -1; }
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(at + i);
+        if i == 4 || i == 7 {
+            if c != 45 { return -1; }
+        } else {
+            if c < 48 || c > 57 { return -1; }
+            v = v * 10 + (c - 48);
+        }
+        i = i + 1;
+    }
+    return v;
+}
+
+// A task's order: the priority first, then the date (none last)
+fn a2_key(rec: i64, rl: i64) -> i64 {
+    var pr: i64 = 3;
+    var due: i64 = 99999999;
+    var l0: i64 = a2_field(rec, rl, 0);
+    if l0 == 1 { pr = p_mem_read8(A2_FL) - 48; }
+    if pr < 1 || pr > 3 { pr = 3; }
+    var l1: i64 = a2_field(rec, rl, 1);
+    if l1 > 0 {
+        due = a2_num(A2_FL, l1);
+        if due == 0 { due = 99999999; }
+    }
+    return pr * 100000000 + due;
+}
+
+// The record that comes first among those not yet shown (their places are
+// marked in A2_ORDER): its number, or -1
+fn a2_next(len: i64) -> i64 {
+    var best: i64 = -1;
+    var best_key: i64 = 0;
+    var idx: i64 = 0;
+    while a2_record(idx, len) == 1 {
+        if p_mem_read64(A2_ORDER + idx * 8) == 0 {
+            var k: i64 = a2_key(a2_buf + p_mem_read64(A2_CELLS), p_mem_read64(A2_CELLS + 8));
+            if best < 0 || k < best_key {
+                best = idx;
+                best_key = k;
+            }
+        }
+        idx = idx + 1;
+    }
+    return best;
+}
+
+// Today as one number (20261205); 0 when the clock has no date
+fn a2_today() -> i64 {
+    var st: i64 = LM_GAME_SCRATCH + 0x7800;
+    clk_stamp(st);
+    var dd: i64 = p_mem_read16(st + 2);
+    if dd == 0 { return 0; }
+    var y: i64 = 1980 + ((dd >> 9) & 0x7F);
+    return y * 10000 + ((dd >> 5) & 0xF) * 100 + (dd & 0x1F);
+}
+
+pub fn cmd_todo(input_len: i64) -> void {
+    con_putc(10);
+    if a2_mem() == 0 { con_puts("todo: out of memory\n"); return; }
+    var len: i64 = ss_open("TODO.FDB" as i64, 8, a2_buf, A2_CAP);
+    if len < 0 {
+        if ss_why != 1 { a2_say_why("todo" as i64); return; }
+        len = 0;
+    }
+    var s1: i64 = a2_wstart(4, input_len); var l1: i64 = a2_wlen(s1, input_len);
+    if l1 == 3 && a2_eq(s1, 3, "add" as i64) == 1 {
+        var s2: i64 = a2_wstart(s1 + l1, input_len); var l2: i64 = a2_wlen(s2, input_len);
+        var s3: i64 = a2_wstart(s2 + l2, input_len); var l3: i64 = a2_wlen(s3, input_len);
+        var s4: i64 = a2_wstart(s3 + l3, input_len);
+        var l4: i64 = input_len - s4;
+        while l4 > 0 && p_mem_read8(INPUT_BUF_ADDR + s4 + l4 - 1) == 32 { l4 = l4 - 1; }
+        var pr: i64 = a2_num(s2, l2);
+        var due: i64 = a2_date(INPUT_BUF_ADDR + s3, l3);
+        if l2 != 1 || pr < 1 || pr > 3 || due < 0 || l4 == 0 {
+            con_puts("usage: todo add <1-3> <yyyy-mm-dd or -> <the task>   (1 is the most important)\n");
+            return;
+        }
+        p_mem_write8(A2_REC, 48 + pr);
+        p_mem_write8(A2_REC + 1, 124);
+        var p: i64 = 2;
+        if due > 0 {
+            p = a2_put(A2_REC, INPUT_BUF_ADDR + s3, l3, p, 580);
+        }
+        p_mem_write8(A2_REC + p, 124); p = p + 1;
+        p = a2_put(A2_REC, INPUT_BUF_ADDR + s4, l4, p, 580);
+        len = a2_append(len, A2_REC, p);
+        if ss_save("TODO.FDB" as i64, 8, a2_buf, len) != 0 {
+            con_puts("todo: the store could not be written (is the volume writable?)\n");
+            return;
+        }
+        con_puts("todo: saved.\n");
+        return;
+    }
+    var total: i64 = a2_count(len);
+    var i: i64 = 0;
+    while i < 256 { p_mem_write64(A2_ORDER + i * 8, 0); i = i + 1; }
+    if l1 == 4 && a2_eq(s1, 4, "done" as i64) == 1 {
+        var s2: i64 = a2_wstart(s1 + l1, input_len); var l2: i64 = a2_wlen(s2, input_len);
+        var n: i64 = a2_num(s2, l2);
+        if l2 == 0 || n < 1 || n > total {
+            con_puts("usage: todo done <number as listed>\n");
+            return;
+        }
+        // The n-th in the order of the list
+        var pick: i64 = -1;
+        i = 0;
+        while i < n {
+            pick = a2_next(len);
+            if pick < 0 { break; }
+            p_mem_write64(A2_ORDER + pick * 8, 1);
+            i = i + 1;
+        }
+        if pick < 0 {
+            con_puts("todo: no such task\n");
+            return;
+        }
+        len = a2_remove(pick, len);
+        if ss_save("TODO.FDB" as i64, 8, a2_buf, len) != 0 {
+            con_puts("todo: the store could not be written\n");
+            return;
+        }
+        con_puts("todo: done, and gone from the list.\n");
+        return;
+    }
+    // The list, in order
+    con_puts("=== To do (");
+    print_dec(total);
+    con_puts(", sealed in TODO.FDB) ===\n");
+    if total == 0 {
+        con_puts("  (nothing to do)\n");
+        return;
+    }
+    var shown: i64 = 0;
+    var today: i64 = a2_today();
+    while shown < total && shown < 255 {
+        var pick2: i64 = a2_next(len);
+        if pick2 < 0 { break; }
+        p_mem_write64(A2_ORDER + pick2 * 8, 1);
+        shown = shown + 1;
+        var rec: i64 = a2_buf + p_mem_read64(A2_CELLS);
+        var rl: i64 = p_mem_read64(A2_CELLS + 8);
+        var p: i64 = 0;
+        if shown < 10 { p_mem_write8(A2_LINE + p, 32); p = p + 1; }
+        p = a2_put_num(A2_LINE, shown, p);
+        p_mem_write8(A2_LINE + p, 32); p = p + 1;
+        p_mem_write8(A2_LINE + p, 91); p = p + 1;
+        var l0: i64 = a2_field(rec, rl, 0);
+        if l0 == 1 { p_mem_write8(A2_LINE + p, p_mem_read8(A2_FL)); p = p + 1; }
+        p_mem_write8(A2_LINE + p, 93); p = p + 1;
+        p_mem_write8(A2_LINE + p, 32); p = p + 1;
+        var due: i64 = 0;
+        var l1b: i64 = a2_field(rec, rl, 1);
+        if l1b > 0 { due = a2_num(A2_FL, l1b); }
+        if due > 0 {
+            p = a2_put(A2_LINE, A2_FL, l1b, p, 990);
+            if today > 0 && due < today {
+                p = a2_put(A2_LINE, " !late" as i64, 6, p, 990);
+            }
+        }
+        while p < 26 { p_mem_write8(A2_LINE + p, 32); p = p + 1; }
+        var l2b: i64 = a2_field(rec, rl, 2);
+        if l2b >= 0 { p = a2_put(A2_LINE, A2_FL, l2b, p, 990); }
+        p_mem_write8(A2_LINE + p, 10);
+        p_mem_write8(A2_LINE + p + 1, 0);
+        con_putz(A2_LINE);
+    }
+}
+
+// ─── the unit converter ────────────────────────────────────────────────────
+
+fn a2_say_result(r: i64, to_at: i64, to_len: i64) -> void {
+    if r < 0 { con_putc(45); print_dec(-r); } else { print_dec(r); }
+    con_putc(32);
+    con_putn(to_at, to_len);
+    con_putc(10);
+}
+
+pub fn cmd_convert(input_len: i64) -> void {
+    con_putc(10);
+    var s1: i64 = a2_wstart(7, input_len); var l1: i64 = a2_wlen(s1, input_len);
+    var s2: i64 = a2_wstart(s1 + l1, input_len); var l2: i64 = a2_wlen(s2, input_len);
+    var s3: i64 = a2_wstart(s2 + l2, input_len); var l3: i64 = a2_wlen(s3, input_len);
+    if l1 == 0 || l2 == 0 || l3 == 0 {
+        con_puts("usage: convert <val> <from> <to>: km mi | m ft | cm in | kg lb | g oz | c f | mb gb kb b | l gal ml\n");
+        return;
+    }
+    var v: i64 = a2_num(s1, l1);
+    var to_at: i64 = INPUT_BUF_ADDR + s3;
+    var to_len: i64 = l3;
+    // Temperatures on their own (an offset)
+    if a2_eq(s2, l2, "c" as i64) == 1 && a2_eq(s3, l3, "f" as i64) == 1 {
+        a2_say_result((v * 9) / 5 + 32, to_at, to_len);
+        return;
+    }
+    if a2_eq(s2, l2, "f" as i64) == 1 && a2_eq(s3, l3, "c" as i64) == 1 {
+        a2_say_result(((v - 32) * 5) / 9, to_at, to_len);
+        return;
+    }
+    // The other pairs: v scaled by num / den
+    var num: i64 = 0;
+    var den: i64 = 0;
+    var a: i64 = s2;
+    var la: i64 = l2;
+    var b: i64 = s3;
+    var lb: i64 = l3;
+    var swapped: i64 = 0;
+    var i: i64 = 0;
+    while i < 2 && num == 0 {
+        if a2_eq(a, la, "km" as i64) == 1 && a2_eq(b, lb, "mi" as i64) == 1 { num = 621371; den = 1000000; }
+        else if a2_eq(a, la, "m" as i64) == 1 && a2_eq(b, lb, "ft" as i64) == 1 { num = 328084; den = 100000; }
+        else if a2_eq(a, la, "cm" as i64) == 1 && a2_eq(b, lb, "in" as i64) == 1 { num = 393701; den = 1000000; }
+        else if a2_eq(a, la, "kg" as i64) == 1 && a2_eq(b, lb, "lb" as i64) == 1 { num = 2204622; den = 1000000; }
+        else if a2_eq(a, la, "g" as i64) == 1 && a2_eq(b, lb, "oz" as i64) == 1 { num = 352740; den = 10000000; }
+        else if a2_eq(a, la, "gb" as i64) == 1 && a2_eq(b, lb, "mb" as i64) == 1 { num = 1024; den = 1; }
+        else if a2_eq(a, la, "mb" as i64) == 1 && a2_eq(b, lb, "kb" as i64) == 1 { num = 1024; den = 1; }
+        else if a2_eq(a, la, "kb" as i64) == 1 && a2_eq(b, lb, "b" as i64) == 1 { num = 1024; den = 1; }
+        else if a2_eq(a, la, "l" as i64) == 1 && a2_eq(b, lb, "gal" as i64) == 1 { num = 264172; den = 1000000; }
+        else if a2_eq(a, la, "l" as i64) == 1 && a2_eq(b, lb, "ml" as i64) == 1 { num = 1000; den = 1; }
+        if num != 0 {
+            if swapped == 1 {
+                var t: i64 = num;
+                num = den;
+                den = t;
+            }
+        } else {
+            // The other way round
+            var ta: i64 = a; a = b; b = ta;
+            var tl: i64 = la; la = lb; lb = tl;
+            swapped = 1;
+        }
+        i = i + 1;
+    }
+    if num == 0 { con_puts("convert: unsupported unit pair\n"); return; }
+    var neg: i64 = 0;
+    var av: i64 = v;
+    if av < 0 { av = -av; neg = 1; }
+    var scaled: i64 = av * num / den;
+    var frac: i64 = (av * num % den) * 1000 / den;
+    if neg == 1 { con_putc(45); }
+    print_dec(scaled);
+    con_putc(46);
+    if frac < 100 { con_putc(48); }
+    if frac < 10 { con_putc(48); }
+    print_dec(frac);
+    con_putc(32);
+    con_putn(to_at, to_len);
+    con_putc(10);
+}

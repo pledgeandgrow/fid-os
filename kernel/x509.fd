@@ -1,0 +1,686 @@
+// kernel/x509.fd — certificates, as the TLS client needs them
+//
+// A server proves who it is with a chain of certificates (X.509, in DER): the
+// first is its own, each is signed by the next, the last by one that is
+// trusted because it is in ROOTS.PEM on the boot volume. This module reads
+// them and checks that chain:
+//
+//   - DER, the encoding: tag, length, content;
+//   - what a certificate holds: what was signed, by what algorithm, the
+//     signature, who it is for and who signed it, until when, the key, and
+//     the names it is for (subjectAltName);
+//   - whether the time is within the certificate's, whether a name or an
+//     address is one of its, and whether the signature is the signer's
+//     (rsa.fd: RSA with SHA-256, PKCS #1 v1.5 or PSS);
+//   - the roots: read from a PEM file, kept as a name and a key.
+//
+// Not checked: a certificate's key usage and whether a signer may sign
+// (basicConstraints); keys and signatures other than RSA with SHA-256 are
+// refused, since the kernel has no SHA-384 or ECDSA.
+
+module x509;
+
+use crypt;
+use fs;
+use layout;
+use rsa;
+
+// ─── LM_X509 ──────────────────────────────────────────────────────────────
+
+const X_TEXT: i64 = 0;             // 1024 bytes: a piece of the roots' file as it comes
+const X_LINE: i64 = 0x500;         // 256 bytes: a line of it (after the whole piece: not under it)
+const X_DER: i64 = 0x800;          // 2048 bytes: a certificate decoded from the file
+const X_INFO: i64 = 0x1000;        // 192 bytes: what a certificate holds
+const X_INFO2: i64 = 0x10C0;       // 192 bytes: what the one that signed it holds
+const X_DSCR: i64 = 0x1180;        // 120 bytes: five objects being looked at
+const X_KEY: i64 = 0x1200;         // 32 bytes: a key: where n is and its length, where e is and its length
+const X_KEY2: i64 = 0x1220;        // 32 bytes: another key (the server's)
+const X_DIGEST: i64 = 0x1240;      // 32 bytes
+// 0x1400 to the end: rsa.fd's scratch
+
+// What x509_parse tells of a certificate: each a place in it and a length
+const XI_TBS: i64 = 0;             // what was signed (the whole TBSCertificate object)
+const XI_SIGALG: i64 = 16;         // the algorithm it was signed with (the content)
+const XI_SIG: i64 = 32;            // the signature (after the count of unused bits)
+const XI_ISSUER: i64 = 48;         // who signed it (the whole object)
+const XI_SUBJECT: i64 = 64;        // who it is for (the whole object)
+const XI_NOTBEFORE: i64 = 80;      // from when (the time as text)
+const XI_NOTAFTER: i64 = 96;       // until when
+const XI_SPKI_ALG: i64 = 112;      // the key's algorithm (the content)
+const XI_SPKI_BITS: i64 = 128;     // the key (after the count of unused bits)
+const XI_SAN: i64 = 144;           // the names it is for (subjectAltName's content), or a length of 0
+const XI_SIZE: i64 = 160;
+
+// LM_TLS_ROOTS: the roots, 512 bytes each
+const XR_ENTRY: i64 = 768;
+const XR_MAX: i64 = 36;
+const XR_SUBJ: i64 = 8;            // 184 bytes: the root's name (its subject)
+const XR_NLEN: i64 = 192;          // its modulus's length
+const XR_N: i64 = 200;             // 512 bytes: its modulus (a key of 4096 bits)
+const XR_ELEN: i64 = 712;          // its exponent's length
+const XR_E: i64 = 720;             // 8 bytes: its exponent
+
+pub var x509_roots: i64 = 0;       // how many are trusted
+
+// What x509_verify_chain answers
+pub const X509_OK: i64 = 0;
+pub const X509_BAD: i64 = 1;           // not a certificate
+pub const X509_UNSUPPORTED: i64 = 2;   // a signature or a key not checked here
+pub const X509_SIG: i64 = 3;           // a signature that is not the signer's
+pub const X509_TIME: i64 = 4;          // not yet, or no more
+pub const X509_HOST: i64 = 5;          // for another name
+pub const X509_ORDER: i64 = 6;         // signed by one that is not the next in the list
+pub const X509_UNTRUSTED: i64 = 7;     // the last is signed by nobody trusted
+
+// ─── Small things ─────────────────────────────────────────────────────────
+
+fn x_set(field: i64, offset: i64, len: i64) -> void {
+    p_mem_write64(field, offset);
+    p_mem_write64(field + 8, len);
+}
+
+fn x_off(info: i64, field: i64) -> i64 { return p_mem_read64(info + field); }
+fn x_len(info: i64, field: i64) -> i64 { return p_mem_read64(info + field + 8); }
+
+fn x_hex(c: i64) -> i64 {
+    if c >= 97 { return c - 87; }
+    return c - 48;
+}
+
+// Whether n bytes at `at` are the bytes the hexadecimal text gives
+fn x_bytes_are(at: i64, hex: i64, n: i64) -> i64 {
+    var i: i64 = 0;
+    while i < n {
+        if p_mem_read8(at + i) != x_hex(p_mem_read8(hex + i * 2)) * 16 + x_hex(p_mem_read8(hex + i * 2 + 1)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Whether the object at `at` is the OBJECT IDENTIFIER the hexadecimal text
+// gives (n bytes)
+fn x_is_oid(at: i64, hex: i64, n: i64) -> i64 {
+    if p_mem_read8(at) != 6 || p_mem_read8(at + 1) != n { return 0; }
+    return x_bytes_are(at + 2, hex, n);
+}
+
+// The whole object at `at`: its length with its tag and its length
+fn x_whole(at: i64, obj: i64) -> i64 {
+    return (p_mem_read64(obj + 8) - at) + p_mem_read64(obj + 16);
+}
+
+fn x_lower(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; }
+    return c;
+}
+
+// ─── DER ──────────────────────────────────────────────────────────────────
+
+// The object at `at`, which ends before `end`: 0, and at `out` (three words)
+// its tag, where its content begins and how long it is; -1 when it is not one
+pub fn der_at(at: i64, end: i64, out: i64) -> i64 {
+    if at + 2 > end { return -1; }
+    var tag: i64 = p_mem_read8(at);
+    var p: i64 = at + 1;
+    var n: i64 = p_mem_read8(p);
+    p = p + 1;
+    if n >= 0x80 {
+        var count: i64 = n & 0x7F;
+        if count == 0 || count > 4 { return -1; }
+        n = 0;
+        while count > 0 {
+            n = n * 256 + p_mem_read8(p);
+            p = p + 1;
+            count = count - 1;
+        }
+    }
+    if p + n > end { return -1; }
+    p_mem_write64(out, tag);
+    p_mem_write64(out + 8, p);
+    p_mem_write64(out + 16, n);
+    return 0;
+}
+
+// ─── A certificate ────────────────────────────────────────────────────────
+
+// The certificate at `cert` (len bytes): what it holds, into `info` (XI_SIZE
+// bytes, each place an offset in the certificate). 0, or -1 when it is not one.
+pub fn x509_parse(cert: i64, len: i64, info: i64) -> i64 {
+    cr_zero(info, XI_SIZE);
+    var end: i64 = cert + len;
+    var a: i64 = LM_X509 + X_DSCR;              // Certificate
+    var b: i64 = LM_X509 + X_DSCR + 24;         // what is being walked
+    var c: i64 = LM_X509 + X_DSCR + 48;         // one inside it
+    var d: i64 = LM_X509 + X_DSCR + 72;         // one inside that
+    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    if der_at(cert, end, a) != 0 { return -1; }
+    if p_mem_read64(a) != 0x30 { return -1; }
+    var q: i64 = p_mem_read64(a + 8);
+    var stop: i64 = q + p_mem_read64(a + 16);
+    if der_at(q, stop, b) != 0 { return -1; }
+    if p_mem_read64(b) != 0x30 { return -1; }
+    // The whole object, its tag and length included: that is what is signed
+    x_set(info + XI_TBS, q - cert, x_whole(q, b));
+    q = p_mem_read64(b + 8) + p_mem_read64(b + 16);
+    if der_at(q, stop, b) != 0 { return -1; }
+    if p_mem_read64(b) != 0x30 { return -1; }
+    x_set(info + XI_SIGALG, p_mem_read64(b + 8) - cert, p_mem_read64(b + 16));
+    q = p_mem_read64(b + 8) + p_mem_read64(b + 16);
+    if der_at(q, stop, b) != 0 { return -1; }
+    if p_mem_read64(b) != 0x03 { return -1; }
+    if p_mem_read64(b + 16) < 2 { return -1; }
+    x_set(info + XI_SIG, p_mem_read64(b + 8) - cert + 1, p_mem_read64(b + 16) - 1);
+    // TBSCertificate ::= SEQUENCE { [0] version, serialNumber, signature,
+    //   issuer, validity, subject, subjectPublicKeyInfo, [1], [2], [3] extensions }
+    q = cert + x_off(info, XI_TBS);
+    stop = q + x_len(info, XI_TBS);
+    // (XI_TBS is the whole object: step into its content)
+    if der_at(q, stop, b) != 0 { return -1; }
+    q = p_mem_read64(b + 8);
+    if der_at(q, stop, b) != 0 { return -1; }
+    if p_mem_read64(b) == 0xA0 {
+        q = p_mem_read64(b + 8) + p_mem_read64(b + 16);
+        if der_at(q, stop, b) != 0 { return -1; }
+    }
+    if p_mem_read64(b) != 0x02 { return -1; }
+    q = p_mem_read64(b + 8) + p_mem_read64(b + 16);
+    if der_at(q, stop, b) != 0 { return -1; }
+    if p_mem_read64(b) != 0x30 { return -1; }
+    q = p_mem_read64(b + 8) + p_mem_read64(b + 16);
+    if der_at(q, stop, b) != 0 { return -1; }
+    if p_mem_read64(b) != 0x30 { return -1; }
+    x_set(info + XI_ISSUER, q - cert, x_whole(q, b));
+    q = p_mem_read64(b + 8) + p_mem_read64(b + 16);
+    if der_at(q, stop, b) != 0 { return -1; }
+    if p_mem_read64(b) != 0x30 { return -1; }
+    var r: i64 = p_mem_read64(b + 8);
+    var inner: i64 = r + p_mem_read64(b + 16);
+    if der_at(r, inner, c) != 0 { return -1; }
+    x_set(info + XI_NOTBEFORE, p_mem_read64(c + 8) - cert, p_mem_read64(c + 16));
+    r = p_mem_read64(c + 8) + p_mem_read64(c + 16);
+    if der_at(r, inner, c) != 0 { return -1; }
+    x_set(info + XI_NOTAFTER, p_mem_read64(c + 8) - cert, p_mem_read64(c + 16));
+    q = p_mem_read64(b + 8) + p_mem_read64(b + 16);
+    if der_at(q, stop, b) != 0 { return -1; }
+    if p_mem_read64(b) != 0x30 { return -1; }
+    x_set(info + XI_SUBJECT, q - cert, x_whole(q, b));
+    q = p_mem_read64(b + 8) + p_mem_read64(b + 16);
+    if der_at(q, stop, b) != 0 { return -1; }
+    if p_mem_read64(b) != 0x30 { return -1; }
+    // subjectPublicKeyInfo ::= SEQUENCE { algorithm, subjectPublicKey BIT STRING }
+    r = p_mem_read64(b + 8);
+    inner = r + p_mem_read64(b + 16);
+    if der_at(r, inner, c) != 0 { return -1; }
+    if p_mem_read64(c) != 0x30 { return -1; }
+    x_set(info + XI_SPKI_ALG, p_mem_read64(c + 8) - cert, p_mem_read64(c + 16));
+    r = p_mem_read64(c + 8) + p_mem_read64(c + 16);
+    if der_at(r, inner, c) != 0 { return -1; }
+    if p_mem_read64(c) != 0x03 { return -1; }
+    if p_mem_read64(c + 16) < 2 { return -1; }
+    x_set(info + XI_SPKI_BITS, p_mem_read64(c + 8) - cert + 1, p_mem_read64(c + 16) - 1);
+    q = inner;
+    // What follows the key: issuerUniqueID [1], subjectUniqueID [2], extensions [3]
+    while q < stop {
+        if der_at(q, stop, b) != 0 { return -1; }
+        if p_mem_read64(b) == 0xA3 {
+            // Extensions ::= SEQUENCE OF Extension { extnID, critical, extnValue }
+            r = p_mem_read64(b + 8);
+            inner = p_mem_read64(b + 8) + p_mem_read64(b + 16);
+            if der_at(r, inner, c) != 0 { return -1; }
+            if p_mem_read64(c) != 0x30 { return -1; }
+            r = p_mem_read64(c + 8);
+            inner = p_mem_read64(c + 8) + p_mem_read64(c + 16);
+            while r < inner {
+                if der_at(r, inner, c) != 0 { return -1; }
+                var e: i64 = p_mem_read64(c + 8);
+                var e_end: i64 = e + p_mem_read64(c + 16);
+                if der_at(e, e_end, d) != 0 { return -1; }
+                if x_is_oid(e, "551d11" as i64, 3) == 1 {
+                    // subjectAltName (2.5.29.17): the critical flag if there is one, then the value
+                    q = e + x_whole(e, d);
+                    if der_at(q, e_end, d) != 0 { return -1; }
+                    if p_mem_read64(d) == 1 {
+                        q = p_mem_read64(d + 8) + p_mem_read64(d + 16);
+                        if der_at(q, e_end, d) != 0 { return -1; }
+                    }
+                    if p_mem_read64(d) != 4 { return -1; }
+                    x_set(info + XI_SAN, p_mem_read64(d + 8) - cert, p_mem_read64(d + 16));
+                }
+                r = e_end;
+            }
+        }
+        q = p_mem_read64(b + 8) + p_mem_read64(b + 16);
+    }
+    return 0;
+}
+
+// The key's: an INTEGER's content without the zero a positive number is
+// given in front (the place at `obj`)
+fn x_integer(obj: i64, out_len: i64) -> i64 {
+    var at: i64 = p_mem_read64(obj + 8);
+    var len: i64 = p_mem_read64(obj + 16);
+    while len > 1 && p_mem_read8(at) == 0 {
+        at = at + 1;
+        len = len - 1;
+    }
+    p_mem_write64(out_len, len);
+    return at;
+}
+
+// The certificate's key, into `key` (32 bytes): 0, or -1 when the key is not
+// RSA's (the only kind checked here) or not of 512 to 4096 bits
+pub fn x509_rsa_key(info: i64, cert: i64, key: i64) -> i64 {
+    var alg: i64 = cert + x_off(info, XI_SPKI_ALG);
+    if x_is_oid(alg, "2a864886f70d010101" as i64, 9) == 0 { return -1; }
+    var bits: i64 = cert + x_off(info, XI_SPKI_BITS);
+    var end: i64 = bits + x_len(info, XI_SPKI_BITS);
+    var a: i64 = LM_X509 + X_DSCR;
+    var b: i64 = LM_X509 + X_DSCR + 24;
+    if der_at(bits, end, a) != 0 { return -1; }
+    if p_mem_read64(a) != 0x30 { return -1; }
+    var q: i64 = p_mem_read64(a + 8);
+    var inner: i64 = q + p_mem_read64(a + 16);
+    if der_at(q, inner, b) != 0 { return -1; }
+    if p_mem_read64(b) != 2 { return -1; }
+    p_mem_write64(key, x_integer(b, key + 8));
+    q = p_mem_read64(b + 8) + p_mem_read64(b + 16);
+    if der_at(q, inner, b) != 0 { return -1; }
+    if p_mem_read64(b) != 2 { return -1; }
+    p_mem_write64(key + 16, x_integer(b, key + 24));
+    var nlen: i64 = p_mem_read64(key + 8);
+    var elen: i64 = p_mem_read64(key + 24);
+    if nlen < 64 || nlen > 512 || elen < 1 || elen > 8 { return -1; }
+    return 0;
+}
+
+// The algorithm a certificate is signed with: 1 RSA PKCS #1 v1.5 with
+// SHA-256, 2 RSA PSS with SHA-256, 0 another (not checked here)
+pub fn x509_sig_kind(info: i64, cert: i64) -> i64 {
+    var at: i64 = cert + x_off(info, XI_SIGALG);
+    var len: i64 = x_len(info, XI_SIGALG);
+    if len < 11 { return 0; }
+    if p_mem_read8(at) != 6 || p_mem_read8(at + 1) != 9 { return 0; }
+    // 1.2.840.113549.1.1.x: the RSA family
+    if x_bytes_are(at + 2, "2a864886f70d0101" as i64, 8) == 0 { return 0; }
+    var last: i64 = p_mem_read8(at + 10);
+    if last == 0x0B { return 1; }
+    if last != 0x0A { return 0; }
+    // PSS: the parameters must say SHA-256, MGF1 with SHA-256, and a salt of 32 bytes
+    var a: i64 = LM_X509 + X_DSCR;
+    var b: i64 = LM_X509 + X_DSCR + 24;
+    var c: i64 = LM_X509 + X_DSCR + 48;
+    var d: i64 = LM_X509 + X_DSCR + 72;
+    var end: i64 = at + len;
+    if der_at(at + 11, end, a) != 0 { return 0; }
+    if p_mem_read64(a) != 0x30 { return 0; }
+    var q: i64 = p_mem_read64(a + 8);
+    var stop: i64 = q + p_mem_read64(a + 16);
+    var seen: i64 = 0;
+    while q < stop {
+        if der_at(q, stop, b) != 0 { return 0; }
+        var tag: i64 = p_mem_read64(b);
+        if tag == 0xA0 || tag == 0xA1 {
+            // [0] the hash, [1] the mask generator: each around an AlgorithmIdentifier
+            if der_at(p_mem_read64(b + 8), stop, c) != 0 { return 0; }
+            if p_mem_read64(c) != 0x30 { return 0; }
+            var inner: i64 = p_mem_read64(c + 8);
+            var inner_end: i64 = inner + p_mem_read64(c + 16);
+            if der_at(inner, inner_end, d) != 0 { return 0; }
+            if tag == 0xA0 {
+                // sha256: 1.2.840.101.3.4.2.1
+                if x_is_oid(inner, "608648016503040201" as i64, 9) == 0 { return 0; }
+                seen = seen | 1;
+            } else {
+                // MGF1 (1.2.840.113549.1.1.8), then the hash it uses: an
+                // AlgorithmIdentifier of its own, holding sha256
+                if x_is_oid(inner, "2a864886f70d010108" as i64, 9) == 0 { return 0; }
+                var next: i64 = inner + x_whole(inner, d);
+                if der_at(next, inner_end, d) != 0 { return 0; }
+                if p_mem_read64(d) != 0x30 { return 0; }
+                // (its first object is the hash's identifier)
+                if x_is_oid(p_mem_read64(d + 8), "608648016503040201" as i64, 9) == 0 { return 0; }
+                seen = seen | 2;
+            }
+        } else if tag == 0xA2 {
+            // [2] the salt's length: the integer 32
+            if der_at(p_mem_read64(b + 8), stop, c) != 0 { return 0; }
+            if p_mem_read64(c) != 2 { return 0; }
+            if p_mem_read64(c + 16) != 1 || p_mem_read8(p_mem_read64(c + 8)) != 32 { return 0; }
+            seen = seen | 4;
+        }
+        q = p_mem_read64(b + 8) + p_mem_read64(b + 16);
+    }
+    if seen != 7 { return 0; }
+    return 2;
+}
+
+// Whether the certificate's signature was made by the key (n, e as x509_rsa_key
+// gives them): 0 yes; -1 no; -2 an algorithm not checked here
+pub fn x509_sig_ok(key: i64, info: i64, cert: i64) -> i64 {
+    var kind: i64 = x509_sig_kind(info, cert);
+    if kind == 0 { return -2; }
+    var tbs: i64 = cert + x_off(info, XI_TBS);
+    var sig: i64 = cert + x_off(info, XI_SIG);
+    var n: i64 = p_mem_read64(key);
+    var nlen: i64 = p_mem_read64(key + 8);
+    var e: i64 = p_mem_read64(key + 16);
+    var elen: i64 = p_mem_read64(key + 24);
+    if kind == 1 {
+        cr_sha_buf(tbs, x_len(info, XI_TBS), LM_X509 + X_DIGEST);
+        return rsa_pkcs1_ok(n, nlen, e, elen, sig, x_len(info, XI_SIG), LM_X509 + X_DIGEST) - 1;
+    }
+    return rsa_pss_ok(n, nlen, e, elen, sig, x_len(info, XI_SIG), tbs, x_len(info, XI_TBS)) - 1;
+}
+
+// ─── Time ─────────────────────────────────────────────────────────────────
+
+// Today as the PC's clock counts it: the year, the month and the day as one
+// number, YYYYMMDD; 0 when it says nothing usable
+pub fn x509_today() -> i64 {
+    p_outb(0x70, 0x8B);
+    var mode: i64 = p_inb(0x71);
+    p_outb(0x70, 0x89);
+    var year: i64 = p_inb(0x71);
+    p_outb(0x70, 0x88);
+    var month: i64 = p_inb(0x71);
+    p_outb(0x70, 0x87);
+    var day: i64 = p_inb(0x71);
+    p_outb(0x70, 0x00);
+    if (mode & 4) == 0 {
+        year = (year >> 4) * 10 + (year & 15);
+        month = (month >> 4) * 10 + (month & 15);
+        day = (day >> 4) * 10 + (day & 15);
+    }
+    if year < 80 {
+        year = year + 2000;
+    } else {
+        year = year + 1900;
+    }
+    if month < 1 || month > 12 || day < 1 || day > 31 { return 0; }
+    return year * 10000 + month * 100 + day;
+}
+
+// A certificate's time as text (UTCTime, 13 characters, or GeneralizedTime,
+// 15) as YYYYMMDD; 0 when it is neither
+fn x509_time(at: i64, len: i64) -> i64 {
+    var year: i64 = 0;
+    var month_at: i64 = 2;
+    if len == 13 {
+        // two figures: 50 and up are the twentieth century's
+        year = (p_mem_read8(at) - 48) * 10 + (p_mem_read8(at + 1) - 48);
+        if year < 50 { year = year + 2000; } else { year = year + 1900; }
+    } else {
+        if len != 15 { return 0; }
+        year = 0;
+        var i: i64 = 0;
+        while i < 4 {
+            year = year * 10 + (p_mem_read8(at + i) - 48);
+            i = i + 1;
+        }
+        month_at = 4;
+    }
+    var month: i64 = (p_mem_read8(at + month_at) - 48) * 10 + (p_mem_read8(at + month_at + 1) - 48);
+    var day: i64 = (p_mem_read8(at + month_at + 2) - 48) * 10 + (p_mem_read8(at + month_at + 3) - 48);
+    if month < 1 || month > 12 || day < 1 || day > 31 { return 0; }
+    return year * 10000 + month * 100 + day;
+}
+
+// Whether today is within the certificate's time. A clock that says nothing
+// (x509_today is 0) is not held against it.
+pub fn x509_time_ok(info: i64, cert: i64) -> i64 {
+    var today: i64 = x509_today();
+    if today == 0 { return 1; }
+    var from: i64 = x509_time(cert + x_off(info, XI_NOTBEFORE), x_len(info, XI_NOTBEFORE));
+    var to: i64 = x509_time(cert + x_off(info, XI_NOTAFTER), x_len(info, XI_NOTAFTER));
+    if from == 0 || to == 0 { return 0; }
+    if today < from || today > to { return 0; }
+    return 1;
+}
+
+// ─── Names ────────────────────────────────────────────────────────────────
+
+// Whether the whole object at `a` is the one at `b`
+fn x_same_object(a: i64, b: i64, len: i64) -> i64 {
+    return cr_eq_n(a, b, len);
+}
+
+// Whether a name of the certificate (slen characters, letters as they are)
+// is `host` (hlen characters): the same, letters' case aside; or, with a
+// star as its whole first label, the same after the host's first label
+fn x_name_is(san: i64, slen: i64, host: i64, hlen: i64) -> i64 {
+    if slen == 0 || hlen == 0 { return 0; }
+    if p_mem_read8(san) == 42 {
+        var dot: i64 = 0;
+        while dot < hlen && p_mem_read8(host + dot) != 46 {
+            dot = dot + 1;
+        }
+        if dot == 0 || dot >= hlen { return 0; }
+        if hlen - dot != slen - 1 { return 0; }
+        san = san + 1;
+        host = host + dot;
+        slen = slen - 1;
+    }
+    if slen != hlen { return 0; }
+    var i: i64 = 0;
+    while i < slen {
+        if x_lower(p_mem_read8(san + i)) != x_lower(p_mem_read8(host + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Whether the names the certificate is for (subjectAltName: a SEQUENCE of
+// GeneralName, a dNSName [2] or an iPAddress [7] among them) hold `host` (hlen
+// characters) or the address (4 bytes at `ip`)
+pub fn x509_host_ok(info: i64, cert: i64, host: i64, hlen: i64, ip: i64) -> i64 {
+    var len: i64 = x_len(info, XI_SAN);
+    if len == 0 { return 0; }
+    var a: i64 = LM_X509 + X_DSCR;
+    if der_at(cert + x_off(info, XI_SAN), cert + x_off(info, XI_SAN) + len, a) != 0 { return 0; }
+    if p_mem_read64(a) != 0x30 { return 0; }
+    var q: i64 = p_mem_read64(a + 8);
+    var stop: i64 = q + p_mem_read64(a + 16);
+    while q < stop {
+        if der_at(q, stop, a) != 0 { return 0; }
+        var tag: i64 = p_mem_read64(a);
+        var at: i64 = p_mem_read64(a + 8);
+        var clen: i64 = p_mem_read64(a + 16);
+        if tag == 0x82 && hlen > 0 {
+            if x_name_is(at, clen, host, hlen) == 1 { return 1; }
+        }
+        if tag == 0x87 && clen == 4 && ip != 0 {
+            if p_mem_read8(at) == p_mem_read8(ip) && p_mem_read8(at + 1) == p_mem_read8(ip + 1)
+                && p_mem_read8(at + 2) == p_mem_read8(ip + 2) && p_mem_read8(at + 3) == p_mem_read8(ip + 3) {
+                return 1;
+            }
+        }
+        q = at + clen;
+    }
+    return 0;
+}
+
+// ─── The roots ────────────────────────────────────────────────────────────
+
+var x_der_len: i64 = 0;        // how much of the certificate is decoded
+
+fn x_b64(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c - 65; }
+    if c >= 97 && c <= 122 { return c - 71; }
+    if c >= 48 && c <= 57 { return c + 4; }
+    if c == 43 { return 62; }
+    if c == 47 { return 63; }
+    return -1;
+}
+
+// A line of base64 text into X_DER
+fn x_b64_line(line: i64, len: i64) -> i64 {
+    var der: i64 = LM_X509 + X_DER;
+    var at: i64 = 0;
+    while at + 3 < len {
+        var a: i64 = x_b64(p_mem_read8(line + at));
+        var b: i64 = x_b64(p_mem_read8(line + at + 1));
+        var c: i64 = p_mem_read8(line + at + 2);
+        var d: i64 = p_mem_read8(line + at + 3);
+        var cv: i64 = x_b64(c);
+        var dv: i64 = x_b64(d);
+        if a < 0 || b < 0 { return -1; }
+        // The padding: one "=" at the end makes two bytes, two make one
+        var out: i64 = 3;
+        if d == 61 { out = 2; dv = 0; }
+        if c == 61 { out = 1; cv = 0; }
+        if out < 3 && at + 4 != len { return -1; }
+        if out == 3 && (cv < 0 || dv < 0) { return -1; }
+        if x_der_len + out > 2048 { return -1; }
+        p_mem_write8(der + x_der_len, (a << 2) | (b >> 4));
+        if out > 1 {
+            p_mem_write8(der + x_der_len + 1, ((b & 15) << 4) | ((cv >> 2) & 15));
+        }
+        if out > 2 {
+            p_mem_write8(der + x_der_len + 2, ((cv & 3) << 6) | dv);
+        }
+        x_der_len = x_der_len + out;
+        at = at + 4;
+    }
+    return 0;
+}
+
+// The certificate decoded at X_DER: its name and its key among the roots. 0,
+// or -1 when it cannot be taken (not RSA's, or no room)
+fn x_root_add() -> i64 {
+    if x509_roots >= XR_MAX { return -1; }
+    if x509_parse(LM_X509 + X_DER, x_der_len, LM_X509 + X_INFO) != 0 { return -1; }
+    if x509_rsa_key(LM_X509 + X_INFO, LM_X509 + X_DER, LM_X509 + X_KEY) != 0 { return -1; }
+    var slen: i64 = x_len(LM_X509 + X_INFO, XI_SUBJECT);
+    var nlen: i64 = p_mem_read64(LM_X509 + X_KEY + 8);
+    var elen: i64 = p_mem_read64(LM_X509 + X_KEY + 24);
+    if slen > 184 || nlen > 512 || elen > 8 { return -1; }
+    var entry: i64 = LM_TLS_ROOTS + x509_roots * XR_ENTRY;
+    cr_zero(entry, XR_ENTRY);
+    p_mem_write64(entry, slen);
+    cr_copy(LM_X509 + X_DER + x_off(LM_X509 + X_INFO, XI_SUBJECT), entry + XR_SUBJ, slen);
+    p_mem_write64(entry + XR_NLEN, nlen);
+    cr_copy(p_mem_read64(LM_X509 + X_KEY), entry + XR_N, nlen);
+    p_mem_write64(entry + XR_ELEN, elen);
+    cr_copy(p_mem_read64(LM_X509 + X_KEY + 16), entry + XR_E, elen);
+    x509_roots = x509_roots + 1;
+    return 0;
+}
+
+// One line of the roots' file
+fn x_root_line(line: i64, len: i64, inside: i64) -> i64 {
+    if len == 27 && cr_eq_n(line, "-----BEGIN CERTIFICATE-----" as i64, 27) == 1 {
+        x_der_len = 0;
+        return 1;
+    }
+    if inside == 0 { return 0; }
+    if len == 25 && cr_eq_n(line, "-----END CERTIFICATE-----" as i64, 25) == 1 {
+        x_root_add();
+        return 0;
+    }
+    if x_b64_line(line, len) != 0 { return 0; }
+    return 1;
+}
+
+// The certificates in the PEM file named (ROOTS.PEM on the boot volume,
+// usually), trusted from now on in place of those trusted before. How many
+// were taken; -1 when there is no such file.
+pub fn x509_load_roots(name: i64, nlen: i64) -> i64 {
+    var kind: i64 = fs_lookup(name, nlen);
+    if kind == FS_NONE { return -1; }
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    var size: i64 = p_mem_read64(LM_FS_SIZE);
+    x509_roots = 0;
+    var inside: i64 = 0;
+    var line_len: i64 = 0;
+    var off: i64 = 0;
+    while off < size {
+        var n: i64 = fs_read_at(kind, ref, size, off, LM_X509 + X_TEXT, 1024);
+        if n <= 0 { break; }
+        var i: i64 = 0;
+        while i < n {
+            var c: i64 = p_mem_read8(LM_X509 + X_TEXT + i);
+            if c == 10 {
+                inside = x_root_line(LM_X509 + X_LINE, line_len, inside);
+                line_len = 0;
+            } else {
+                if c != 13 && line_len < 255 {
+                    p_mem_write8(LM_X509 + X_LINE + line_len, c);
+                    line_len = line_len + 1;
+                }
+            }
+            i = i + 1;
+        }
+        off = off + n;
+    }
+    x_root_line(LM_X509 + X_LINE, line_len, inside);
+    return x509_roots;
+}
+
+// The root whose name is the one that signed the certificate: its entry, or 0
+fn x_root_for(info: i64, cert: i64) -> i64 {
+    var issuer: i64 = cert + x_off(info, XI_ISSUER);
+    var ilen: i64 = x_len(info, XI_ISSUER);
+    var r: i64 = 0;
+    while r < x509_roots {
+        var entry: i64 = LM_TLS_ROOTS + r * XR_ENTRY;
+        if p_mem_read64(entry) == ilen && cr_eq_n(entry + XR_SUBJ, issuer, ilen) == 1 {
+            return entry;
+        }
+        r = r + 1;
+    }
+    return 0;
+}
+
+// ─── A chain ──────────────────────────────────────────────────────────────
+// As tlsclient.fd keeps what a server sent: a word of how many certificates, then
+// for each a place (an offset from LM_TLS) and a length.
+
+// Whether the chain holds: each certificate within its time and signed by the
+// next, the last by a root, and the first for the name or the address
+pub fn x509_verify_chain(list: i64, host: i64, hlen: i64, ip: i64) -> i64 {
+    var count: i64 = p_mem_read64(list);
+    if count < 1 || count > 8 { return X509_BAD; }
+    var info: i64 = LM_X509 + X_INFO;
+    var info2: i64 = LM_X509 + X_INFO2;
+    var key: i64 = LM_X509 + X_KEY;
+    var i: i64 = 0;
+    while i < count {
+        var cert: i64 = LM_TLS + p_mem_read64(list + 8 + i * 16);
+        var len: i64 = p_mem_read64(list + 16 + i * 16);
+        if x509_parse(cert, len, info) != 0 { return X509_BAD; }
+        if x509_time_ok(info, cert) == 0 { return X509_TIME; }
+        if i == 0 && x509_host_ok(info, cert, host, hlen, ip) == 0 { return X509_HOST; }
+        if i + 1 < count {
+            // The next one signed it, and its name says so
+            var next: i64 = LM_TLS + p_mem_read64(list + 8 + (i + 1) * 16);
+            var next_len: i64 = p_mem_read64(list + 16 + (i + 1) * 16);
+            if x509_parse(next, next_len, info2) != 0 { return X509_BAD; }
+            if x_len(info, XI_ISSUER) != x_len(info2, XI_SUBJECT)
+                || x_same_object(cert + x_off(info, XI_ISSUER), next + x_off(info2, XI_SUBJECT), x_len(info, XI_ISSUER)) == 0 {
+                return X509_ORDER;
+            }
+            if x509_rsa_key(info2, next, key) != 0 { return X509_UNSUPPORTED; }
+        } else {
+            // The last: a root signed it
+            var entry: i64 = x_root_for(info, cert);
+            if entry == 0 { return X509_UNTRUSTED; }
+            cr_zero(key, 32);
+            p_mem_write64(key, entry + XR_N);
+            p_mem_write64(key + 8, p_mem_read64(entry + XR_NLEN));
+            p_mem_write64(key + 16, entry + XR_E);
+            p_mem_write64(key + 24, p_mem_read64(entry + XR_ELEN));
+        }
+        var r: i64 = x509_sig_ok(key, info, cert);
+        if r == -2 { return X509_UNSUPPORTED; }
+        if r != 0 { return X509_SIG; }
+        i = i + 1;
+    }
+    return X509_OK;
+}
+
+// The server's own key (the first certificate's), into `key` (32 bytes): 0, or -1
+pub fn x509_leaf_key(list: i64, key: i64) -> i64 {
+    var cert: i64 = LM_TLS + p_mem_read64(list + 8);
+    if x509_parse(cert, p_mem_read64(list + 16), LM_X509 + X_INFO2) != 0 { return -1; }
+    return x509_rsa_key(LM_X509 + X_INFO2, cert, key);
+}

@@ -1,0 +1,290 @@
+// kernel/crypto2.fd — Shamir's Secret Sharing, an entropy reading, and a TPM probe
+//
+//   splitkey <secret> <N> <K>   the secret (up to 64 characters) cut into N
+//                               shares of which any K give it back; the shares
+//                               are printed as hex, one line for each, with its
+//                               number x (1..N) in the line
+//   joinkey <x> <hex> [<x> <hex> ...]   the secret back from K shares or more
+//                               (each as its number and its hex, as splitkey
+//                               printed them)
+//   entropy                    32 bytes: SHA-256 over the generator's output
+//                               mixed with the timer's count
+//   tpm                        whether a TPM answers at 0xFED40000, and its
+//                               vendor and device ids; nothing is asked of it
+//
+// The sharing is Shamir's over GF(256) (the polynomial 0x11B): the secret is the
+// constant term, the other coefficients are random, and share x holds the
+// polynomial's value at x. The shares are typed by hand, so this is for short
+// secrets.
+
+module crypto2;
+
+use layout;
+use console;
+use rng;
+use crypt;
+use isr;
+use vm;
+
+const C2_COEFFS: i64 = LM_GAME_SCRATCH + 29184;   // 64 secrets bytes x 8 coefficients
+const C2_XS: i64 = LM_GAME_SCRATCH + 29696;       // 9 x 8 bytes: the shares' numbers
+const C2_SHARES: i64 = LM_GAME_SCRATCH + 29792;   // 9 x 64 bytes: the shares
+
+// The word after `at` (spaces skipped), and its length
+fn c2_wstart(at: i64, lim: i64) -> i64 {
+    while at < lim && p_mem_read8(INPUT_BUF_ADDR + at) == 32 { at = at + 1; }
+    return at;
+}
+
+fn c2_wlen(at: i64, lim: i64) -> i64 {
+    var e: i64 = at;
+    while e < lim && p_mem_read8(INPUT_BUF_ADDR + e) != 32 { e = e + 1; }
+    return e - at;
+}
+
+// A decimal number where the word starts; -1 when it is not one
+fn c2_num(at: i64, len: i64) -> i64 {
+    if len <= 0 || len > 3 { return -1; }
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(INPUT_BUF_ADDR + at + i);
+        if c < 48 || c > 57 { return -1; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn c2_nib(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    return -1;
+}
+
+// The product of a and b in GF(256)
+fn c2_gf_mul(a_in: i64, b_in: i64) -> i64 {
+    var a: i64 = a_in & 0xFF;
+    var b: i64 = b_in & 0xFF;
+    var p: i64 = 0;
+    var i: i64 = 0;
+    while i < 8 {
+        if (b & 1) != 0 { p = p ^ a; }
+        var hi: i64 = a & 0x80;
+        a = (a << 1) & 0xFF;
+        if hi != 0 { a = a ^ 0x1B; }
+        b = b >> 1;
+        i = i + 1;
+    }
+    return p;
+}
+
+// The inverse in GF(256) (a to the 254th); 0 stays 0
+fn c2_gf_inv(a: i64) -> i64 {
+    var r: i64 = 1;
+    var b: i64 = a & 0xFF;
+    var e: i64 = 254;
+    while e > 0 {
+        if (e & 1) != 0 { r = c2_gf_mul(r, b); }
+        b = c2_gf_mul(b, b);
+        e = e >> 1;
+    }
+    return r;
+}
+
+fn c2_hex(p: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        print_hex8(p_mem_read8(p + i));
+        i = i + 1;
+    }
+}
+
+// ─── splitkey ──────────────────────────────────────────────────────────────
+
+pub fn cmd_splitkey(input_len: i64) -> void {
+    con_putc(10);
+    var s1: i64 = c2_wstart(8, input_len); var l1: i64 = c2_wlen(s1, input_len);
+    var s2: i64 = c2_wstart(s1 + l1, input_len); var l2: i64 = c2_wlen(s2, input_len);
+    var s3: i64 = c2_wstart(s2 + l2, input_len); var l3: i64 = c2_wlen(s3, input_len);
+    var n: i64 = c2_num(s2, l2);
+    var k: i64 = c2_num(s3, l3);
+    if l1 == 0 || l1 > 64 || n < 2 || n > 255 || k < 2 || k > n || k > 8 {
+        con_puts("usage: splitkey <secret> <N 2..255> <K 2..8, at most N>\n");
+        return;
+    }
+    // A secret with a space in it cannot be given here: the word is the secret
+    var b: i64 = 0;
+    while b < l1 {
+        p_mem_write8(C2_COEFFS + b * 8, p_mem_read8(INPUT_BUF_ADDR + s1 + b));
+        var d: i64 = 1;
+        while d < k {
+            p_mem_write8(C2_COEFFS + b * 8 + d, random64() & 0xFF);
+            d = d + 1;
+        }
+        b = b + 1;
+    }
+    con_puts("Shamir ");
+    print_dec(k);
+    con_puts("-of-");
+    print_dec(n);
+    con_puts(": any ");
+    print_dec(k);
+    con_puts(" of these ");
+    print_dec(n);
+    con_puts(" shares give the secret back (joinkey <x> <hex> ...)\n");
+    var x: i64 = 1;
+    while x <= n {
+        con_puts("  ");
+        print_dec(x);
+        con_puts("  ");
+        b = 0;
+        while b < l1 {
+            // The polynomial's value at x, from the top coefficient down
+            var y: i64 = 0;
+            var d: i64 = k - 1;
+            while d >= 0 {
+                y = c2_gf_mul(y, x) ^ p_mem_read8(C2_COEFFS + b * 8 + d);
+                d = d - 1;
+            }
+            print_hex8(y);
+            b = b + 1;
+        }
+        con_putc(10);
+        x = x + 1;
+    }
+    b = 0;
+    while b < 512 { p_mem_write8(C2_COEFFS + b, 0); b = b + 1; }
+}
+
+// ─── joinkey ───────────────────────────────────────────────────────────────
+
+pub fn cmd_joinkey(input_len: i64) -> void {
+    con_putc(10);
+    var at: i64 = c2_wstart(7, input_len);
+    var k: i64 = 0;
+    var len: i64 = 0;
+    while at < input_len && k < 9 {
+        var lx: i64 = c2_wlen(at, input_len);
+        var x: i64 = c2_num(at, lx);
+        if x < 1 || x > 255 {
+            con_puts("joinkey: the share's number is 1..255\n");
+            return;
+        }
+        at = c2_wstart(at + lx, input_len);
+        var lh: i64 = c2_wlen(at, input_len);
+        if lh < 2 || lh > 128 || (lh & 1) != 0 || (k > 0 && lh != len * 2) {
+            con_puts("usage: joinkey <x> <hex> [<x> <hex> ...]   (shares of one length, as splitkey printed them)\n");
+            return;
+        }
+        var i: i64 = 0;
+        while i < lh {
+            var hi: i64 = c2_nib(p_mem_read8(INPUT_BUF_ADDR + at + i));
+            var lo: i64 = c2_nib(p_mem_read8(INPUT_BUF_ADDR + at + i + 1));
+            if hi < 0 || lo < 0 {
+                con_puts("joinkey: a share is not hex\n");
+                return;
+            }
+            p_mem_write8(C2_SHARES + k * 64 + i / 2, (hi << 4) | lo);
+            i = i + 2;
+        }
+        p_mem_write64(C2_XS + k * 8, x);
+        len = lh / 2;
+        k = k + 1;
+        at = c2_wstart(at + lh, input_len);
+    }
+    if k < 2 {
+        con_puts("usage: joinkey <x> <hex> [<x> <hex> ...]   (at least two shares)\n");
+        return;
+    }
+    var j: i64 = 0;
+    while j < k {
+        var m: i64 = j + 1;
+        while m < k {
+            if p_mem_read64(C2_XS + j * 8) == p_mem_read64(C2_XS + m * 8) {
+                con_puts("joinkey: a share is given twice\n");
+                return;
+            }
+            m = m + 1;
+        }
+        j = j + 1;
+    }
+    // Lagrange's polynomial through the shares, at 0: each share's byte
+    // weighted by the product over the other shares of x_m / (x_m - x_j)
+    var text_ok: i64 = 1;
+    con_puts("secret (hex): ");
+    var b: i64 = 0;
+    while b < len {
+        var sec: i64 = 0;
+        j = 0;
+        while j < k {
+            var xj: i64 = p_mem_read64(C2_XS + j * 8);
+            var num: i64 = 1;
+            var den: i64 = 1;
+            var m: i64 = 0;
+            while m < k {
+                if m != j {
+                    var xm: i64 = p_mem_read64(C2_XS + m * 8);
+                    num = c2_gf_mul(num, xm);
+                    den = c2_gf_mul(den, xm ^ xj);
+                }
+                m = m + 1;
+            }
+            var w: i64 = c2_gf_mul(num, c2_gf_inv(den));
+            sec = sec ^ c2_gf_mul(p_mem_read8(C2_SHARES + j * 64 + b), w);
+            j = j + 1;
+        }
+        p_mem_write8(C2_SHARES + 8 * 64 + b, sec);
+        print_hex8(sec);
+        if sec < 32 || sec > 126 { text_ok = 0; }
+        b = b + 1;
+    }
+    con_putc(10);
+    if text_ok == 1 {
+        con_puts("secret (text): ");
+        con_putn(C2_SHARES + 8 * 64, len);
+        con_putc(10);
+    }
+    b = 0;
+    while b < 64 { p_mem_write8(C2_SHARES + 8 * 64 + b, 0); b = b + 1; }
+}
+
+// ─── entropy ───────────────────────────────────────────────────────────────
+
+// The generator's own source is the time stamp counter (rng.fd), so this is a
+// mixing of two readings of time, not hardware entropy.
+pub fn cmd_entropy() -> void {
+    con_putc(10);
+    var pool: i64 = LM_GAME_SCRATCH + 30464;   // 64 bytes
+    var dig: i64 = LM_GAME_SCRATCH + 30528;    // 32 bytes
+    var i: i64 = 0;
+    while i < 8 {
+        p_mem_write64(pool + i * 8, random64() ^ (timer_ticks32() * 1000003));
+        i = i + 1;
+    }
+    cr_sha_buf(pool, 64, dig);
+    con_puts("entropy (generator output and timer count, hashed): ");
+    c2_hex(dig, 32);
+    con_putc(10);
+}
+
+// ─── tpm ───────────────────────────────────────────────────────────────────
+
+pub fn cmd_tpm() -> void {
+    con_puts("\nTPM at 0xFED40000: ");
+    if vm_map_identity(0xFED40000, 0x5000) != 0 {
+        con_puts("the registers could not be mapped\n");
+        return;
+    }
+    var didvid: i64 = p_mem_read32(0xFED40000 + 0xF00);
+    if didvid == 0 || didvid == 0xFFFFFFFF {
+        con_puts("nothing answers\n");
+        return;
+    }
+    con_puts("answers, vendor ");
+    print_hex(didvid & 0xFFFF);
+    con_puts(", device ");
+    print_hex((didvid >> 16) & 0xFFFF);
+    con_puts(" (nothing else is asked of it)\n");
+}

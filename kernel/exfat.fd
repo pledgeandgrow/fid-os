@@ -1,0 +1,1999 @@
+// kernel/exfat.fd — the exFAT file system
+//
+// The file system of SD cards, phone storage and big sticks (exFAT,
+// Microsoft's specification; the layouts as Linux's exfat_raw.h has them):
+//
+//   - sectors of 512 to 4096 bytes, clusters of 1 to 128 KB here;
+//   - a boot region of twelve sectors (its checksum is checked), then
+//     the FAT, then the cluster heap; the root directory is a chain;
+//   - a directory is a list of 32-byte entries; a file is a *set* of
+//     them: the file entry (attributes, times), a stream entry (the first
+//     cluster, the size, whether it is contiguous), and as many name
+//     entries as its name takes (15 UTF-16 units each). A set has a
+//     checksum of its own, which is checked before it is believed.
+//   - a file is either contiguous (cluster n is the first plus n) or a
+//     chain in the FAT;
+//   - names are matched without regard to case (ASCII and Latin-1; the
+//     volume's own up-case table is not read), and listed as Latin-1.
+//
+// Files and folders are made, written, renamed, moved and deleted too
+// (the end of this file: "Writing"), when the volume is mounted writable.
+// The shell's file commands come here while an exFAT volume is the one
+// mounted (through rofs.fd).
+
+module exfat;
+
+use layout;
+use console;
+use vm;
+use block;
+use clock with { Port, PhysMem };
+
+pub var exfat_on: i64 = 0;
+pub var exfat_size: i64 = 0;         // the size of what the last lookup found
+pub var exfat_why: i64 = 0;          // why the volume was refused (exfat says it)
+pub var exfat_dirty: i64 = 0;        // the volume was not put away cleanly
+
+// In the page LM_EXFAT (4 KB): the first sector (as large as it may be),
+// an entry set (at most 19 entries of 32 bytes, at +2048), the name of a
+// set as bytes (+3200, 256), and the component being looked at (+3072)
+const XF_SET: i64 = LM_EXFAT + 2048;
+const XF_NAME: i64 = LM_EXFAT + 3200;
+const XF_COMP: i64 = LM_EXFAT + 3072;
+
+var xf_bps: i64 = 512;               // bytes in a sector
+var xf_spc: i64 = 1;                 // sectors in a cluster
+var xf_csize: i64 = 512;             // bytes in a cluster
+var xf_fat_off: i64 = 0;
+var xf_heap: i64 = 0;
+var xf_clusters: i64 = 0;
+var xf_root: i64 = 0;
+var xf_serial: i64 = 0;
+var xf_flags: i64 = 0;
+var xf_fatsec: i64 = 0;              // a page: the FAT sector kept
+var xf_fatsec_no: i64 = -1;
+var xf_path: i64 = 0;                // a page: the current directory as text, "" being the root
+var xf_abs: i64 = 0;                 // a page: the absolute path being resolved
+var xf_buf_cluster: i64 = -1;        // which cluster LM_EXFAT_BUF holds
+
+// The cursor in a directory: the cluster, the byte in it, and which entry
+// of the directory it is (from its first); how the directory goes on
+// (a chain, or contiguous), and its size in bytes (-1: until the chain ends)
+var xc_cluster: i64 = 0;
+var xc_off: i64 = 0;
+var xc_seq: i64 = 0;
+var xc_set_seq: i64 = 0;             // entry number of the set xf_dir_next_set last returned
+var xc_nofat: i64 = 0;
+var xc_size: i64 = -1;
+
+// What identifies the entry set last found: the directory it is in (its
+// first cluster, and whether that directory is contiguous), and the number
+// of its first entry in it
+var xf_ref_first: i64 = 0;
+var xf_ref_nofat: i64 = 0;
+var xf_ref_seq: i64 = 0;
+var xf_nofat: i64 = 0;               // the set last found is a contiguous one
+
+// ─── Sectors and clusters ─────────────────────────────────────────────────
+
+// n sectors from `sector` of the volume into buf: 0, or -1
+fn xf_read_sectors(sector: i64, n: i64, buf: i64) -> i64 {
+    var k: i64 = xf_bps / 512;
+    if blk_mounted_read_many(sector * k, n * k, buf) != n * k { return -1; }
+    return 0;
+}
+
+fn xf_pages() -> i64 {
+    if xf_fatsec == 0 {
+        xf_fatsec = vm_alloc_page();
+        xf_path = vm_alloc_page();
+        xf_abs = vm_alloc_page();
+    }
+    if xf_path == 0 || xf_abs == 0 { return -1; }
+    return 0;
+}
+
+// The cluster `c` in LM_EXFAT_BUF: 0, or -1
+fn xf_load_cluster(c: i64) -> i64 {
+    if c < 2 || c > xf_clusters + 1 { return -1; }
+    if xf_buf_cluster == c { return 0; }
+    if xf_read_sectors(xf_heap + (c - 2) * xf_spc, xf_spc, LM_EXFAT_BUF) != 0 { return -1; }
+    xf_buf_cluster = c;
+    return 0;
+}
+
+// The FAT entry of cluster `c`: the next of a chain, 0xFFFFFFFF at its
+// end; -1 when it cannot be read
+fn xf_fat_entry(c: i64) -> i64 {
+    var off: i64 = c * 4;
+    var sector: i64 = xf_fat_off + off / xf_bps;
+    if sector != xf_fatsec_no {
+        if xf_read_sectors(sector, 1, xf_fatsec) != 0 { return -1; }
+        xf_fatsec_no = sector;
+    }
+    return p_mem_read32(xf_fatsec + off % xf_bps);
+}
+
+// The cluster after `c` of the directory being walked: the next, 0 at the
+// end, -1 broken
+fn xf_dir_next_cluster(c: i64) -> i64 {
+    if xc_nofat == 1 {
+        if c + 1 > xf_clusters + 1 { return 0; }
+        return c + 1;
+    }
+    var e: i64 = xf_fat_entry(c);
+    if e == 0xFFFFFFFF { return 0; }
+    if e < 0 || e < 2 || e > xf_clusters + 1 { return -1; }
+    return e;
+}
+
+// The cursor at the first entry of the directory of `first` (a chain, or
+// contiguous when `nofat`), `size` bytes long (-1: until the chain ends)
+fn xf_dir_begin(first: i64, nofat: i64, size: i64) -> void {
+    xc_cluster = first;
+    xc_off = 0;
+    xc_seq = 0;
+    xc_nofat = nofat;
+    xc_size = size;
+}
+
+// The cursor to its next cluster: 1, or 0 at the end of the directory
+fn xf_cursor_advance() -> i64 {
+    var n: i64 = xf_dir_next_cluster(xc_cluster);
+    if n < 2 { return 0; }
+    xc_cluster = n;
+    xc_off = 0;
+    return 1;
+}
+
+// The cursor past the end of the directory as it is known?
+fn xf_cursor_done() -> i64 {
+    if xc_size >= 0 && xc_seq * 32 >= xc_size { return 1; }
+    return 0;
+}
+
+// The cursor moved forward `count` entries without touching XF_SET: 0, or
+// -1 when the directory ends first
+fn xf_skip(count: i64) -> i64 {
+    var done: i64 = 0;
+    while done < count {
+        if xc_off >= xf_csize {
+            if xf_cursor_advance() == 0 { return -1; }
+        }
+        var room: i64 = (xf_csize - xc_off) / 32;
+        var take: i64 = count - done;
+        if take > room { take = room; }
+        done = done + take;
+        xc_off = xc_off + take * 32;
+        xc_seq = xc_seq + take;
+    }
+    return 0;
+}
+
+// `count` entries from the cursor into XF_SET, and the cursor moved past
+// them (over clusters as needed): 0, or -1 when the directory ends first
+fn xf_fetch(count: i64) -> i64 {
+    var done: i64 = 0;
+    while done < count {
+        if xc_off >= xf_csize {
+            if xf_cursor_advance() == 0 { return -1; }
+        }
+        if xf_load_cluster(xc_cluster) != 0 { return -1; }
+        var room: i64 = (xf_csize - xc_off) / 32;
+        var take: i64 = count - done;
+        if take > room { take = room; }
+        var i: i64 = 0;
+        while i < take * 32 {
+            p_mem_write8(XF_SET + done * 32 + i, p_mem_read8(LM_EXFAT_BUF + xc_off + i));
+            i = i + 1;
+        }
+        done = done + take;
+        xc_off = xc_off + take * 32;
+        xc_seq = xc_seq + take;
+    }
+    return 0;
+}
+
+// ─── Entry sets ───────────────────────────────────────────────────────────
+
+fn xf_set_count() -> i64 { return p_mem_read8(XF_SET + 1) + 1; }
+fn xf_set_flags() -> i64 { return p_mem_read8(XF_SET + 33); }
+fn xf_set_name_len() -> i64 { return p_mem_read8(XF_SET + 35); }
+fn xf_set_first() -> i64 { return p_mem_read32(XF_SET + 52); }
+fn xf_set_data_size() -> i64 { return p_mem_read64(XF_SET + 56); }
+
+fn xf_set_is_dir() -> i64 {
+    if (p_mem_read16(XF_SET + 4) & 0x10) != 0 { return 1; }
+    return 0;
+}
+
+// Unit `i` of the name
+fn xf_set_unit(i: i64) -> i64 {
+    return p_mem_read16(XF_SET + 66 + (i / 15) * 32 + (i % 15) * 2);
+}
+
+// The set's checksum: a 16-bit turn left and a byte, over the whole set
+// but the checksum's own two bytes
+fn xf_set_checksum() -> i64 {
+    var count: i64 = xf_set_count();
+    var sum: i64 = 0;
+    var i: i64 = 0;
+    while i < count * 32 {
+        if i != 2 && i != 3 {
+            sum = ((((sum << 15) | (sum >> 1)) & 0xFFFF) + p_mem_read8(XF_SET + i)) & 0xFFFF;
+        }
+        i = i + 1;
+    }
+    return sum;
+}
+
+// Whether the set in XF_SET is one: its entries are of the kinds and in
+// the number its first entry says, and its checksum is right
+fn xf_set_ok() -> i64 {
+    var count: i64 = xf_set_count();
+    if count < 3 { return 0; }
+    var nlen: i64 = xf_set_name_len();
+    if nlen < 1 || (nlen + 14) / 15 != count - 2 { return 0; }
+    var i: i64 = 1;
+    while i < count {
+        var t: i64 = p_mem_read8(XF_SET + i * 32);
+        if i == 1 && t != 0xC0 { return 0; }
+        if i >= 2 && t != 0xC1 { return 0; }
+        i = i + 1;
+    }
+    if xf_set_checksum() != p_mem_read16(XF_SET + 2) { return 0; }
+    return 1;
+}
+
+// The name as bytes (Latin-1, and "?" for what is not of it), at XF_NAME;
+// its length
+fn xf_set_name() -> i64 {
+    var n: i64 = xf_set_name_len();
+    var i: i64 = 0;
+    while i < n {
+        var u: i64 = xf_set_unit(i);
+        if u < 32 || u > 255 { u = 63; }
+        p_mem_write8(XF_NAME + i, u);
+        i = i + 1;
+    }
+    return n;
+}
+
+// A letter as its small form (ASCII and Latin-1), for comparing names
+fn xf_fold(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; }
+    if c >= 0xC0 && c <= 0xDE && c != 0xD7 { return c + 32; }
+    return c;
+}
+
+// Whether the set's name is the `len` bytes at `name`, either case
+fn xf_set_named(name: i64, len: i64) -> i64 {
+    if xf_set_name_len() != len { return 0; }
+    var i: i64 = 0;
+    while i < len {
+        if xf_fold(xf_set_unit(i)) != xf_fold(p_mem_read8(name + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// The next entry set in use at or after the cursor, copied to XF_SET
+// (entries that are not sets are stepped over; a set whose checksum is
+// wrong is not believed): 1, 0 at the end of the directory, -1 broken
+fn xf_dir_next_set() -> i64 {
+    while true {
+        if xf_cursor_done() == 1 { return 0; }
+        if xc_off >= xf_csize {
+            if xf_cursor_advance() == 0 { return 0; }
+        }
+        if xf_load_cluster(xc_cluster) != 0 { return -1; }
+        var t: i64 = p_mem_read8(LM_EXFAT_BUF + xc_off);
+        // Nothing in use from here on
+        if t == 0 { return 0; }
+        var n: i64 = p_mem_read8(LM_EXFAT_BUF + xc_off + 1);
+        if t == 0x85 && n >= 2 && n <= 18 {
+            var start_seq: i64 = xc_seq;
+            if xf_fetch(n + 1) != 0 { return 0; }
+            if xf_set_ok() == 1 {
+                xc_set_seq = start_seq;
+                xf_nofat = 0;
+                if (xf_set_flags() & 2) != 0 { xf_nofat = 1; }
+                return 1;
+            }
+        } else {
+            if xf_skip(1) != 0 { return 0; }
+        }
+    }
+    return 0;
+}
+
+// The set in XF_SET found in a directory: what identifies it
+fn xf_remember(dir: i64, dir_nofat: i64, seq: i64) -> void {
+    xf_ref_first = dir;
+    xf_ref_nofat = dir_nofat;
+    xf_ref_seq = seq;
+}
+
+// The set identified by those, copied to XF_SET: 0, or -1
+fn xf_load_set(dir: i64, dir_nofat: i64, seq: i64) -> i64 {
+    xf_dir_begin(dir, dir_nofat, -1);
+    if xf_skip(seq) != 0 { return -1; }
+    var r: i64 = xf_dir_next_set();
+    if r != 1 { return -1; }
+    return 0;
+}
+
+// The set `ref` names, copied to XF_SET: 0, or -1 (a ref holds the
+// directory's first cluster, whether that directory is contiguous, and
+// the entry's number: as one number)
+fn xf_load_ref(ref: i64) -> i64 {
+    var dir: i64 = ref / 2097152;
+    var nofat: i64 = (ref / 1048576) % 2;
+    var seq: i64 = ref % 1048576;
+    return xf_load_set(dir, nofat, seq);
+}
+
+fn xf_ref_of(dir: i64, dir_nofat: i64, seq: i64) -> i64 {
+    return dir * 2097152 + dir_nofat * 1048576 + seq;
+}
+
+// ─── Paths ────────────────────────────────────────────────────────────────
+
+// The path `name` (`len` bytes, as it was typed) as an absolute one with
+// no dot in it, at xf_abs: "/"-separated, "" for the root. Returns its
+// length, or -1 when it is too long.
+fn xf_absolute(name: i64, len: i64) -> i64 {
+    var out: i64 = 0;
+    p_mem_write8(xf_abs, 0);
+    if len > 0 && p_mem_read8(name) != 47 {
+        // Relative: from the current directory, "/" before what it
+        // holds (the root's own text is empty: nothing is put then)
+        while p_mem_read8(xf_path + out) != 0 {
+            p_mem_write8(xf_abs + 1 + out, p_mem_read8(xf_path + out));
+            out = out + 1;
+        }
+        if out > 0 {
+            p_mem_write8(xf_abs, 47);
+            out = out + 1;
+        }
+    }
+    var at: i64 = 0;
+    while at < len {
+        while at < len && p_mem_read8(name + at) == 47 { at = at + 1; }
+        if at >= len { at = len + 1; } else {
+            var s: i64 = at;
+            while at < len && p_mem_read8(name + at) != 47 { at = at + 1; }
+            var n: i64 = at - s;
+            var dot: i64 = 0;
+            if n == 1 && p_mem_read8(name + s) == 46 { dot = 1; }
+            if n == 2 && p_mem_read8(name + s) == 46 && p_mem_read8(name + s + 1) == 46 { dot = 2; }
+            if dot == 2 {
+                // The directory above: the last part goes
+                if out > 0 {
+                    out = out - 1;
+                    while out > 0 && p_mem_read8(xf_abs + out) != 47 { out = out - 1; }
+                    p_mem_write8(xf_abs + out, 0);
+                }
+            } else {
+                if dot == 0 {
+                    if out + 1 + n > 900 { return -1; }
+                    p_mem_write8(xf_abs + out, 47);
+                    var i: i64 = 0;
+                    while i < n {
+                        p_mem_write8(xf_abs + out + 1 + i, p_mem_read8(name + s + i));
+                        i = i + 1;
+                    }
+                    out = out + 1 + n;
+                    p_mem_write8(xf_abs + out, 0);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// The `nth` part of the absolute path (from 0): where it starts in xf_abs
+// and how long it is, at XF_COMP and XF_COMP + 8; 0 when there is no such
+fn xf_component(nth: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    var k: i64 = 0;
+    while i < len {
+        while i < len && p_mem_read8(xf_abs + i) == 47 { i = i + 1; }
+        if i >= len { i = len + 1; } else {
+            var s: i64 = i;
+            while i < len && p_mem_read8(xf_abs + i) != 47 { i = i + 1; }
+            if k == nth {
+                p_mem_write64(XF_COMP, s);
+                p_mem_write64(XF_COMP + 8, i - s);
+                return 1;
+            }
+            k = k + 1;
+        }
+    }
+    return 0;
+}
+
+// The entry set the absolute path in xf_abs (`len` bytes) names, copied
+// to XF_SET, and remembered (xf_remember): 1, or 0
+fn xf_lookup_abs(len: i64) -> i64 {
+    var dir: i64 = xf_root;
+    var dir_nofat: i64 = 0;
+    var nth: i64 = 0;
+    while xf_component(nth, len) == 1 {
+        var s: i64 = p_mem_read64(XF_COMP);
+        var n: i64 = p_mem_read64(XF_COMP + 8);
+        // Among the sets of the directory
+        xf_dir_begin(dir, dir_nofat, -1);
+        var found: i64 = 0;
+        while found == 0 {
+            var r: i64 = xf_dir_next_set();
+            if r <= 0 { break; }
+            if xf_set_named(xf_abs + s, n) == 1 {
+                found = 1;
+                xf_remember(dir, dir_nofat, xc_set_seq);
+            }
+        }
+        if found == 0 { return 0; }
+        if xf_component(nth + 1, len) == 0 { return 1; }
+        if xf_set_is_dir() == 0 { return 0; }
+        dir = xf_set_first();
+        dir_nofat = xf_nofat;
+        nth = nth + 1;
+    }
+    return 0;
+}
+
+// ─── Reading a file ───────────────────────────────────────────────────────
+
+// From the set `ref` names, `offset` bytes in, at most `max` bytes (and
+// not past `size`) into buf: what was read, 0 at its end, -1 when it
+// cannot be read
+pub fn exfat_read_at(ref: i64, offset: i64, size: i64, buf: i64, max: i64) -> i64 {
+    if xf_load_ref(ref) != 0 { return -1; }
+    if offset >= size { return 0; }
+    var n: i64 = size - offset;
+    if n > max { n = max; }
+    var nofat: i64 = xf_nofat;
+    var c: i64 = xf_set_first();
+    // The cluster the offset is in
+    var k: i64 = offset / xf_csize;
+    var i: i64 = 0;
+    while i < k && c >= 2 && c <= xf_clusters + 1 {
+        if nofat == 1 { c = c + 1; } else { c = xf_fat_entry(c); }
+        i = i + 1;
+    }
+    if c < 2 || c > xf_clusters + 1 { return -1; }
+    var within: i64 = offset % xf_csize;
+    var at: i64 = 0;
+    while at < n {
+        if xf_load_cluster(c) != 0 { return -1; }
+        var take: i64 = xf_csize - within;
+        if take > n - at { take = n - at; }
+        var j: i64 = 0;
+        while j < take {
+            p_mem_write8(buf + at + j, p_mem_read8(LM_EXFAT_BUF + within + j));
+            j = j + 1;
+        }
+        at = at + take;
+        within = 0;
+        if at < n {
+            if nofat == 1 { c = c + 1; } else { c = xf_fat_entry(c); }
+            if c < 2 || c > xf_clusters + 1 { return at; }
+        }
+    }
+    return at;
+}
+
+// ─── Writing ──────────────────────────────────────────────────────────────
+//
+// What writing needs, from the bottom up:
+//
+//   - sectors written back, and the cluster in LM_EXFAT_BUF stored;
+//   - a set written into a folder where the cursor is (a set may span two
+//     clusters of the folder);
+//   - the FAT (one entry changed in the sector kept, the sector written);
+//   - the allocation bitmap, read whole into pool pages the first time
+//     something is written (at most 1024 pages: 32 million clusters), and
+//     written back when the volume is put away;
+//   - the folder being changed, kept in a few variables (xd_*): its first
+//     cluster, whether it is contiguous, its size, and the set of its own
+//     (at XF_KEEP) with where it is;
+//   - a folder grown by a cluster (one contiguous before is made a chain:
+//     its clusters stay where they are, the FAT only tells how they follow);
+//   - sets made, put into a folder, given up (marked as not in use), and a
+//     file's clusters grown.
+//
+// A file is written as contiguous clusters while there is room after it,
+// as a chain otherwise. A folder made here is a chain from the start.
+// The volume is marked as being written to (its dirty flag) at the first
+// write; the flag goes when the volume is put away (exfat_put_away: at an
+// eject, before another volume is mounted, before the machine stops). A
+// volume found dirty is read, not written: what its bitmap and FAT say may
+// be behind what its files hold.
+
+// A set kept while another is in XF_SET (at most 19 entries, 608 bytes)
+const XF_KEEP: i64 = LM_EXFAT + 3456;
+// The stamp of the clock while a set is made (4 bytes beyond any set)
+const XF_STAMP: i64 = LM_EXFAT + 2048 + 608;
+
+var xf_bm_tab: i64 = 0;        // two pages: the addresses of the bitmap's pages
+var xf_bm_n: i64 = 0;          // how many of them (0: the bitmap is not in memory)
+var xf_bm_first: i64 = 0;      // the bitmap's first cluster
+var xf_hint: i64 = 2;          // where the look for free clusters starts
+var xf_marked: i64 = 0;        // the dirty flag was set here
+var xf_disk: i64 = -1;         // the disk, and where on it, the volume is
+var xf_start: i64 = -1;
+pub var exfat_force: i64 = 0;  // 1: a file marked read-only may be deleted
+
+// The folder being changed
+var xd_first: i64 = 0;
+var xd_nofat: i64 = 0;
+var xd_size: i64 = -1;
+var xd_ref: i64 = 0;
+var xf_new_len: i64 = 0;       // the name at XF_NAME (xf_split)
+var xf_parent_len: i64 = 0;    // the folder's path in xf_abs (xf_split)
+
+// A file's clusters as a write leaves them
+var xf_g_first: i64 = 0;
+var xf_g_nofat: i64 = 0;
+
+// The cluster a file was last written in (its number, and where it starts
+// in the file), for the write after it: the set's ref, the file's first
+// cluster and whether it is contiguous are kept with it — anything else,
+// and the chain is walked from its start
+var xf_pc_ref: i64 = 0;
+var xf_pc_first: i64 = 0;
+var xf_pc_nofat: i64 = 0;
+var xf_pc_cluster: i64 = 0;
+var xf_pc_start: i64 = 0;
+
+// n sectors from `sector` of the volume written from buf: 0, or -1
+fn xf_write_sectors(sector: i64, n: i64, buf: i64) -> i64 {
+    var k: i64 = xf_bps / 512;
+    var i: i64 = 0;
+    while i < n * k {
+        if blk_mounted_write(sector * k + i, buf + i * 512) != 0 { return -1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The cluster in LM_EXFAT_BUF written back to the volume: 0, or -1
+fn xf_store_cluster() -> i64 {
+    if xf_buf_cluster < 0 { return 0; }
+    return xf_write_sectors(xf_heap + (xf_buf_cluster - 2) * xf_spc, xf_spc, LM_EXFAT_BUF);
+}
+
+// `bytes` from `from` written into the folder at the cursor, which moves on
+// over them: each cluster as it is filled, and the last. 0, or -1.
+fn xf_splice_at(from: i64, bytes: i64) -> i64 {
+    var done: i64 = 0;
+    while true {
+        if xc_off >= xf_csize {
+            if xf_cursor_advance() == 0 { return -1; }
+        }
+        if xf_load_cluster(xc_cluster) != 0 { return -1; }
+        var take: i64 = xf_csize - xc_off;
+        if take > bytes - done { take = bytes - done; }
+        var i: i64 = 0;
+        while i < take {
+            p_mem_write8(LM_EXFAT_BUF + xc_off + i, p_mem_read8(from + done + i));
+            i = i + 1;
+        }
+        done = done + take;
+        xc_off = xc_off + take;
+        xc_seq = xc_seq + take / 32;
+        if xf_store_cluster() != 0 { return -1; }
+        if done >= bytes { return 0; }
+        if xf_cursor_advance() == 0 { return -1; }
+    }
+    return -1;
+}
+
+// The set at `at` written over the set at entry `seq` of the folder
+// (`first`, contiguous when `nofat`): 0, or -1
+fn xf_set_put_at(at: i64, first: i64, nofat: i64, seq: i64) -> i64 {
+    xf_dir_begin(first, nofat, -1);
+    if xf_skip(seq) != 0 { return -1; }
+    return xf_splice_at(at, (p_mem_read8(at + 1) + 1) * 32);
+}
+
+fn xf_set_put(first: i64, nofat: i64, seq: i64) -> i64 {
+    return xf_set_put_at(XF_SET, first, nofat, seq);
+}
+
+// A set copied, all its entries
+fn xf_copy_set(from: i64, to: i64) -> void {
+    var n: i64 = (p_mem_read8(from + 1) + 1) * 32;
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(to + i, p_mem_read8(from + i));
+        i = i + 1;
+    }
+}
+
+fn xf_w16(addr: i64, value: i64) -> void {
+    p_mem_write8(addr, value & 0xFF);
+    p_mem_write8(addr + 1, (value >> 8) & 0xFF);
+}
+
+// The set's checksum (a 16-bit turn left and a byte, over the whole set but
+// the checksum's own two bytes), of the set at `at`
+fn xf_checksum_at(at: i64) -> i64 {
+    var count: i64 = p_mem_read8(at + 1) + 1;
+    var sum: i64 = 0;
+    var i: i64 = 0;
+    while i < count * 32 {
+        if i != 2 && i != 3 {
+            sum = ((((sum << 15) | (sum >> 1)) & 0xFFFF) + p_mem_read8(at + i)) & 0xFFFF;
+        }
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn xf_set_fix_checksum() -> void {
+    xf_w16(XF_SET + 2, xf_checksum_at(XF_SET));
+}
+
+// The 4-byte timestamp now at a set's create (+8), modify (+12) or access
+// (+16) field
+fn xf_set_stamp(at: i64) -> void {
+    clk_stamp(XF_STAMP);
+    xf_w16(at, p_mem_read16(XF_STAMP));
+    xf_w16(at + 2, p_mem_read16(XF_STAMP + 2));
+}
+
+// The FAT entry of cluster `c` set (in the sector kept, which is written
+// back): 0, or -1
+fn xf_fat_set(c: i64, value: i64) -> i64 {
+    var off: i64 = c * 4;
+    var sector: i64 = xf_fat_off + off / xf_bps;
+    if sector != xf_fatsec_no {
+        if xf_read_sectors(sector, 1, xf_fatsec) != 0 { return -1; }
+        xf_fatsec_no = sector;
+    }
+    p_mem_write32(xf_fatsec + off % xf_bps, value);
+    return xf_write_sectors(sector, 1, xf_fatsec);
+}
+
+// The cluster after `c` in a file that is contiguous (`nofat` 1) or a chain
+fn xf_next(c: i64, nofat: i64) -> i64 {
+    if nofat == 1 { return c + 1; }
+    return xf_fat_entry(c);
+}
+
+// `n` clusters from `first`, contiguous, made a chain (where they are)
+fn xf_to_chain(first: i64, n: i64) -> i64 {
+    var i: i64 = 0;
+    while i < n {
+        var v: i64 = first + i + 1;
+        if i + 1 >= n { v = 0xFFFFFFFF; }
+        if xf_fat_set(first + i, v) != 0 { return -1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The last cluster of the chain from `first`
+fn xf_chain_last(first: i64) -> i64 {
+    var c: i64 = first;
+    var n: i64 = xf_fat_entry(c);
+    var guard: i64 = 0;
+    while n >= 2 && n <= xf_clusters + 1 && guard < 16777216 {
+        c = n;
+        n = xf_fat_entry(c);
+        guard = guard + 1;
+    }
+    return c;
+}
+
+// ─── The allocation bitmap ────────────────────────────────────────────────
+
+// The pages of the bitmap given back
+fn xf_bm_free() -> void {
+    if xf_bm_tab != 0 {
+        var i: i64 = 0;
+        while i < xf_bm_n {
+            vm_free_page(p_mem_read64(xf_bm_tab + i * 8));
+            i = i + 1;
+        }
+        vm_free_page(xf_bm_tab);
+        vm_free_page(xf_bm_tab + 4096);
+    }
+    xf_bm_tab = 0;
+    xf_bm_n = 0;
+    xf_bm_first = 0;
+}
+
+// The byte of the bitmap holding cluster `c`'s bit
+fn xf_bm_addr(c: i64) -> i64 {
+    var b: i64 = (c - 2) / 8;
+    return p_mem_read64(xf_bm_tab + (b / 4096) * 8) + b % 4096;
+}
+
+fn xf_bm_bit(c: i64) -> i64 {
+    return (p_mem_read8(xf_bm_addr(c)) >> ((c - 2) % 8)) & 1;
+}
+
+fn xf_bm_set(c: i64, v: i64) -> void {
+    var a: i64 = xf_bm_addr(c);
+    var mask: i64 = 1 << ((c - 2) % 8);
+    if v == 1 {
+        p_mem_write8(a, p_mem_read8(a) | mask);
+    } else {
+        p_mem_write8(a, p_mem_read8(a) & (~mask & 0xFF));
+    }
+}
+
+// The bitmap read from its clusters into the pages (`to_pages` 1) or
+// written back from them: 0, or -1
+fn xf_bm_move(to_pages: i64) -> i64 {
+    var bytes: i64 = (xf_clusters + 7) / 8;
+    var at: i64 = 0;
+    var c: i64 = xf_bm_first;
+    while at < bytes {
+        if c < 2 || c > xf_clusters + 1 { return -1; }
+        if xf_load_cluster(c) != 0 { return -1; }
+        var piece: i64 = xf_csize;
+        if piece > bytes - at { piece = bytes - at; }
+        var done: i64 = 0;
+        while done < piece {
+            var page: i64 = p_mem_read64(xf_bm_tab + ((at + done) / 4096) * 8);
+            var off: i64 = (at + done) % 4096;
+            var n: i64 = 4096 - off;
+            if n > piece - done { n = piece - done; }
+            var i: i64 = 0;
+            while i < n {
+                if to_pages == 1 {
+                    p_mem_write8(page + off + i, p_mem_read8(LM_EXFAT_BUF + done + i));
+                } else {
+                    p_mem_write8(LM_EXFAT_BUF + done + i, p_mem_read8(page + off + i));
+                }
+                i = i + 1;
+            }
+            done = done + n;
+        }
+        if to_pages == 0 {
+            if xf_store_cluster() != 0 { return -1; }
+        }
+        at = at + piece;
+        c = xf_fat_entry(c);
+    }
+    return 0;
+}
+
+// Find the active allocation bitmap entry (0x81) in the root directory
+// without touching XF_SET: its first cluster, or 0 if not found
+fn xf_find_bitmap() -> i64 {
+    var want_flag: i64 = xf_flags & 1;
+    xf_dir_begin(xf_root, 0, -1);
+    while true {
+        if xc_off >= xf_csize {
+            if xf_cursor_advance() == 0 { return 0; }
+        }
+        if xf_load_cluster(xc_cluster) != 0 { return 0; }
+        var t: i64 = p_mem_read8(LM_EXFAT_BUF + xc_off);
+        if t == 0 { return 0; }
+        if t == 0x81 && (p_mem_read8(LM_EXFAT_BUF + xc_off + 1) & 1) == want_flag {
+            return p_mem_read32(LM_EXFAT_BUF + xc_off + 20);
+        }
+        xc_off = xc_off + 32;
+        xc_seq = xc_seq + 1;
+    }
+    return 0;
+}
+
+// The allocation bitmap read into pool pages: 0, or -1 (too many clusters
+// for this kernel to hold, no pages, or it cannot be read)
+fn xf_bm_load() -> i64 {
+    xf_bm_free();
+    var bytes: i64 = (xf_clusters + 7) / 8;
+    var pages: i64 = (bytes + 4095) / 4096;
+    if pages > 1024 { return -1; }
+    var tab: i64 = vm_alloc_pages(2);
+    if tab == 0 { return -1; }
+    xf_bm_tab = tab;
+    var i: i64 = 0;
+    while i < pages {
+        var p: i64 = vm_alloc_page();
+        if p == 0 { return -1; }
+        p_mem_write64(tab + i * 8, p);
+        i = i + 1;
+    }
+    xf_bm_n = pages;
+    xf_bm_first = xf_find_bitmap();
+    if xf_bm_first < 2 { return -1; }
+    return xf_bm_move(1);
+}
+
+// `n` clusters next to each other that are free, from where the last ones
+// were taken (and from the start when nothing is free after that): the
+// first, or 0. They are marked as used; the FAT is left alone.
+fn xf_alloc(n: i64) -> i64 {
+    var start: i64 = xf_hint;
+    var tries: i64 = 0;
+    while tries < 2 {
+        var c: i64 = start;
+        var run: i64 = 0;
+        var first: i64 = 0;
+        while c <= xf_clusters + 1 {
+            if xf_bm_bit(c) == 0 {
+                if run == 0 { first = c; }
+                run = run + 1;
+                if run >= n {
+                    var i: i64 = 0;
+                    while i < n {
+                        xf_bm_set(first + i, 1);
+                        i = i + 1;
+                    }
+                    xf_hint = first + n;
+                    if xf_hint > xf_clusters + 1 { xf_hint = 2; }
+                    return first;
+                }
+            } else {
+                run = 0;
+                // A byte all used is stepped over whole
+                if (c - 2) % 8 == 0 && p_mem_read8(xf_bm_addr(c)) == 0xFF { c = c + 7; }
+            }
+            c = c + 1;
+        }
+        tries = tries + 1;
+        start = 2;
+    }
+    return 0;
+}
+
+// Whether the `n` clusters from `first` are all free
+fn xf_run_free(first: i64, n: i64) -> i64 {
+    var i: i64 = 0;
+    while i < n {
+        if first + i > xf_clusters + 1 { return 0; }
+        if xf_bm_bit(first + i) != 0 { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// The clusters of a file or folder given back (`dlen` bytes from `first`,
+// contiguous when `nofat`; a chain's FAT entries are cleared too): 0, or -1
+fn xf_free_clusters(first: i64, nofat: i64, dlen: i64) -> i64 {
+    if first < 2 { return 0; }
+    if nofat == 1 {
+        var n: i64 = (dlen + xf_csize - 1) / xf_csize;
+        var i: i64 = 0;
+        while i < n {
+            if first + i <= xf_clusters + 1 { xf_bm_set(first + i, 0); }
+            i = i + 1;
+        }
+        return 0;
+    }
+    var bad: i64 = 0;
+    var c: i64 = first;
+    var guard: i64 = 0;
+    while c >= 2 && c <= xf_clusters + 1 && guard < 16777216 {
+        var n: i64 = xf_fat_entry(c);
+        xf_bm_set(c, 0);
+        if xf_fat_set(c, 0) != 0 { bad = -1; }
+        if n == 0xFFFFFFFF { return bad; }
+        c = n;
+        guard = guard + 1;
+    }
+    return bad;
+}
+
+// A cluster made empty
+fn xf_zero_cluster(c: i64) -> i64 {
+    if xf_load_cluster(c) != 0 { return -1; }
+    var i: i64 = 0;
+    while i < xf_csize {
+        p_mem_write8(LM_EXFAT_BUF + i, 0);
+        i = i + 1;
+    }
+    return xf_store_cluster();
+}
+
+// ─── Folders ──────────────────────────────────────────────────────────────
+
+// How many entries the folder being changed can hold
+fn xd_capacity() -> i64 {
+    if xd_size >= 0 { return xd_size / 32; }
+    // The root: until its chain ends
+    var c: i64 = xd_first;
+    var n: i64 = 0;
+    var guard: i64 = 0;
+    while c >= 2 && c <= xf_clusters + 1 && guard < 1048576 {
+        n = n + xf_csize / 32;
+        c = xf_fat_entry(c);
+        guard = guard + 1;
+    }
+    return n;
+}
+
+// How many entries of the folder are in use from its start (the number of
+// the first with nothing in it): -1 broken
+fn xd_used() -> i64 {
+    var cap: i64 = xd_capacity();
+    xf_dir_begin(xd_first, xd_nofat, -1);
+    var i: i64 = 0;
+    while i < cap {
+        if xc_off >= xf_csize {
+            if xf_cursor_advance() == 0 { return -1; }
+        }
+        if xf_load_cluster(xc_cluster) != 0 { return -1; }
+        if p_mem_read8(LM_EXFAT_BUF + xc_off) == 0 { return i; }
+        xc_off = xc_off + 32;
+        xc_seq = xc_seq + 1;
+        i = i + 1;
+    }
+    return cap;
+}
+
+// The folder whose set is in XF_SET (just found by xf_lookup_abs: its place
+// is remembered) made the one being changed, its set kept
+fn xf_keep_dir() -> void {
+    xf_copy_set(XF_SET, XF_KEEP);
+    xd_first = xf_set_first();
+    xd_nofat = xf_nofat;
+    xd_size = xf_set_data_size();
+    xd_ref = xf_ref_of(xf_ref_first, xf_ref_nofat, xf_ref_seq);
+}
+
+// Whether the folder being changed holds a set of the name at XF_NAME
+// (`nlen` bytes): 1 (the set is then in XF_SET, its place remembered), 0,
+// -1 broken
+fn xd_has(nlen: i64) -> i64 {
+    xf_dir_begin(xd_first, xd_nofat, xd_size);
+    while true {
+        var r: i64 = xf_dir_next_set();
+        if r <= 0 { return r; }
+        if xf_set_named(XF_NAME, nlen) == 1 {
+            xf_remember(xd_first, xd_nofat, xc_set_seq);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// The folder being changed grown by one cluster (empty): 0, or -1 (the
+// volume is full, or a write failed). Its own set is written again.
+fn xf_dir_grow() -> i64 {
+    var c: i64 = xf_alloc(1);
+    if c == 0 { return -1; }
+    if xf_zero_cluster(c) != 0 { return -1; }
+    if xf_fat_set(c, 0xFFFFFFFF) != 0 { return -1; }
+    if xd_first < 2 {
+        // Had no cluster
+        xd_first = c;
+        xd_nofat = 0;
+        xd_size = 0;
+    } else {
+        if xd_nofat == 1 {
+            if xf_to_chain(xd_first, xd_size / xf_csize) != 0 { return -1; }
+            xd_nofat = 0;
+        }
+        var last: i64 = xf_chain_last(xd_first);
+        if xf_fat_set(last, c) != 0 { return -1; }
+    }
+    if xd_size >= 0 { xd_size = xd_size + xf_csize; }
+    // The root has no set of its own
+    if xd_ref == 0 { return 0; }
+    p_mem_write8(XF_KEEP + 33, 1);
+    p_mem_write32(XF_KEEP + 52, xd_first);
+    p_mem_write64(XF_KEEP + 40, xd_size);
+    p_mem_write64(XF_KEEP + 56, xd_size);
+    xf_w16(XF_KEEP + 2, xf_checksum_at(XF_KEEP));
+    if xf_set_put_at(XF_KEEP, xd_ref / 2097152, (xd_ref / 1048576) % 2, xd_ref % 1048576) != 0 { return -1; }
+    return 0;
+}
+
+// The set in XF_SET put into the folder being changed, after what is in
+// use there: 0, or -1
+fn xf_dir_insert() -> i64 {
+    var count: i64 = xf_set_count();
+    var used: i64 = xd_used();
+    if used < 0 { return -1; }
+    while used + count > xd_capacity() {
+        if xf_dir_grow() != 0 { return -1; }
+    }
+    xf_dir_begin(xd_first, xd_nofat, -1);
+    if xf_skip(used) != 0 { return -1; }
+    return xf_splice_at(XF_SET, count * 32);
+}
+
+// The set at entry `seq` of the folder (`first`, `nofat`) given up: its
+// entries are marked as not in use: 0, or -1
+fn xf_set_kill(first: i64, nofat: i64, seq: i64) -> i64 {
+    if xf_load_set(first, nofat, seq) != 0 { return -1; }
+    var count: i64 = xf_set_count();
+    var i: i64 = 0;
+    while i < count {
+        p_mem_write8(XF_SET + i * 32, p_mem_read8(XF_SET + i * 32) & 0x7F);
+        i = i + 1;
+    }
+    return xf_set_put(first, nofat, seq);
+}
+
+// The path `name` (`len` bytes) split at its last slash: the folder's
+// absolute path in xf_abs, its length returned (0: the root) and in
+// xf_parent_len; the last part at XF_NAME, its length in xf_new_len. -1
+// when the path is the root itself, or too long.
+fn xf_split(name: i64, len: i64) -> i64 {
+    var alen: i64 = xf_absolute(name, len);
+    if alen <= 0 { return -1; }
+    var p: i64 = alen - 1;
+    while p > 0 && p_mem_read8(xf_abs + p) != 47 { p = p - 1; }
+    var nlen: i64 = alen - p - 1;
+    var i: i64 = 0;
+    while i < nlen {
+        p_mem_write8(XF_NAME + i, p_mem_read8(xf_abs + p + 1 + i));
+        i = i + 1;
+    }
+    xf_new_len = nlen;
+    xf_parent_len = p;
+    p_mem_write8(xf_abs + p, 0);
+    return p;
+}
+
+// The folder in which the path `name` (`len` bytes) has its last part made
+// the one being changed, with that part at XF_NAME (xf_new_len bytes).
+// Returns 0; -1 no such folder (a file is in the way, or the path is the
+// root itself); -3 the last part is not a name a file can have.
+fn xf_parent_dir(name: i64, len: i64) -> i64 {
+    var plen: i64 = xf_split(name, len);
+    if plen < 0 { return -1; }
+    if nm_name_valid(XF_NAME, xf_new_len) == 0 { return -3; }
+    if plen == 0 {
+        xd_first = xf_root;
+        xd_nofat = 0;
+        xd_size = -1;
+        xd_ref = 0;
+        return 0;
+    }
+    if xf_lookup_abs(plen) != 1 { return -1; }
+    if xf_set_is_dir() == 0 { return -1; }
+    xf_keep_dir();
+    return 0;
+}
+
+// The 16-bit hash of the name at XF_NAME (`nlen` bytes): each unit
+// up-cased, a turn left and its low byte, a turn left and its high byte
+fn xf_name_hash(nlen: i64) -> i64 {
+    var h: i64 = 0;
+    var i: i64 = 0;
+    while i < nlen {
+        var c: i64 = p_mem_read8(XF_NAME + i);
+        if c >= 97 && c <= 122 { c = c - 32; }
+        if c >= 0xE0 && c <= 0xFE && c != 0xF7 { c = c - 32; }
+        h = (((h << 15) | (h >> 1)) & 0xFFFF) ^ c;
+        h = (((h << 15) | (h >> 1)) & 0xFFFF) ^ (c >> 8);
+        i = i + 1;
+    }
+    return h;
+}
+
+// A set in XF_SET for the name at XF_NAME (`nlen` bytes) with the
+// attributes `attr` (0x20 a file, 0x10 a folder): the times now, no
+// clusters, no bytes, allocation possible and a chain
+fn xf_set_build(nlen: i64, attr: i64) -> void {
+    var count: i64 = 2 + (nlen + 14) / 15;
+    var i: i64 = 0;
+    while i < count * 32 {
+        p_mem_write8(XF_SET + i, 0);
+        i = i + 1;
+    }
+    p_mem_write8(XF_SET, 0x85);
+    p_mem_write8(XF_SET + 1, count - 1);
+    p_mem_write16(XF_SET + 4, attr);
+    xf_set_stamp(XF_SET + 8);
+    xf_set_stamp(XF_SET + 12);
+    xf_set_stamp(XF_SET + 16);
+    p_mem_write8(XF_SET + 22, 0x80);
+    p_mem_write8(XF_SET + 23, 0x80);
+    p_mem_write8(XF_SET + 24, 0x80);
+    p_mem_write8(XF_SET + 32, 0xC0);
+    p_mem_write8(XF_SET + 33, 1);
+    p_mem_write8(XF_SET + 35, nlen);
+    xf_w16(XF_SET + 36, xf_name_hash(nlen));
+    var j: i64 = 0;
+    while j < nlen {
+        var e: i64 = XF_SET + 64 + (j / 15) * 32;
+        if j % 15 == 0 {
+            p_mem_write8(e, 0xC1);
+            p_mem_write8(e + 1, 0);
+        }
+        p_mem_write8(e + 2 + (j % 15) * 2, p_mem_read8(XF_NAME + j));
+        j = j + 1;
+    }
+    xf_set_fix_checksum();
+}
+
+// Whether the volume may be written to now: 1, or 0 (a line says why not)
+fn xf_write_ready() -> i64 {
+    if blk_mount_writable() != 1 {
+        con_puts("The volume is mounted read-only (mount <disk> <partition> rw)\n");
+        return 0;
+    }
+    if exfat_dirty == 1 {
+        con_puts("The volume was not put away cleanly (a computer wrote to it and it went before the write was over): this kernel reads it and will not write to it, as what its files hold may be more than its bitmap says. Let a PC check it (chkdsk), or take the risk with `exfat ok`\n");
+        return 0;
+    }
+    if xf_bm_n == 0 {
+        if xf_bm_load() != 0 {
+            con_puts("exFAT: the allocation bitmap cannot be held in memory, or read: nothing is written\n");
+            return 0;
+        }
+    }
+    if xf_marked == 1 { return 1; }
+    // The dirty flag, in the first sector and in the backup boot region's
+    // (bytes 106, 107 and 112 are left out of the boot checksum, so they
+    // may change)
+    p_mem_write8(LM_EXFAT + 106, p_mem_read8(LM_EXFAT + 106) | 2);
+    if xf_write_sectors(0, 1, LM_EXFAT) != 0 { return 0; }
+    xf_write_sectors(12, 1, LM_EXFAT);
+    xf_marked = 1;
+    return 1;
+}
+
+// ─── What is written ──────────────────────────────────────────────────────
+
+// The clusters of a file (`first`, `have` of them, contiguous when `nofat`;
+// none when `first` is 0) made `need`: what is added is taken next to them
+// while that is free, so that the file stays contiguous; otherwise the
+// file is (or becomes) a chain and the new clusters go anywhere. 0, or -1
+// when the volume is full. The result: xf_g_first, xf_g_nofat
+fn xf_grow(first: i64, nofat: i64, have: i64, need: i64) -> i64 {
+    var extra: i64 = need - have;
+    if first > 0 && nofat == 1 {
+        if xf_run_free(first + have, extra) == 1 {
+            var i: i64 = 0;
+            while i < extra {
+                xf_bm_set(first + have + i, 1);
+                i = i + 1;
+            }
+            xf_hint = first + need;
+            xf_g_first = first;
+            xf_g_nofat = 1;
+            return 0;
+        }
+        // A chain now: the clusters stay where they are
+        if xf_to_chain(first, have) != 0 { return -1; }
+        nofat = 0;
+    }
+    if first == 0 {
+        // Nothing yet: a run, if there is one
+        var run: i64 = xf_alloc(extra);
+        if run > 0 {
+            xf_g_first = run;
+            xf_g_nofat = 1;
+            return 0;
+        }
+    }
+    // Clusters anywhere, each linked to the last
+    var last: i64 = 0;
+    var old_last: i64 = 0;
+    if first > 0 {
+        old_last = xf_chain_last(first);
+        last = old_last;
+    }
+    var new_first: i64 = 0;
+    var taken: i64 = 0;
+    var bad: i64 = 0;
+    while taken < extra && bad == 0 {
+        var c: i64 = xf_alloc(1);
+        if c == 0 {
+            bad = -1;
+        } else {
+            if new_first == 0 { new_first = c; }
+            if last == 0 {
+                first = c;
+            } else {
+                if xf_fat_set(last, c) != 0 { bad = -1; }
+            }
+            if xf_fat_set(c, 0xFFFFFFFF) != 0 { bad = -1; }
+            last = c;
+            taken = taken + 1;
+        }
+    }
+    if bad != 0 {
+        // What was taken is given back, the chain as it was
+        if new_first > 0 { xf_free_clusters(new_first, 0, 0); }
+        if old_last > 0 { xf_fat_set(old_last, 0xFFFFFFFF); }
+        return -1;
+    }
+    xf_g_first = first;
+    xf_g_nofat = 0;
+    return 0;
+}
+
+// The cluster of the file `ref` that holds its `offset` byte (the file's
+// clusters as xf_g_* say). The walk starts at the cluster the last write
+// ended in when it is the same file and the same clusters. -1 broken
+fn xf_cluster_for(ref: i64, offset: i64) -> i64 {
+    var c: i64 = xf_g_first;
+    var k: i64 = offset / xf_csize;
+    if xf_pc_ref == ref && xf_pc_first == xf_g_first && xf_pc_nofat == xf_g_nofat && xf_pc_start / xf_csize <= k {
+        c = xf_pc_cluster;
+        k = k - xf_pc_start / xf_csize;
+    }
+    var i: i64 = 0;
+    while i < k {
+        c = xf_next(c, xf_g_nofat);
+        if c < 2 || c > xf_clusters + 1 { return -1; }
+        i = i + 1;
+    }
+    if c < 2 || c > xf_clusters + 1 { return -1; }
+    xf_pc_ref = ref;
+    xf_pc_first = xf_g_first;
+    xf_pc_nofat = xf_g_nofat;
+    xf_pc_cluster = c;
+    xf_pc_start = (offset / xf_csize) * xf_csize;
+    return c;
+}
+
+// `size` bytes from `data` into the file `ref` at `offset`: 0, or -1
+fn xf_put_data(ref: i64, offset: i64, data: i64, size: i64) -> i64 {
+    var c: i64 = xf_cluster_for(ref, offset);
+    if c < 2 { return -1; }
+    var within: i64 = offset % xf_csize;
+    var at: i64 = 0;
+    while at < size {
+        if xf_load_cluster(c) != 0 { return -1; }
+        var take: i64 = xf_csize - within;
+        if take > size - at { take = size - at; }
+        var i: i64 = 0;
+        while i < take {
+            p_mem_write8(LM_EXFAT_BUF + within + i, p_mem_read8(data + at + i));
+            i = i + 1;
+        }
+        if xf_store_cluster() != 0 { return -1; }
+        at = at + take;
+        within = 0;
+        if at < size {
+            c = xf_next(c, xf_g_nofat);
+            if c < 2 || c > xf_clusters + 1 { return -1; }
+        }
+    }
+    return 0;
+}
+
+// `size` bytes of zero into the file `ref` from `offset`: 0, or -1
+fn xf_zero_range(ref: i64, offset: i64, size: i64) -> i64 {
+    var page: i64 = vm_alloc_page();
+    if page == 0 { return -1; }
+    var at: i64 = 0;
+    var r: i64 = 0;
+    while at < size && r == 0 {
+        var n: i64 = 4096;
+        if n > size - at { n = size - at; }
+        r = xf_put_data(ref, offset + at, page, n);
+        at = at + n;
+    }
+    vm_free_page(page);
+    return r;
+}
+
+// The file whose set is in XF_SET at `ref` emptied (its clusters given
+// back): 0, or -1
+fn xf_empty_set(ref: i64) -> i64 {
+    if xf_write_ready() == 0 { return -2; }
+    if xf_free_clusters(xf_set_first(), xf_nofat, xf_set_data_size()) != 0 { return -1; }
+    p_mem_write8(XF_SET + 33, 1);
+    p_mem_write32(XF_SET + 52, 0);
+    p_mem_write64(XF_SET + 40, 0);
+    p_mem_write64(XF_SET + 56, 0);
+    xf_set_stamp(XF_SET + 12);
+    p_mem_write8(XF_SET + 21, 0);
+    p_mem_write8(XF_SET + 23, 0x80);
+    xf_set_fix_checksum();
+    xf_pc_ref = 0;
+    return xf_set_put(ref / 2097152, (ref / 1048576) % 2, ref % 1048576);
+}
+
+// An empty file at the path `name` (`len` bytes); a file of that name is
+// emptied in its place. Returns 0; -1 no such folder, or it cannot be
+// written; -2 the volume is mounted read-only, or was not put away
+// cleanly; -3 the name is not one a file can have, or the file of that
+// name is marked read-only; -5 a folder has that name.
+pub fn exfat_make_file(name: i64, len: i64) -> i64 {
+    var r: i64 = xf_parent_dir(name, len);
+    if r != 0 { return r; }
+    var has: i64 = xd_has(xf_new_len);
+    if has < 0 { return -1; }
+    if has == 1 {
+        if xf_set_is_dir() == 1 { return -5; }
+        if (p_mem_read16(XF_SET + 4) & 1) != 0 && exfat_force == 0 { return -3; }
+        return xf_empty_set(xf_ref_of(xf_ref_first, xf_ref_nofat, xf_ref_seq));
+    }
+    if xf_write_ready() == 0 { return -2; }
+    xf_set_build(xf_new_len, 0x20);
+    if xf_dir_insert() != 0 { return -1; }
+    xf_pc_ref = 0;
+    return 0;
+}
+
+// An empty folder at the path `name` (`len` bytes). Returns what
+// exfat_make_file does, and -7 when the volume is full.
+pub fn exfat_make_dir(name: i64, len: i64) -> i64 {
+    var r: i64 = xf_parent_dir(name, len);
+    if r != 0 { return r; }
+    var has: i64 = xd_has(xf_new_len);
+    if has < 0 { return -1; }
+    if has == 1 { return -5; }
+    if xf_write_ready() == 0 { return -2; }
+    var c: i64 = xf_alloc(1);
+    if c == 0 { return -7; }
+    if xf_zero_cluster(c) != 0 { return -1; }
+    if xf_fat_set(c, 0xFFFFFFFF) != 0 { return -1; }
+    xf_set_build(xf_new_len, 0x10);
+    p_mem_write32(XF_SET + 52, c);
+    p_mem_write64(XF_SET + 40, xf_csize);
+    p_mem_write64(XF_SET + 56, xf_csize);
+    xf_set_fix_checksum();
+    if xf_dir_insert() != 0 { return -1; }
+    return 0;
+}
+
+// `size` bytes from `data` written into the file `ref` names at `offset`
+// (what lies between what the file held and `offset` is made zero; the
+// file grows as it needs to). Returns `size`; -1 it cannot be (a folder, a
+// read failed); -2 the volume is mounted read-only, or was not put away
+// cleanly; -3 the file is marked read-only; -7 the volume is full.
+pub fn exfat_write_at(ref: i64, offset: i64, data: i64, size: i64) -> i64 {
+    if xf_load_ref(ref) != 0 { return -1; }
+    if xf_set_is_dir() == 1 { return -1; }
+    if (p_mem_read16(XF_SET + 4) & 1) != 0 && exfat_force == 0 { return -3; }
+    if size <= 0 { return 0; }
+    if offset < 0 { return -1; }
+    if xf_write_ready() == 0 { return -2; }
+    xf_copy_set(XF_SET, XF_KEEP);
+    var first: i64 = xf_set_first();
+    var dlen: i64 = xf_set_data_size();
+    var valid: i64 = p_mem_read64(XF_KEEP + 40);
+    if valid > dlen { valid = dlen; }
+    var nofat: i64 = xf_nofat;
+    var have: i64 = (dlen + xf_csize - 1) / xf_csize;
+    var end: i64 = offset + size;
+    var need: i64 = (end + xf_csize - 1) / xf_csize;
+    if need > have {
+        if xf_grow(first, nofat, have, need) != 0 { return -7; }
+    } else {
+        xf_g_first = first;
+        xf_g_nofat = nofat;
+    }
+    var r: i64 = 0;
+    // The gap between what the file held and where this goes
+    if valid < offset {
+        r = xf_zero_range(ref, valid, offset - valid);
+    }
+    if r == 0 {
+        r = xf_put_data(ref, offset, data, size);
+    }
+    if r != 0 { return -1; }
+    // The set again: clusters, size, the time
+    p_mem_write8(XF_KEEP + 33, 1);
+    if xf_g_nofat == 1 { p_mem_write8(XF_KEEP + 33, 3); }
+    p_mem_write32(XF_KEEP + 52, xf_g_first);
+    if end > dlen { dlen = end; }
+    p_mem_write64(XF_KEEP + 56, dlen);
+    if end > valid { valid = end; }
+    p_mem_write64(XF_KEEP + 40, valid);
+    xf_set_stamp(XF_KEEP + 12);
+    p_mem_write8(XF_KEEP + 21, 0);
+    p_mem_write8(XF_KEEP + 23, 0x80);
+    xf_w16(XF_KEEP + 2, xf_checksum_at(XF_KEEP));
+    if xf_set_put_at(XF_KEEP, ref / 2097152, (ref / 1048576) % 2, ref % 1048576) != 0 { return -1; }
+    exfat_size = dlen;
+    return size;
+}
+
+// Delete the file, or the folder with nothing in it, `name` (`len` bytes).
+// Returns 0; -1 there is none; -2 the volume is mounted read-only, or was
+// not put away cleanly; -3 the file is marked read-only; -9 the folder
+// holds something.
+pub fn exfat_delete(name: i64, len: i64) -> i64 {
+    var ref: i64 = exfat_lookup(name, len);
+    if ref == 0 { return -1; }
+    if (p_mem_read16(XF_SET + 4) & 1) != 0 && exfat_force == 0 { return -3; }
+    var first: i64 = xf_set_first();
+    var nofat: i64 = xf_nofat;
+    var dlen: i64 = xf_set_data_size();
+    if xf_set_is_dir() == 1 {
+        xf_dir_begin(first, nofat, dlen);
+        if xf_dir_next_set() == 1 { return -9; }
+    }
+    if xf_write_ready() == 0 { return -2; }
+    if xf_free_clusters(first, nofat, dlen) != 0 { return -1; }
+    xf_pc_ref = 0;
+    return xf_set_kill(ref / 2097152, (ref / 1048576) % 2, ref % 1048576);
+}
+
+// The file or folder `src` (`slen` bytes) under the name `dst` (`dlen`
+// bytes): renamed where it is, or moved into another folder of the volume.
+// Returns 0; -1 no such one, or no such folder in `dst`; -2 the volume is
+// mounted read-only, or was not put away cleanly; -3 the new name is not
+// one a file can have, or the file is marked read-only; -5 there is one of
+// that name already; -6 a folder cannot go into itself, or into a folder
+// inside it.
+pub fn exfat_rename(src: i64, slen: i64, dst: i64, dlen: i64) -> i64 {
+    var salen: i64 = xf_absolute(src, slen);
+    if salen <= 0 { return -1; }
+    if xf_lookup_abs(salen) != 1 { return -1; }
+    var src_ref: i64 = xf_ref_of(xf_ref_first, xf_ref_nofat, xf_ref_seq);
+    var was_dir: i64 = xf_set_is_dir();
+    if (p_mem_read16(XF_SET + 4) & 1) != 0 && exfat_force == 0 { return -3; }
+    // The source's path (+0) and entry set (+1024), kept outside XF_KEEP
+    // (which xf_parent_dir uses for the destination folder)
+    var spage: i64 = vm_alloc_page();
+    if spage == 0 { return -1; }
+    var sset: i64 = spage + 1024;
+    xf_copy_set(XF_SET, sset);
+    var i: i64 = 0;
+    while i < salen {
+        p_mem_write8(spage + i, p_mem_read8(xf_abs + i));
+        i = i + 1;
+    }
+    p_mem_write8(spage + salen, 0);
+    var inside: i64 = 1;
+    var r: i64 = xf_parent_dir(dst, dlen);
+    if r == 0 {
+        var has: i64 = xd_has(xf_new_len);
+        if has < 0 { r = -1; }
+        if has == 1 {
+            // Itself, under another case: allowed
+            if xf_ref_of(xf_ref_first, xf_ref_nofat, xf_ref_seq) != src_ref { r = -5; }
+        }
+    }
+    if r == 0 && was_dir == 1 {
+        // Into itself, or into a folder inside it
+        inside = 1;
+        i = 0;
+        while i < salen {
+            if p_mem_read8(spage + i) != p_mem_read8(xf_abs + i) { inside = 0; }
+            i = i + 1;
+        }
+        if inside == 1 && xf_parent_len >= salen {
+            if xf_parent_len == salen || p_mem_read8(xf_abs + salen) == 47 { r = -6; }
+        }
+    }
+    if r != 0 {
+        vm_free_page(spage);
+        return r;
+    }
+    if xf_write_ready() == 0 {
+        vm_free_page(spage);
+        return -2;
+    }
+    // The new set: the old one's times of making and its clusters, a new
+    // name, the time of change now
+    xf_set_build(xf_new_len, p_mem_read16(sset + 4));
+    i = 0;
+    while i < 4 {
+        p_mem_write8(XF_SET + 8 + i, p_mem_read8(sset + 8 + i));
+        i = i + 1;
+    }
+    p_mem_write8(XF_SET + 20, p_mem_read8(sset + 20));
+    p_mem_write8(XF_SET + 22, p_mem_read8(sset + 22));
+    i = 0;
+    while i < 32 {
+        p_mem_write8(XF_SET + 32 + i, p_mem_read8(sset + 32 + i));
+        i = i + 1;
+    }
+    p_mem_write8(XF_SET + 35, xf_new_len);
+    xf_w16(XF_SET + 36, xf_name_hash(xf_new_len));
+    xf_set_fix_checksum();
+    if xf_dir_insert() != 0 {
+        vm_free_page(spage);
+        return -1;
+    }
+    // The old set given up
+    xf_pc_ref = 0;
+    r = xf_set_kill(src_ref / 2097152, (src_ref / 1048576) % 2, src_ref % 1048576);
+    // The current directory may have been inside what moved: the root then
+    if was_dir == 1 && r == 0 {
+        var n: i64 = 0;
+        while p_mem_read8(xf_path + n) != 0 { n = n + 1; }
+        if n >= salen - 1 {
+            inside = 1;
+            i = 0;
+            while i < salen - 1 {
+                if p_mem_read8(xf_path + i) != p_mem_read8(spage + 1 + i) { inside = 0; }
+                i = i + 1;
+            }
+            if inside == 1 {
+                if n == salen - 1 || p_mem_read8(xf_path + salen - 1) == 47 {
+                    p_mem_write8(xf_path, 0);
+                }
+            }
+        }
+    }
+    vm_free_page(spage);
+    return r;
+}
+
+// The folder at the absolute path `page` (`plen` bytes, from its slash)
+// deleted with everything in it, `depth` folders down (at most 32): 0, or
+// what exfat_delete returns, or -1
+fn xf_delete_tree(page: i64, plen: i64, depth: i64) -> i64 {
+    if depth > 32 { return -1; }
+    // Looked at afresh after each removal: the scan of a folder is one
+    // state for the whole kernel
+    while true {
+        if exfat_lookup(page, plen) == 0 { return -1; }
+        if xf_set_is_dir() == 0 { return -1; }
+        xf_dir_begin(xf_set_first(), xf_nofat, xf_set_data_size());
+        var r: i64 = xf_dir_next_set();
+        if r != 1 { break; }
+        var n: i64 = xf_set_name();
+        // The entry's path
+        var child: i64 = vm_alloc_page();
+        if child == 0 { return -1; }
+        var i: i64 = 0;
+        while i < plen {
+            p_mem_write8(child + i, p_mem_read8(page + i));
+            i = i + 1;
+        }
+        p_mem_write8(child + plen, 47);
+        i = 0;
+        while i < n {
+            p_mem_write8(child + plen + 1 + i, p_mem_read8(XF_NAME + i));
+            i = i + 1;
+        }
+        p_mem_write8(child + plen + 1 + n, 0);
+        if xf_set_is_dir() == 1 {
+            r = xf_delete_tree(child, plen + 1 + n, depth + 1);
+        } else {
+            r = exfat_delete(child, plen + 1 + n);
+        }
+        vm_free_page(child);
+        if r != 0 { return r; }
+    }
+    return exfat_delete(page, plen);
+}
+
+// The folder `name` (`len` bytes) with everything in it deleted. Returns
+// what exfat_delete does; -1 when something in it could not be
+pub fn exfat_delete_tree(name: i64, len: i64) -> i64 {
+    var alen: i64 = xf_absolute(name, len);
+    if alen <= 0 { return -1; }
+    var page: i64 = vm_alloc_page();
+    if page == 0 { return -1; }
+    var i: i64 = 0;
+    while i < alen {
+        p_mem_write8(page + i, p_mem_read8(xf_abs + i));
+        i = i + 1;
+    }
+    p_mem_write8(page + alen, 0);
+    var r: i64 = xf_delete_tree(page, alen, 0);
+    vm_free_page(page);
+    return r;
+}
+
+// How many clusters are free (-1 when they cannot be counted)
+pub fn exfat_free_clusters() -> i64 {
+    var free: i64 = 0;
+    var c: i64 = 2;
+    if xf_bm_n > 0 {
+        while c <= xf_clusters + 1 {
+            if xf_bm_bit(c) == 0 { free = free + 1; }
+            c = c + 1;
+        }
+        return free;
+    }
+    // Without the bitmap in memory: its clusters one at a time
+    var bc: i64 = xf_find_bitmap();
+    if bc < 2 { return -1; }
+    var bytes: i64 = (xf_clusters + 7) / 8;
+    var at: i64 = 0;
+    while at < bytes {
+        if bc < 2 || bc > xf_clusters + 1 { return -1; }
+        if xf_load_cluster(bc) != 0 { return -1; }
+        var piece: i64 = xf_csize;
+        if piece > bytes - at { piece = bytes - at; }
+        var i: i64 = 0;
+        while i < piece {
+            var b: i64 = p_mem_read8(LM_EXFAT_BUF + i);
+            var j: i64 = 0;
+            while j < 8 {
+                if c <= xf_clusters + 1 && (b & (1 << j)) == 0 { free = free + 1; }
+                c = c + 1;
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        at = at + piece;
+        bc = xf_fat_entry(bc);
+    }
+    return free;
+}
+
+pub fn exfat_total_clusters() -> i64 { return xf_clusters; }
+
+pub fn exfat_csize_bytes() -> i64 { return xf_csize; }
+
+// The bytes free on the volume, or -1 when they cannot be counted
+pub fn exfat_free_bytes() -> i64 {
+    var free: i64 = exfat_free_clusters();
+    if free < 0 { return -1; }
+    return free * xf_csize;
+}
+
+// The volume put away cleanly: the bitmap written back, the dirty flag
+// cleared
+pub fn exfat_put_away() -> void {
+    if xf_bm_n > 0 {
+        xf_bm_move(0);
+    }
+    if xf_marked == 1 {
+        p_mem_write8(LM_EXFAT + 106, p_mem_read8(LM_EXFAT + 106) & 0xFD);
+        xf_write_sectors(0, 1, LM_EXFAT);
+        xf_write_sectors(12, 1, LM_EXFAT);
+        xf_marked = 0;
+    }
+}
+
+// The volume forgotten (another is mounted, or none): its pages given
+// back. It is not put away here — another volume is mounted already, so
+// nothing can be written to this one; one that was being written to stays
+// marked as not put away cleanly.
+pub fn exfat_forget() -> void {
+    xf_bm_free();
+    exfat_on = 0;
+    xf_pc_ref = 0;
+    xf_marked = 0;
+}
+
+// ─── What fs.fd, vfs.fd and rofs.fd ask ───────────────────────────────────
+
+// The file `name` (`len` bytes): what identifies its entry set (a number
+// rofs_read_at hands back), or 0; its size in exfat_size
+pub fn exfat_lookup(name: i64, len: i64) -> i64 {
+    if len < 1 { return 0; }
+    var alen: i64 = xf_absolute(name, len);
+    if alen <= 0 { return 0; }
+    if xf_lookup_abs(alen) != 1 { return 0; }
+    exfat_size = xf_set_data_size();
+    return xf_ref_of(xf_ref_first, xf_ref_nofat, xf_ref_seq);
+}
+
+// Whether `name` is a directory of the exFAT volume: 1, or 0 (no such
+// one, or a file)
+pub fn exfat_is_dir(name: i64, len: i64) -> i64 {
+    if exfat_lookup(name, len) == 0 { return 0; }
+    return xf_set_is_dir();
+}
+
+pub fn exfat_mounted() -> i64 { return exfat_on; }
+
+pub fn exfat_readonly() -> void {
+    con_putc(10);
+    con_puts("The exFAT volume cannot be written now (mounted read-only, or not put away cleanly)\n");
+}
+
+// The set in XF_SET as one line: the name padded to 28 columns, then
+// <DIR>, or the size and " B"
+fn xf_put_entry() -> void {
+    var i: i64 = xf_set_name();
+    var k: i64 = 0;
+    while k < i {
+        con_putc(p_mem_read8(XF_NAME + k));
+        k = k + 1;
+    }
+    while k < 28 {
+        con_putc(32);
+        k = k + 1;
+    }
+    // A name of 28 columns or more gets a space after it all the same
+    if k == i && k >= 28 { con_putc(32); }
+    if xf_set_is_dir() == 1 {
+        con_puts("<DIR>");
+        return;
+    }
+    print_dec(xf_set_data_size());
+    con_puts(" B");
+}
+
+// Every set of a directory, a line each
+fn xf_list(first: i64, nofat: i64, size: i64) -> void {
+    xf_dir_begin(first, nofat, size);
+    while true {
+        if xf_dir_next_set() != 1 { return; }
+        xf_put_entry();
+        con_putc(10);
+    }
+}
+
+fn xf_put_path() -> void {
+    con_putc(47);
+    con_putz(xf_path);
+}
+
+fn xf_put_mode() -> void {
+    if blk_mount_writable() == 1 { con_puts(" (exFAT)\n"); }
+    else { con_puts(" (exFAT, read-only)\n"); }
+}
+
+// `ls <path>`: a directory of the exFAT volume, or a file's line
+pub fn exfat_ls(name: i64, len: i64) -> void {
+    con_putc(10);
+    if len == 0 {
+        xf_put_path();
+        xf_put_mode();
+        // The current directory, found again from its text
+        var i: i64 = 0;
+        while p_mem_read8(xf_path + i) != 0 {
+            p_mem_write8(xf_abs + i, p_mem_read8(xf_path + i));
+            i = i + 1;
+        }
+        p_mem_write8(xf_abs + i, 0);
+        if i == 0 {
+            xf_list(xf_root, 0, -1);
+        } else {
+            if xf_lookup_abs(i) == 1 && xf_set_is_dir() == 1 {
+                xf_list(xf_set_first(), xf_nofat, xf_set_data_size());
+            }
+        }
+        return;
+    }
+    var alen: i64 = xf_absolute(name, len);
+    if alen < 0 { con_puts("Not found\n"); return; }
+    if alen == 0 {
+        con_putc(47);
+        xf_put_mode();
+        xf_list(xf_root, 0, -1);
+        return;
+    }
+    var r: i64 = xf_lookup_abs(alen);
+    if r != 1 {
+        con_puts("Not found\n");
+        return;
+    }
+    if xf_set_is_dir() == 1 {
+        con_putz(xf_abs);
+        xf_put_mode();
+        xf_list(xf_set_first(), xf_nofat, xf_set_data_size());
+        return;
+    }
+    xf_put_entry();
+    con_putc(10);
+}
+
+// `cd <path>`: the current directory of the exFAT volume
+pub fn exfat_cd(name: i64, len: i64) -> void {
+    con_putc(10);
+    var alen: i64 = xf_absolute(name, len);
+    if alen < 0 { con_puts("No such folder\n"); return; }
+    if alen > 0 {
+        if xf_lookup_abs(alen) != 1 || xf_set_is_dir() == 0 {
+            con_puts("No such folder\n");
+            return;
+        }
+    }
+    // Kept without the first slash: it is put back when the path is said
+    var i: i64 = 0;
+    while i < alen {
+        p_mem_write8(xf_path + i, p_mem_read8(xf_abs + 1 + i));
+        i = i + 1;
+    }
+    p_mem_write8(xf_path + i, 0);
+    xf_put_path();
+    con_putc(10);
+}
+
+// `pwd` on the exFAT volume
+pub fn exfat_pwd() -> void {
+    con_putc(10);
+    xf_put_path();
+    con_putc(10);
+}
+
+// `cat <file>` on the exFAT volume
+pub fn exfat_cat(name: i64, len: i64) -> void {
+    con_putc(10);
+    var ref: i64 = exfat_lookup(name, len);
+    if ref == 0 {
+        con_puts("Not found\n");
+        return;
+    }
+    if xf_set_is_dir() == 1 {
+        con_puts("Is a folder\n");
+        return;
+    }
+    var size: i64 = exfat_size;
+    var at: i64 = 0;
+    while at < size {
+        var got: i64 = exfat_read_at(ref, at, size, LM_FILE_BUF, 4096);
+        if got <= 0 { break; }
+        con_putn(LM_FILE_BUF, got);
+        at = at + got;
+    }
+    con_putc(10);
+}
+
+// The checksum of the boot region's first eleven sectors: each byte
+// turned into a 32-bit sum (a turn right, then the byte), but for three
+// of the first sector's (its flags and its percentage in use). -1 when
+// they cannot be read.
+fn xf_boot_checksum() -> i64 {
+    var sum: i64 = 0;
+    var s: i64 = 0;
+    while s < 11 {
+        if xf_read_sectors(s, 1, LM_EXFAT_BUF) != 0 { return -1; }
+        var i: i64 = 0;
+        while i < xf_bps {
+            if s != 0 || (i != 106 && i != 107 && i != 112) {
+                sum = ((((sum << 31) | (sum >> 1)) & 0xFFFFFFFF) + p_mem_read8(LM_EXFAT_BUF + i)) & 0xFFFFFFFF;
+            }
+            i = i + 1;
+        }
+        s = s + 1;
+    }
+    return sum;
+}
+
+// Is what is mounted an exFAT volume? 0 if so (exfat_on is 1 then), -1 if
+// not, with exfat_why saying where it was refused: 1 no pages for it, 2
+// its first sector could not be read, 3 no exFAT boot sector (or values
+// in it this kernel does not read), 4 its clusters are larger than it
+// reads, 5 its boot checksum is wrong.
+pub fn exfat_init() -> i64 {
+    // The same volume, started again (a copy between two mounts does that
+    // for every piece): what writing keeps stays — the bitmap, the dirty
+    // flag set here
+    var same: i64 = 0;
+    if exfat_on == 1 && xf_disk == blk_mounted() && xf_start == blk_mount_start_block() { same = 1; }
+    var old_serial: i64 = xf_serial;
+    if same == 0 {
+        xf_bm_free();
+        xf_marked = 0;
+        xf_hint = 2;
+        xf_pc_ref = 0;
+    }
+    xf_disk = blk_mounted();
+    xf_start = blk_mount_start_block();
+    exfat_on = 0;
+    exfat_why = 0;
+    exfat_dirty = 0;
+    if blk_mounted() < 0 { return -1; }
+    if xf_pages() != 0 { exfat_why = 1; return -1; }
+    // The first sector (as large as the volume's) into the page, after
+    // its size is known from the first 512 bytes
+    if xf_read_sectors(0, 1, LM_EXFAT_BUF) != 0 { exfat_why = 2; return -1; }
+    var bps_shift: i64 = p_mem_read8(LM_EXFAT_BUF + 108);
+    if bps_shift < 9 || bps_shift > 12 { exfat_why = 3; return -1; }
+    xf_bps = 512;
+    var i: i64 = 9;
+    while i < bps_shift { xf_bps = xf_bps * 2; i = i + 1; }
+    var k: i64 = xf_bps / 512;
+    if blk_mounted_read_many(0, k, LM_EXFAT) != k { exfat_why = 2; return -1; }
+    if p_mem_read8(LM_EXFAT) != 0xEB || p_mem_read8(LM_EXFAT + 1) != 0x76 || p_mem_read8(LM_EXFAT + 2) != 0x90 { exfat_why = 3; return -1; }
+    i = 0;
+    while i < 8 {
+        if p_mem_read8(LM_EXFAT + 3 + i) != p_mem_read8("EXFAT   " as i64 + i) { exfat_why = 3; return -1; }
+        i = i + 1;
+    }
+    if p_mem_read16(LM_EXFAT + 510) != 0xAA55 { exfat_why = 3; return -1; }
+    var spc_shift: i64 = p_mem_read8(LM_EXFAT + 109);
+    // Bounded before it is doubled into a size
+    if spc_shift < 0 || spc_shift > 16 { exfat_why = 4; return -1; }
+    xf_spc = 1;
+    i = 0;
+    while i < spc_shift { xf_spc = xf_spc * 2; i = i + 1; }
+    xf_csize = xf_spc * xf_bps;
+    if xf_spc < 1 || xf_csize < 512 || xf_csize > 131072 { exfat_why = 4; return -1; }
+    xf_fat_off = p_mem_read32(LM_EXFAT + 80);
+    xf_heap = p_mem_read32(LM_EXFAT + 88);
+    xf_clusters = p_mem_read32(LM_EXFAT + 92);
+    xf_root = p_mem_read32(LM_EXFAT + 96);
+    xf_serial = p_mem_read32(LM_EXFAT + 100);
+    xf_flags = p_mem_read16(LM_EXFAT + 106);
+    // Another volume after all (made anew meanwhile): what was kept goes
+    if xf_serial != old_serial {
+        xf_bm_free();
+        xf_marked = 0;
+    }
+    // Dirty from elsewhere: not this kernel's own flag
+    if (xf_flags & 2) != 0 && xf_marked == 0 { exfat_dirty = 1; }
+    var vol_len: i64 = p_mem_read64(LM_EXFAT + 72);
+    if xf_clusters < 1 || xf_root < 2 || xf_root > xf_clusters + 1 { exfat_why = 3; return -1; }
+    if xf_heap + xf_clusters * xf_spc > vol_len { exfat_why = 3; return -1; }
+    // The boot region's checksum, as the twelfth sector holds it
+    var sum: i64 = xf_boot_checksum();
+    if sum < 0 { exfat_why = 2; return -1; }
+    if xf_read_sectors(11, 1, LM_EXFAT_BUF) != 0 { exfat_why = 2; return -1; }
+    if p_mem_read32(LM_EXFAT_BUF) != sum { exfat_why = 5; return -1; }
+    xf_fatsec_no = -1;
+    xf_buf_cluster = -1;
+    p_mem_write8(xf_path, 0);
+    exfat_on = 1;
+    return 0;
+}
+
+// `exfat`: the volume, or why it was refused
+pub fn cmd_exfat() -> void {
+    con_putc(10);
+    if exfat_on == 0 {
+        if blk_mounted() < 0 {
+            con_puts("exfat: nothing is mounted\n");
+            return;
+        }
+        con_puts("exfat: what is mounted was not taken as exFAT (");
+        if exfat_why == 2 { con_puts("a sector could not be read"); }
+        if exfat_why == 3 { con_puts("no exFAT boot sector, or values in it this kernel does not read"); }
+        if exfat_why == 4 { con_puts("its clusters are larger than 128 KB"); }
+        if exfat_why == 5 { con_puts("its boot checksum is wrong: the volume is damaged"); }
+        if exfat_why == 0 { con_puts("it was not looked at; try again"); }
+        con_puts(")\n");
+        return;
+    }
+    if blk_mount_writable() == 1 {
+        con_puts("exFAT volume, writable: sectors of ");
+    } else {
+        con_puts("exFAT volume, mounted read-only: sectors of ");
+    }
+    print_dec(xf_bps);
+    con_puts(" bytes, clusters of ");
+    print_dec(xf_csize / 1024);
+    con_puts(" KB (");
+    print_dec(xf_clusters);
+    con_puts(" of them, ");
+    var freeb: i64 = exfat_free_bytes();
+    if freeb >= 0 {
+        print_dec(freeb / 1048576);
+        con_puts(" MB free); serial ");
+    } else {
+        con_puts("free space not counted); serial ");
+    }
+    print_hex(xf_serial);
+    con_puts("; the current directory is ");
+    xf_put_path();
+    if exfat_dirty == 1 {
+        con_puts("; not put away cleanly: what it holds may be less than the last writes, and nothing is written to it (`exfat ok` takes the risk)");
+    }
+    con_putc(10);
+}
+
+// `exfat ok`: a volume found dirty is written to from now on (the risk of
+// what its bitmap says being behind what its files hold is taken)
+pub fn cmd_exfat_ok() -> void {
+    con_putc(10);
+    if exfat_on == 0 {
+        con_puts("exfat ok: no exFAT volume is mounted\n");
+        return;
+    }
+    exfat_dirty = 0;
+    con_puts("exfat ok: the volume is written to from now on, as it is\n");
+}
+
+// ─── A folder's names, one by one (for copying a folder) ──────────────────
+
+pub var exfat_entry_dir: i64 = 0;    // the name exfat_dir_next gave is a folder's
+
+// The folder `name` (`len` bytes; none: the root) opened to give its names
+// one by one: 0, or -1
+pub fn exfat_dir_open(name: i64, len: i64) -> i64 {
+    var alen: i64 = xf_absolute(name, len);
+    if alen < 0 { return -1; }
+    if alen == 0 {
+        xf_dir_begin(xf_root, 0, -1);
+        return 0;
+    }
+    if xf_lookup_abs(alen) != 1 { return -1; }
+    if xf_set_is_dir() == 0 { return -1; }
+    xf_dir_begin(xf_set_first(), xf_nofat, xf_set_data_size());
+    return 0;
+}
+
+// The next name of the folder opened, as bytes at `out` (255 at most): its
+// length, 0 at the end. Whether it is a folder's: exfat_entry_dir
+pub fn exfat_dir_next(out: i64) -> i64 {
+    if xf_dir_next_set() != 1 { return 0; }
+    var n: i64 = xf_set_name();
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(out + i, p_mem_read8(XF_NAME + i));
+        i = i + 1;
+    }
+    exfat_entry_dir = xf_set_is_dir();
+    return n;
+}

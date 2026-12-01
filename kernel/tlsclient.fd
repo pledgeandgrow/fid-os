@@ -1,0 +1,1634 @@
+// kernel/tlsclient.fd — TLS 1.3: a client
+//
+// `fetch https://...` brings a page over TLS 1.3 (RFC 8446), which is what
+// every server speaks now. What the client can do:
+//
+//   - one key exchange, X25519 (curve.fd), and two cipher suites, ChaCha20-
+//     Poly1305 (crypt.fd) and AES-128-GCM (aesgcm.fd); no session resumption,
+//     no 0-RTT, no client certificate, no HelloRetryRequest;
+//   - the key schedule of RFC 8446 with HKDF over SHA-256 (crypt.fd);
+//   - the server's certificates checked to a root in ROOTS.PEM on the boot
+//     volume, its name checked against them (x509.fd), and its signature in
+//     the handshake checked (rsa.fd);
+//   - HTTP/1.1 over it: a GET, a body by its length, in chunks, or up to the
+//     end of the stream; the text on the screen, or the bytes into a file.
+//
+// On it: a stream of tcpstream.fd. Records go out in pieces of 1000 bytes and
+// come in in pieces of 8 KB, which is what that stream is made for.
+// `tls test` checks each part against the vectors tlsvec.fd holds.
+
+module tlsclient;
+
+use aesgcm;
+use bignum;
+use console;
+use crypt;
+use curve;
+use fs;
+use layout;
+use netproto;
+use perm;
+use rofs;
+use rsa;
+use tcpstream;
+use tlsvec;
+use vfs;
+use socksproxy;
+use x509;
+
+// ─── LM_TLS ───────────────────────────────────────────────────────────────
+
+const T_STATE: i64 = 0;           // 4 KB: the connection's state
+const T_RX: i64 = 0x1000;          // 16648 bytes: a record as it comes
+const T_TX: i64 = 0x5200;          // 16648 bytes: a record as it goes, and the stage of a file being written
+const T_HS: i64 = 0x9400;          // 24576 bytes: a handshake message (the certificates' among them), a line of the response
+
+// The state, from T_STATE
+const S_SID: i64 = 0;
+const S_HOST: i64 = 8;             // 64 bytes: the name asked for
+const S_HOSTLEN: i64 = 72;
+const S_IP: i64 = 80;              // 4 bytes: the address, as on the wire
+const S_PORT: i64 = 88;
+const S_SUITE: i64 = 96;           // 0x1303 ChaCha20-Poly1305, 0x1301 AES-128-GCM
+const S_PRIV: i64 = 104;           // 32 bytes: our X25519 secret
+const S_PUB: i64 = 136;            // 32 bytes: our X25519 public
+const S_SHARED: i64 = 168;         // 32 bytes: what came out of the exchange
+const S_TH: i64 = 200;             // 144 bytes: the handshake's running hash
+const S_EARLY: i64 = 344;          // the secrets of the key schedule
+const S_DERIVED: i64 = 376;
+const S_MASTER: i64 = 408;
+const S_CHS: i64 = 440;            // our traffic secret (of the handshake, then of the application)
+const S_SHS: i64 = 472;            // the server's
+const S_CKEY: i64 = 504;           // 32 bytes: our key (16 for AES, 32 for ChaCha20)
+const S_SKEY: i64 = 536;
+const S_CIV: i64 = 568;            // 12 bytes
+const S_SIV: i64 = 580;
+const S_CSEQ: i64 = 592;           // the numbers of our records
+const S_SSEQ: i64 = 600;
+const S_ENC: i64 = 608;            // 1: the server's records are under the keys
+const S_ENC_C: i64 = 616;          // 1: ours are
+const S_RXLEN: i64 = 624;          // the record's length in the clear
+const S_RXAT: i64 = 632;           // how much of it is used
+const S_KIND: i64 = 640;           // what it holds (20 to 23)
+const S_HSHAVE: i64 = 648;         // the handshake message: how much is here
+const S_HSWANT: i64 = 656;         // and its whole length
+const S_LIST: i64 = 664;           // 8 + 8 × 16: the certificates as sent
+const S_WHY: i64 = 800;            // 96 bytes: what went wrong
+const S_ROOTS: i64 = 896;          // 0 not looked for, 1 loaded, -1 no file
+const S_CLOSED: i64 = 904;         // 1: the server said the stream is over
+const S_BODY: i64 = 912;           // 1 while a body is read (the stream's end is then no error)
+const S_ALERT: i64 = 920;          // the alert's two bytes, when one came
+const S_TMP: i64 = 1024;           // 512 bytes: scratch
+const S_CTX: i64 = 1536;           // 144 bytes: a copy of the running hash's context
+const S_DIGEST: i64 = 1680;        // 32 bytes
+const S_FINKEY: i64 = 1712;        // 32 bytes
+// HTTP
+const S_STATUS: i64 = 1760;
+const S_CHUNKED: i64 = 1768;
+const S_LENGTH: i64 = 1776;        // the body's length as said, or -1
+const S_LOCATION: i64 = 1784;      // 240 bytes: where it sends us
+const S_LOCLEN: i64 = 2024;
+const S_FNAME: i64 = 2032;         // 40 bytes: the file the body goes to
+const S_FLEN: i64 = 2072;
+const S_COUNT: i64 = 2080;         // the body's bytes so far
+const S_ROFS: i64 = 2088;          // 1: that file is on exFAT
+const S_STAGE: i64 = 2096;         // how many bytes the stage holds
+const S_IPU: i64 = 2104;           // the address as the network stack holds it
+
+// ─── Small things ─────────────────────────────────────────────────────────
+
+// A word of 16 bits at `at`, as the protocols write it
+fn tls_r16(at: i64) -> i64 {
+    return (p_mem_read8(at) << 8) | p_mem_read8(at + 1);
+}
+
+// A word of 24 bits
+fn tls_r24(at: i64) -> i64 {
+    return (p_mem_read8(at) << 16) | (p_mem_read8(at + 1) << 8) | p_mem_read8(at + 2);
+}
+
+fn tls_w16(at: i64, v: i64) -> void {
+    p_mem_write8(at, (v >> 8) & 0xFF);
+    p_mem_write8(at + 1, v & 0xFF);
+}
+
+// The text at `text` as what went wrong; -1. The first reason stands: a
+// later, wider one does not replace it
+fn tls_why(text: str) -> i64 {
+    if p_mem_read8(LM_TLS + T_STATE + S_WHY) != 0 { return -1; }
+    cr_word(LM_TLS + T_STATE + S_WHY, text);
+    return -1;
+}
+
+// Whether a text (`t`, tlen characters) begins with the lowercase name of a
+// header (`name`, nlen characters) and a colon
+fn tls_hdr_is(t: i64, tlen: i64, name: i64, nlen: i64) -> i64 {
+    var i: i64 = 0;
+    while i < nlen {
+        var c: i64 = p_mem_read8(t + i);
+        if c >= 65 && c <= 90 { c = c + 32; }
+        if i >= tlen || c != p_mem_read8(name + i) { return 0; }
+        i = i + 1;
+    }
+    while i < tlen && p_mem_read8(t + i) == 32 {
+        i = i + 1;
+    }
+    if i >= tlen || p_mem_read8(t + i) != 58 { return 0; }
+    return i + 1;
+}
+
+// A decimal number at `at` (stopped by what is not a figure)
+fn tls_number(at: i64) -> i64 {
+    var n: i64 = 0;
+    while p_mem_read8(at) >= 48 && p_mem_read8(at) <= 57 {
+        n = n * 10 + (p_mem_read8(at) - 48);
+        at = at + 1;
+    }
+    return n;
+}
+
+// ─── HKDF over SHA-256 (RFC 5869), with TLS's labels (RFC 8446, 7.1) ──────
+
+// HKDF-Extract of a 32-byte secret with a 32-byte salt
+fn tls_extract(salt: i64, secret: i64, out: i64) -> void {
+    cr_hmac(salt, 32, secret, 32, out);
+}
+
+// HKDF-Expand-Label: `length` bytes (32 at most) from the secret, a label
+// and a context
+fn tls_label(secret: i64, label: i64, labellen: i64, context: i64, ctxlen: i64, length: i64, out: i64) -> void {
+    var info: i64 = LM_TLS + T_STATE + S_TMP;
+    var p: i64 = info;
+    p_mem_write8(p, (length >> 8) & 0xFF);
+    p_mem_write8(p + 1, length & 0xFF);
+    p_mem_write8(p + 2, labellen + 6);
+    cr_copy("tls13 " as i64, p + 3, 6);
+    cr_copy(label, p + 9, labellen);
+    p = p + 9 + labellen;
+    p_mem_write8(p, ctxlen);
+    cr_copy(context, p + 1, ctxlen);
+    p_mem_write8(p + 1 + ctxlen, 1);
+    // The whole digest is made apart from `out`: only the length asked for
+    // goes there (an iv is twelve bytes, and the ten after it are not its)
+    cr_hmac(secret, 32, info, 11 + labellen + ctxlen, info + 400);
+    cr_copy(info + 400, out, length);
+}
+
+// The handshake's running hash as it stands, 32 bytes at `out` (the running
+// hash itself goes on)
+fn tls_th(out: i64) -> void {
+    var st: i64 = LM_TLS + T_STATE;
+    cr_copy(st + S_TH, st + S_CTX, 144);
+    cr_sha_end(st + S_CTX, out);
+}
+
+// The cipher's key and the iv of a traffic secret: with no context (RFC
+// 8446, 7.3: the transcript's hash makes the secret, not these)
+fn tls_traffic(secret: i64, th: i64, key: i64, iv: i64) -> void {
+    var klen: i64 = 16;
+    if p_mem_read64(LM_TLS + T_STATE + S_SUITE) == 0x1303 { klen = 32; }
+    tls_label(secret, "key" as i64, 3, th, 0, klen, key);
+    tls_label(secret, "iv" as i64, 2, th, 0, 12, iv);
+}
+
+// ─── Records ──────────────────────────────────────────────────────────────
+
+// The nonce of a record: the iv with the record's number in its last 8 bytes
+fn tls_nonce(iv: i64, seq: i64, out: i64) -> void {
+    cr_copy(iv, out, 12);
+    var i: i64 = 0;
+    while i < 8 {
+        p_mem_write8(out + 4 + i, p_mem_read8(out + 4 + i) ^ ((seq >> (56 - i * 8)) & 0xFF));
+        i = i + 1;
+    }
+}
+
+// `n` bytes at `data` out on the stream, a piece of 1000 bytes at a time
+// (each waits for its acknowledgement): 0, or -1
+fn tls_send_pieces(sid: i64, data: i64, n: i64) -> i64 {
+    var at: i64 = 0;
+    while at < n {
+        var piece: i64 = n - at;
+        if piece > 1000 { piece = 1000; }
+        if ts_send(sid, data + at, piece) < 0 {
+            return tls_why("nothing went out: the stream ended");
+        }
+        at = at + piece;
+    }
+    return 0;
+}
+
+// A record sent: `len` bytes of `content` of the kind `kind` (22, 20, 23),
+// under our keys once there are any: then the content goes sealed with its
+// kind behind it (TLSInnerPlaintext, RFC 8446, 5.2), the record itself of
+// the kind "application data". 0, or -1.
+fn tls_send_record(kind: i64, content: i64, len: i64) -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var tx: i64 = LM_TLS + T_TX;
+    var wire: i64 = kind;
+    var n: i64 = len;
+    var sealed: i64 = len;
+    if p_mem_read64(st + S_ENC_C) == 1 {
+        wire = 23;
+        sealed = len + 1;
+        n = sealed + 16;
+    }
+    p_mem_write8(tx, wire);
+    p_mem_write8(tx + 1, 3);
+    p_mem_write8(tx + 2, 3);
+    tls_w16(tx + 3, n);
+    cr_copy(content, tx + 5, len);
+    if p_mem_read64(st + S_ENC_C) == 1 {
+        p_mem_write8(tx + 5 + len, kind);
+        tls_nonce(st + S_CIV, p_mem_read64(st + S_CSEQ), st + S_TMP);
+        if p_mem_read64(st + S_SUITE) == 0x1303 {
+            cr_seal(st + S_CKEY, st + S_TMP, tx, 5, tx + 5, sealed, tx + 5 + sealed);
+        } else {
+            gcm_seal(st + S_CKEY, st + S_TMP, tx, 5, tx + 5, sealed, tx + 5 + sealed);
+        }
+        p_mem_write64(st + S_CSEQ, p_mem_read64(st + S_CSEQ) + 1);
+    }
+    return tls_send_pieces(p_mem_read64(st + S_SID), tx, 5 + n);
+}
+
+// A record read whole into T_RX: its type as sent (20 to 23), or -1
+fn tls_get_record() -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var rx: i64 = LM_TLS + T_RX;
+    var sid: i64 = p_mem_read64(st + S_SID);
+    if ts_read_exact(sid, rx, 5, 15000) != 5 {
+        return tls_why("the stream ended, or nothing came in fifteen seconds");
+    }
+    var len: i64 = tls_r16(rx + 3);
+    if len > 16640 {
+        return tls_why("a record longer than the protocol's");
+    }
+    var at: i64 = 0;
+    while at < len {
+        var piece: i64 = len - at;
+        if piece > 8192 { piece = 8192; }
+        if ts_read_exact(sid, rx + 5 + at, piece, 15000) != piece {
+            return tls_why("a record came cut short");
+        }
+        at = at + piece;
+    }
+    p_mem_write64(st + S_RXLEN, len);
+    p_mem_write64(st + S_RXAT, 0);
+    return p_mem_read8(rx);
+}
+
+// The record in the clear: for one under the server's keys (sent as
+// application data), what it holds; the others as they are. Its content is
+// then T_RX + 5, S_RXLEN bytes. -1 when its tag is wrong.
+fn tls_open_record(kind: i64) -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var rx: i64 = LM_TLS + T_RX;
+    if p_mem_read64(st + S_ENC) == 0 || kind != 23 {
+        return kind;
+    }
+    var len: i64 = p_mem_read64(st + S_RXLEN);
+    if len < 17 {
+        return tls_why("a record too short to be sealed");
+    }
+    tls_nonce(st + S_SIV, p_mem_read64(st + S_SSEQ), st + S_TMP);
+    var r: i64 = 0;
+    if p_mem_read64(st + S_SUITE) == 0x1303 {
+        r = cr_open(st + S_SKEY, st + S_TMP, rx, 5, rx + 5, len - 16, rx + 5 + len - 16);
+    } else {
+        r = gcm_open(st + S_SKEY, st + S_TMP, rx, 5, rx + 5, len - 16, rx + 5 + len - 16);
+    }
+    if r != 0 {
+        var dn: i64 = len + 5;
+        if dn > 37 { dn = 37; }
+        tls_dump("record that would not open (header, the first bytes)", rx, dn);
+        return tls_why("a record's tag is wrong");
+    }
+    p_mem_write64(st + S_SSEQ, p_mem_read64(st + S_SSEQ) + 1);
+    // The type is the last byte that is not 0 (the padding's)
+    var at: i64 = len - 17;
+    while at > 0 && p_mem_read8(rx + 5 + at) == 0 {
+        at = at - 1;
+    }
+    p_mem_write64(st + S_RXLEN, at);
+    return p_mem_read8(rx + 5 + at);
+}
+
+// ─── The handshake ────────────────────────────────────────────────────────
+
+// A handshake message of ours: its four bytes of header written, the running
+// hash taken over it, and it sent
+fn tls_send_hs(kind: i64, body_len: i64) -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var hs: i64 = LM_TLS + T_HS;
+    p_mem_write8(hs, kind);
+    p_mem_write8(hs + 1, (body_len >> 16) & 0xFF);
+    p_mem_write8(hs + 2, (body_len >> 8) & 0xFF);
+    p_mem_write8(hs + 3, body_len & 0xFF);
+    cr_sha_update(st + S_TH, hs, 4 + body_len);
+    return tls_send_record(22, hs, 4 + body_len);
+}
+
+// The next handshake message, whole at T_HS: its type, or -1. Its whole
+// length is then S_HSWANT, header included.
+fn tls_next_hs() -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var hs: i64 = LM_TLS + T_HS;
+    while 1 == 1 {
+        var have: i64 = p_mem_read64(st + S_HSHAVE);
+        if have >= 4 && have == p_mem_read64(st + S_HSWANT) {
+            return p_mem_read8(hs);
+        }
+        if p_mem_read64(st + S_RXAT) >= p_mem_read64(st + S_RXLEN) {
+            var kind: i64 = tls_get_record();
+            if kind < 0 { return -1; }
+            kind = tls_open_record(kind);
+            if kind < 0 { return -1; }
+            p_mem_write64(st + S_KIND, kind);
+            p_mem_write64(st + S_RXAT, 0);
+            if kind == 20 {
+                // ChangeCipherSpec: a byte the old versions left in
+                p_mem_write64(st + S_RXAT, p_mem_read64(st + S_RXLEN));
+                continue;
+            }
+            if kind == 21 {
+                p_mem_write64(st + S_ALERT, (p_mem_read8(LM_TLS + T_RX + 5) << 8) | p_mem_read8(LM_TLS + T_RX + 6));
+                return tls_why("the server sent an alert");
+            }
+            if kind != 22 {
+                return tls_why("a record that is not the handshake's");
+            }
+        }
+        // What the record holds of the message
+        var want: i64 = 4 - have;
+        if have >= 4 {
+            want = p_mem_read64(st + S_HSWANT) - have;
+        }
+        var avail: i64 = p_mem_read64(st + S_RXLEN) - p_mem_read64(st + S_RXAT);
+        if want > avail { want = avail; }
+        cr_copy(LM_TLS + T_RX + 5 + p_mem_read64(st + S_RXAT), hs + have, want);
+        have = have + want;
+        p_mem_write64(st + S_HSHAVE, have);
+        p_mem_write64(st + S_RXAT, p_mem_read64(st + S_RXAT) + want);
+        if have == 4 {
+            var whole: i64 = 4 + tls_r24(hs + 1);
+            if whole > 24576 {
+                return tls_why("a handshake message too long for this kernel");
+            }
+            p_mem_write64(st + S_HSWANT, whole);
+        }
+    }
+    return -1;
+}
+
+// A handshake message dealt with: the running hash over it, and the buffer
+// free for the next
+fn tls_hs_done() -> void {
+    var st: i64 = LM_TLS + T_STATE;
+    cr_sha_update(st + S_TH, LM_TLS + T_HS, p_mem_read64(st + S_HSWANT));
+    p_mem_write64(st + S_HSHAVE, 0);
+    p_mem_write64(st + S_HSWANT, 4);
+}
+
+// Our ClientHello, into T_HS: the body's length
+fn tls_client_hello() -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var hs: i64 = LM_TLS + T_HS;
+    var p: i64 = hs + 4;
+    var hlen: i64 = p_mem_read64(st + S_HOSTLEN);
+    p_mem_write8(p, 3);
+    p_mem_write8(p + 1, 3);
+    cr_random(p + 2, 32);
+    p = p + 34;
+    p_mem_write8(p, 0);                                 // no session to take up again
+    p_mem_write8(p + 1, 0);
+    p_mem_write8(p + 2, 4);
+    p_mem_write8(p + 3, 0x13);                          // ChaCha20-Poly1305 first
+    p_mem_write8(p + 4, 0x03);
+    p_mem_write8(p + 5, 0x13);                          // then AES-128-GCM
+    p_mem_write8(p + 6, 0x01);
+    p_mem_write8(p + 7, 1);                             // no compression
+    p_mem_write8(p + 8, 0);
+    p = p + 9;
+    // 67 bytes of extensions, and server_name (9 bytes and the name) when there is a name
+    if hlen > 0 {
+        tls_w16(p, 76 + hlen);
+    } else {
+        tls_w16(p, 67);
+    }
+    p = p + 2;
+    if hlen > 0 {
+        // server_name: the one name asked for
+        tls_w16(p, 0);
+        tls_w16(p + 2, hlen + 5);
+        tls_w16(p + 4, hlen + 3);
+        p_mem_write8(p + 6, 0);
+        tls_w16(p + 7, hlen);
+        cr_copy(st + S_HOST, p + 9, hlen);
+        p = p + 9 + hlen;
+    }
+    // supported_versions: a list (one byte of count) holding TLS 1.3 alone
+    tls_w16(p, 43);
+    tls_w16(p + 2, 3);
+    p_mem_write8(p + 4, 2);
+    p_mem_write8(p + 5, 3);
+    p_mem_write8(p + 6, 4);
+    p = p + 7;
+    // supported_groups: X25519
+    tls_w16(p, 10);
+    tls_w16(p + 2, 4);
+    tls_w16(p + 4, 2);
+    tls_w16(p + 6, 0x1D);
+    p = p + 8;
+    // key_share: a list of one share (36 bytes): X25519, a 32-byte key
+    tls_w16(p, 51);
+    tls_w16(p + 2, 38);
+    tls_w16(p + 4, 36);
+    tls_w16(p + 6, 0x1D);
+    tls_w16(p + 8, 32);
+    cr_copy(st + S_PUB, p + 10, 32);
+    p = p + 42;
+    // signature_algorithms: a list (two bytes of count) of rsa_pss_rsae_sha256 and rsa_pkcs1_sha256
+    tls_w16(p, 13);
+    tls_w16(p + 2, 6);
+    tls_w16(p + 4, 4);
+    tls_w16(p + 6, 0x0804);
+    tls_w16(p + 8, 0x0401);
+    p = p + 10;
+    return p - (hs + 4);
+}
+
+// The ServerHello at T_HS: what was chosen, and the shared secret. 0, or -1
+fn tls_server_hello() -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var hs: i64 = LM_TLS + T_HS;
+    var whole: i64 = p_mem_read64(st + S_HSWANT);
+    if whole < 42 {
+        return tls_why("a ServerHello too short");
+    }
+    var p: i64 = hs + 4 + 34;
+    p = p + 1 + p_mem_read8(p);
+    if p + 3 > hs + whole {
+        return tls_why("a ServerHello cut short");
+    }
+    var suite: i64 = tls_r16(p);
+    if suite != 0x1303 && suite != 0x1301 {
+        return tls_why("a cipher suite this kernel does not have (ChaCha20-Poly1305 or AES-128-GCM)");
+    }
+    p_mem_write64(st + S_SUITE, suite);
+    if p_mem_read8(p + 2) != 0 {
+        return tls_why("compression, which TLS 1.3 does not have");
+    }
+    p = p + 3;
+    if p + 2 > hs + whole {
+        return tls_why("a ServerHello cut short");
+    }
+    var end: i64 = p + 2 + tls_r16(p);
+    p = p + 2;
+    if end > hs + whole {
+        return tls_why("the ServerHello's extensions run past it");
+    }
+    var version_ok: i64 = 0;
+    var share_ok: i64 = 0;
+    while p + 4 <= end {
+        var t: i64 = tls_r16(p);
+        var l: i64 = tls_r16(p + 2);
+        var d: i64 = p + 4;
+        if d + l > end {
+            return tls_why("the ServerHello's extensions run past it");
+        }
+        if t == 43 && l == 2 {
+            if p_mem_read8(d) == 3 && p_mem_read8(d + 1) == 4 { version_ok = 1; }
+        }
+        if t == 51 && l == 36 && tls_r16(d) == 0x1D && tls_r16(d + 2) == 32 {
+            if x25519(st + S_PRIV, d + 4, st + S_SHARED, LM_X25519) != 0 {
+                return tls_why("the server's key share is not a point of the curve (all zeroes came out)");
+            }
+            share_ok = 1;
+        }
+        p = d + l;
+    }
+    if version_ok == 0 {
+        return tls_why("the server speaks an older TLS (no supported_versions saying 1.3)");
+    }
+    if share_ok == 0 {
+        return tls_why("the server did not take our X25519 key (a HelloRetryRequest: not followed)");
+    }
+    return 0;
+}
+
+// The Certificate message at T_HS: the certificates as sent, into the list
+// x509.fd reads. 0, or -1
+fn tls_cert_list() -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var hs: i64 = LM_TLS + T_HS;
+    var p: i64 = hs + 4;
+    if p_mem_read8(p) != 0 {
+        return tls_why("a certificate request (this kernel has none to send)");
+    }
+    var end: i64 = p + 4 + tls_r24(p + 1);
+    if end > hs + p_mem_read64(st + S_HSWANT) {
+        return tls_why("the certificates run past their message");
+    }
+    p = p + 4;
+    var count: i64 = 0;
+    while p < end {
+        if p + 3 > end || count >= 8 {
+            return tls_why("the certificates' list is not well formed, or too long");
+        }
+        var clen: i64 = tls_r24(p);
+        p = p + 3;
+        if p + clen > end {
+            return tls_why("the certificates' list is not well formed");
+        }
+        // Its place from LM_TLS (x509.fd reads the list that way)
+        p_mem_write64(st + S_LIST + 8 + count * 16, p - LM_TLS);
+        p_mem_write64(st + S_LIST + 16 + count * 16, clen);
+        count = count + 1;
+        p = p + clen;
+        if p + 2 > end {
+            return tls_why("the certificates' list is not well formed");
+        }
+        p = p + 2 + tls_r16(p);
+        if p > end {
+            return tls_why("the certificates' list is not well formed");
+        }
+    }
+    p_mem_write64(st + S_LIST, count);
+    if tls_verbose == 1 {
+        con_puts("  [tls] certificates in the list: ");
+        print_dec(count);
+        con_putc(10);
+    }
+    if count == 0 {
+        return tls_why("the server sent no certificate");
+    }
+    return 0;
+}
+
+// The trusted roots, read once: 0, or -1 when there is no ROOTS.PEM
+fn tls_roots() -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    if p_mem_read64(st + S_ROOTS) == 1 { return 0; }
+    if x509_load_roots("ROOTS.PEM" as i64, 9) < 0 {
+        p_mem_write64(st + S_ROOTS, -1);
+        return tls_why("no ROOTS.PEM on the disk: nobody to trust");
+    }
+    if tls_verbose == 1 {
+        con_puts("  [tls] roots taken from ROOTS.PEM: ");
+        print_dec(x509_roots);
+        con_putc(10);
+    }
+    p_mem_write64(st + S_ROOTS, 1);
+    return 0;
+}
+
+// What x509_verify_chain said, as the line that says it
+fn tls_chain_why(r: i64) -> i64 {
+    if r == X509_BAD { return tls_why("a certificate is not one this kernel can read"); }
+    if r == X509_UNSUPPORTED { return tls_why("a key or a signature not checked here (RSA with SHA-256 alone is: not SHA-384, not ECDSA)"); }
+    if r == X509_SIG { return tls_why("a certificate's signature is not its signer's"); }
+    if r == X509_TIME { return tls_why("a certificate is not yet valid, or no more"); }
+    if r == X509_HOST { return tls_why("the certificate is not for the name asked for"); }
+    if r == X509_ORDER { return tls_why("a certificate is not signed by the next one in the list"); }
+    return tls_why("the chain ends at nobody in ROOTS.PEM");
+}
+
+// The CertificateVerify message at T_HS, against the server's own key. 0, or -1
+fn tls_cert_verify() -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var hs: i64 = LM_TLS + T_HS;
+    var whole: i64 = p_mem_read64(st + S_HSWANT);
+    if whole < 36 || 8 + tls_r16(hs + 6) != whole {
+        return tls_why("a CertificateVerify cut short");
+    }
+    var alg: i64 = tls_r16(hs + 4);
+    var slen: i64 = tls_r16(hs + 6);
+    if alg != 0x0804 && alg != 0x0401 {
+        return tls_why("a signature algorithm not checked here (RSA PSS or PKCS #1 with SHA-256 are)");
+    }
+    var key: i64 = st + S_TMP + 240;
+    // What is signed: 64 spaces, the string of RFC 8446, a zero, the hash of the handshake so far
+    var content: i64 = LM_TLS + T_TX;
+    var i: i64 = 0;
+    while i < 64 {
+        p_mem_write8(content + i, 0x20);
+        i = i + 1;
+    }
+    cr_copy("TLS 1.3, server CertificateVerify" as i64, content + 64, 33);
+    p_mem_write8(content + 97, 0);
+    tls_th(content + 98);
+    var r: i64 = 0;
+    if alg == 0x0804 {
+        r = rsa_pss_ok(p_mem_read64(key), p_mem_read64(key + 8), p_mem_read64(key + 16), p_mem_read64(key + 24),
+                       hs + 8, slen, content, 130);
+    } else {
+        cr_sha_buf(content, 130, st + S_TMP + 64);
+        r = rsa_pkcs1_ok(p_mem_read64(key), p_mem_read64(key + 8), p_mem_read64(key + 16), p_mem_read64(key + 24),
+                         hs + 8, slen, st + S_TMP + 64);
+    }
+    if r != 1 {
+        return tls_why("the server's signature is not the one of its certificate's key");
+    }
+    return 0;
+}
+
+// The server's Finished at T_HS: 0, or -1
+fn tls_finished_ok() -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var hs: i64 = LM_TLS + T_HS;
+    if p_mem_read64(st + S_HSWANT) < 36 {
+        return tls_why("a Finished message too short");
+    }
+    tls_label(st + S_SHS, "finished" as i64, 8, st + S_TMP, 0, 32, st + S_FINKEY);
+    tls_th(st + S_DIGEST);
+    cr_hmac(st + S_FINKEY, 32, st + S_DIGEST, 32, st + S_TMP);
+    if cr_eq_n(hs + 4, st + S_TMP, 32) == 0 {
+        return tls_why("the server's Finished is not the right one");
+    }
+    return 0;
+}
+
+// The handshake (RFC 8446, 4), on the stream S_SID: 0 when the keys of the
+// application are in place, -1 with S_WHY saying why
+fn tls_handshake() -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var hs: i64 = LM_TLS + T_HS;
+    p_mem_write64(st + S_ENC, 0);
+    p_mem_write64(st + S_ENC_C, 0);
+    p_mem_write64(st + S_CSEQ, 0);
+    p_mem_write64(st + S_SSEQ, 0);
+    p_mem_write64(st + S_HSHAVE, 0);
+    p_mem_write64(st + S_HSWANT, 4);
+    p_mem_write64(st + S_RXAT, 0);
+    p_mem_write64(st + S_RXLEN, 0);
+    p_mem_write64(st + S_CLOSED, 0);
+    p_mem_write8(st + S_WHY, 0);
+    cr_sha_begin(st + S_TH);
+    // Our X25519 key: the base point (9) times a secret
+    cr_random(st + S_PRIV, 32);
+    cr_zero(st + S_TMP, 32);
+    p_mem_write8(st + S_TMP, 9);
+    if x25519(st + S_PRIV, st + S_TMP, st + S_PUB, LM_X25519) != 0 {
+        return tls_why("our X25519 key could not be made");
+    }
+    var hl: i64 = tls_client_hello();
+    if tls_send_hs(1, hl) != 0 { return -1; }
+    if tls_next_hs() != 2 {
+        return tls_why("the first message back is not a ServerHello");
+    }
+
+    if tls_server_hello() != 0 { return -1; }
+    // The ServerHello into the running hash, then the secrets of the
+    // handshake, over the hash of the two hellos
+    tls_hs_done();
+    tls_th(st + S_DIGEST);
+    tls_dump("shared", st + S_SHARED, 32);
+    tls_dump("transcript (two hellos)", st + S_DIGEST, 32);
+    cr_zero(st + S_TMP, 32);
+    cr_sha_buf(st + S_TMP, 0, st + S_TMP + 128);        // the hash of nothing
+    tls_extract(st + S_TMP, st + S_TMP, st + S_EARLY);
+    tls_label(st + S_EARLY, "derived" as i64, 7, st + S_TMP + 128, 32, 32, st + S_DERIVED);
+    tls_extract(st + S_DERIVED, st + S_SHARED, st + S_MASTER);
+    tls_label(st + S_MASTER, "c hs traffic" as i64, 12, st + S_DIGEST, 32, 32, st + S_CHS);
+    tls_label(st + S_MASTER, "s hs traffic" as i64, 12, st + S_DIGEST, 32, 32, st + S_SHS);
+    tls_traffic(st + S_CHS, st + S_DIGEST, st + S_CKEY, st + S_CIV);
+    tls_traffic(st + S_SHS, st + S_DIGEST, st + S_SKEY, st + S_SIV);
+    tls_dump("suite", st + S_SUITE, 8);
+    tls_dump("server hs traffic secret", st + S_SHS, 32);
+    tls_dump("server key", st + S_SKEY, 32);
+    tls_dump("server iv", st + S_SIV, 12);
+    tls_dump("client hs traffic secret", st + S_CHS, 32);
+    tls_dump("client key", st + S_CKEY, 32);
+    tls_dump("client iv", st + S_CIV, 12);
+    p_mem_write64(st + S_ENC, 1);
+    if tls_next_hs() != 8 {
+        return tls_why("no EncryptedExtensions (or its record would not open)");
+    }
+    tls_hs_done();
+    if tls_next_hs() != 11 {
+        return tls_why("no Certificate message");
+    }
+    if tls_cert_list() != 0 { return -1; }
+    if tls_roots() != 0 { return -1; }
+    var chain: i64 = x509_verify_chain(st + S_LIST, st + S_HOST, p_mem_read64(st + S_HOSTLEN), st + S_IP);
+    if chain != X509_OK { return tls_chain_why(chain); }
+    // The server's own key, while its certificate is still in the buffer
+    // (the next message is read over it): its numbers are copied out, since
+    // x509_rsa_key only tells where they lie in the certificate
+    var leaf: i64 = st + S_TMP + 240;
+    if x509_leaf_key(st + S_LIST, leaf) != 0 {
+        return tls_why("the server's certificate has no RSA key");
+    }
+    var ncopy: i64 = LM_TLS + T_TX + 2048;
+    cr_copy(p_mem_read64(leaf), ncopy, p_mem_read64(leaf + 8));
+    cr_copy(p_mem_read64(leaf + 16), ncopy + 264, p_mem_read64(leaf + 24));
+    p_mem_write64(leaf, ncopy);
+    p_mem_write64(leaf + 16, ncopy + 264);
+    tls_hs_done();
+    if tls_next_hs() != 15 {
+        return tls_why("no CertificateVerify message");
+    }
+    if tls_cert_verify() != 0 { return -1; }
+    tls_hs_done();
+    if tls_next_hs() != 20 {
+        return tls_why("no Finished message");
+    }
+    if tls_finished_ok() != 0 { return -1; }
+    tls_hs_done();
+    // Ours: the secrets of the application over the hash up to the server's
+    // Finished, then our Finished under the keys of the handshake, then
+    // those keys give way to the application's
+    tls_th(st + S_DIGEST);
+    tls_label(st + S_CHS, "finished" as i64, 8, st + S_TMP, 0, 32, st + S_FINKEY);
+    cr_hmac(st + S_FINKEY, 32, st + S_DIGEST, 32, hs + 4);
+    // The master secret: extracted from nothing, salted with "derived" from
+    // the HANDSHAKE secret (RFC 8446, 7.1: each extraction's salt is the
+    // "derived" of the secret before it; RFC 8448 shows 43 de 77 e0)
+    cr_sha_buf(st + S_TMP, 0, st + S_TMP + 128);        // the hash of nothing
+    tls_label(st + S_MASTER, "derived" as i64, 7, st + S_TMP + 128, 32, 32, st + S_DERIVED);
+    // (after the label: it works in S_TMP's first bytes)
+    cr_zero(st + S_TMP + 160, 32);
+    tls_extract(st + S_DERIVED, st + S_TMP + 160, st + S_MASTER);
+    tls_label(st + S_MASTER, "c ap traffic" as i64, 12, st + S_DIGEST, 32, 32, st + S_TMP + 64);
+    tls_label(st + S_MASTER, "s ap traffic" as i64, 12, st + S_DIGEST, 32, 32, st + S_TMP + 96);
+    p_mem_write64(st + S_ENC_C, 1);
+    if tls_send_hs(20, 32) != 0 { return -1; }
+    cr_copy(st + S_TMP + 64, st + S_CHS, 32);
+    cr_copy(st + S_TMP + 96, st + S_SHS, 32);
+    tls_traffic(st + S_CHS, st + S_DIGEST, st + S_CKEY, st + S_CIV);
+    tls_traffic(st + S_SHS, st + S_DIGEST, st + S_SKEY, st + S_SIV);
+    tls_dump("transcript (to the server's Finished)", st + S_DIGEST, 32);
+    tls_dump("master", st + S_MASTER, 32);
+    tls_dump("client application traffic secret", st + S_CHS, 32);
+    tls_dump("server application traffic secret", st + S_SHS, 32);
+    tls_dump("client application key", st + S_CKEY, 32);
+    tls_dump("client application iv", st + S_CIV, 12);
+    tls_dump("server application key", st + S_SKEY, 32);
+    tls_dump("server application iv", st + S_SIV, 12);
+    p_mem_write64(st + S_CSEQ, 0);
+    p_mem_write64(st + S_SSEQ, 0);
+    p_mem_write64(st + S_HSHAVE, 0);
+    // The secrets that will not be needed again
+    cr_zero(st + S_PRIV, 32);
+    cr_zero(st + S_SHARED, 32);
+    cr_zero(st + S_EARLY, 160);      // five secrets: to where the keys begin
+    cr_zero(st + S_FINKEY, 32);
+    cr_zero(LM_X25519, 1024);
+    return 0;
+}
+
+// ─── Application data ─────────────────────────────────────────────────────
+
+// Up to `max` bytes of what the server sent into `buf`: how many (0: the
+// stream is over), or -1. S_BODY says whether the stream's end is no error.
+fn tls_read_some(buf: i64, max: i64) -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var rx: i64 = LM_TLS + T_RX;
+    while 1 == 1 {
+        var at: i64 = p_mem_read64(st + S_RXAT);
+        var len: i64 = p_mem_read64(st + S_RXLEN);
+        if at < len && p_mem_read64(st + S_KIND) == 23 {
+            var n: i64 = len - at;
+            if n > max { n = max; }
+            cr_copy(rx + 5 + at, buf, n);
+            p_mem_write64(st + S_RXAT, at + n);
+            return n;
+        }
+        p_mem_write64(st + S_RXAT, len);
+        if p_mem_read64(st + S_CLOSED) == 1 { return 0; }
+        var kind: i64 = tls_get_record();
+        if kind < 0 {
+            if p_mem_read64(st + S_BODY) == 1 {
+                p_mem_write64(st + S_CLOSED, 1);
+                p_mem_write8(st + S_WHY, 0);
+                return 0;
+            }
+            return -1;
+        }
+        kind = tls_open_record(kind);
+        if kind < 0 { return -1; }
+        p_mem_write64(st + S_KIND, kind);
+        p_mem_write64(st + S_RXAT, 0);
+        if kind == 21 {
+            var desc: i64 = p_mem_read8(rx + 6);
+            if desc == 0 {
+                // close_notify: the server ended the stream well
+                p_mem_write64(st + S_CLOSED, 1);
+                return 0;
+            }
+            p_mem_write64(st + S_ALERT, (p_mem_read8(rx + 5) << 8) | desc);
+            return tls_why("the server sent an alert");
+        }
+        if kind != 23 {
+            // NewSessionTicket and the like: not taken up again
+            p_mem_write64(st + S_RXAT, p_mem_read64(st + S_RXLEN));
+        }
+    }
+    return -1;
+}
+
+// The next byte of the stream: 0 to 255, -1 at its end or on an error
+fn tls_get_byte() -> i64 {
+    var c: i64 = 0;
+    var n: i64 = tls_read_some(LM_TLS + T_STATE + S_TMP + 400, 1);
+    if n <= 0 { return -1; }
+    return p_mem_read8(LM_TLS + T_STATE + S_TMP + 400);
+}
+
+// A line of the stream (its CR and LF left out) at `buf`, with a 0 at its
+// end: its length; -1 on an error, -2 when the stream ended before it began
+fn tls_line(buf: i64, max: i64) -> i64 {
+    var n: i64 = 0;
+    while n < max {
+        var c: i64 = tls_get_byte();
+        if c < 0 {
+            if n == 0 { return -2; }
+            break;
+        }
+        if c == 10 { break; }
+        if c != 13 {
+            p_mem_write8(buf + n, c);
+            n = n + 1;
+        }
+    }
+    p_mem_write8(buf + n, 0);
+    return n;
+}
+
+// ─── HTTP ─────────────────────────────────────────────────────────────────
+
+// Where another module has asked for the body instead: into its memory
+// (fetch_to_buf, for the browser). 0: the screen, or a file
+pub var fetch_buf: i64 = 0;
+pub var fetch_max: i64 = 0;
+pub var fetch_len: i64 = 0;
+
+// The body's bytes: to the screen (CR left out), or to the stage of the file
+fn fetch_put(c: i64) -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    p_mem_write64(st + S_COUNT, p_mem_read64(st + S_COUNT) + 1);
+    if fetch_buf != 0 {
+        if fetch_len < fetch_max {
+            p_mem_write8(fetch_buf + fetch_len, c);
+            fetch_len = fetch_len + 1;
+        }
+        return 0;
+    }
+    if p_mem_read64(st + S_FLEN) == 0 {
+        if c != 13 { con_putc(c); }
+        return 0;
+    }
+    var held: i64 = p_mem_read64(st + S_STAGE);
+    p_mem_write8(LM_TLS + T_TX + held, c);
+    held = held + 1;
+    if held >= 512 {
+        var r: i64 = 0;
+        if p_mem_read64(st + S_ROFS) == 1 {
+            r = rofs_writer_write(LM_TLS + T_TX, held);
+        } else {
+            r = fat_writer_write(LM_TLS + T_TX, held);
+        }
+        if r != 0 {
+            return tls_why("the volume has no more room (or a write failed)");
+        }
+        held = 0;
+    }
+    p_mem_write64(st + S_STAGE, held);
+    return 0;
+}
+
+// What the stage holds, written out
+fn fetch_flush() -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var held: i64 = p_mem_read64(st + S_STAGE);
+    if p_mem_read64(st + S_FLEN) == 0 || held == 0 { return 0; }
+    var r: i64 = 0;
+    if p_mem_read64(st + S_ROFS) == 1 {
+        r = rofs_writer_write(LM_TLS + T_TX, held);
+    } else {
+        r = fat_writer_write(LM_TLS + T_TX, held);
+    }
+    p_mem_write64(st + S_STAGE, 0);
+    if r != 0 {
+        return tls_why("the volume has no more room (or a write failed)");
+    }
+    return 0;
+}
+
+// The file the body goes to: begun. 0, or -1
+fn fetch_file_begin() -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    p_mem_write64(st + S_STAGE, 0);
+    if p_mem_read64(st + S_FLEN) == 0 { return 0; }
+    if perm_write_ok(st + S_FNAME, p_mem_read64(st + S_FLEN)) == 0 {
+        con_puts("fetch: not allowed for this user to write ");
+        con_putc(10);
+        return -1;
+    }
+    if rofs_mounted() == 1 {
+        p_mem_write64(st + S_ROFS, 1);
+        if rofs_writer_begin(st + S_FNAME, p_mem_read64(st + S_FLEN)) != 0 {
+            return tls_why("the file could not be made on the exFAT volume");
+        }
+        return 0;
+    }
+    p_mem_write64(st + S_ROFS, 0);
+    fat_writer_begin();
+    return 0;
+}
+
+// ... and ended. 0, or -1
+fn fetch_file_end() -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    if p_mem_read64(st + S_FLEN) == 0 { return 0; }
+    if fetch_flush() != 0 {
+        fetch_file_abort();
+        return -1;
+    }
+    if p_mem_read64(st + S_ROFS) == 1 {
+        if rofs_writer_end() != 0 {
+            return tls_why("the file's entry could not be written");
+        }
+        return 0;
+    }
+    var r: i64 = fat_writer_end(st + S_FNAME, p_mem_read64(st + S_FLEN));
+    if r == -2 { return tls_why("the volume is mounted read-only"); }
+    if r == -3 { return tls_why("the name is not one a file can have here"); }
+    if r != 0 {
+        fat_writer_abort();
+        return tls_why("the file's entry could not be written");
+    }
+    return 0;
+}
+
+fn fetch_file_abort() -> void {
+    if p_mem_read64(LM_TLS + T_STATE + S_ROFS) == 1 {
+        rofs_writer_abort();
+    } else {
+        fat_writer_abort();
+    }
+}
+
+// `n` bytes of the body, from where the stream stands. 0, or -1
+fn fetch_copy(n: i64) -> i64 {
+    var i: i64 = 0;
+    while i < n {
+        var c: i64 = tls_get_byte();
+        if c < 0 {
+            return tls_why("the stream ended before the body's end");
+        }
+        if fetch_put(c) != 0 { return -1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// A header's value (`at` is after the colon) as a number
+fn fetch_header_number(at: i64) -> i64 {
+    while p_mem_read8(at) == 32 {
+        at = at + 1;
+    }
+    return tls_number(at);
+}
+
+// One request answered (S_STATUS, and S_LOCATION if it sends us on): 0, or -1
+fn fetch_once(path: i64, plen: i64) -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var buf: i64 = LM_TLS + T_HS;
+    // The request
+    var p: i64 = buf;
+    var part: i64 = "GET " as i64;
+    p = p + fetch_text(part, p);
+    cr_copy(path, p, plen);
+    p = p + plen;
+    part = " HTTP/1.1\r\nHost: " as i64;
+    p = p + fetch_text(part, p);
+    cr_copy(st + S_HOST, p, p_mem_read64(st + S_HOSTLEN));
+    p = p + p_mem_read64(st + S_HOSTLEN);
+    if p_mem_read64(st + S_HOSTLEN) == 0 {
+        // An address: as text
+        p = p + fetch_ip_text(st + S_IP, p);
+    }
+    if p_mem_read64(st + S_PORT) != 443 {
+        p_mem_write8(p, 58);
+        p = p + 1 + fetch_number(p_mem_read64(st + S_PORT), p + 1);
+    }
+    part = "\r\nUser-Agent: FidesOS/1.0\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n" as i64;
+    p = p + fetch_text(part, p);
+    if tls_send_record(23, buf, p - buf) != 0 { return -1; }
+    // The status line
+    var n: i64 = tls_line(buf, 2048);
+    if n < 0 { return tls_why("no answer came (or it would not open)"); }
+    if n < 12 || p_mem_read8(buf + 8) != 32 {
+        return tls_why("what came back is not HTTP");
+    }
+    p_mem_write64(st + S_STATUS, tls_number(buf + 9));
+    con_puts("HTTP ");
+    print_dec(p_mem_read64(st + S_STATUS));
+    con_putc(32);
+    con_putz(buf + 13);
+    con_putc(10);
+    // The headers
+    p_mem_write64(st + S_CHUNKED, 0);
+    p_mem_write64(st + S_LENGTH, -1);
+    p_mem_write64(st + S_LOCLEN, 0);
+    while 1 == 1 {
+        n = tls_line(buf, 2048);
+        if n < 0 { return tls_why("the headers came cut short"); }
+        if n == 0 { break; }
+        if tls_hdr_is(buf, n, "content-length" as i64, 14) > 0 {
+            p_mem_write64(st + S_LENGTH, fetch_header_number(buf + tls_hdr_is(buf, n, "content-length" as i64, 14)));
+        }
+        if tls_hdr_is(buf, n, "transfer-encoding" as i64, 17) > 0 {
+            var at: i64 = buf + tls_hdr_is(buf, n, "transfer-encoding" as i64, 17);
+            if fetch_has_word(at, "chunked" as i64, 7) == 1 {
+                p_mem_write64(st + S_CHUNKED, 1);
+            }
+        }
+        if tls_hdr_is(buf, n, "location" as i64, 8) > 0 {
+            var at2: i64 = buf + tls_hdr_is(buf, n, "location" as i64, 8);
+            while p_mem_read8(at2) == 32 { at2 = at2 + 1; }
+            var l: i64 = 0;
+            while p_mem_read8(at2 + l) != 0 && l < 239 {
+                p_mem_write8(st + S_LOCATION + l, p_mem_read8(at2 + l));
+                l = l + 1;
+            }
+            p_mem_write8(st + S_LOCATION + l, 0);
+            p_mem_write64(st + S_LOCLEN, l);
+        }
+    }
+    if p_mem_read64(st + S_STATUS) == 204 || p_mem_read64(st + S_STATUS) == 304 {
+        con_puts("(no body)\n");
+        return 0;
+    }
+    // The body
+    p_mem_write64(st + S_BODY, 1);
+    if fetch_file_begin() != 0 { return -1; }
+    var r: i64 = 0;
+    if p_mem_read64(st + S_CHUNKED) == 1 {
+        while r == 0 {
+            n = tls_line(buf, 128);
+            if n <= 0 {
+                if n < 0 && p_mem_read64(st + S_COUNT) == 0 { r = -1; }
+                break;
+            }
+            var size: i64 = 0;
+            var i: i64 = 0;
+            while i < n && p_mem_read8(buf + i) != 59 {
+                var c: i64 = p_mem_read8(buf + i);
+                if c >= 97 { c = c - 87; } else {
+                    if c >= 65 { c = c - 55; } else { c = c - 48; }
+                }
+                size = size * 16 + c;
+                i = i + 1;
+            }
+            if size == 0 { break; }
+            r = fetch_copy(size);
+            if r == 0 {
+                tls_line(buf, 16);
+            }
+        }
+    } else {
+        var left: i64 = p_mem_read64(st + S_LENGTH);
+        while r == 0 && (left < 0 || left > 0) {
+            var got: i64 = tls_read_some(LM_TLS + T_TX + 600, 4096);
+            if got <= 0 { break; }
+            var i: i64 = 0;
+            while i < got && r == 0 {
+                r = fetch_put(p_mem_read8(LM_TLS + T_TX + 600 + i));
+                i = i + 1;
+            }
+            if left > 0 { left = left - got; }
+        }
+    }
+    p_mem_write64(st + S_BODY, 0);
+    if r != 0 || p_mem_read8(st + S_WHY) != 0 {
+        fetch_file_abort();
+        return -1;
+    }
+    if fetch_file_end() != 0 {
+        fetch_file_abort();
+        return -1;
+    }
+    if p_mem_read64(st + S_FLEN) > 0 {
+        con_puts("fetch: ");
+        print_dec(p_mem_read64(st + S_COUNT));
+        con_puts(" bytes into ");
+        con_putz(st + S_FNAME);
+        con_putc(10);
+    } else {
+        con_puts("\n(fetch: ");
+        print_dec(p_mem_read64(st + S_COUNT));
+        con_puts(" bytes)\n");
+    }
+    return 0;
+}
+
+// A text (up to its 0) copied to `out`: its length
+fn fetch_text(s: i64, out: i64) -> i64 {
+    var i: i64 = 0;
+    while p_mem_read8(s + i) != 0 {
+        p_mem_write8(out + i, p_mem_read8(s + i));
+        i = i + 1;
+    }
+    return i;
+}
+
+// A decimal number at `out`: how many figures
+fn fetch_number(n: i64, out: i64) -> i64 {
+    var digits: i64 = 1;
+    var p: i64 = 10;
+    while p <= n && digits < 18 {
+        digits = digits + 1;
+        p = p * 10;
+    }
+    var i: i64 = digits;
+    while i > 0 {
+        i = i - 1;
+        p_mem_write8(out + i, 48 + (n % 10));
+        n = n / 10;
+    }
+    return digits;
+}
+
+// The address at `ip` (4 bytes) as text at `out`: its length
+fn fetch_ip_text(ip: i64, out: i64) -> i64 {
+    var at: i64 = 0;
+    var i: i64 = 0;
+    while i < 4 {
+        if i > 0 {
+            p_mem_write8(out + at, 46);
+            at = at + 1;
+        }
+        at = at + fetch_number(p_mem_read8(ip + i), out + at);
+        i = i + 1;
+    }
+    return at;
+}
+
+// Whether `buf` (up to its 0) holds the lowercase word `word` (wlen
+// characters), letters' case aside
+fn fetch_has_word(buf: i64, word: i64, wlen: i64) -> i64 {
+    var i: i64 = 0;
+    while p_mem_read8(buf + i) != 0 {
+        var same: i64 = 1;
+        var j: i64 = 0;
+        while j < wlen {
+            var c: i64 = p_mem_read8(buf + i + j);
+            if c >= 65 && c <= 90 { c = c + 32; }
+            if c != p_mem_read8(word + j) { same = 0; }
+            j = j + 1;
+        }
+        if same == 1 { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// A place asked for (host, port, path): S_HOST, S_HOSTLEN, S_PORT, S_IP
+// (4 bytes, as on the wire) and S_IPU (as the network stack holds it), and
+// the path at `path`: its length, or -1 with a line said
+fn fetch_place(url: i64, ulen: i64, path: i64) -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var at: i64 = 0;
+    while at < ulen && p_mem_read8(url + at) == 32 { at = at + 1; }
+    var scheme: i64 = "https://" as i64;
+    var i: i64 = 0;
+    while i < 8 {
+        if at + i >= ulen || p_mem_read8(url + at + i) != p_mem_read8(scheme + i) {
+            con_puts("fetch: only https:// addresses are asked\n");
+            return -1;
+        }
+        i = i + 1;
+    }
+    at = at + 8;
+    var host_at: i64 = at;
+    while at < ulen && p_mem_read8(url + at) != 58 && p_mem_read8(url + at) != 47 && p_mem_read8(url + at) != 32 {
+        at = at + 1;
+    }
+    var hlen: i64 = at - host_at;
+    if hlen == 0 || hlen > 60 {
+        con_puts("fetch: no host in the address\n");
+        return -1;
+    }
+    var port: i64 = 443;
+    if at < ulen && p_mem_read8(url + at) == 58 {
+        port = tls_number(url + at + 1);
+        while at < ulen && p_mem_read8(url + at) != 47 && p_mem_read8(url + at) != 32 { at = at + 1; }
+    }
+    if port < 1 || port > 65535 {
+        con_puts("fetch: the port is not one\n");
+        return -1;
+    }
+    var path_len: i64 = 0;
+    while at + path_len < ulen && p_mem_read8(url + at + path_len) != 32 && path_len < 2000 {
+        p_mem_write8(path + path_len, p_mem_read8(url + at + path_len));
+        path_len = path_len + 1;
+    }
+    if path_len == 0 {
+        p_mem_write8(path, 47);
+        path_len = 1;
+    }
+    p_mem_write64(st + S_PORT, port);
+    p_mem_write64(st + S_HOSTLEN, 0);
+    cr_zero(st + S_HOST, 64);
+    // An address as text is taken as it is; a name is asked of the name server
+    var ip: i64 = ts_parse_ip(url + host_at, hlen);
+    if ip < 0 {
+        cr_copy(url + host_at, st + S_HOST, hlen);
+        p_mem_write64(st + S_HOSTLEN, hlen);
+        if sp_on() == 0 {
+            ip = np_resolve(st + S_HOST, hlen);
+        } else {
+            // Through a proxy (socksproxy.fd): the name is given to it
+            ip = 0;
+        }
+        if ip < 0 {
+            con_puts("fetch: the name was not found (");
+            con_putz(st + S_HOST);
+            con_puts(")\n");
+            return -1;
+        }
+    }
+    p_mem_write8(st + S_IP, (ip >> 24) & 0xFF);
+    p_mem_write8(st + S_IP + 1, (ip >> 16) & 0xFF);
+    p_mem_write8(st + S_IP + 2, (ip >> 8) & 0xFF);
+    p_mem_write8(st + S_IP + 3, ip & 0xFF);
+    p_mem_write64(st + S_IPU, ip);
+    return path_len;
+}
+
+// What went wrong, said
+fn fetch_say_why() -> void {
+    var st: i64 = LM_TLS + T_STATE;
+    con_puts("fetch: ");
+    con_putz(st + S_WHY);
+    con_putc(10);
+    if p_mem_read64(st + S_ALERT) != 0 {
+        con_puts("       (the alert's level and number: ");
+        print_dec(p_mem_read64(st + S_ALERT) >> 8);
+        con_putc(32);
+        print_dec(p_mem_read64(st + S_ALERT) & 0xFF);
+        con_puts(")\n");
+    }
+}
+
+// The page at `path` from the host in the state: connected to, the handshake,
+// one request, the stream closed. 0, or -1 (said)
+fn fetch_get(path: i64, plen: i64) -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    p_mem_write64(st + S_ALERT, 0);
+    var sid: i64 = sp_connect(st + S_HOST, p_mem_read64(st + S_HOSTLEN), p_mem_read64(st + S_IPU), p_mem_read64(st + S_PORT));
+    if sid < 0 {
+        con_puts("fetch: no connection to ");
+        if p_mem_read64(st + S_HOSTLEN) > 0 {
+            con_putz(st + S_HOST);
+        } else {
+            var n: i64 = fetch_ip_text(st + S_IP, LM_TLS + T_HS);
+            p_mem_write8(LM_TLS + T_HS + n, 0);
+            con_putz(LM_TLS + T_HS);
+        }
+        con_putc(10);
+        return -1;
+    }
+    p_mem_write64(st + S_SID, sid);
+    p_mem_write64(st + S_COUNT, 0);
+    var r: i64 = tls_handshake();
+    if r == 0 { r = fetch_once(path, plen); }
+    if r != 0 { fetch_say_why(); }
+    ts_close(sid);
+    return r;
+}
+
+// An address asked for, with the places it sends us to followed (four at
+// most). 0, or -1
+fn fetch_go(url: i64, ulen: i64, hops: i64) -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    // (apart from the state: a path may be two thousand characters)
+    var path: i64 = LM_TLS + T_TX + 12000;
+    var plen: i64 = fetch_place(url, ulen, path);
+    if plen < 0 { return -1; }
+    if fetch_get(path, plen) != 0 { return -1; }
+    var status: i64 = p_mem_read64(st + S_STATUS);
+    if p_mem_read64(st + S_LOCLEN) == 0 { return 0; }
+    if status != 301 && status != 302 && status != 303 && status != 307 && status != 308 { return 0; }
+    var loc: i64 = st + S_LOCATION;
+    if p_mem_read8(loc) == 47 {
+        // The same host, another place
+        con_putc(10);
+        return fetch_get(loc, p_mem_read64(st + S_LOCLEN));
+    }
+    if hops >= 4 {
+        con_puts("fetch: sent on four times already: stopped\n");
+        return -1;
+    }
+    if p_mem_read8(loc) != 104 {
+        con_puts("fetch: sent on to a place that is not https: not followed (");
+        con_putz(loc);
+        con_puts(")\n");
+        return -1;
+    }
+    con_putc(10);
+    return fetch_go(loc, p_mem_read64(st + S_LOCLEN), hops + 1);
+}
+
+// "fetch https://host[:port][/path] [file]": the page on the screen, or its
+// bytes into the file
+pub fn cmd_fetch(input_len: i64) -> void {
+    var st: i64 = LM_TLS + T_STATE;
+    var at: i64 = 5;
+    tls_verbose = 0;
+    if input_len > 6 && p_mem_read8(INPUT_BUF_ADDR + 5) == 118 {
+        // "fetchv": the same, with what the handshake derives printed
+        tls_verbose = 1;
+        p_mem_write8(INPUT_BUF_ADDR + 5, 32);
+    }
+    while at < input_len && p_mem_read8(INPUT_BUF_ADDR + at) == 32 { at = at + 1; }
+    if at >= input_len {
+        con_puts("fetch https://host[:port][/path] [file]   brings a page over TLS 1.3 (ROOTS.PEM holds the certificates trusted)\n");
+        return;
+    }
+    var url: i64 = INPUT_BUF_ADDR + at;
+    var ulen: i64 = 0;
+    while at + ulen < input_len && p_mem_read8(url + ulen) != 32 { ulen = ulen + 1; }
+    var fat: i64 = at + ulen;
+    while fat < input_len && p_mem_read8(INPUT_BUF_ADDR + fat) == 32 { fat = fat + 1; }
+    var flen: i64 = input_len - fat;
+    while flen > 0 && p_mem_read8(INPUT_BUF_ADDR + fat + flen - 1) == 32 { flen = flen - 1; }
+    if flen > 39 {
+        con_puts("fetch: the file's name is too long\n");
+        return;
+    }
+    cr_copy(INPUT_BUF_ADDR + fat, st + S_FNAME, flen);
+    p_mem_write8(st + S_FNAME + flen, 0);
+    p_mem_write64(st + S_FLEN, flen);
+    fetch_go(url, ulen, 0);
+}
+
+
+// ─── Verbose ──────────────────────────────────────────────────────────────
+// With `tls_verbose` set (the command "fetchv ..."), what the handshake
+// derives is printed, to be compared with a server's key log
+
+pub var tls_verbose: i64 = 0;
+
+fn tls_dump(what: str, at: i64, n: i64) -> void {
+    if tls_verbose == 0 { return; }
+    con_puts("  [tls] ");
+    con_puts(what);
+    con_putc(32);
+    var i: i64 = 0;
+    while i < n {
+        print_hex8(p_mem_read8(at + i));
+        i = i + 1;
+    }
+    con_putc(10);
+}
+
+// ─── The tests ────────────────────────────────────────────────────────────
+
+// The vector `v` (a text of hexadecimal digits) decoded at `out`: how many bytes
+fn tv_dec(v: i64, out: i64) -> i64 {
+    var n: i64 = 0;
+    while p_mem_read8(v + n * 2) != 0 {
+        var hi: i64 = p_mem_read8(v + n * 2);
+        var lo: i64 = p_mem_read8(v + n * 2 + 1);
+        if hi >= 97 { hi = hi - 87; } else { hi = hi - 48; }
+        if lo >= 97 { lo = lo - 87; } else { lo = lo - 48; }
+        p_mem_write8(out + n, hi * 16 + lo);
+        n = n + 1;
+    }
+    return n;
+}
+
+// One test: said, and counted
+var tv_pass: i64 = 0;
+var tv_all: i64 = 0;
+
+fn tv_check(name: str, ok: i64) -> void {
+    con_puts("  ");
+    con_puts(name);
+    if ok == 1 {
+        con_puts(": right\n");
+        tv_pass = tv_pass + 1;
+    } else {
+        con_puts(": WRONG\n");
+    }
+    tv_all = tv_all + 1;
+}
+
+// Big numbers: a * b and a^x, modulo m (all eight bytes)
+fn tv_bn(mh: i64, ah: i64, bh: i64, xh: i64, rh: i64, ph: i64) -> i64 {
+    var b: i64 = LM_TLS + T_TX;
+    tv_dec(mh, b);
+    tv_dec(ah, b + 16);
+    tv_dec(bh, b + 32);
+    tv_dec(xh, b + 48);
+    tv_dec(rh, b + 64);
+    tv_dec(ph, b + 80);
+    bn_from_be(b, 8, b + 96);
+    bn_mulmod(b + 16, 8, b + 32, 8, b + 96, 4, b + 112, LM_TLS_BN);
+    var ok: i64 = cr_eq_n(b + 112, b + 64, 8);
+    bn_pow(b + 16, 8, b + 48, 8, b + 96, 4, b + 200, LM_TLS_BN);
+    bn_to_be(b + 200, 4, 8, b + 112);
+    if cr_eq_n(b + 112, b + 80, 8) == 0 { ok = 0; }
+    return ok;
+}
+
+
+// X25519: the secret, the other side's point, what must come out
+fn tv_x(sh: i64, uh: i64, oh: i64) -> i64 {
+    var b: i64 = LM_TLS + T_TX;
+    tv_dec(sh, b);
+    tv_dec(uh, b + 32);
+    tv_dec(oh, b + 64);
+    if x25519(b, b + 32, b + 96, LM_X25519) != 0 { return 0; }
+    return cr_eq_n(b + 96, b + 64, 32);
+}
+
+// AES-128-GCM: sealed, opened again, and a changed tag refused
+fn tv_gcm(kh: i64, vh: i64, ah: i64, ph: i64, ch: i64, th: i64) -> i64 {
+    var b: i64 = LM_TLS + T_TX;
+    var alen: i64 = tv_dec(ah, b + 64);
+    var plen: i64 = tv_dec(ph, b + 432);
+    tv_dec(kh, b);
+    tv_dec(vh, b + 16);
+    tv_dec(ch, b + 256);
+    tv_dec(th, b + 384);
+    // Sealed: the text and the tag must be NIST's
+    cr_copy(b + 432, b + 128, plen);
+    gcm_seal(b, b + 16, b + 64, alen, b + 128, plen, b + 400);
+    var ok: i64 = cr_eq_n(b + 128, b + 256, plen) & cr_eq_n(b + 400, b + 384, 16);
+    // Opened with the tag that came out: the text again
+    if gcm_open(b, b + 16, b + 64, alen, b + 128, plen, b + 400) != 0 { ok = 0; }
+    if cr_eq_n(b + 128, b + 432, plen) == 0 { ok = 0; }
+    // Sealed again, opened with a tag that is wrong: refused, and nothing in the clear
+    gcm_seal(b, b + 16, b + 64, alen, b + 128, plen, b + 400);
+    var tag: i64 = b + 416;
+    cr_copy(b + 400, tag, 16);
+    p_mem_write8(tag, p_mem_read8(tag) ^ 1);
+    if gcm_open(b, b + 16, b + 64, alen, b + 128, plen, tag) == 0 { ok = 0; }
+    if cr_eq_n(b + 128, b + 256, plen) == 0 { ok = 0; }
+    return ok;
+}
+
+// HKDF-Extract: the salt, the secret (ilen bytes), what must come out
+fn tv_hkdf(sh: i64, ih: i64, ilen: i64, oh: i64) -> i64 {
+    var b: i64 = LM_TLS + T_TX;
+    tv_dec(sh, b);
+    tv_dec(ih, b + 32);
+    tv_dec(oh, b + 128);
+    cr_hmac(b, 32, b + 32, ilen, b + 160);
+    return cr_eq_n(b + 160, b + 128, 32);
+}
+
+// HKDF-Expand-Label: the secret, a label as text, a context (ctxlen bytes),
+// what must come out (length bytes)
+fn tv_label(eh: i64, label: i64, labellen: i64, ch: i64, ctxlen: i64, dh: i64, length: i64) -> i64 {
+    var b: i64 = LM_TLS + T_TX;
+    tv_dec(eh, b);
+    tv_dec(ch, b + 32);
+    tv_dec(dh, b + 128);
+    tls_label(b, label, labellen, b + 32, ctxlen, length, b + 160);
+    return cr_eq_n(b + 160, b + 128, length);
+}
+
+// The key schedule of RFC 8448 (its simple 1-RTT handshake), step by step as
+// the client does it: from the shared secret to every secret and key
+fn tv_schedule() -> i64 {
+    var b: i64 = LM_TLS + T_TX;
+    var st: i64 = LM_TLS + T_STATE;
+    tv_dec(k_ikm(), b);
+    tv_dec(k_hs(), b + 64);
+    tv_dec(k_h2(), b + 128);
+    tv_dec(k_chs(), b + 192);
+    tv_dec(k_shs(), b + 256);
+    tv_dec(k_dm(), b + 320);
+    tv_dec(k_master(), b + 384);
+    tv_dec(k_h6(), b + 448);
+    tv_dec(k_caps(), b + 512);
+    tv_dec(k_saps(), b + 576);
+    tv_dec(k_finkey(), b + 640);
+    tv_dec(k_skey(), b + 704);
+    tv_dec(k_siv(), b + 736);
+    tv_dec(k_sckey(), b + 768);
+    tv_dec(k_sciv(), b + 800);
+    var w: i64 = b + 2000;
+    var ok: i64 = 1;
+    cr_zero(w, 32);
+    cr_sha_buf(w, 0, w + 32);
+    tls_extract(w, w, w + 64);
+    tls_label(w + 64, "derived" as i64, 7, w + 32, 32, 32, w + 96);
+    tls_extract(w + 96, b, w + 128);
+    ok = ok & cr_eq_n(w + 128, b + 64, 32);
+    tls_label(w + 128, "c hs traffic" as i64, 12, b + 128, 32, 32, w + 160);
+    ok = ok & cr_eq_n(w + 160, b + 192, 32);
+    tls_label(w + 128, "s hs traffic" as i64, 12, b + 128, 32, 32, w + 192);
+    ok = ok & cr_eq_n(w + 192, b + 256, 32);
+    tls_label(w + 192, "finished" as i64, 8, w, 0, 32, w + 224);
+    ok = ok & cr_eq_n(w + 224, b + 640, 32);
+    // (the suite says AES-128-GCM here: keys of 16 bytes)
+    p_mem_write64(st + S_SUITE, 0x1301);
+    tls_traffic(w + 192, w, w + 256, w + 288);
+    ok = ok & cr_eq_n(w + 256, b + 768, 16);
+    ok = ok & cr_eq_n(w + 288, b + 800, 12);
+    tls_label(w + 128, "derived" as i64, 7, w + 32, 32, 32, w + 320);
+    ok = ok & cr_eq_n(w + 320, b + 320, 32);
+    cr_zero(w + 352, 32);
+    tls_extract(w + 320, w + 352, w + 384);
+    ok = ok & cr_eq_n(w + 384, b + 384, 32);
+    tls_label(w + 384, "c ap traffic" as i64, 12, b + 448, 32, 32, w + 416);
+    ok = ok & cr_eq_n(w + 416, b + 512, 32);
+    tls_label(w + 384, "s ap traffic" as i64, 12, b + 448, 32, 32, w + 448);
+    ok = ok & cr_eq_n(w + 448, b + 576, 32);
+    tls_traffic(w + 448, w, w + 480, w + 512);
+    ok = ok & cr_eq_n(w + 480, b + 704, 16);
+    ok = ok & cr_eq_n(w + 512, b + 736, 12);
+    return ok;
+}
+
+// "tls test": each part of the client against vectors made elsewhere
+pub fn cmd_tls_test() -> void {
+    var b: i64 = LM_TLS + T_TX;
+    tv_pass = 0;
+    tv_all = 0;
+    con_puts("The parts of the TLS 1.3 client, against the vectors of kernel/tlsvec.fd:\n");
+    con_puts("Big numbers (a * b and a^x modulo m, three moduli):\n");
+    tv_check("modulus 1", tv_bn(b_m0(), b_a0(), b_b0(), b_x0(), b_r0(), b_p0()));
+    tv_check("modulus 2", tv_bn(b_m1(), b_a1(), b_b1(), b_x1(), b_r1(), b_p1()));
+    tv_check("modulus 3", tv_bn(b_m2(), b_a2(), b_b2(), b_x2(), b_r2(), b_p2()));
+    con_puts("X25519 (RFC 7748's vectors, and keys Python made):\n");
+    tv_check("vector 1", tv_x(x_s0(), x_u0(), x_o0()));
+    tv_check("vector 2", tv_x(x_s1(), x_u1(), x_o1()));
+    tv_check("the base point", tv_x(x_s2(), x_u2(), x_o2()));
+    tv_check("a shared secret", tv_x(x_s3(), x_u3(), x_o3()));
+    tv_check("the same, the other way round", tv_x(x_s4(), x_u4(), x_o4()));
+    tv_dec(x_u9(), b);
+    tv_check("the point that is nothing is refused", 0 - x25519(x_s0(), b, b + 32, LM_X25519));
+    con_puts("AES-128-GCM (FIPS 197, NIST's cases):\n");
+    tv_dec(a_k(), b);
+    tv_dec(a_b(), b + 16);
+    tv_dec(a_c(), b + 32);
+    ag_expand(b, LM_AESGCM + 0x1600);
+    ag_encrypt(LM_AESGCM + 0x1600, b + 16, b + 48);
+    tv_check("one block (FIPS 197)", cr_eq_n(b + 48, b + 32, 16));
+    tv_check("case 1: nothing", tv_gcm(g_k0(), g_v0(), g_a0(), g_p0(), g_c0(), g_t0()));
+    tv_check("case 2: zeroes", tv_gcm(g_k1(), g_v1(), g_a1(), g_p1(), g_c1(), g_t1()));
+    tv_check("case 3: NIST's fourth", tv_gcm(g_k2(), g_v2(), g_a2(), g_p2(), g_c2(), g_t2()));
+    tv_check("case 4: 71 bytes, 5 signed", tv_gcm(g_k3(), g_v3(), g_a3(), g_p3(), g_c3(), g_t3()));
+    con_puts("The key schedule (HKDF: RFC 8448's answers, and OpenSSL's):\n");
+    tv_check("extract, nothing from nothing", tv_hkdf(h_s0(), h_i0(), 32, h_o0()));
+    tv_check("extract, 48 bytes", tv_hkdf(h_s1(), h_i1(), 48, h_o1()));
+    tv_check("label 'derived'", tv_label(h_e0(), h_l0(), 7, h_c0(), 32, h_d0(), 32));
+    tv_check("label 'c hs traffic'", tv_label(h_e1(), h_l1(), 12, h_c1(), 32, h_d1(), 32));
+    tv_check("label 'key'", tv_label(h_e2(), h_l2(), 3, h_c2(), 32, h_d2(), 16));
+    tv_check("label 'iv'", tv_label(h_e3(), h_l3(), 2, h_c3(), 32, h_d3(), 12));
+    tv_check("the key schedule, step by step (RFC 8448)", tv_schedule());
+    con_puts("RSA (a key of 2048 bits; its signatures OpenSSL checked):\n");
+    tv_dec(r_n(), b);
+    var elen: i64 = tv_dec(r_e(), b + 512);
+    tv_dec(r_m(), b + 520);
+    tv_dec(r_p1(), b + 552);
+    tv_dec(r_ps(), b + 808);
+    tv_dec(r_bad(), b + 1064);
+    tv_dec(r_wm(), b + 1320);
+    tv_check("PKCS #1 v1.5", rsa_pkcs1_ok(b, 256, b + 512, elen, b + 552, 256, b + 520));
+    tv_check("v1.5 with one bit changed", 1 - rsa_pkcs1_ok(b, 256, b + 512, elen, b + 1064, 256, b + 520));
+    tv_check("v1.5 of another text", 1 - rsa_pkcs1_ok(b, 256, b + 512, elen, b + 552, 256, b + 1320));
+    tv_check("PSS", rsa_pss_ok(b, 256, b + 512, elen, b + 808, 256, "Fides OS" as i64, 8));
+    tv_check("PSS refuses the v1.5 form", 1 - rsa_pss_ok(b, 256, b + 512, elen, b + 552, 256, "Fides OS" as i64, 8));
+    con_puts("TLS test: ");
+    print_dec(tv_pass);
+    con_puts(" of ");
+    print_dec(tv_all);
+    if tv_pass == tv_all {
+        con_puts(" right\n");
+    } else {
+        con_puts(": some are WRONG\n");
+    }
+}
+
+// ─── For the browser (webget.fd, browser.fd): the body into memory ────────
+
+// The page at `url` fetched as the command fetches it (its redirects
+// followed, its certificates checked), its body into `buf` (at most `max`
+// bytes: what fit is kept). 0, or -1 with the reason said on the console as
+// for the command. The body's length is then fetch_len, and the status of
+// the answer kept is given by fetch_status().
+pub fn fetch_to_buf(url: i64, ulen: i64, buf: i64, max: i64) -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    p_mem_write64(st + S_FLEN, 0);
+    p_mem_write64(st + S_COUNT, 0);
+    p_mem_write64(st + S_STATUS, 0);
+    fetch_buf = buf;
+    fetch_max = max;
+    fetch_len = 0;
+    var r: i64 = fetch_go(url, ulen, 0);
+    fetch_buf = 0;
+    return r;
+}
+
+// The status of the answer whose body was kept (200, 404, ...); 0 when none came
+pub fn fetch_status() -> i64 {
+    return p_mem_read64(LM_TLS + T_STATE + S_STATUS);
+}

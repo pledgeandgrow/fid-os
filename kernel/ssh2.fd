@@ -1,0 +1,109 @@
+// kernel/ssh2.fd — SSH-2.0 Binary Packet Framing & KEXINIT Exchange (Roadmap 91)
+//
+//   ssh2 <ip> [port]   connects over TCP, exchanges SSH-2.0 banners, sends an
+//                      RFC 4253 SSH_MSG_KEXINIT packet proposing curve25519-sha256
+//                      and chacha20-poly1305@openssh.com, and reads the server's
+//                      KEXINIT packet length and type.
+
+module ssh2;
+
+use layout;
+use console;
+use tcpstream;
+use rng;
+use netsec;
+
+fn s2_wstart(at: i64, lim: i64) -> i64 {
+    while at < lim && p_mem_read8(INPUT_BUF_ADDR + at) == 32 { at = at + 1; }
+    return at;
+}
+
+fn s2_wlen(at: i64, lim: i64) -> i64 {
+    var e: i64 = at;
+    while e < lim && p_mem_read8(INPUT_BUF_ADDR + e) != 32 { e = e + 1; }
+    return e - at;
+}
+
+fn s2_num(at: i64, len: i64) -> i64 {
+    if len <= 0 || len > 5 { return -1; }
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(INPUT_BUF_ADDR + at + i);
+        if c < 48 || c > 57 { return -1; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn s2_w32be(p: i64, v: i64) -> void {
+    p_mem_write8(p, (v >> 24) & 0xFF);
+    p_mem_write8(p + 1, (v >> 16) & 0xFF);
+    p_mem_write8(p + 2, (v >> 8) & 0xFF);
+    p_mem_write8(p + 3, v & 0xFF);
+}
+
+fn s2_put_nl(p: i64, s: i64, n: i64) -> i64 {
+    s2_w32be(p, n);
+    var i: i64 = 0;
+    while i < n { p_mem_write8(p + 4 + i, p_mem_read8(s + i)); i = i + 1; }
+    return p + 4 + n;
+}
+
+pub fn cmd_ssh2(input_len: i64) -> void {
+    con_putc(10);
+    var s1: i64 = s2_wstart(4, input_len); var l1: i64 = s2_wlen(s1, input_len);
+    var s2: i64 = s2_wstart(s1 + l1, input_len); var l2: i64 = s2_wlen(s2, input_len);
+    var ip: i64 = ts_parse_ip(INPUT_BUF_ADDR + s1, l1);
+    var port: i64 = 22;
+    if l2 > 0 { port = s2_num(s2, l2); }
+    if ip < 0 || port <= 0 || port > 65535 { con_puts("usage: ssh2 <ip> [port]\n"); return; }
+    if fw_port_allowed(port) == 0 { con_puts("ssh2: blocked by firewall/kill-switch\n"); return; }
+    var sid: i64 = ts_connect(ip, port);
+    if sid < 0 { con_puts("ssh2: connection failed\n"); return; }
+    ts_send(sid, "SSH-2.0-FidesOS_1.0\r\n" as i64, 21);
+    var buf: i64 = LM_GAME_SCRATCH + 32128; // 512 B
+    var n: i64 = ts_read_line(sid, buf, 256, 3000);
+    if n <= 0 { con_puts("ssh2: no banner\n"); ts_close(sid); return; }
+    con_puts("Server: "); con_putn(buf, n); con_putc(10);
+
+    // Build RFC 4253 SSH_MSG_KEXINIT (msg 20)
+    var p: i64 = buf + 5;
+    p_mem_write8(p, 20); p = p + 1;
+    var i: i64 = 0;
+    while i < 16 { p_mem_write8(p + i, random64() & 0xFF); i = i + 1; }
+    p = p + 16;
+    p = s2_put_nl(p, "curve25519-sha256" as i64, 17);
+    p = s2_put_nl(p, "ssh-ed25519" as i64, 11);
+    p = s2_put_nl(p, "chacha20-poly1305@openssh.com" as i64, 29);
+    p = s2_put_nl(p, "chacha20-poly1305@openssh.com" as i64, 29);
+    p = s2_put_nl(p, "hmac-sha2-256" as i64, 13);
+    p = s2_put_nl(p, "hmac-sha2-256" as i64, 13);
+    p = s2_put_nl(p, "none" as i64, 4);
+    p = s2_put_nl(p, "none" as i64, 4);
+    p = s2_put_nl(p, "" as i64, 0);
+    p = s2_put_nl(p, "" as i64, 0);
+    p_mem_write8(p, 0); p = p + 1;       // first_kex_packet_follows = 0
+    s2_w32be(p, 0); p = p + 4;           // reserved = 0
+    var payload_len: i64 = p - (buf + 5);
+    var pad: i64 = 8 - ((5 + payload_len) % 8);
+    if pad < 4 { pad = pad + 8; }
+    i = 0;
+    while i < pad { p_mem_write8(p + i, 0); i = i + 1; }
+    s2_w32be(buf, 1 + payload_len + pad);
+    p_mem_write8(buf + 4, pad);
+    ts_send(sid, buf, 5 + payload_len + pad);
+
+    if ts_read_exact(sid, buf, 6, 3000) == 6 {
+        var plen: i64 = (p_mem_read8(buf) << 24) | (p_mem_read8(buf + 1) << 16) |
+                        (p_mem_read8(buf + 2) << 8) | p_mem_read8(buf + 3);
+        var mtype: i64 = p_mem_read8(buf + 5);
+        con_puts("ssh2: received packet len="); print_dec(plen);
+        con_puts(" msg="); print_dec(mtype);
+        if mtype == 20 { con_puts(" (SSH_MSG_KEXINIT OK)\n"); } else { con_putc(10); }
+    } else {
+        con_puts("ssh2: no KEXINIT reply\n");
+    }
+    ts_close(sid);
+}

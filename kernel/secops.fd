@@ -1,0 +1,938 @@
+// kernel/secops.fd — Privacy, Security & Forensics tools (Roadmap 24-30)
+//
+//   ramwipe                      the free pages of memory zeroed (and the scratch
+//                                area, the clipboard): on a machine that goes on.
+//                                What runs at power-off is ramwipe.fd
+//   shred <file>                 the file's own clusters written over where they
+//                                lie (random, then zeros), then the file removed
+//   stripmeta <in.jpg> <out.jpg> strip EXIF/APP1-15 metadata from JPEG
+//   totp <secret>                the code of an authenticator: RFC 6238 with
+//                                HMAC-SHA-1, the secret as the service gave it
+//                                (base32) or as raw letters. Six digits, and
+//                                eight (the RFC's form) below
+//   fim                          SHA-256 of every file of the current folder
+//   fim save                     the same, written to FIM.TXT
+//   fim check                    every file against FIM.TXT: same, changed, new,
+//                                gone
+//   carve <disk> [mb]            files recovered from a disk by their signatures
+//                                (JPEG, PNG, PDF, ZIP) into the current folder:
+//                                CARVE001.JPG and so on. Esc stops
+//   stego <hide|extract> <file> [msg]  LSB steganography
+
+module secops;
+
+use layout;
+use console;
+use fs;
+use vfs;
+use rofs;
+use vm;
+use user;
+use crypt;
+use rng;
+use block;
+use clock;
+use keyboard;
+use ramwipe;
+
+// Scratch of this module (LM_GAME_SCRATCH + ...): 0x5800 SHA-1's eighty words
+// (640 bytes), 0x5B00 the two pads of HMAC (128), 0x5B80 the inner message
+// (64 + 328), 0x5D00 the five words of state and the inner digest, 0x5D80 the
+// clock's stamp (4), 0x5DA0 the counter (8), 0x5DC0 the MAC (20), 0x5E00 the
+// key decoded from base32 (256), 0x6000 a name (256), 0x6100 a context and a
+// digest (256), 0x6200 a list of saved digests (a page of its own)
+const SO_W: i64 = LM_GAME_SCRATCH + 0x5800;
+const SO_PAD: i64 = LM_GAME_SCRATCH + 0x5B00;
+const SO_INNER: i64 = LM_GAME_SCRATCH + 0x5B80;
+const SO_H: i64 = LM_GAME_SCRATCH + 0x5D00;
+const SO_STAMP: i64 = LM_GAME_SCRATCH + 0x5D80;
+const SO_MSG: i64 = LM_GAME_SCRATCH + 0x5DA0;
+const SO_MAC: i64 = LM_GAME_SCRATCH + 0x5DC0;
+const SO_KEY: i64 = LM_GAME_SCRATCH + 0x5E00;
+const SO_NAME: i64 = LM_GAME_SCRATCH + 0x6000;
+
+fn so_wstart(at: i64, lim: i64) -> i64 {
+    while at < lim && p_mem_read8(INPUT_BUF_ADDR + at) == 32 { at = at + 1; }
+    return at;
+}
+
+fn so_wlen(at: i64, lim: i64) -> i64 {
+    var e: i64 = at;
+    while e < lim && p_mem_read8(INPUT_BUF_ADDR + e) != 32 { e = e + 1; }
+    return e - at;
+}
+
+// Whether the word at `at` (its length `len`) is the literal
+fn so_eq(at: i64, len: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while p_mem_read8(lit + i) != 0 {
+        if i >= len { return 0; }
+        if p_mem_read8(at + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    if i != len { return 0; }
+    return 1;
+}
+
+// 24. RAM wipe, on a machine that goes on: the pages that are free (and so
+// may hold what was deleted), the tools' scratch area and the clipboard. The
+// files of the memory filesystem and the shell's lines are kept. Everything
+// the kernel used is wiped at power-off and at reset (ramwipe.fd, acpi.fd).
+pub fn cmd_ramwipe() -> void {
+    con_puts("\nramwipe: the free pages of memory taken, zeroed and given back...\n");
+    con_flush();
+    var pages: i64 = ramwipe_free();
+    con_puts("ramwipe: ");
+    print_dec(pages);
+    con_puts(" pages (4 KB each), the scratch area and the clipboard zeroed. Pages still in use, the memory files and what was typed are not touched.\n");
+}
+
+// 25. The file written over where it lies, then removed. On FAT32 each
+// cluster of its chain is written over whole (fat32_overwrite_cluster); on
+// exFAT and ext4 rofs_write_at writes at the place asked for. So no copy of
+// the file's old bytes is left behind in the clusters it had, which is what
+// a rewrite through a new chain would leave.
+pub fn cmd_shred(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = so_wstart(5, input_len); var l: i64 = so_wlen(s, input_len);
+    if l == 0 { con_puts("usage: shred <file>\n"); return; }
+    if vfs_writable() != 1 { con_puts("shred: mount a writable volume first\n"); return; }
+    user_lock = 1;
+    var k: i64 = fs_lookup(INPUT_BUF_ADDR + s, l);
+    user_lock = 0;
+    if k == FS_NONE { con_puts("shred: file not found\n"); return; }
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    var sz: i64 = p_mem_read64(LM_FS_SIZE);
+    var buf: i64 = vm_alloc_pages(8);
+    if buf == 0 { con_puts("shred: out of memory\n"); return; }
+    var done: i64 = 0;
+    var on_fat: i64 = 0;
+    if p_mem_read8(FAT_INITIALIZED) == 1 && rofs_mounted() == 0 { on_fat = 1; }
+    var pass: i64 = 0;
+    while pass < 2 && done >= 0 {
+        var i: i64 = 0;
+        while i < 32768 {
+            if pass == 0 { p_mem_write8(buf + i, random64() & 0xFF); } else { p_mem_write8(buf + i, 0); }
+            i = i + 1;
+        }
+        if on_fat == 1 {
+            // The chain, cluster by cluster, until its end
+            var c: i64 = ref;
+            var guard: i64 = 0;
+            while c >= 2 && c < 0x0FFFFFF8 && guard < 1048576 {
+                if fat32_overwrite_cluster(c, buf) != 0 { done = -1; break; }
+                c = fat32_read_fat(c);
+                guard = guard + 1;
+            }
+            if done >= 0 { done = guard; }
+        } else {
+            // At the place: in pieces of 32 KB
+            var off: i64 = 0;
+            while off < sz && done >= 0 {
+                var n: i64 = sz - off;
+                if n > 32768 { n = 32768; }
+                var r: i64 = rofs_write_at(ref, off, buf, n);
+                if r != n { done = -1; } else { done = done + 1; }
+                off = off + n;
+            }
+        }
+        pass = pass + 1;
+    }
+    vm_free_page(buf);
+    vm_free_page(buf + 4096);
+    vm_free_page(buf + 8192);
+    vm_free_page(buf + 12288);
+    vm_free_page(buf + 16384);
+    vm_free_page(buf + 20480);
+    vm_free_page(buf + 24576);
+    vm_free_page(buf + 28672);
+    if done < 0 {
+        con_puts("shred: the file could not be written over everywhere; it is left in place\n");
+        return;
+    }
+    user_lock = 1;
+    cmd_rm(INPUT_BUF_ADDR + s, l);
+    user_lock = 0;
+    con_puts("shred: written over with random bytes, then zeros, where it lay, and removed.\n");
+}
+
+// 26. JPEG EXIF / APP1-15 metadata stripper
+pub fn cmd_stripmeta(input_len: i64) -> void {
+    con_putc(10);
+    var s1: i64 = so_wstart(9, input_len); var l1: i64 = so_wlen(s1, input_len);
+    var s2: i64 = so_wstart(s1 + l1, input_len); var l2: i64 = so_wlen(s2, input_len);
+    if l1 == 0 || l2 == 0 { con_puts("usage: stripmeta <in.jpg> <out.jpg>\n"); return; }
+    if vfs_writable() != 1 { con_puts("stripmeta: mount a writable volume first\n"); return; }
+    user_lock = 1;
+    var k: i64 = fs_lookup(INPUT_BUF_ADDR + s1, l1);
+    user_lock = 0;
+    if k == FS_NONE { con_puts("stripmeta: file not found\n"); return; }
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    var sz: i64 = p_mem_read64(LM_FS_SIZE);
+    if sz < 4 || sz > 2097152 { con_puts("stripmeta: unsupported size\n"); return; }
+    var pages: i64 = (sz + 4095) / 4096;
+    var src: i64 = vm_alloc_pages(pages);
+    var dst: i64 = vm_alloc_pages(pages);
+    if src == 0 || dst == 0 { con_puts("stripmeta: out of memory\n"); return; }
+    user_lock = 1;
+    var got: i64 = fs_read_at(k, ref, sz, 0, src, sz);
+    user_lock = 0;
+    if p_mem_read8(src) != 0xFF || p_mem_read8(src + 1) != 0xD8 {
+        con_puts("stripmeta: not a JPEG\n"); return;
+    }
+    p_mem_write8(dst, 0xFF); p_mem_write8(dst + 1, 0xD8);
+    var ip: i64 = 2; var op: i64 = 2;
+    while ip + 4 <= got {
+        if p_mem_read8(src + ip) != 0xFF { break; }
+        var mk: i64 = p_mem_read8(src + ip + 1);
+        if mk == 0xDA {
+            // SOS: copy remainder verbatim
+            while ip < got { p_mem_write8(dst + op, p_mem_read8(src + ip)); ip = ip + 1; op = op + 1; }
+            break;
+        }
+        var seglen: i64 = (p_mem_read8(src + ip + 2) << 8) | p_mem_read8(src + ip + 3);
+        if seglen < 2 || ip + 2 + seglen > got { break; }
+        if mk >= 0xE1 && mk <= 0xEF {
+            // Drop APP1..APP15 (EXIF, XMP, ICC, etc.)
+            ip = ip + 2 + seglen;
+        } else {
+            var j: i64 = 0;
+            while j < 2 + seglen { p_mem_write8(dst + op, p_mem_read8(src + ip + j)); op = op + 1; j = j + 1; }
+            ip = ip + 2 + seglen;
+        }
+    }
+    user_lock = 1;
+    var r: i64 = fs_write_file(INPUT_BUF_ADDR + s2, l2, dst, op);
+    user_lock = 0;
+    if r == 0 { con_puts("stripmeta: wrote "); print_dec(op); con_puts(" B (removed "); print_dec(got - op); con_puts(" B metadata)\n"); }
+    else { con_puts("stripmeta: write failed\n"); }
+}
+
+// ─── SHA-1 and HMAC-SHA-1 (for TOTP: RFC 6238's hash) ─────────────────────
+// The arithmetic of FIPS 180-1, in 32-bit words kept in 64-bit places (every
+// sum masked to 32 bits: nothing overflows). Checked in Python on the same
+// steps: "abc", the empty message, an HMAC against the library's, and the
+// five times of RFC 6238's appendix B.
+
+fn so_rol(x: i64, n: i64) -> i64 {
+    return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF;
+}
+
+// One block of 64 bytes at `blk` into the five words at `h`
+fn so_sha1_block(h: i64, blk: i64) -> void {
+    var t: i64 = 0;
+    while t < 16 {
+        var v: i64 = (p_mem_read8(blk + t * 4) << 24) | (p_mem_read8(blk + t * 4 + 1) << 16) |
+                     (p_mem_read8(blk + t * 4 + 2) << 8) | p_mem_read8(blk + t * 4 + 3);
+        p_mem_write64(SO_W + t * 8, v);
+        t = t + 1;
+    }
+    while t < 80 {
+        var v2: i64 = p_mem_read64(SO_W + (t - 3) * 8) ^ p_mem_read64(SO_W + (t - 8) * 8) ^
+                      p_mem_read64(SO_W + (t - 14) * 8) ^ p_mem_read64(SO_W + (t - 16) * 8);
+        p_mem_write64(SO_W + t * 8, so_rol(v2, 1));
+        t = t + 1;
+    }
+    var a: i64 = p_mem_read64(h);
+    var b: i64 = p_mem_read64(h + 8);
+    var c: i64 = p_mem_read64(h + 16);
+    var d: i64 = p_mem_read64(h + 24);
+    var e: i64 = p_mem_read64(h + 32);
+    t = 0;
+    while t < 80 {
+        var f: i64 = 0;
+        var k: i64 = 0;
+        if t < 20 {
+            f = (b & c) | ((b ^ 0xFFFFFFFF) & d);
+            k = 0x5A827999;
+        } else if t < 40 {
+            f = b ^ c ^ d;
+            k = 0x6ED9EBA1;
+        } else if t < 60 {
+            f = (b & c) | (b & d) | (c & d);
+            k = 0x8F1BBCDC;
+        } else {
+            f = b ^ c ^ d;
+            k = 0xCA62C1D6;
+        }
+        var temp: i64 = (so_rol(a, 5) + f + e + k + p_mem_read64(SO_W + t * 8)) & 0xFFFFFFFF;
+        e = d;
+        d = c;
+        c = so_rol(b, 30);
+        b = a;
+        a = temp;
+        t = t + 1;
+    }
+    p_mem_write64(h, (p_mem_read64(h) + a) & 0xFFFFFFFF);
+    p_mem_write64(h + 8, (p_mem_read64(h + 8) + b) & 0xFFFFFFFF);
+    p_mem_write64(h + 16, (p_mem_read64(h + 16) + c) & 0xFFFFFFFF);
+    p_mem_write64(h + 24, (p_mem_read64(h + 24) + d) & 0xFFFFFFFF);
+    p_mem_write64(h + 32, (p_mem_read64(h + 32) + e) & 0xFFFFFFFF);
+}
+
+// SHA-1 of `len` bytes at `data`: 20 bytes at `out`
+fn so_sha1(data: i64, len: i64, out: i64) -> void {
+    var h: i64 = SO_H;
+    p_mem_write64(h, 0x67452301);
+    p_mem_write64(h + 8, 0xEFCDAB89);
+    p_mem_write64(h + 16, 0x98BADCFE);
+    p_mem_write64(h + 24, 0x10325476);
+    p_mem_write64(h + 32, 0xC3D2E1F0);
+    var at: i64 = 0;
+    while at + 64 <= len {
+        so_sha1_block(h, data + at);
+        at = at + 64;
+    }
+    // The last block (or two): what is left, a 1 bit, zeros, the length in bits
+    var r: i64 = len - at;
+    var last: i64 = SO_KEY + 256;      // 128 bytes, apart from the state
+    var i: i64 = 0;
+    while i < 128 { p_mem_write8(last + i, 0); i = i + 1; }
+    i = 0;
+    while i < r {
+        p_mem_write8(last + i, p_mem_read8(data + at + i));
+        i = i + 1;
+    }
+    p_mem_write8(last + r, 0x80);
+    var bits: i64 = len * 8;
+    var tail: i64 = last;
+    if r >= 56 { tail = last + 64; }
+    i = 0;
+    while i < 8 {
+        p_mem_write8(tail + 56 + i, (bits >> ((7 - i) * 8)) & 0xFF);
+        i = i + 1;
+    }
+    so_sha1_block(h, last);
+    if r >= 56 { so_sha1_block(h, last + 64); }
+    i = 0;
+    while i < 5 {
+        p_mem_write8(out + i * 4, (p_mem_read64(h + i * 8) >> 24) & 0xFF);
+        p_mem_write8(out + i * 4 + 1, (p_mem_read64(h + i * 8) >> 16) & 0xFF);
+        p_mem_write8(out + i * 4 + 2, (p_mem_read64(h + i * 8) >> 8) & 0xFF);
+        p_mem_write8(out + i * 4 + 3, p_mem_read64(h + i * 8) & 0xFF);
+        i = i + 1;
+    }
+}
+
+// HMAC-SHA-1 of a message of at most 320 bytes: 20 bytes at `out`
+fn so_hmac_sha1(key: i64, klen: i64, msg: i64, mlen: i64, out: i64) -> void {
+    var kp: i64 = key;
+    var kl: i64 = klen;
+    if kl > 64 {
+        so_sha1(key, klen, SO_KEY + 256);
+        kp = SO_KEY + 256;
+        kl = 20;
+    }
+    var i: i64 = 0;
+    while i < 64 {
+        var kb: i64 = 0;
+        if i < kl { kb = p_mem_read8(kp + i); }
+        p_mem_write8(SO_PAD + i, kb ^ 0x36);
+        p_mem_write8(SO_PAD + 64 + i, kb ^ 0x5C);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 64 { p_mem_write8(SO_INNER + i, p_mem_read8(SO_PAD + i)); i = i + 1; }
+    i = 0;
+    while i < mlen {
+        p_mem_write8(SO_INNER + 64 + i, p_mem_read8(msg + i));
+        i = i + 1;
+    }
+    so_sha1(SO_INNER, 64 + mlen, SO_H + 48);
+    i = 0;
+    while i < 64 { p_mem_write8(SO_INNER + i, p_mem_read8(SO_PAD + 64 + i)); i = i + 1; }
+    i = 0;
+    while i < 20 {
+        p_mem_write8(SO_INNER + 64 + i, p_mem_read8(SO_H + 48 + i));
+        i = i + 1;
+    }
+    so_sha1(SO_INNER, 84, out);
+}
+
+// The secret as the services give it, in base32 (RFC 4648: A to Z, 2 to 7,
+// "=" at the end), decoded to `out` (256 bytes at most): how many bytes, or
+// -1 when a character is not one of base32
+fn so_b32(text: i64, len: i64, out: i64) -> i64 {
+    var bits: i64 = 0;
+    var value: i64 = 0;
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(text + i);
+        if c == 61 { break; }
+        if c >= 97 && c <= 122 { c = c - 32; }
+        var d: i64 = -1;
+        if c >= 65 && c <= 90 { d = c - 65; }
+        if c >= 50 && c <= 55 { d = c - 50 + 26; }
+        if d < 0 { return -1; }
+        value = (value << 5) | d;
+        bits = bits + 5;
+        if bits >= 8 {
+            bits = bits - 8;
+            if n < 256 {
+                p_mem_write8(out + n, (value >> bits) & 0xFF);
+                n = n + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// 27. TOTP (RFC 6238) with HMAC-SHA-1: what the usual authenticators show.
+// The secret in base32 when it is written in that alphabet and its length
+// is a multiple of eight; else as raw letters. The clock chip's time is
+// taken as UTC.
+pub fn cmd_totp(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = so_wstart(4, input_len); var l: i64 = so_wlen(s, input_len);
+    if l == 0 { con_puts("usage: totp <secret>   (as the service shows it: base32 letters and digits)\n"); return; }
+    clk_stamp(SO_STAMP);
+    var dt: i64 = p_mem_read16(SO_STAMP);
+    var dd: i64 = p_mem_read16(SO_STAMP + 2);
+    var y: i64 = 1980 + ((dd >> 9) & 0x7F);
+    var mo: i64 = (dd >> 5) & 0xF;
+    var day: i64 = dd & 0x1F;
+    var h: i64 = (dt >> 11) & 0x1F;
+    var mi: i64 = (dt >> 5) & 0x3F;
+    var sec: i64 = (dt & 0x1F) * 2;
+    if dd == 0 {
+        con_puts("totp: the clock has no date; the code would be wrong\n");
+        return;
+    }
+    // Days since 1970-01-01, then seconds, then steps of 30
+    var days: i64 = 0;
+    var yr: i64 = 1970;
+    while yr < y {
+        days = days + 365;
+        if ((yr % 4) == 0 && (yr % 100) != 0) || (yr % 400) == 0 { days = days + 1; }
+        yr = yr + 1;
+    }
+    var m: i64 = 1;
+    while m < mo {
+        if m == 2 {
+            if ((y % 4) == 0 && (y % 100) != 0) || (y % 400) == 0 { days = days + 29; }
+            else { days = days + 28; }
+        } else if m == 4 || m == 6 || m == 9 || m == 11 { days = days + 30; }
+        else { days = days + 31; }
+        m = m + 1;
+    }
+    days = days + (day - 1);
+    var step: i64 = (days * 86400 + h * 3600 + mi * 60 + sec) / 30;
+    var i: i64 = 0;
+    while i < 8 { p_mem_write8(SO_MSG + 7 - i, (step >> (i * 8)) & 0xFF); i = i + 1; }
+    // The key
+    var key: i64 = SO_KEY;
+    var klen: i64 = l;
+    var decoded: i64 = so_b32(INPUT_BUF_ADDR + s, l, SO_KEY);
+    if decoded > 0 && (l & 7) == 0 {
+        klen = decoded;
+    } else {
+        i = 0;
+        while i < l && i < 256 { p_mem_write8(SO_KEY + i, p_mem_read8(INPUT_BUF_ADDR + s + i)); i = i + 1; }
+        klen = i;
+    }
+    so_hmac_sha1(key, klen, SO_MSG, 8, SO_MAC);
+    var off: i64 = p_mem_read8(SO_MAC + 19) & 0xF;
+    var bin: i64 = ((p_mem_read8(SO_MAC + off) & 0x7F) << 24) |
+                   (p_mem_read8(SO_MAC + off + 1) << 16) |
+                   (p_mem_read8(SO_MAC + off + 2) << 8) |
+                   p_mem_read8(SO_MAC + off + 3);
+    var code: i64 = bin % 1000000;
+    con_puts("TOTP: ");
+    if code < 100000 { con_putc(48); }
+    if code < 10000 { con_putc(48); }
+    if code < 1000 { con_putc(48); }
+    if code < 100 { con_putc(48); }
+    if code < 10 { con_putc(48); }
+    print_dec(code);
+    con_puts("   (eight digits: ");
+    var code8: i64 = bin % 100000000;
+    var div: i64 = 10000000;
+    while div > 1 {
+        if code8 < div { con_putc(48); }
+        div = div / 10;
+    }
+    print_dec(code8);
+    con_puts(")\n");
+}
+
+// ─── 28. The integrity of a folder's files ────────────────────────────────
+
+// SHA-256 of the file `name` (whole, up to 64 MB): 32 bytes at `dig`, and its
+// size at `size_out`. 0, or -1
+fn so_file_digest(name: i64, nlen: i64, dig: i64, size_out: i64) -> i64 {
+    var page: i64 = vm_alloc_page();
+    if page == 0 { return -1; }
+    var ctx: i64 = LM_GAME_SCRATCH + 0x6100;
+    user_lock = 1;
+    var k: i64 = fs_lookup(name, nlen);
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    var sz: i64 = p_mem_read64(LM_FS_SIZE);
+    p_mem_write64(size_out, sz);
+    var r: i64 = -1;
+    if k != FS_NONE {
+        if sz <= 67108864 {
+            cr_sha_begin(ctx);
+            var off: i64 = 0;
+            while off < sz {
+                var g: i64 = fs_read_at(k, ref, sz, off, page, 4096);
+                if g <= 0 { break; }
+                cr_sha_update(ctx, page, g);
+                off = off + g;
+            }
+            cr_sha_end(ctx, dig);
+            r = 0;
+        }
+    }
+    user_lock = 0;
+    vm_free_page(page);
+    return r;
+}
+
+fn so_hex(p: i64, n: i64, out: i64) -> i64 {
+    var i: i64 = 0;
+    while i < n {
+        var b: i64 = p_mem_read8(p + i);
+        var hi: i64 = b >> 4;
+        var lo: i64 = b & 15;
+        if hi < 10 { p_mem_write8(out + i * 2, 48 + hi); } else { p_mem_write8(out + i * 2, 87 + hi); }
+        if lo < 10 { p_mem_write8(out + i * 2 + 1, 48 + lo); } else { p_mem_write8(out + i * 2 + 1, 87 + lo); }
+        i = i + 1;
+    }
+    return n * 2;
+}
+
+// A digest's 64 characters written at `out` from the bytes at `p`
+fn so_hex64(p: i64, out: i64) -> void {
+    so_hex(p, 32, out);
+}
+
+// `fim`, `fim save`, `fim check`: the files of the current folder hashed
+pub fn cmd_fim(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = so_wstart(3, input_len);
+    var l: i64 = so_wlen(s, input_len);
+    var mode: i64 = 0;
+    if l == 4 && so_eq(s, 4, "save" as i64) == 1 { mode = 1; }
+    if l == 5 && so_eq(s, 5, "check" as i64) == 1 { mode = 2; }
+    var saved: i64 = vm_alloc_page();       // the list of the digests saved
+    if saved == 0 {
+        con_puts("fim: out of memory\n");
+        return;
+    }
+    var saved_len: i64 = 0;
+    var names: i64 = 0;                     // in check: the names seen on disk
+    if mode == 2 {
+        names = vm_alloc_pages(8);
+        user_lock = 1;
+        var ks: i64 = fs_lookup("FIM.TXT" as i64, 7);
+        if ks != FS_NONE && p_mem_read64(LM_FS_SIZE) < 4000 {
+            saved_len = fs_read_at(ks, p_mem_read64(LM_FS_REF), p_mem_read64(LM_FS_SIZE), 0, saved, 4000);
+        }
+        user_lock = 0;
+        if saved_len <= 0 || names == 0 {
+            con_puts("fim check: no FIM.TXT in this folder (fim save makes one)\n");
+            vm_free_page(saved);
+            if names != 0 {
+                var f0: i64 = 0;
+                while f0 < 8 { vm_free_page(names + f0 * 4096); f0 = f0 + 1; }
+            }
+            return;
+        }
+        con_puts("=== Files against FIM.TXT ===\n");
+    } else {
+        con_puts("=== File Integrity Snapshot (SHA-256) ===\n");
+    }
+    var dig: i64 = LM_GAME_SCRATCH + 0x6200;
+    var hex: i64 = LM_GAME_SCRATCH + 0x6240;
+    var name: i64 = SO_NAME;
+    var size_at: i64 = LM_GAME_SCRATCH + 0x6280;
+    var same: i64 = 0;
+    var changed: i64 = 0;
+    var fresh: i64 = 0;
+    user_lock = 1;
+    var ok: i64 = fs_dir_open("." as i64, 1);
+    user_lock = 0;
+    if ok != 0 {
+        con_puts("fim: no volume mounted\n");
+        vm_free_page(saved);
+        if names != 0 {
+            var f1: i64 = 0;
+            while f1 < 8 { vm_free_page(names + f1 * 4096); f1 = f1 + 1; }
+        }
+        return;
+    }
+    var out_len: i64 = 0;
+    while 1 == 1 {
+        user_lock = 1;
+        var n: i64 = fs_dir_next(name);
+        var isd: i64 = fs_entry_dir();
+        user_lock = 0;
+        if n <= 0 { break; }
+        if isd == 0 {
+            if so_eq(name, n, "FIM.TXT" as i64) == 0 {
+                if so_file_digest(name, n, dig, size_at) == 0 {
+                    so_hex64(dig, hex);
+                    var state: i64 = -1;
+                    if mode == 2 {
+                        // Its line in the saved list (-1: not there, so new)
+                        state = -1;
+                        var p: i64 = 0;
+                        while p < saved_len {
+                            var ls: i64 = p;
+                            while p < saved_len && p_mem_read8(saved + p) != 10 { p = p + 1; }
+                            // "digest size name"
+                            var q: i64 = ls + 65;
+                            while q < p && p_mem_read8(saved + q) != 32 { q = q + 1; }
+                            q = q + 1;
+                            if p - q == n {
+                                var same2: i64 = 1;
+                                var j: i64 = 0;
+                                while j < n {
+                                    if p_mem_read8(saved + q + j) != p_mem_read8(name + j) { same2 = 0; break; }
+                                    j = j + 1;
+                                }
+                                if same2 == 1 {
+                                    var j2: i64 = 0;
+                                    state = 0;
+                                    while j2 < 64 {
+                                        if p_mem_read8(saved + ls + j2) != p_mem_read8(hex + j2) { state = 1; break; }
+                                        j2 = j2 + 1;
+                                    }
+                                    p = saved_len;
+                                }
+                            }
+                            if p < saved_len { p = p + 1; }
+                        }
+                        // The name is on the disk: kept, to tell what is gone
+                        var k2: i64 = 0;
+                        while k2 < 32768 - 300 && p_mem_read8(names + k2) != 0 { k2 = k2 + 300; }
+                        var j3: i64 = 0;
+                        while j3 < n && j3 < 250 { p_mem_write8(names + k2 + j3, p_mem_read8(name + j3)); j3 = j3 + 1; }
+                        p_mem_write8(names + k2 + j3, 0);
+                        if state == 0 { same = same + 1; } else if state == 1 { changed = changed + 1; } else { fresh = fresh + 1; }
+                    }
+                    con_putn(hex, 64);
+                    con_puts("  ");
+                    print_dec(p_mem_read64(size_at));
+                    con_puts("  ");
+                    con_putn(name, n);
+                    if mode == 2 {
+                        if state == 0 { con_puts("   same"); }
+                        if state == 1 { con_puts("   CHANGED"); }
+                        if state < 0 { con_puts("   new"); }
+                    }
+                    con_putc(10);
+                    if mode == 1 && out_len < 4000 - 64 - 12 - n - 2 {
+                        out_len = out_len + so_hex(dig, 32, saved + out_len);
+                        p_mem_write8(saved + out_len, 32); out_len = out_len + 1;
+                        var num: i64 = p_mem_read64(size_at);
+                        var digits: i64 = 1;
+                        var pw: i64 = 10;
+                        while pw <= num && digits < 18 { digits = digits + 1; pw = pw * 10; }
+                        var di: i64 = digits;
+                        var v: i64 = num;
+                        while di > 0 {
+                            di = di - 1;
+                            p_mem_write8(saved + out_len + di, 48 + (v % 10));
+                            v = v / 10;
+                        }
+                        out_len = out_len + digits;
+                        p_mem_write8(saved + out_len, 32); out_len = out_len + 1;
+                        var j4: i64 = 0;
+                        while j4 < n { p_mem_write8(saved + out_len, p_mem_read8(name + j4)); out_len = out_len + 1; j4 = j4 + 1; }
+                        p_mem_write8(saved + out_len, 10); out_len = out_len + 1;
+                    }
+                }
+            }
+        }
+    }
+    if mode == 1 {
+        if vfs_writable() == 1 {
+            user_lock = 1;
+            var r: i64 = fs_write_file("FIM.TXT" as i64, 7, saved, out_len);
+            user_lock = 0;
+            if r == 0 { con_puts("fim: the list is in FIM.TXT\n"); } else { con_puts("fim: FIM.TXT could not be written\n"); }
+        } else {
+            con_puts("fim save: the volume is read-only\n");
+        }
+    }
+    if mode == 2 {
+        // The names of the saved list that are not on the disk any more
+        var gone: i64 = 0;
+        var p2: i64 = 0;
+        while p2 < saved_len {
+            var ls2: i64 = p2;
+            while p2 < saved_len && p_mem_read8(saved + p2) != 10 { p2 = p2 + 1; }
+            var q2: i64 = ls2 + 65;
+            while q2 < p2 && p_mem_read8(saved + q2) != 32 { q2 = q2 + 1; }
+            q2 = q2 + 1;
+            var nl: i64 = p2 - q2;
+            var found: i64 = 0;
+            var k3: i64 = 0;
+            while k3 < 32768 - 300 && p_mem_read8(names + k3) != 0 {
+                var m2: i64 = 0;
+                while m2 < nl && p_mem_read8(names + k3 + m2) != 0 { m2 = m2 + 1; }
+                if m2 == nl {
+                    var same3: i64 = 1;
+                    var j5: i64 = 0;
+                    while j5 < nl {
+                        if p_mem_read8(names + k3 + j5) != p_mem_read8(saved + q2 + j5) { same3 = 0; break; }
+                        j5 = j5 + 1;
+                    }
+                    if same3 == 1 { found = 1; }
+                }
+                if found == 1 { k3 = 32768; } else { k3 = k3 + 300; }
+            }
+            if found == 0 {
+                con_puts("GONE      ");
+                con_putn(saved + q2, nl);
+                con_putc(10);
+                gone = gone + 1;
+            }
+            if p2 < saved_len { p2 = p2 + 1; }
+        }
+        con_puts("fim: ");
+        print_dec(same);
+        con_puts(" same, ");
+        print_dec(changed);
+        con_puts(" changed, ");
+        print_dec(fresh);
+        con_puts(" new, ");
+        print_dec(gone);
+        con_puts(" gone\n");
+    }
+    vm_free_page(saved);
+    if names != 0 {
+        var f: i64 = 0;
+        while f < 8 { vm_free_page(names + f * 4096); f = f + 1; }
+    }
+}
+
+// ─── 29. Files recovered from a disk ──────────────────────────────────────
+
+// Whether the `n` bytes at `p` are the ones at `lit`
+fn so_is(p: i64, n: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while i < n {
+        if p_mem_read8(p + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// The first place in the `len` bytes at `buf` where the `n` bytes at `lit`
+// are (the last `back` bytes of what was looked at before are at `buf`
+// minus nothing: the caller looks with an overlap); -1 when not there
+fn so_find(buf: i64, len: i64, lit: i64, n: i64) -> i64 {
+    var i: i64 = 0;
+    while i + n <= len {
+        if so_is(buf + i, n, lit) == 1 { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// The kind of file that begins at `p`: 1 JPEG, 2 PNG, 3 PDF, 4 ZIP, 0 none
+fn so_signature(p: i64) -> i64 {
+    if p_mem_read8(p) == 0xFF && p_mem_read8(p + 1) == 0xD8 && p_mem_read8(p + 2) == 0xFF { return 1; }
+    if p_mem_read8(p) == 0x89 && so_is(p + 1, 3, "PNG" as i64) == 1 { return 2; }
+    if so_is(p, 4, "%PDF" as i64) == 1 { return 3; }
+    if p_mem_read8(p) == 80 && p_mem_read8(p + 1) == 75 && p_mem_read8(p + 2) == 3 && p_mem_read8(p + 3) == 4 { return 4; }
+    return 0;
+}
+
+// Where the end of a file of kind `kind` begins in the `len` bytes at
+// `buf`, or -1: 1 JPEG (FF D9), 2 PNG (IEND), 3 PDF (%%EOF), 4 ZIP (the end
+// of the central directory: PK 05 06)
+fn so_find_end(buf: i64, len: i64, kind: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len {
+        if kind == 1 {
+            if i + 1 < len {
+                if p_mem_read8(buf + i) == 0xFF && p_mem_read8(buf + i + 1) == 0xD9 { return i; }
+            }
+        } else if kind == 2 {
+            if i + 3 < len {
+                if so_is(buf + i, 4, "IEND" as i64) == 1 { return i; }
+            }
+        } else if kind == 3 {
+            if i + 4 < len {
+                if so_is(buf + i, 5, "%%EOF" as i64) == 1 { return i; }
+            }
+        } else {
+            if i + 3 < len {
+                if p_mem_read8(buf + i) == 80 && p_mem_read8(buf + i + 1) == 75 && p_mem_read8(buf + i + 2) == 5 && p_mem_read8(buf + i + 3) == 6 { return i; }
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// How many bytes the end of a file of this kind is long
+fn so_end_len(kind: i64) -> i64 {
+    if kind == 1 { return 2; }
+    if kind == 3 { return 5; }
+    return 4;
+}
+
+fn so_ext(kind: i64) -> i64 {
+    if kind == 1 { return "JPG" as i64; }
+    if kind == 2 { return "PNG" as i64; }
+    if kind == 3 { return "PDF" as i64; }
+    return "ZIP" as i64;
+}
+
+// `carve <disk> [mb]`: the first so many megabytes of a disk (64 unless
+// said) read in pieces of 64 KB, and at every byte where a file begins, by
+// its signature, the file copied out whole as far as its end is found (4 MB
+// at most, 100 files at most) into the current folder as CARVE001.JPG and
+// so on. Esc stops.
+pub fn cmd_carve(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = so_wstart(5, input_len);
+    var d: i64 = -1;
+    if s < input_len {
+        var c: i64 = p_mem_read8(INPUT_BUF_ADDR + s);
+        if c >= 48 && c <= 57 { d = c - 48; }
+    }
+    if d < 0 || d >= blk_count() || blk_kind(d) == 0 { con_puts("usage: carve <disk> [megabytes]\n"); return; }
+    if vfs_writable() != 1 { con_puts("carve: mount a writable volume first (the files go to its current folder)\n"); return; }
+    var mb: i64 = 64;
+    var s2: i64 = so_wstart(s + 1, input_len);
+    if s2 < input_len {
+        var v: i64 = 0;
+        var i: i64 = s2;
+        while i < input_len && p_mem_read8(INPUT_BUF_ADDR + i) >= 48 && p_mem_read8(INPUT_BUF_ADDR + i) <= 57 {
+            v = v * 10 + p_mem_read8(INPUT_BUF_ADDR + i) - 48;
+            i = i + 1;
+        }
+        if v >= 1 && v <= 4096 { mb = v; }
+    }
+    var lim: i64 = mb * 2048;
+    if lim > blk_blocks(d) { lim = blk_blocks(d); }
+    var chunk: i64 = vm_alloc_pages(16);      // 64 KB: 128 sectors at a time
+    var sec: i64 = vm_alloc_page();
+    var out: i64 = vm_alloc_pages(256);       // 1 MB for a file being recovered
+    if chunk == 0 || sec == 0 || out == 0 {
+        con_puts("carve: out of memory\n");
+        return;
+    }
+    con_puts("carve: the first ");
+    print_dec(mb);
+    con_puts(" MB of disk ");
+    print_dec(d);
+    con_puts(", up to 100 files of 1 MB; Esc stops\n");
+    var files: i64 = 0;
+    var lba: i64 = 0;
+    var stop: i64 = 0;
+    while lba < lim && files < 100 && stop == 0 {
+        if kbd_poll_scancode() == 1 { stop = 1; }
+        var want: i64 = 128;
+        if lba + want > lim { want = lim - lba; }
+        var got: i64 = blk_read_many(d, lba, want, chunk);
+        if got <= 0 {
+            lba = lba + want;
+            continue;
+        }
+        var clen: i64 = got * 512;
+        var beyond: i64 = lba + got;          // where the looking goes on after this piece
+        var o: i64 = 0;
+        while o + 8 <= clen && files < 100 && stop == 0 {
+            var kind: i64 = so_signature(chunk + o);
+            if kind == 0 {
+                o = o + 1;
+                continue;
+            }
+            var max_len: i64 = 1048576;
+            var have: i64 = clen - o;
+            if have > max_len { have = max_len; }
+            var i2: i64 = 0;
+            while i2 < have {
+                p_mem_write8(out + i2, p_mem_read8(chunk + o + i2));
+                i2 = i2 + 1;
+            }
+            var at_end: i64 = so_find_end(out, have, kind);
+            var next_lba: i64 = lba + got;
+            // Not in what was read of this piece: on, sector by sector, the
+            // end looked for from a few bytes before the join each time
+            while at_end < 0 && have < max_len && next_lba < lim && stop == 0 {
+                if kbd_poll_scancode() == 1 { stop = 1; }
+                if blk_read(d, next_lba, sec) != 0 { break; }
+                i2 = 0;
+                while i2 < 512 && have < max_len {
+                    p_mem_write8(out + have, p_mem_read8(sec + i2));
+                    have = have + 1;
+                    i2 = i2 + 1;
+                }
+                var from: i64 = have - 516;
+                if from < 0 { from = 0; }
+                var pos: i64 = so_find_end(out + from, have - from, kind);
+                if pos >= 0 { at_end = from + pos; }
+                next_lba = next_lba + 1;
+            }
+            if at_end >= 0 {
+                var flen: i64 = at_end + so_end_len(kind);
+                if kind == 2 { flen = flen + 4; }
+                if kind == 4 {
+                    flen = flen + 18;
+                    if flen + 2 <= have {
+                        flen = flen + 2 + ((p_mem_read8(out + flen) << 8) | p_mem_read8(out + flen + 1));
+                    }
+                }
+                if kind == 3 { flen = flen + 16; }
+                if flen > have { flen = have; }
+                // The name: CARVE, three figures, a dot, the kind's
+                var name: i64 = SO_NAME;
+                var part: i64 = "CARVE" as i64;
+                var np: i64 = 0;
+                while p_mem_read8(part + np) != 0 {
+                    p_mem_write8(name + np, p_mem_read8(part + np));
+                    np = np + 1;
+                }
+                var num: i64 = files + 1;
+                p_mem_write8(name + np, 48 + num / 100);
+                p_mem_write8(name + np + 1, 48 + (num / 10) % 10);
+                p_mem_write8(name + np + 2, 48 + num % 10);
+                p_mem_write8(name + np + 3, 46);
+                var e3: i64 = so_ext(kind);
+                var e4: i64 = 0;
+                while e4 < 3 {
+                    p_mem_write8(name + np + 4 + e4, p_mem_read8(e3 + e4));
+                    e4 = e4 + 1;
+                }
+                p_mem_write8(name + np + 7, 0);
+                user_lock = 1;
+                var r: i64 = fs_write_file(name, np + 7, out, flen);
+                user_lock = 0;
+                files = files + 1;
+                con_putn(name, np + 7);
+                con_puts(": ");
+                print_dec(flen);
+                con_puts(" B");
+                if r != 0 { con_puts(" (not written)"); }
+                con_putc(10);
+                if next_lba <= lba + got {
+                    // It ended in this piece: on from its end
+                    o = o + flen;
+                } else {
+                    beyond = next_lba;
+                    o = clen;
+                }
+            } else {
+                o = o + 1;
+            }
+        }
+        lba = beyond;
+    }
+    var f2: i64 = 0;
+    while f2 < 16 { vm_free_page(chunk + f2 * 4096); f2 = f2 + 1; }
+    f2 = 0;
+    while f2 < 256 { vm_free_page(out + f2 * 4096); f2 = f2 + 1; }
+    vm_free_page(sec);
+    con_puts("carve: ");
+    print_dec(files);
+    con_puts(" file(s) recovered.\n");
+}

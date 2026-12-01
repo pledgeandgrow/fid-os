@@ -27,10 +27,12 @@
 // `usb-storage`): all of it. On a real controller the answers may differ:
 // `usb` says the step and the status it got.
 //
-// It is polled, not interrupted: keyboard.fd and mouse.fd ask for what has
-// arrived whenever they are asked for a key or a move. Each command and
-// each control transfer is waited for in turn. That is slow by the
-// standards of the bus, and it is simple and safe.
+// It is interrupted, not polled, where the controller can say so: each
+// command, each control transfer and each block's transfer is waited for
+// with the processor halted, and the controller's own interrupt ends the
+// wait (keyboard.fd and mouse.fd still ask for what has arrived whenever
+// they are asked for a key or a move, which looks at the event ring). A
+// wait is never longer than a deadline in time.
 //
 // The devices are told apart by their interface class: class 3 (HID),
 // subclass 1 (boot), protocol 1 is a keyboard and protocol 2 a mouse; both
@@ -46,6 +48,8 @@ use layout;
 use console;
 use pci;
 use vm;
+use wait;
+use intr;
 
 // Offsets from the start of the registers
 const XHCI_CAPLEN: i64 = 0x00;       // where the operational registers begin
@@ -63,6 +67,11 @@ const XHCI_PORTSC: i64 = 0x400;      // then 16 bytes for each port: its
                                      // status, and three registers of the
                                      // port's protocols, unused here
 // Offsets from the runtime registers: the first interrupter
+const XHCI_IMAN: i64 = 0x20;          // its "interrupt pending" bit (0;
+                                     // a 1 written clears it) and its
+                                     // "interrupt enable" bit (1)
+const XHCI_IMOD: i64 = 0x24;          // how long it waits between two
+                                     // interrupts (in 250 ns)
 const XHCI_ERSTSZ: i64 = 0x28;
 const XHCI_ERSTBA: i64 = 0x30;
 const XHCI_ERDP: i64 = 0x38;
@@ -120,6 +129,25 @@ pub var x_dev_step: i64 = 0;        // for `usb`: where the last device brought 
 fn x_fail(step: i64) -> i64 {
     x_dev_step = step;
     return 0;
+}
+
+// The controller's interrupt (vector 0x32), a message (MSI) where it can
+// write one, which intr.fd sets up: it ends the waits for its answers
+var x_irq: i64 = 0;                 // how its interrupts come (0: none)
+pub var xhci_irqs: i64 = 0;         // how many came, for `usb`
+const XHCI_WAIT_MS: i64 = 3000;     // an answer, a transfer: at most this
+const XHCI_RESET_MS: i64 = 2000;    // a port's reset: at most this
+const XHCI_START_MS: i64 = 1000;    // the controller's reset and start
+const XHCI_QUICK: i64 = 24;         // how many times a wait looks at once
+
+@interrupt(0x32) fn xhci_irq_handler() -> void {
+    xhci_irqs = xhci_irqs + 1;
+    if x_base != 0 && x_rtsoff != 0 {
+        // Said taken: a 1 in the pending bit clears it. The enable bit is
+        // written with it, as it must be: a 0 there would switch it off
+        p_mem_write32(x_base + x_rtsoff + XHCI_IMAN, 3);
+    }
+    intr_eoi();
 }
 var x_bot: i64 = 0;                 // a page: the blocks a stick is spoken to in
 var x_tag: i64 = 0;                 // the number a stick's commands are told by
@@ -260,11 +288,40 @@ pub fn xhci_poll() -> void {
         }
     }
     // Told where the reading has come to, which says the entries are taken
+    // — with its "busy" bit (8), which the controller set when it wrote
+    // them and waits to see cleared before it sends another interrupt
     if taken > 0 {
         if taken > 256 { taken = 256; }
-        p_mem_write64(x_base + x_rtsoff + XHCI_ERDP, x_evt + x_evt_index * 16);
+        p_mem_write64(x_base + x_rtsoff + XHCI_ERDP, (x_evt + x_evt_index * 16) | 8);
     }
     x_busy = 0;
+}
+
+// Wait for the controller to answer a command (kind 0: x_answered), or to
+// end a transfer (1: x_done): the event ring is looked at a few times at
+// once (most answers come in that time), then after each interrupt — the
+// controller's own, or the timer's — with the processor halted between,
+// never past `ms`. Returns 1 when it came, 0 when the time is over.
+fn x_wait(kind: i64, ms: i64) -> i64 {
+    var dl: i64 = wait_begin(ms);
+    var quick: i64 = 0;
+    var ok: i64 = 0;
+    while ok == 0 && wait_past(dl) == 0 {
+        xhci_poll();
+        var came: i64 = x_done;
+        if kind == 0 { came = x_answered; }
+        if came != 0 {
+            ok = 1;
+        } else if quick < XHCI_QUICK {
+            wait_pause();
+            quick = quick + 1;
+        } else if wait_interrupts_on() == 1 {
+            p_hlt();
+        } else {
+            wait_pause();
+        }
+    }
+    return ok;
 }
 
 // ─── Commands and control transfers ──────────────────────────────────────
@@ -283,13 +340,8 @@ fn x_command(a: i64, b: i64, c: i64, kind: i64, slot: i64) -> i64 {
     x_trb(x_cmd + 16, x_cmd, 0, 0, k | 2 | (TRB_LINK << 10));
     x_answered = 0;
     p_mem_write32(x_bell(0), 0);
-    var tries: i64 = 0;
-    while x_answered == 0 && tries < 5000000 {
-        xhci_poll();
-        tries = tries + 1;
-    }
     x_cmd_cycle = x_cmd_cycle ^ 1;
-    if x_answered == 0 { return 0xFF; }
+    if x_wait(0, XHCI_WAIT_MS) == 0 { return 0xFF; }
     return (x_ev2 >> 24) & 0xFF;
 }
 
@@ -348,12 +400,7 @@ fn x_control(slot: i64, s0: i64, s1: i64, buf: i64, len: i64, from_device: i64) 
     x_done = 0;
     // Rung by the endpoint's number: the control endpoint is 1
     p_mem_write32(x_bell(slot), 1);
-    var tries: i64 = 0;
-    while x_done == 0 && tries < 5000000 {
-        xhci_poll();
-        tries = tries + 1;
-    }
-    if x_done == 0 { return 0xFF; }
+    if x_wait(1, XHCI_WAIT_MS) == 0 { return 0xFF; }
     return x_code;
 }
 
@@ -397,12 +444,12 @@ fn x_device(port: i64, route: i64, tier: i64) -> i64 {
         // Reset the port: asked for, then waited for (its "reset" bit drops
         // and its "reset done" rises); the change is then acknowledged
         p_mem_write32(ps, PORT_PP | PORT_PR);
-        var tries: i64 = 0;
+        var dl: i64 = wait_begin(XHCI_RESET_MS);
         var done: i64 = 0;
-        while tries < 5000000 {
+        while done == 0 && wait_past(dl) == 0 {
             var v: i64 = p_mem_read32(ps);
-            if (v & PORT_PRC) != 0 && (v & PORT_PED) != 0 { done = 1; tries = 5000000; }
-            tries = tries + 1;
+            if (v & PORT_PRC) != 0 && (v & PORT_PED) != 0 { done = 1; }
+            if done == 0 { wait_pause(); }
         }
         p_mem_write32(ps, PORT_PP | PORT_PRC);
         if done == 0 { return 0; }
@@ -744,12 +791,7 @@ fn x_bulk(slot: i64, ring: i64, state: i64, endpoint: i64, buf: i64, len: i64, f
     p_mem_write64(state, p_mem_read64(state) + 1);
     x_done = 0;
     p_mem_write32(x_bell(slot), endpoint);
-    var tries: i64 = 0;
-    while x_done == 0 && tries < 5000000 {
-        xhci_poll();
-        tries = tries + 1;
-    }
-    if x_done == 0 { return -1; }
+    if x_wait(1, XHCI_WAIT_MS) == 0 { return -1; }
     // A whole transfer, or a short one, went well
     if x_code != CC_SUCCESS && x_code != CC_SHORT { return -1; }
     return 0;
@@ -882,6 +924,13 @@ pub fn usb_storage_write(unit: i64, lba: i64, buf: i64) -> i64 {
     return x_stor_rw(unit, lba, 1, buf, 0);
 }
 
+// Several blocks written from buf, at most 64: the number written, or -1
+pub fn usb_storage_write_many(unit: i64, lba: i64, count: i64, buf: i64) -> i64 {
+    if count < 1 || count > 64 { return -1; }
+    if x_stor_rw(unit, lba, count, buf, 0) != 0 { return -1; }
+    return count;
+}
+
 // ─── Start ───────────────────────────────────────────────────────────────
 
 // Find the controller, start it, and bring up what is on its ports.
@@ -934,19 +983,49 @@ pub fn xhci_init() -> i64 {
     x_dboff = p_mem_read32(x_base + XHCI_DBOFF);
     x_rtsoff = p_mem_read32(x_base + XHCI_RTSOFF);
     var hcs2: i64 = p_mem_read32(x_base + XHCI_HCSP2);
-    var scratch: i64 = ((hcs2 >> 27) & 0x1F) * 4 + ((hcs2 >> 16) & 0x1F);
+    var scratch: i64 = (((hcs2 >> 21) & 0x1F) << 5) | ((hcs2 >> 27) & 0x1F);
     if x_ports < 1 || x_ports > 255 { x_why = 3; return -1; }
 
-    // Stop it, and reset it: waited for until it is not busy (bit 11) and
-    // has come to rest (bit 0)
+    // BIOS/OS Legacy Handoff (xHCI Extended Capabilities, Cap ID 1 = USBLEGSUP)
+    var hccp1: i64 = p_mem_read32(x_base + 0x10);
+    var xecp: i64 = ((hccp1 >> 16) & 0xFFFF) * 4;
+    if xecp != 0 {
+        var off: i64 = xecp;
+        var guard: i64 = 0;
+        while off != 0 && guard < 32 {
+            var cap: i64 = p_mem_read32(x_base + off);
+            if (cap & 0xFF) == 1 {
+                if (cap & 0x10000) != 0 {
+                    // Request OS ownership (bit 24) and wait for BIOS (bit 16) to clear
+                    p_mem_write32(x_base + off, cap | 0x01000000);
+                    var hdl: i64 = wait_begin(1000);
+                    while (p_mem_read32(x_base + off) & 0x10000) != 0 && wait_past(hdl) == 0 {
+                        wait_pause();
+                    }
+                }
+                break;
+            }
+            var nxt: i64 = ((cap >> 8) & 0xFF) * 4;
+            if nxt == 0 { break; }
+            off = off + nxt;
+            guard = guard + 1;
+        }
+    }
+
+    // Stop it, wait for HCH (bit 0 = 1), then reset it (HCRST) and wait until
+    // CNR (bit 11) clears and HCH (bit 0) is set
     p_mem_write32(x_op(XHCI_USBCMD), 0);
+    var dl: i64 = wait_begin(XHCI_START_MS);
+    while (p_mem_read32(x_op(XHCI_USBSTS)) & 1) == 0 && wait_past(dl) == 0 {
+        wait_pause();
+    }
     p_mem_write32(x_op(XHCI_USBCMD), 2);
-    var tries: i64 = 0;
+    dl = wait_begin(XHCI_START_MS);
     var still: i64 = 1;
-    while tries < 5000000 {
+    while still == 1 && wait_past(dl) == 0 {
         var st: i64 = p_mem_read32(x_op(XHCI_USBSTS));
-        if (st & 0x801) == 1 { still = 0; tries = 5000000; }
-        tries = tries + 1;
+        if (st & 0x801) == 1 { still = 0; }
+        if still == 1 { wait_pause(); }
     }
     if still == 1 { x_why = 5; return -1; }
     // Pages of 4 KB
@@ -1018,22 +1097,102 @@ pub fn xhci_init() -> i64 {
     p_mem_write32(x_op(XHCI_CONFIG), XHCI_MAX_SLOTS);
     // Go
     p_mem_write32(x_op(XHCI_USBCMD), 1);
-    tries = 0;
+    dl = wait_begin(XHCI_START_MS);
     still = 1;
-    while tries < 5000000 {
-        if (p_mem_read32(x_op(XHCI_USBSTS)) & 1) == 0 { still = 0; tries = 5000000; }
-        tries = tries + 1;
+    while still == 1 && wait_past(dl) == 0 {
+        if (p_mem_read32(x_op(XHCI_USBSTS)) & 1) == 0 { still = 0; }
+        if still == 1 { wait_pause(); }
     }
     if still == 1 { x_why = 6; return -1; }
     xhci_ready = 1;
 
+    // Its interrupts: a message (MSI) to this processor — vector 0x32 —
+    // when the controller can write one, else its line through the I/O
+    // APIC; neither, none (the waits end on the timer's interrupt all the
+    // same). Its interrupter is let through, with a microsecond between two
+    // of its interrupts (IMOD is in units of 250 ns), and the controller as
+    // a whole (USBCMD, bit 2)
+    x_irq = 0;
+    if intr_device_enable(b, d, f, INTR_VEC_XHCI) >= 0 { x_irq = 1; }
+    if x_irq == 1 {
+        p_mem_write32(x_base + x_rtsoff + XHCI_IMOD, 4);
+        p_mem_write32(x_base + x_rtsoff + XHCI_IMAN, 3);
+        p_mem_write32(x_op(XHCI_USBCMD), p_mem_read32(x_op(XHCI_USBCMD)) | 4);
+    }
+
     // What is on the ports
+    x_port_conn = 0;
     var port: i64 = 0;
+    while port < 32 {
+        p_mem_write64(x_tab + 2560 + port * 8, -1);
+        port = port + 1;
+    }
+    port = 0;
     while port < x_ports {
         if (p_mem_read32(x_port(port)) & 1) != 0 {
+            if port < 32 { x_port_conn = x_port_conn | (1 << port); }
+            var prev_st: i64 = xhci_storages;
             x_count(x_device(port, 0, 0));
+            if port < 32 && xhci_storages > prev_st {
+                p_mem_write64(x_tab + 2560 + port * 8, prev_st);
+            }
         }
         port = port + 1;
+    }
+    return 0;
+}
+
+var x_port_conn: i64 = 0;
+
+// Poll root ports for newly attached or removed USB sticks.
+// Returns 100+unit on attach, -(100+unit) on detach, or 0 for no change.
+pub fn xhci_hotplug() -> i64 {
+    if xhci_ready == 0 || x_busy == 1 { return 0; }
+    var lim: i64 = x_ports;
+    if lim > 32 { lim = 32; }
+    var port: i64 = 0;
+    while port < lim {
+        var now: i64 = p_mem_read32(x_port(port)) & 1;
+        var was: i64 = (x_port_conn >> port) & 1;
+        if now == 1 && was == 0 {
+            x_port_conn = x_port_conn | (1 << port);
+            var prev_st: i64 = xhci_storages;
+            x_count(x_device(port, 0, 0));
+            if xhci_storages > prev_st {
+                p_mem_write64(x_tab + 2560 + port * 8, prev_st);
+                return 100 + prev_st;
+            }
+        } else if now == 0 && was == 1 {
+            x_port_conn = x_port_conn & (~(1 << port));
+            var u: i64 = p_mem_read64(x_tab + 2560 + port * 8);
+            if u >= 0 {
+                p_mem_write64(x_tab + 2560 + port * 8, -1);
+                p_mem_write64(x_tab + 2048 + u * 8, 0);
+                return -(100 + u);
+            }
+        }
+        port = port + 1;
+    }
+    return 0;
+}
+
+// Safely stop a USB stick (SCSI START STOP UNIT, LoEj=1, Start=0) and drop its slot.
+pub fn usb_storage_eject(unit: i64) -> i64 {
+    var slot: i64 = x_stor_slot(unit);
+    if slot == 0 { return -1; }
+    var cdb: i64 = x_bot + 64;
+    var i: i64 = 0;
+    while i < 16 { p_mem_write8(cdb + i, 0); i = i + 1; }
+    p_mem_write8(cdb, 0x1B);       // START STOP UNIT
+    p_mem_write8(cdb + 4, 0x02);   // LoEj = 1, Start = 0
+    x_scsi(slot, cdb, 6, x_bot + 128, 0, 1);
+    p_mem_write64(x_tab + 2048 + unit * 8, 0);
+    var p: i64 = 0;
+    while p < 32 {
+        if p_mem_read64(x_tab + 2560 + p * 8) == unit {
+            p_mem_write64(x_tab + 2560 + p * 8, -1);
+        }
+        p = p + 1;
     }
     return 0;
 }
@@ -1138,4 +1297,13 @@ pub fn cmd_xhci() -> void {
     }
     if said == 0 { con_puts(" nothing this driver knows"); }
     con_putc(10);
+    if x_irq == 1 {
+        con_puts("  by interrupt: the controller's own (a message, or its line) end the waits; ");
+        print_dec(xhci_irqs);
+        con_puts(" came so far\n");
+    } else {
+        con_puts("  no interrupt from the controller (why ");
+        print_dec(msi_why);
+        con_puts("): the waits end on the timer's\n");
+    }
 }

@@ -1,0 +1,1326 @@
+// kernel/mp3.fd — MPEG-1 Layer III (MP3) audio decoder and player
+//
+// `mp3 <file>` plays an MPEG-1 Layer III file (mono, stereo, joint-stereo MS,
+// 32 / 44.1 / 48 kHz, any standard bitrate 32..320 kb/s, CBR or VBR, with or
+// without an ID3v2 header). Output is resampled to 48 kHz 16-bit stereo and
+// fed into the HDA stream (hda.fd). Volume/mute keys (Up/Down/+/-/m) and Esc
+// work during playback just as in wav.fd.
+
+module mp3;
+
+use layout;
+use console;
+use fs;
+use hda;
+use keyboard;
+use user;
+use isr;
+use vm;
+use mp3tab;
+
+// ─── Fixed-point math (Q20 for trig/windows, Q16 for audio) ──────────────────
+
+const M_PI_Q20: i64 = 3294199;      // pi * 2^20
+const M_HALF_PI: i64 = 1647099;     // (pi/2) * 2^20
+const M_TWO_PI: i64 = 6588397;      // (2*pi) * 2^20
+const M_Q20: i64 = 1048576;
+
+fn m_cos_q20(ang_in: i64) -> i64 {
+    var a: i64 = ang_in;
+    if a < 0 { a = -a; }
+    a = a % M_TWO_PI;
+    if a > M_PI_Q20 { a = M_TWO_PI - a; }
+    var neg: i64 = 0;
+    if a > M_HALF_PI {
+        a = M_PI_Q20 - a;
+        neg = 1;
+    }
+    // Taylor: 1 - x^2/2 + x^4/24 - x^6/720 + x^8/40320
+    var x2: i64 = (a * a) >> 20;
+    var t2: i64 = x2 / 2;
+    var x4: i64 = (x2 * x2) >> 20;
+    var t4: i64 = x4 / 24;
+    var x6: i64 = (x4 * x2) >> 20;
+    var t6: i64 = x6 / 720;
+    var x8: i64 = (x6 * x2) >> 20;
+    var t8: i64 = x8 / 40320;
+    var r: i64 = M_Q20 - t2 + t4 - t6 + t8;
+    if neg == 1 { return -r; }
+    return r;
+}
+
+fn m_sin_q20(ang: i64) -> i64 {
+    return m_cos_q20(M_HALF_PI - ang);
+}
+
+// Compute |x|^(4/3) in Q16 (x >= 0, up to 8191) via integer Newton cbrt on x^4
+fn m_pow43_q16(x: i64) -> i64 {
+    if x <= 0 { return 0; }
+    if x == 1 { return 65536; }
+    // We want floor(x^(4/3) * 2^16) = cbrt(x^4 * 2^48)
+    // To avoid i64 overflow for large x, compute y = cbrt(x * 2^36) in Q12, then (x * y) << 4
+    // Max x = 8207 -> x * 2^36 < 2^50 (fits easily in signed i64!)
+    var n: i64 = x << 36;
+    // Initial guess: 2^12 * approx_cbrt(x)
+    var g: i64 = 4096;
+    if x >= 8 { g = 8192; }
+    if x >= 64 { g = 16384; }
+    if x >= 512 { g = 32768; }
+    if x >= 4096 { g = 65536; }
+    var i: i64 = 0;
+    while i < 14 {
+        var g2: i64 = g * g;
+        if g2 <= 0 { break; }
+        var ng: i64 = (2 * g + (n / g2)) / 3;
+        if ng == g { break; }
+        g = ng;
+        i = i + 1;
+    }
+    // g = cbrt(x) in Q12; x^(4/3) in Q16 = (x * g) << 4
+    return (x * g) << 4;
+}
+
+// ─── Workspace (48 pages = 192 KB from page pool) ────────────────────────────
+
+const MP3_PAGES: i64 = 48;
+var m_mem: i64 = 0;
+var m_ready: i64 = 0;
+
+// Offsets inside m_mem
+const MO_HUFF: i64 = 0;            // 17 * 512 * 8 = 69632 (to 69632)
+const MO_WIND: i64 = 73728;        // 512 * 8 = 4096
+const MO_CIM18: i64 = 77824;       // 36 * 18 * 8 = 5184
+const MO_CIM6: i64 = 83008;        // 12 * 6 * 8 = 576
+const MO_WLONG: i64 = 83584;       // 36 * 8 = 288
+const MO_WSTART: i64 = 83872;      // 36 * 8 = 288
+const MO_WSHORT: i64 = 84160;      // 12 * 8 = 96
+const MO_WSTOP: i64 = 84256;       // 36 * 8 = 288
+const MO_CSYN: i64 = 86016;        // 32 * 32 * 8 = 8192
+const MO_SSYN: i64 = 94208;        // 32 * 32 * 8 = 8192
+const MO_RES: i64 = 102400;        // 8192 bytes: bit reservoir + main data
+const MO_FBUF: i64 = 110592;       // 8192 bytes: file read buffer
+const MO_XR: i64 = 118784;         // 2 * 576 * 8 = 9216
+const MO_SB: i64 = 128000;         // 2 * 576 * 8 = 9216
+const MO_OLA: i64 = 137216;        // 2 * 32 * 18 * 8 = 9216
+const MO_VC: i64 = 146432;         // 2 * 32 * 16 * 8 = 8192
+const MO_WS: i64 = 154624;         // 2 * 32 * 16 * 8 = 8192
+const MO_PCM: i64 = 162816;        // 1152 * 4 = 4608 (16-bit stereo)
+const MO_OUT: i64 = 167936;        // 4096 (1024 frames @ 48 kHz)
+const MO_SF: i64 = 172032;         // 2 * 40 * 8 = 640 (scalefactors)
+const MO_TEMP: i64 = 172672;       // 576 * 8 = 4608 (reorder scratch)
+const MO_NAME: i64 = 177280;       // 1024 (path scratch)
+
+fn m_hex_nib(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    return 0;
+}
+
+fn m_hex_u8(p: i64) -> i64 {
+    return (m_hex_nib(p_mem_read8(p)) << 4) | m_hex_nib(p_mem_read8(p + 1));
+}
+
+fn m_hex_u16(p: i64) -> i64 {
+    return (m_hex_u8(p) << 8) | m_hex_u8(p + 2);
+}
+
+fn m_hex_i32(p: i64) -> i64 {
+    var v: i64 = (m_hex_u16(p) << 16) | m_hex_u16(p + 4);
+    if v >= 2147483648 { v = v - 4294967296; }
+    return v;
+}
+
+// Build binary tree for unique Huffman table `uid` at MO_HUFF + uid * 4096
+fn m_build_huff(uid: i64) {
+    var base: i64 = m_mem + MO_HUFF + uid * 4096;
+    var i: i64 = 0;
+    while i < 512 {
+        p_mem_write32(base + i * 8, 0);
+        p_mem_write32(base + i * 8 + 4, 0);
+        i = i + 1;
+    }
+    var n: i64 = mp3_tab_count(uid);
+    var hex: i64 = mp3_tab_hex(uid);
+    var next_node: i64 = 1;
+    var sym: i64 = 0;
+    while sym < n {
+        var len: i64 = m_hex_u8(hex + sym * 6);
+        var code: i64 = m_hex_u16(hex + sym * 6 + 2);
+        if len > 0 {
+            var cur: i64 = 0;
+            var b: i64 = len - 1;
+            while b > 0 {
+                var bit: i64 = (code >> b) & 1;
+                var slot: i64 = base + cur * 8 + bit * 4;
+                var ch: i64 = p_mem_read32(slot);
+                if ch == 0 {
+                    ch = next_node;
+                    next_node = next_node + 1;
+                    p_mem_write32(slot, ch);
+                }
+                cur = ch;
+                b = b - 1;
+            }
+            var lbit: i64 = code & 1;
+            // Store leaf as -(sym + 1) in 32-bit two's complement
+            p_mem_write32(base + cur * 8 + lbit * 4, (-(sym + 1)) & 0xFFFFFFFF);
+        }
+        sym = sym + 1;
+    }
+}
+
+fn m_init_tables() -> i64 {
+    if m_ready == 1 { return 0; }
+    if m_mem == 0 {
+        m_mem = vm_alloc_pages(MP3_PAGES);
+        if m_mem == 0 { return -1; }
+    }
+    // 1. Huffman trees (17 unique)
+    var uid: i64 = 0;
+    while uid < 17 {
+        m_build_huff(uid);
+        uid = uid + 1;
+    }
+    // 2. Synthesis window D[512]
+    var p: i64 = 0;
+    while p < 4 {
+        var h: i64 = mp3_win_d_hex(p);
+        var j: i64 = 0;
+        while j < 128 {
+            p_mem_write64(m_mem + MO_WIND + (p * 128 + j) * 8, m_hex_i32(h + j * 8));
+            j = j + 1;
+        }
+        p = p + 1;
+    }
+    // 3. IMDCT-18 cosine table: cos(pi/72 * (2n + 19) * (2k + 1))
+    var n: i64 = 0;
+    while n < 36 {
+        var k: i64 = 0;
+        while k < 18 {
+            var ang: i64 = (M_PI_Q20 * (2 * n + 19) * (2 * k + 1)) / 72;
+            p_mem_write64(m_mem + MO_CIM18 + (n * 18 + k) * 8, m_cos_q20(ang));
+            k = k + 1;
+        }
+        n = n + 1;
+    }
+    // 4. IMDCT-6 cosine table: cos(pi/24 * (2n + 7) * (2k + 1))
+    n = 0;
+    while n < 12 {
+        var k: i64 = 0;
+        while k < 6 {
+            var ang: i64 = (M_PI_Q20 * (2 * n + 7) * (2 * k + 1)) / 24;
+            p_mem_write64(m_mem + MO_CIM6 + (n * 6 + k) * 8, m_cos_q20(ang));
+            k = k + 1;
+        }
+        n = n + 1;
+    }
+    // 5. IMDCT windows (long, start, short, stop) in Q20
+    n = 0;
+    while n < 36 {
+        var wl: i64 = m_sin_q20((M_PI_Q20 * (2 * n + 1)) / 72);
+        p_mem_write64(m_mem + MO_WLONG + n * 8, wl);
+        // Start: 0..17 long, 18..23 1.0, 24..29 short[n-18], 30..35 0
+        var wst: i64 = 0;
+        if n < 18 { wst = wl; }
+        else if n < 24 { wst = M_Q20; }
+        else if n < 30 { wst = m_sin_q20((M_PI_Q20 * (2 * (n - 18) + 1)) / 24); }
+        p_mem_write64(m_mem + MO_WSTART + n * 8, wst);
+        // Stop: 0..5 0, 6..11 short[n-6], 12..17 1.0, 18..35 long
+        var wsp: i64 = 0;
+        if n >= 18 { wsp = wl; }
+        else if n >= 12 { wsp = M_Q20; }
+        else if n >= 6 { wsp = m_sin_q20((M_PI_Q20 * (2 * (n - 6) + 1)) / 24); }
+        p_mem_write64(m_mem + MO_WSTOP + n * 8, wsp);
+        n = n + 1;
+    }
+    n = 0;
+    while n < 12 {
+        p_mem_write64(m_mem + MO_WSHORT + n * 8, m_sin_q20((M_PI_Q20 * (2 * n + 1)) / 24));
+        n = n + 1;
+    }
+    // 6. Synthesis cosine & sine matrices (32 p x 32 k) in Q20
+    var pv: i64 = 0;
+    while pv < 32 {
+        var k: i64 = 0;
+        while k < 32 {
+            var th: i64 = (M_PI_Q20 * (2 * k + 1) * (pv + 16)) / 64;
+            var cv: i64 = m_cos_q20(th);
+            var sv: i64 = m_sin_q20(th);
+            if (k & 1) == 0 { sv = -sv; }
+            p_mem_write64(m_mem + MO_CSYN + (pv * 32 + k) * 8, cv);
+            p_mem_write64(m_mem + MO_SSYN + (pv * 32 + k) * 8, sv);
+            k = k + 1;
+        }
+        pv = pv + 1;
+    }
+    m_ready = 1;
+    return 0;
+}
+
+// ─── ISO 11172-3 lookup tables ───────────────────────────────────────────────
+
+fn m_bitrate(idx: i64) -> i64 {
+    if idx == 1 { return 32000; }
+    if idx == 2 { return 40000; }
+    if idx == 3 { return 48000; }
+    if idx == 4 { return 56000; }
+    if idx == 5 { return 64000; }
+    if idx == 6 { return 80000; }
+    if idx == 7 { return 96000; }
+    if idx == 8 { return 112000; }
+    if idx == 9 { return 128000; }
+    if idx == 10 { return 160000; }
+    if idx == 11 { return 192000; }
+    if idx == 12 { return 224000; }
+    if idx == 13 { return 256000; }
+    if idx == 14 { return 320000; }
+    return 0;
+}
+
+fn m_srate(idx: i64) -> i64 {
+    if idx == 0 { return 44100; }
+    if idx == 1 { return 48000; }
+    if idx == 2 { return 32000; }
+    return 0;
+}
+
+fn m_slen1(c: i64) -> i64 {
+    if c <= 3 { return 0; }
+    if c == 4 || c == 11 || c == 12 || c == 13 { return 3; }
+    if c == 5 || c == 6 || c == 7 { return 1; }
+    if c == 8 || c == 9 || c == 10 { return 2; }
+    if c == 14 || c == 15 { return 4; }
+    return 0;
+}
+
+fn m_slen2(c: i64) -> i64 {
+    if c == 0 || c == 5 { return 0; }
+    if c == 1 || c == 6 || c == 8 { return 1; }
+    if c == 2 || c == 7 || c == 9 || c == 11 { return 2; }
+    if c == 3 || c == 4 || c == 10 || c == 12 || c == 14 || c == 15 { return 3; }
+    if c == 13 { return 4; }
+    return 0;
+}
+
+fn m_pretab(sfb: i64) -> i64 {
+    if sfb < 11 { return 0; }
+    if sfb <= 14 || sfb == 20 { return 1; }
+    if sfb <= 17 { return 2; }
+    if sfb <= 19 { return 3; }
+    return 0;
+}
+
+// Long scalefactor band start index (0..22), by sampling_index (0=44.1, 1=48, 2=32)
+fn m_sfb_long(sfi: i64, b: i64) -> i64 {
+    if b <= 0 { return 0; }
+    if b >= 22 { return 576; }
+    if sfi == 0 {
+        if b == 1 { return 4; } if b == 2 { return 8; } if b == 3 { return 12; }
+        if b == 4 { return 16; } if b == 5 { return 20; } if b == 6 { return 24; }
+        if b == 7 { return 30; } if b == 8 { return 36; } if b == 9 { return 44; }
+        if b == 10 { return 52; } if b == 11 { return 62; } if b == 12 { return 74; }
+        if b == 13 { return 90; } if b == 14 { return 110; } if b == 15 { return 134; }
+        if b == 16 { return 162; } if b == 17 { return 196; } if b == 18 { return 238; }
+        if b == 19 { return 288; } if b == 20 { return 342; } return 418;
+    }
+    if sfi == 1 {
+        if b == 1 { return 4; } if b == 2 { return 8; } if b == 3 { return 12; }
+        if b == 4 { return 16; } if b == 5 { return 20; } if b == 6 { return 24; }
+        if b == 7 { return 30; } if b == 8 { return 36; } if b == 9 { return 42; }
+        if b == 10 { return 50; } if b == 11 { return 60; } if b == 12 { return 72; }
+        if b == 13 { return 88; } if b == 14 { return 106; } if b == 15 { return 128; }
+        if b == 16 { return 156; } if b == 17 { return 190; } if b == 18 { return 230; }
+        if b == 19 { return 276; } if b == 20 { return 330; } return 384;
+    }
+    if b == 1 { return 4; } if b == 2 { return 8; } if b == 3 { return 12; }
+    if b == 4 { return 16; } if b == 5 { return 20; } if b == 6 { return 24; }
+    if b == 7 { return 30; } if b == 8 { return 36; } if b == 9 { return 44; }
+    if b == 10 { return 54; } if b == 11 { return 66; } if b == 12 { return 82; }
+    if b == 13 { return 102; } if b == 14 { return 126; } if b == 15 { return 156; }
+    if b == 16 { return 194; } if b == 17 { return 240; } if b == 18 { return 296; }
+    if b == 19 { return 364; } if b == 20 { return 448; } return 550;
+}
+
+// Short scalefactor band start index per window (0..13), by sampling_index
+fn m_sfb_short(sfi: i64, b: i64) -> i64 {
+    if b <= 0 { return 0; }
+    if b >= 13 { return 192; }
+    if sfi == 0 {
+        if b == 1 { return 4; } if b == 2 { return 8; } if b == 3 { return 12; }
+        if b == 4 { return 16; } if b == 5 { return 22; } if b == 6 { return 30; }
+        if b == 7 { return 40; } if b == 8 { return 52; } if b == 9 { return 66; }
+        if b == 10 { return 84; } if b == 11 { return 106; } return 136;
+    }
+    if sfi == 1 {
+        if b == 1 { return 4; } if b == 2 { return 8; } if b == 3 { return 12; }
+        if b == 4 { return 16; } if b == 5 { return 22; } if b == 6 { return 28; }
+        if b == 7 { return 38; } if b == 8 { return 50; } if b == 9 { return 64; }
+        if b == 10 { return 80; } if b == 11 { return 100; } return 126;
+    }
+    if b == 1 { return 4; } if b == 2 { return 8; } if b == 3 { return 12; }
+    if b == 4 { return 16; } if b == 5 { return 22; } if b == 6 { return 30; }
+    if b == 7 { return 42; } if b == 8 { return 58; } if b == 9 { return 78; }
+    if b == 10 { return 104; } if b == 11 { return 138; } return 180;
+}
+
+// Alias reduction coefficients in Q20
+fn m_cs_q20(i: i64) -> i64 {
+    if i == 0 { return 899147; }
+    if i == 1 { return 924573; }
+    if i == 2 { return 995758; }
+    if i == 3 { return 1031082; }
+    if i == 4 { return 1043876; }
+    if i == 5 { return 1047696; }
+    if i == 6 { return 1048471; }
+    return 1048570;
+}
+
+fn m_ca_q20(i: i64) -> i64 {
+    if i == 0 { return 539489; }
+    if i == 1 { return 494646; }
+    if i == 2 { return 328601; }
+    if i == 3 { return 190750; }
+    if i == 4 { return 99168; }
+    if i == 5 { return 42956; }
+    if i == 6 { return 14889; }
+    return 3880;
+}
+
+// ─── Bitstream reader ────────────────────────────────────────────────────────
+
+var m_bs_buf: i64 = 0;
+var m_bs_bit: i64 = 0;
+var m_bs_end: i64 = 0;
+
+fn m_bs_init(buf: i64, bit_pos: i64, bit_end: i64) {
+    m_bs_buf = buf;
+    m_bs_bit = bit_pos;
+    m_bs_end = bit_end;
+}
+
+fn m_bs_get1() -> i64 {
+    if m_bs_bit >= m_bs_end { m_bs_bit = m_bs_bit + 1; return 0; }
+    var b: i64 = p_mem_read8(m_bs_buf + (m_bs_bit >> 3));
+    var v: i64 = (b >> (7 - (m_bs_bit & 7))) & 1;
+    m_bs_bit = m_bs_bit + 1;
+    return v;
+}
+
+fn m_bs_get(n: i64) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        v = (v << 1) | m_bs_get1();
+        i = i + 1;
+    }
+    return v;
+}
+
+fn m_huff_dec(uid: i64) -> i64 {
+    if uid < 0 { return 0; }
+    var base: i64 = m_mem + MO_HUFF + uid * 4096;
+    var cur: i64 = 0;
+    var steps: i64 = 0;
+    while steps < 24 {
+        var bit: i64 = m_bs_get1();
+        var next: i64 = p_mem_read32(base + cur * 8 + bit * 4);
+        if next >= 2147483648 {
+            // Negative i32 -> leaf -(sym + 1)
+            return (4294967296 - next) - 1;
+        }
+        if next == 0 { return 0; }
+        cur = next;
+        steps = steps + 1;
+    }
+    return 0;
+}
+
+// ─── Granule state & decoding ────────────────────────────────────────────────
+
+// Side info for 2 granules x 2 channels
+var m_scfsi0: i64 = 0;
+var m_scfsi1: i64 = 0;
+
+// Per-(gr, ch) fields stored in small parallel arrays via helpers (4 slots: gr*2 + ch)
+var m_p23_0: i64 = 0; var m_p23_1: i64 = 0; var m_p23_2: i64 = 0; var m_p23_3: i64 = 0;
+var m_bv_0: i64 = 0;  var m_bv_1: i64 = 0;  var m_bv_2: i64 = 0;  var m_bv_3: i64 = 0;
+var m_gg_0: i64 = 0;  var m_gg_1: i64 = 0;  var m_gg_2: i64 = 0;  var m_gg_3: i64 = 0;
+var m_sfc_0: i64 = 0; var m_sfc_1: i64 = 0; var m_sfc_2: i64 = 0; var m_sfc_3: i64 = 0;
+var m_wsf_0: i64 = 0; var m_wsf_1: i64 = 0; var m_wsf_2: i64 = 0; var m_wsf_3: i64 = 0;
+var m_bt_0: i64 = 0;  var m_bt_1: i64 = 0;  var m_bt_2: i64 = 0;  var m_bt_3: i64 = 0;
+var m_mix_0: i64 = 0; var m_mix_1: i64 = 0; var m_mix_2: i64 = 0; var m_mix_3: i64 = 0;
+var m_ts0_0: i64 = 0; var m_ts0_1: i64 = 0; var m_ts0_2: i64 = 0; var m_ts0_3: i64 = 0;
+var m_ts1_0: i64 = 0; var m_ts1_1: i64 = 0; var m_ts1_2: i64 = 0; var m_ts1_3: i64 = 0;
+var m_ts2_0: i64 = 0; var m_ts2_1: i64 = 0; var m_ts2_2: i64 = 0; var m_ts2_3: i64 = 0;
+var m_sbg_0: i64 = 0; var m_sbg_1: i64 = 0; var m_sbg_2: i64 = 0; var m_sbg_3: i64 = 0; // packed 3x3 bits
+var m_r0_0: i64 = 0;  var m_r0_1: i64 = 0;  var m_r0_2: i64 = 0;  var m_r0_3: i64 = 0;
+var m_r1_0: i64 = 0;  var m_r1_1: i64 = 0;  var m_r1_2: i64 = 0;  var m_r1_3: i64 = 0;
+var m_pre_0: i64 = 0; var m_pre_1: i64 = 0; var m_pre_2: i64 = 0; var m_pre_3: i64 = 0;
+var m_sfs_0: i64 = 0; var m_sfs_1: i64 = 0; var m_sfs_2: i64 = 0; var m_sfs_3: i64 = 0;
+var m_c1_0: i64 = 0;  var m_c1_1: i64 = 0;  var m_c1_2: i64 = 0;  var m_c1_3: i64 = 0;
+
+// Active granule-channel unpacked fields
+var m_cur_p23: i64 = 0;
+var m_cur_bv: i64 = 0;
+var m_cur_gg: i64 = 0;
+var m_cur_sfc: i64 = 0;
+var m_cur_wsf: i64 = 0;
+var m_cur_bt: i64 = 0;
+var m_cur_mix: i64 = 0;
+var m_cur_ts0: i64 = 0;
+var m_cur_ts1: i64 = 0;
+var m_cur_ts2: i64 = 0;
+var m_cur_sbg: i64 = 0;
+var m_cur_r0: i64 = 0;
+var m_cur_r1: i64 = 0;
+var m_cur_pre: i64 = 0;
+var m_cur_sfs: i64 = 0;
+var m_cur_c1: i64 = 0;
+
+fn m_store_gr(slot: i64) {
+    if slot == 0 {
+        m_p23_0 = m_cur_p23; m_bv_0 = m_cur_bv; m_gg_0 = m_cur_gg; m_sfc_0 = m_cur_sfc;
+        m_wsf_0 = m_cur_wsf; m_bt_0 = m_cur_bt; m_mix_0 = m_cur_mix;
+        m_ts0_0 = m_cur_ts0; m_ts1_0 = m_cur_ts1; m_ts2_0 = m_cur_ts2;
+        m_sbg_0 = m_cur_sbg; m_r0_0 = m_cur_r0; m_r1_0 = m_cur_r1;
+        m_pre_0 = m_cur_pre; m_sfs_0 = m_cur_sfs; m_c1_0 = m_cur_c1;
+    } else if slot == 1 {
+        m_p23_1 = m_cur_p23; m_bv_1 = m_cur_bv; m_gg_1 = m_cur_gg; m_sfc_1 = m_cur_sfc;
+        m_wsf_1 = m_cur_wsf; m_bt_1 = m_cur_bt; m_mix_1 = m_cur_mix;
+        m_ts0_1 = m_cur_ts0; m_ts1_1 = m_cur_ts1; m_ts2_1 = m_cur_ts2;
+        m_sbg_1 = m_cur_sbg; m_r0_1 = m_cur_r0; m_r1_1 = m_cur_r1;
+        m_pre_1 = m_cur_pre; m_sfs_1 = m_cur_sfs; m_c1_1 = m_cur_c1;
+    } else if slot == 2 {
+        m_p23_2 = m_cur_p23; m_bv_2 = m_cur_bv; m_gg_2 = m_cur_gg; m_sfc_2 = m_cur_sfc;
+        m_wsf_2 = m_cur_wsf; m_bt_2 = m_cur_bt; m_mix_2 = m_cur_mix;
+        m_ts0_2 = m_cur_ts0; m_ts1_2 = m_cur_ts1; m_ts2_2 = m_cur_ts2;
+        m_sbg_2 = m_cur_sbg; m_r0_2 = m_cur_r0; m_r1_2 = m_cur_r1;
+        m_pre_2 = m_cur_pre; m_sfs_2 = m_cur_sfs; m_c1_2 = m_cur_c1;
+    } else {
+        m_p23_3 = m_cur_p23; m_bv_3 = m_cur_bv; m_gg_3 = m_cur_gg; m_sfc_3 = m_cur_sfc;
+        m_wsf_3 = m_cur_wsf; m_bt_3 = m_cur_bt; m_mix_3 = m_cur_mix;
+        m_ts0_3 = m_cur_ts0; m_ts1_3 = m_cur_ts1; m_ts2_3 = m_cur_ts2;
+        m_sbg_3 = m_cur_sbg; m_r0_3 = m_cur_r0; m_r1_3 = m_cur_r1;
+        m_pre_3 = m_cur_pre; m_sfs_3 = m_cur_sfs; m_c1_3 = m_cur_c1;
+    }
+}
+
+fn m_load_gr(slot: i64) {
+    if slot == 0 {
+        m_cur_p23 = m_p23_0; m_cur_bv = m_bv_0; m_cur_gg = m_gg_0; m_cur_sfc = m_sfc_0;
+        m_cur_wsf = m_wsf_0; m_cur_bt = m_bt_0; m_cur_mix = m_mix_0;
+        m_cur_ts0 = m_ts0_0; m_cur_ts1 = m_ts1_0; m_cur_ts2 = m_ts2_0;
+        m_cur_sbg = m_sbg_0; m_cur_r0 = m_r0_0; m_cur_r1 = m_r1_0;
+        m_cur_pre = m_pre_0; m_cur_sfs = m_sfs_0; m_cur_c1 = m_c1_0;
+    } else if slot == 1 {
+        m_cur_p23 = m_p23_1; m_cur_bv = m_bv_1; m_cur_gg = m_gg_1; m_cur_sfc = m_sfc_1;
+        m_cur_wsf = m_wsf_1; m_cur_bt = m_bt_1; m_cur_mix = m_mix_1;
+        m_cur_ts0 = m_ts0_1; m_cur_ts1 = m_ts1_1; m_cur_ts2 = m_ts2_1;
+        m_cur_sbg = m_sbg_1; m_cur_r0 = m_r0_1; m_cur_r1 = m_r1_1;
+        m_cur_pre = m_pre_1; m_cur_sfs = m_sfs_1; m_cur_c1 = m_c1_1;
+    } else if slot == 2 {
+        m_cur_p23 = m_p23_2; m_cur_bv = m_bv_2; m_cur_gg = m_gg_2; m_cur_sfc = m_sfc_2;
+        m_cur_wsf = m_wsf_2; m_cur_bt = m_bt_2; m_cur_mix = m_mix_2;
+        m_cur_ts0 = m_ts0_2; m_cur_ts1 = m_ts1_2; m_cur_ts2 = m_ts2_2;
+        m_cur_sbg = m_sbg_2; m_cur_r0 = m_r0_2; m_cur_r1 = m_r1_2;
+        m_cur_pre = m_pre_2; m_cur_sfs = m_sfs_2; m_cur_c1 = m_c1_2;
+    } else {
+        m_cur_p23 = m_p23_3; m_cur_bv = m_bv_3; m_cur_gg = m_gg_3; m_cur_sfc = m_sfc_3;
+        m_cur_wsf = m_wsf_3; m_cur_bt = m_bt_3; m_cur_mix = m_mix_3;
+        m_cur_ts0 = m_ts0_3; m_cur_ts1 = m_ts1_3; m_cur_ts2 = m_ts2_3;
+        m_cur_sbg = m_sbg_3; m_cur_r0 = m_r0_3; m_cur_r1 = m_r1_3;
+        m_cur_pre = m_pre_3; m_cur_sfs = m_sfs_3; m_cur_c1 = m_c1_3;
+    }
+}
+
+// Scale a Q16 value by 2^(exp4 / 4), where exp4 can be positive or negative
+fn m_scale_pow2_q4(val: i64, exp4: i64) -> i64 {
+    if val == 0 { return 0; }
+    var neg: i64 = 0;
+    var v: i64 = val;
+    if v < 0 { v = -v; neg = 1; }
+    // Floor division by 4
+    var sh: i64 = exp4 >> 2;
+    var rem: i64 = exp4 & 3;
+    // Fractional 2^(rem/4) in Q16: 1.0, 1.189207, 1.414214, 1.681793
+    var mul: i64 = 65536;
+    if rem == 1 { mul = 77936; }
+    else if rem == 2 { mul = 92682; }
+    else if rem == 3 { mul = 110218; }
+    v = (v * mul) >> 16;
+    if sh > 0 {
+        if sh > 30 { v = 0; } else { v = v << sh; }
+    } else if sh < 0 {
+        var rsh: i64 = -sh;
+        if rsh > 50 { v = 0; } else { v = v >> rsh; }
+    }
+    if neg == 1 { return -v; }
+    return v;
+}
+
+// Decode scalefactors for (gr, ch) into m_mem + MO_SF + ch * 320
+fn m_read_sf(gr: i64, ch: i64) {
+    var sf_base: i64 = m_mem + MO_SF + ch * 320;
+    var sl1: i64 = m_slen1(m_cur_sfc);
+    var sl2: i64 = m_slen2(m_cur_sfc);
+    var scfsi: i64 = m_scfsi0;
+    if ch == 1 { scfsi = m_scfsi1; }
+    if m_cur_wsf == 1 && m_cur_bt == 2 {
+        if m_cur_mix == 1 {
+            var b: i64 = 0;
+            while b < 8 {
+                p_mem_write64(sf_base + b * 8, m_bs_get(sl1));
+                b = b + 1;
+            }
+            b = 3;
+            while b < 12 {
+                var sl: i64 = sl1;
+                if b >= 6 { sl = sl2; }
+                var w: i64 = 0;
+                while w < 3 {
+                    p_mem_write64(sf_base + (b * 3 + w) * 8, m_bs_get(sl));
+                    w = w + 1;
+                }
+                b = b + 1;
+            }
+        } else {
+            var b: i64 = 0;
+            while b < 12 {
+                var sl: i64 = sl1;
+                if b >= 6 { sl = sl2; }
+                var w: i64 = 0;
+                while w < 3 {
+                    p_mem_write64(sf_base + (b * 3 + w) * 8, m_bs_get(sl));
+                    w = w + 1;
+                }
+                b = b + 1;
+            }
+        }
+        return;
+    }
+    // Long / start / stop: 21 bands (0..10 sl1, 11..20 sl2)
+    var b: i64 = 0;
+    while b < 21 {
+        var sl: i64 = sl1;
+        if b >= 11 { sl = sl2; }
+        var reuse: i64 = 0;
+        if gr == 1 {
+            if b < 6 && ((scfsi >> 3) & 1) == 1 { reuse = 1; }
+            else if b >= 6 && b < 11 && ((scfsi >> 2) & 1) == 1 { reuse = 1; }
+            else if b >= 11 && b < 16 && ((scfsi >> 1) & 1) == 1 { reuse = 1; }
+            else if b >= 16 && (scfsi & 1) == 1 { reuse = 1; }
+        }
+        if reuse == 0 {
+            p_mem_write64(sf_base + b * 8, m_bs_get(sl));
+        }
+        b = b + 1;
+    }
+}
+
+// Decode Huffman + requantize + reorder for (gr, ch) into m_mem + MO_XR + ch * 4608
+fn m_decode_ch(gr: i64, ch: i64, sfi: i64, end_bit: i64) {
+    var xr: i64 = m_mem + MO_XR + ch * 4608;
+    var i: i64 = 0;
+    while i < 576 {
+        p_mem_write64(xr + i * 8, 0);
+        i = i + 1;
+    }
+    var reg1: i64 = 0;
+    var reg2: i64 = 576;
+    if m_cur_wsf == 1 && (m_cur_bt == 2 && m_cur_mix == 0) {
+        reg1 = 36;
+        reg2 = 576;
+    } else if m_cur_wsf == 1 {
+        reg1 = 36;
+        reg2 = 576;
+    } else {
+        reg1 = m_sfb_long(sfi, m_cur_r0 + 1);
+        reg2 = m_sfb_long(sfi, m_cur_r0 + m_cur_r1 + 2);
+    }
+    var bv2: i64 = m_cur_bv * 2;
+    if bv2 > 576 { bv2 = 576; }
+    var idx: i64 = 0;
+    while idx < bv2 {
+        var tab: i64 = m_cur_ts2;
+        if idx < reg1 { tab = m_cur_ts0; }
+        else if idx < reg2 { tab = m_cur_ts1; }
+        var uid: i64 = mp3_tab_uid(tab);
+        if uid >= 0 {
+            var sym: i64 = m_huff_dec(uid);
+            var ys: i64 = mp3_tab_ysize(tab);
+            var x: i64 = sym / ys;
+            var y: i64 = sym % ys;
+            var lin: i64 = mp3_tab_linbits(tab);
+            if x == 15 && lin > 0 { x = x + m_bs_get(lin); }
+            if x != 0 && m_bs_get1() == 1 { x = -x; }
+            if y == 15 && lin > 0 { y = y + m_bs_get(lin); }
+            if y != 0 && m_bs_get1() == 1 { y = -y; }
+            p_mem_write64(xr + idx * 8, x);
+            p_mem_write64(xr + (idx + 1) * 8, y);
+        }
+        idx = idx + 2;
+    }
+    // count1 quadruples
+    var c1uid: i64 = mp3_tab_uid(32 + m_cur_c1);
+    while m_bs_bit < end_bit && idx + 4 <= 576 {
+        var sym: i64 = m_huff_dec(c1uid);
+        var v: i64 = (sym >> 3) & 1;
+        var w: i64 = (sym >> 2) & 1;
+        var x: i64 = (sym >> 1) & 1;
+        var y: i64 = sym & 1;
+        if v != 0 && m_bs_get1() == 1 { v = -1; }
+        if w != 0 && m_bs_get1() == 1 { w = -1; }
+        if x != 0 && m_bs_get1() == 1 { x = -1; }
+        if y != 0 && m_bs_get1() == 1 { y = -1; }
+        p_mem_write64(xr + idx * 8, v);
+        p_mem_write64(xr + (idx + 1) * 8, w);
+        p_mem_write64(xr + (idx + 2) * 8, x);
+        p_mem_write64(xr + (idx + 3) * 8, y);
+        idx = idx + 4;
+    }
+    // Requantize
+    var sf_base: i64 = m_mem + MO_SF + ch * 320;
+    var gg_exp: i64 = m_cur_gg - 210; // in quarter-powers of 2
+    var sf_mul: i64 = 2;              // 0.5 * 4 = 2 quarter-powers
+    if m_cur_sfs == 1 { sf_mul = 4; }
+    if m_cur_wsf == 1 && m_cur_bt == 2 {
+        // Short (or mixed) block: requantize & reorder into m_mem + MO_TEMP, then copy back
+        var tmp: i64 = m_mem + MO_TEMP;
+        var t: i64 = 0;
+        while t < 576 { p_mem_write64(tmp + t * 8, 0); t = t + 1; }
+        var src: i64 = 0;
+        var b0: i64 = 0;
+        if m_cur_mix == 1 {
+            // First 36 lines are long (sfb 0..7)
+            var sfb: i64 = 0;
+            while sfb < 8 {
+                var lo: i64 = m_sfb_long(sfi, sfb);
+                var hi: i64 = m_sfb_long(sfi, sfb + 1);
+                var sf: i64 = p_mem_read64(sf_base + sfb * 8);
+                var exp4: i64 = gg_exp - sf_mul * sf;
+                var l: i64 = lo;
+                while l < hi {
+                    var q: i64 = p_mem_read64(xr + l * 8);
+                    if q != 0 {
+                        var aq: i64 = q;
+                        if aq < 0 { aq = -aq; }
+                        var rv: i64 = m_scale_pow2_q4(m_pow43_q16(aq), exp4);
+                        if q < 0 { rv = -rv; }
+                        p_mem_write64(tmp + l * 8, rv);
+                    }
+                    l = l + 1;
+                }
+                sfb = sfb + 1;
+            }
+            src = 36;
+            b0 = 3;
+        }
+        var b: i64 = b0;
+        while b < 13 {
+            var lo: i64 = m_sfb_short(sfi, b);
+            var hi: i64 = m_sfb_short(sfi, b + 1);
+            var wlen: i64 = hi - lo;
+            var w: i64 = 0;
+            while w < 3 {
+                var sbg: i64 = (m_cur_sbg >> ((2 - w) * 3)) & 7;
+                var sf: i64 = 0;
+                if b < 12 { sf = p_mem_read64(sf_base + (b * 3 + w) * 8); }
+                var exp4: i64 = gg_exp - 8 * sbg - sf_mul * sf;
+                var k: i64 = 0;
+                while k < wlen && src < 576 {
+                    var q: i64 = p_mem_read64(xr + src * 8);
+                    if q != 0 {
+                        var aq: i64 = q;
+                        if aq < 0 { aq = -aq; }
+                        var rv: i64 = m_scale_pow2_q4(m_pow43_q16(aq), exp4);
+                        if q < 0 { rv = -rv; }
+                        var pos: i64 = lo + k;
+                        var sb: i64 = pos / 6;
+                        var ln: i64 = pos % 6;
+                        var dst: i64 = sb * 18 + w * 6 + ln;
+                        if dst < 576 { p_mem_write64(tmp + dst * 8, rv); }
+                    }
+                    src = src + 1;
+                    k = k + 1;
+                }
+                w = w + 1;
+            }
+            b = b + 1;
+        }
+        t = 0;
+        while t < 576 {
+            p_mem_write64(xr + t * 8, p_mem_read64(tmp + t * 8));
+            t = t + 1;
+        }
+    } else {
+        // Long / start / stop
+        var sfb: i64 = 0;
+        while sfb < 22 {
+            var lo: i64 = m_sfb_long(sfi, sfb);
+            var hi: i64 = m_sfb_long(sfi, sfb + 1);
+            var sf: i64 = 0;
+            if sfb < 21 { sf = p_mem_read64(sf_base + sfb * 8); }
+            var pre: i64 = 0;
+            if m_cur_pre == 1 { pre = m_pretab(sfb); }
+            var exp4: i64 = gg_exp - sf_mul * (sf + pre);
+            var l: i64 = lo;
+            while l < hi {
+                var q: i64 = p_mem_read64(xr + l * 8);
+                if q != 0 {
+                    var aq: i64 = q;
+                    if aq < 0 { aq = -aq; }
+                    var rv: i64 = m_scale_pow2_q4(m_pow43_q16(aq), exp4);
+                    if q < 0 { rv = -rv; }
+                    p_mem_write64(xr + l * 8, rv);
+                }
+                l = l + 1;
+            }
+            sfb = sfb + 1;
+        }
+    }
+}
+
+// ─── Alias reduction, IMDCT, and polyphase synthesis ─────────────────────────
+
+fn m_alias_reduce(ch: i64, max_sb: i64) {
+    var xr: i64 = m_mem + MO_XR + ch * 4608;
+    var sb: i64 = 1;
+    while sb < max_sb {
+        var base: i64 = sb * 18;
+        var i: i64 = 0;
+        while i < 8 {
+            var l: i64 = p_mem_read64(xr + (base - 1 - i) * 8);
+            var h: i64 = p_mem_read64(xr + (base + i) * 8);
+            var cs: i64 = m_cs_q20(i);
+            var ca: i64 = m_ca_q20(i);
+            p_mem_write64(xr + (base - 1 - i) * 8, (cs * l + ca * h) >> 20);
+            p_mem_write64(xr + (base + i) * 8, (cs * h - ca * l) >> 20);
+            i = i + 1;
+        }
+        sb = sb + 1;
+    }
+}
+
+fn m_imdct_ch(ch: i64) {
+    var xr: i64 = m_mem + MO_XR + ch * 4608;
+    var sb_out: i64 = m_mem + MO_SB + ch * 4608;
+    var ola: i64 = m_mem + MO_OLA + ch * 4608;
+    var cim18: i64 = m_mem + MO_CIM18;
+    var cim6: i64 = m_mem + MO_CIM6;
+    var tmp: i64 = m_mem + MO_TEMP;
+    var band: i64 = 0;
+    while band < 32 {
+        var is_short: i64 = 0;
+        if m_cur_wsf == 1 && m_cur_bt == 2 {
+            if m_cur_mix == 0 || band >= 2 { is_short = 1; }
+        }
+        var n: i64 = 0;
+        while n < 36 { p_mem_write64(tmp + n * 8, 0); n = n + 1; }
+        if is_short == 1 {
+            var w: i64 = 0;
+            while w < 3 {
+                var off: i64 = 6 + w * 6;
+                var in_base: i64 = xr + (band * 18 + w * 6) * 8;
+                n = 0;
+                while n < 12 {
+                    var s: i64 = 0;
+                    var k: i64 = 0;
+                    while k < 6 {
+                        var xv: i64 = p_mem_read64(in_base + k * 8);
+                        if xv != 0 {
+                            s = s + ((xv * p_mem_read64(cim6 + (n * 6 + k) * 8)) >> 20);
+                        }
+                        k = k + 1;
+                    }
+                    var wv: i64 = p_mem_read64(m_mem + MO_WSHORT + n * 8);
+                    var y: i64 = (s * wv) >> 20;
+                    p_mem_write64(tmp + (off + n) * 8, p_mem_read64(tmp + (off + n) * 8) + y);
+                    n = n + 1;
+                }
+                w = w + 1;
+            }
+        } else {
+            var win: i64 = m_mem + MO_WLONG;
+            if m_cur_wsf == 1 && m_cur_bt == 1 { win = m_mem + MO_WSTART; }
+            else if m_cur_wsf == 1 && m_cur_bt == 3 { win = m_mem + MO_WSTOP; }
+            var in_base: i64 = xr + band * 18 * 8;
+            n = 0;
+            while n < 36 {
+                var s: i64 = 0;
+                var k: i64 = 0;
+                while k < 18 {
+                    var xv: i64 = p_mem_read64(in_base + k * 8);
+                    if xv != 0 {
+                        s = s + ((xv * p_mem_read64(cim18 + (n * 18 + k) * 8)) >> 20);
+                    }
+                    k = k + 1;
+                }
+                var wv: i64 = p_mem_read64(win + n * 8);
+                p_mem_write64(tmp + n * 8, (s * wv) >> 20);
+                n = n + 1;
+            }
+        }
+        // Odd-subband sign alternation + overlap-add
+        var obase: i64 = ola + band * 18 * 8;
+        var sbase: i64 = sb_out + band * 18 * 8;
+        n = 0;
+        while n < 18 {
+            var a: i64 = p_mem_read64(tmp + n * 8);
+            var b: i64 = p_mem_read64(tmp + (18 + n) * 8);
+            if (band & 1) == 1 && (n & 1) == 1 {
+                a = -a;
+                b = -b;
+            }
+            p_mem_write64(sbase + n * 8, a + p_mem_read64(obase + n * 8));
+            p_mem_write64(obase + n * 8, b);
+            n = n + 1;
+        }
+        band = band + 1;
+    }
+}
+
+fn m_clamp16(v: i64) -> i64 {
+    if v > 32767 { return 32767; }
+    if v < -32768 { return -32768; }
+    return v;
+}
+
+// Polyphase synthesis for channel `ch`, writing 576 samples into m_mem + MO_PCM at granule `gr`
+fn m_synth_ch(gr: i64, ch: i64, nch: i64) {
+    var sb_in: i64 = m_mem + MO_SB + ch * 4608;
+    var vc: i64 = m_mem + MO_VC + ch * 4096;
+    var ws: i64 = m_mem + MO_WS + ch * 4096;
+    var csyn: i64 = m_mem + MO_CSYN;
+    var ssyn: i64 = m_mem + MO_SSYN;
+    var wind: i64 = m_mem + MO_WIND;
+    var pcm: i64 = m_mem + MO_PCM + gr * 576 * 4;
+    var t: i64 = 0;
+    while t < 18 {
+        var pv: i64 = 0;
+        while pv < 32 {
+            var c: i64 = 0;
+            var w: i64 = 0;
+            var k: i64 = 0;
+            var row: i64 = pv * 32;
+            while k < 32 {
+                var v: i64 = p_mem_read64(sb_in + (k * 18 + t) * 8);
+                if v != 0 {
+                    c = c + ((v * p_mem_read64(csyn + (row + k) * 8)) >> 20);
+                    w = w + ((v * p_mem_read64(ssyn + (row + k) * 8)) >> 20);
+                }
+                k = k + 1;
+            }
+            // Shift delay line right by 1
+            var vp: i64 = vc + pv * 16 * 8;
+            var wp: i64 = ws + pv * 16 * 8;
+            var j: i64 = 15;
+            while j > 0 {
+                p_mem_write64(vp + j * 8, p_mem_read64(vp + (j - 1) * 8));
+                p_mem_write64(wp + j * 8, p_mem_read64(wp + (j - 1) * 8));
+                j = j - 1;
+            }
+            p_mem_write64(vp, c);
+            p_mem_write64(wp, w);
+            // Dot with D (D is in Q16, vc/ws in Q16; Layer III gain is 0.5 -> >> 17 gives Q15 = 16-bit PCM!)
+            var s: i64 = 0;
+            var i: i64 = 0;
+            while i < 8 {
+                var d0: i64 = p_mem_read64(wind + (64 * i + pv) * 8);
+                var d1: i64 = p_mem_read64(wind + (64 * i + 32 + pv) * 8);
+                var term: i64 = ((d0 * p_mem_read64(vp + (2 * i) * 8)) >> 16) + ((d1 * p_mem_read64(wp + (2 * i + 1) * 8)) >> 16);
+                if (i & 1) == 1 { s = s - term; } else { s = s + term; }
+                i = i + 1;
+            }
+            // s is in Q16; scale by 0.5 -> Q15 (full scale +/- 32768)
+            var smp: i64 = m_clamp16(s >> 2);
+            var out_off: i64 = (t * 32 + pv) * 4;
+            if nch == 1 {
+                p_mem_write16(pcm + out_off, smp & 0xFFFF);
+                p_mem_write16(pcm + out_off + 2, smp & 0xFFFF);
+            } else {
+                p_mem_write16(pcm + out_off + ch * 2, smp & 0xFFFF);
+            }
+            pv = pv + 1;
+        }
+        t = t + 1;
+    }
+}
+
+// ─── Frame decoder & file streaming ──────────────────────────────────────────
+
+var m_kind: i64 = 0;
+var m_ref: i64 = 0;
+var m_size: i64 = 0;
+var m_fpos: i64 = 0;
+var m_fb_len: i64 = 0;
+var m_fb_pos: i64 = 0;
+var m_res_len: i64 = 0;
+var m_rate: i64 = 44100;
+var m_nch: i64 = 2;
+
+fn m_reset_state() {
+    m_res_len = 0;
+    var i: i64 = 0;
+    while i < 2 * 32 * 18 {
+        p_mem_write64(m_mem + MO_OLA + i * 8, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 2 * 32 * 16 {
+        p_mem_write64(m_mem + MO_VC + i * 8, 0);
+        p_mem_write64(m_mem + MO_WS + i * 8, 0);
+        i = i + 1;
+    }
+}
+
+fn m_fill_fbuf() -> i64 {
+    var rem: i64 = m_fb_len - m_fb_pos;
+    if rem > 0 && m_fb_pos > 0 {
+        var i: i64 = 0;
+        while i < rem {
+            p_mem_write8(m_mem + MO_FBUF + i, p_mem_read8(m_mem + MO_FBUF + m_fb_pos + i));
+            i = i + 1;
+        }
+    }
+    m_fb_len = rem;
+    m_fb_pos = 0;
+    if m_fpos >= m_size { return m_fb_len; }
+    var want: i64 = 8192 - m_fb_len;
+    if want > m_size - m_fpos { want = m_size - m_fpos; }
+    if want <= 0 { return m_fb_len; }
+    user_lock = 1;
+    var got: i64 = fs_read_at(m_kind, m_ref, m_size, m_fpos, m_mem + MO_FBUF + m_fb_len, want);
+    user_lock = 0;
+    if got > 0 {
+        m_fpos = m_fpos + got;
+        m_fb_len = m_fb_len + got;
+    }
+    return m_fb_len;
+}
+
+// Decode next MP3 frame into m_mem + MO_PCM (1152 stereo 16-bit samples).
+// Returns 1 on success, 0 on EOF.
+fn m_decode_frame() -> i64 {
+    var fb: i64 = m_mem + MO_FBUF;
+    while 1 == 1 {
+        if m_fb_len - m_fb_pos < 2048 { m_fill_fbuf(); }
+        if m_fb_len - m_fb_pos < 4 { return 0; }
+        // Sync to 0xFF 0xFA..0xFB (MPEG-1 Layer III)
+        var b0: i64 = p_mem_read8(fb + m_fb_pos);
+        var b1: i64 = p_mem_read8(fb + m_fb_pos + 1);
+        if b0 != 0xFF || (b1 & 0xFE) != 0xFA {
+            m_fb_pos = m_fb_pos + 1;
+            continue;
+        }
+        var b2: i64 = p_mem_read8(fb + m_fb_pos + 2);
+        var b3: i64 = p_mem_read8(fb + m_fb_pos + 3);
+        var br: i64 = m_bitrate((b2 >> 4) & 15);
+        var sfi: i64 = (b2 >> 2) & 3;
+        var sr: i64 = m_srate(sfi);
+        if br == 0 || sr == 0 {
+            m_fb_pos = m_fb_pos + 1;
+            continue;
+        }
+        var pad: i64 = (b2 >> 1) & 1;
+        var fsize: i64 = (144 * br) / sr + pad;
+        if fsize < 24 || fsize > 2048 {
+            m_fb_pos = m_fb_pos + 1;
+            continue;
+        }
+        if m_fb_len - m_fb_pos < fsize {
+            m_fill_fbuf();
+            if m_fb_len - m_fb_pos < fsize { return 0; }
+        }
+        var crc_off: i64 = 0;
+        if (b1 & 1) == 0 { crc_off = 2; }
+        var mode: i64 = (b3 >> 6) & 3;
+        var mext: i64 = (b3 >> 4) & 3;
+        var nch: i64 = 2;
+        var side_len: i64 = 32;
+        if mode == 3 { nch = 1; side_len = 17; }
+        var ms_stereo: i64 = 0;
+        if mode == 1 && (mext & 2) != 0 { ms_stereo = 1; }
+        m_rate = sr;
+        m_nch = nch;
+
+        // Parse side information
+        var side_ptr: i64 = fb + m_fb_pos + 4 + crc_off;
+        m_bs_init(side_ptr, 0, side_len * 8);
+        var mdb: i64 = m_bs_get(9);
+        if nch == 1 { m_bs_get(5); } else { m_bs_get(3); }
+        m_scfsi0 = m_bs_get(4);
+        if nch == 2 { m_scfsi1 = m_bs_get(4); } else { m_scfsi1 = 0; }
+        var gr: i64 = 0;
+        while gr < 2 {
+            var ch: i64 = 0;
+            while ch < nch {
+                m_cur_p23 = m_bs_get(12);
+                m_cur_bv = m_bs_get(9);
+                m_cur_gg = m_bs_get(8);
+                m_cur_sfc = m_bs_get(4);
+                m_cur_wsf = m_bs_get1();
+                if m_cur_wsf == 1 {
+                    m_cur_bt = m_bs_get(2);
+                    m_cur_mix = m_bs_get1();
+                    m_cur_ts0 = m_bs_get(5);
+                    m_cur_ts1 = m_bs_get(5);
+                    m_cur_ts2 = 0;
+                    m_cur_sbg = m_bs_get(9);
+                    m_cur_r0 = 0;
+                    m_cur_r1 = 0;
+                } else {
+                    m_cur_bt = 0;
+                    m_cur_mix = 0;
+                    m_cur_ts0 = m_bs_get(5);
+                    m_cur_ts1 = m_bs_get(5);
+                    m_cur_ts2 = m_bs_get(5);
+                    m_cur_r0 = m_bs_get(4);
+                    m_cur_r1 = m_bs_get(3);
+                    m_cur_sbg = 0;
+                }
+                m_cur_pre = m_bs_get1();
+                m_cur_sfs = m_bs_get1();
+                m_cur_c1 = m_bs_get1();
+                m_store_gr(gr * 2 + ch);
+                ch = ch + 1;
+            }
+            gr = gr + 1;
+        }
+
+        // Assemble main data with bit reservoir
+        var main_ptr: i64 = side_ptr + side_len;
+        var main_len: i64 = fsize - 4 - crc_off - side_len;
+        var res: i64 = m_mem + MO_RES;
+        if mdb > m_res_len {
+            // Not enough reservoir yet: append and skip audio of this frame
+            var i: i64 = 0;
+            while i < main_len && m_res_len < 4096 {
+                p_mem_write8(res + m_res_len, p_mem_read8(main_ptr + i));
+                m_res_len = m_res_len + 1;
+                i = i + 1;
+            }
+            m_fb_pos = m_fb_pos + fsize;
+            continue;
+        }
+        // Keep last mdb bytes of reservoir at res[0..mdb), append main_len bytes
+        if mdb > 0 && m_res_len > mdb {
+            var off: i64 = m_res_len - mdb;
+            var i: i64 = 0;
+            while i < mdb {
+                p_mem_write8(res + i, p_mem_read8(res + off + i));
+                i = i + 1;
+            }
+        }
+        var ci: i64 = 0;
+        while ci < main_len && mdb + ci < 8192 {
+            p_mem_write8(res + mdb + ci, p_mem_read8(main_ptr + ci));
+            ci = ci + 1;
+        }
+        var total_main: i64 = mdb + ci;
+        m_fb_pos = m_fb_pos + fsize;
+
+        // Decode both granules
+        var bit_cur: i64 = 0;
+        gr = 0;
+        while gr < 2 {
+            var ch: i64 = 0;
+            while ch < nch {
+                m_load_gr(gr * 2 + ch);
+                var end_bit: i64 = bit_cur + m_cur_p23;
+                if end_bit > total_main * 8 { end_bit = total_main * 8; }
+                m_bs_init(res, bit_cur, end_bit);
+                m_read_sf(gr, ch);
+                m_decode_ch(gr, ch, sfi, end_bit);
+                bit_cur = end_bit;
+                ch = ch + 1;
+            }
+            // MS stereo
+            if nch == 2 && ms_stereo == 1 {
+                var xr0: i64 = m_mem + MO_XR;
+                var xr1: i64 = m_mem + MO_XR + 4608;
+                var i: i64 = 0;
+                while i < 576 {
+                    var mv: i64 = p_mem_read64(xr0 + i * 8);
+                    var sv: i64 = p_mem_read64(xr1 + i * 8);
+                    p_mem_write64(xr0 + i * 8, ((mv + sv) * 46341) >> 16);
+                    p_mem_write64(xr1 + i * 8, ((mv - sv) * 46341) >> 16);
+                    i = i + 1;
+                }
+            }
+            ch = 0;
+            while ch < nch {
+                m_load_gr(gr * 2 + ch);
+                if m_cur_wsf == 0 || m_cur_bt != 2 {
+                    m_alias_reduce(ch, 32);
+                } else if m_cur_mix == 1 {
+                    m_alias_reduce(ch, 2);
+                }
+                m_imdct_ch(ch);
+                m_synth_ch(gr, ch, nch);
+                ch = ch + 1;
+            }
+            gr = gr + 1;
+        }
+        // Save tail (up to 512 bytes) as reservoir for next frame
+        if total_main > 512 {
+            var off: i64 = total_main - 512;
+            var i: i64 = 0;
+            while i < 512 {
+                p_mem_write8(res + i, p_mem_read8(res + off + i));
+                i = i + 1;
+            }
+            m_res_len = 512;
+        } else {
+            m_res_len = total_main;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+// ─── Playback & HDA streaming ────────────────────────────────────────────────
+
+fn m_key() -> i64 {
+    var k: i64 = 0;
+    while 1 == 1 {
+        var sc: i64 = kbd_poll_scancode();
+        if sc == 0 { return k; }
+        if (sc & 0xFF) >= 0x80 { continue; }
+        if sc == 0x148 || sc == 0x0D {
+            hda_volume_set(hda_volume + 10);
+            continue;
+        }
+        if sc == 0x150 || sc == 0x0C {
+            hda_volume_set(hda_volume - 10);
+            continue;
+        }
+        if sc == 0x32 {
+            if hda_mute == 0 { hda_mute = 1; } else { hda_mute = 0; }
+            continue;
+        }
+        if sc == 1 { k = 2; } else if k == 0 { k = 1; }
+    }
+    return k;
+}
+
+fn m_skip_id3() {
+    m_fill_fbuf();
+    if m_fb_len < 10 { return; }
+    var fb: i64 = m_mem + MO_FBUF;
+    if p_mem_read8(fb) == 73 && p_mem_read8(fb + 1) == 68 && p_mem_read8(fb + 2) == 51 {
+        var sz: i64 = ((p_mem_read8(fb + 6) & 127) << 21) |
+                      ((p_mem_read8(fb + 7) & 127) << 14) |
+                      ((p_mem_read8(fb + 8) & 127) << 7) |
+                      (p_mem_read8(fb + 9) & 127);
+        var skip: i64 = 10 + sz;
+        if skip < m_fb_len {
+            m_fb_pos = skip;
+        } else {
+            m_fpos = skip;
+            m_fb_pos = 0;
+            m_fb_len = 0;
+        }
+    }
+}
+
+// Play one MP3 file. Returns 0 on finish, 1 on key (next), 2 on Esc, -1 on error.
+pub fn mp3_play_file(name: i64, nlen: i64) -> i64 {
+    if m_init_tables() != 0 {
+        con_puts("mp3: out of memory\n");
+        return -1;
+    }
+    user_lock = 1;
+    m_kind = fs_lookup(name, nlen);
+    user_lock = 0;
+    if m_kind == FS_NONE || m_kind == FS_PROC {
+        con_puts("mp3: no such file\n");
+        return -1;
+    }
+    m_ref = p_mem_read64(LM_FS_REF);
+    m_size = p_mem_read64(LM_FS_SIZE);
+    m_fpos = 0;
+    m_fb_pos = 0;
+    m_fb_len = 0;
+    m_reset_state();
+    m_skip_id3();
+
+    if m_decode_frame() == 0 {
+        con_puts("mp3: not a valid MPEG-1 Layer III file\n");
+        return -1;
+    }
+    if hda_ready == 0 || hda_stream_begin() != 0 {
+        con_puts("mp3: no audio device\n");
+        return -1;
+    }
+
+    var pcm: i64 = m_mem + MO_PCM;
+    var out: i64 = m_mem + MO_OUT;
+    var pcm_pos: i64 = 0;          // Q16 position inside current 1152-sample frame
+    var step: i64 = (m_rate << 16) / 48000;
+    var have_frame: i64 = 1;
+    var stop: i64 = 0;
+    var mode: i64 = 0;
+    var last: i64 = 0;
+    var silent: i64 = 0;
+
+    while stop == 0 {
+        var k: i64 = m_key();
+        if k != 0 { stop = k; break; }
+        var page: i64 = hda_stream_free();
+        while page >= 0 {
+            if mode == 0 {
+                var o: i64 = 0;
+                var own: i64 = 0;
+                while o < 1024 {
+                    if have_frame == 0 {
+                        p_mem_write32(out + o * 4, 0);
+                    } else {
+                        var idx: i64 = pcm_pos >> 16;
+                        if idx >= 1152 {
+                            pcm_pos = pcm_pos - (1152 << 16);
+                            have_frame = m_decode_frame();
+                            step = (m_rate << 16) / 48000;
+                            if have_frame == 0 {
+                                p_mem_write32(out + o * 4, 0);
+                                o = o + 1;
+                                continue;
+                            }
+                            idx = pcm_pos >> 16;
+                        }
+                        p_mem_write32(out + o * 4, p_mem_read32(pcm + idx * 4));
+                        pcm_pos = pcm_pos + step;
+                        own = o + 1;
+                    }
+                    o = o + 1;
+                }
+                hda_stream_fill(page, out, own);
+                if have_frame == 0 {
+                    mode = 1;
+                    last = page;
+                }
+            } else {
+                hda_stream_fill(page, out, 0);
+                silent = silent + 1;
+            }
+            page = hda_stream_free();
+        }
+        if mode == 1 && silent >= 15 { mode = 2; }
+        if mode == 2 && hda_stream_page() == ((last + 1) & 15) { break; }
+        con_flush();
+    }
+    hda_stream_end();
+    return stop;
+}
+
+pub fn cmd_mp3(input_len: i64) {
+    var s: i64 = 4;
+    while s < input_len && p_mem_read8(LM_INPUT_BUF + s) == 32 { s = s + 1; }
+    var e: i64 = input_len;
+    while e > s && p_mem_read8(LM_INPUT_BUF + e - 1) == 32 { e = e - 1; }
+    if e <= s {
+        con_puts("usage: mp3 <file>\n");
+        return;
+    }
+    mp3_play_file(LM_INPUT_BUF + s, e - s);
+}

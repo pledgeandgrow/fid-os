@@ -23,10 +23,11 @@
 #   qemu:<text>   QEMU's own output holds the text (the monitor's answers)
 # and by an optional `<name>_prep` that runs before the boot (it makes the
 # images the case needs, in WORK).
-# A command line starting with "@" or "!" is what it is to qemu-try.sh: a
+# A command line starting with "@", "!" or "~" is what it is to qemu-try.sh: a
 # monitor command (`@sleep 2`, `@info status`), or a program of the host
 # side to run once the kernel waits (`@run python3 .../guest_clients.py
-# ...`), or a line typed at what is running ("!spawn 11").
+# ...`), or a line typed at what is running ("!spawn 11"), or a command that
+# never returns to the prompt ("~serve 8080").
 set -u
 cd "$(dirname "$0")/.." || exit 2
 
@@ -34,6 +35,9 @@ WORK="${WORK:-build/regress}"
 BOOT="${BOOT:-30}"
 mkdir -p "$WORK"
 here=$(pwd)
+# Python, for the image makers (on a Windows host, the Store's python3 is
+# a stub that only opens the shop: `python` is the one that was installed)
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) PY="${PYTHON:-python}" ;; *) PY="${PYTHON:-python3}" ;; esac
 
 # ─── the kernel, and the images ───────────────────────────────────────────
 build_kernel() {
@@ -59,7 +63,9 @@ disk_prep() {
 # the USB stick image through UEFI (scripts/mkusb.sh), with this kernel
 stick_prep() {
   disk_prep || return 1
-  [ -f "$WORK/usb/fides-os-usb.img" ] && return 0
+  # The kernel on this path is the one inside the stick: the stick is made
+  # again whenever the kernel is newer than it (else a stale one is booted)
+  [ -f "$WORK/usb/fides-os-usb.img" ] && [ ! "$WORK/kernel.bin" -nt "$WORK/usb/fides-os-usb.img" ] && return 0
   KERNEL="$WORK/kernel.bin" OUT="$WORK/usb" bash scripts/mkusb.sh > "$WORK/mkusb.log" 2>&1 || { tail -5 "$WORK/mkusb.log"; return 1; }
 }
 
@@ -156,7 +162,7 @@ has:wrote 21 bytes to t/a.txt
 line: hello from the disk
 line:/t
 line:/t (writable)
-line:A.TXT             21 B
+line:a.txt                   21 B
 has:exited with 7
 has:code at 0x400000, data at 0x401000
 has:elfhigh: wrote into its data segment
@@ -187,8 +193,12 @@ run 9
 spawn 9
 run 12
 spawn 10
+@sleep 8
 EOF
 }
+# (The last command starts a program beside the shell, and QEMU is closed
+# the moment the prompt is back: without the pause the program was cut off
+# before it printed a line — one run in two, 2026-12-01.)
 smap_want() { cat <<'EOF'
 has:SMEP on, SMAP on
 has:its stack is at 0x7
@@ -214,6 +224,7 @@ tcp
 mail a@b.c hello
 sms 123 456 hi
 spawn 10
+@sleep 8
 EOF
 }
 netclients_want() { cat <<'EOF'
@@ -231,12 +242,238 @@ has:notify (1) exited with 0
 EOF
 }
 
+# The Realtek 8139C+ (kernel/rtl8139.fd) where netclients has the E1000: the
+# same stack over the other card. It is in the list of the cases that start
+# the test servers (below), as netclients is: the fetch's page comes from the
+# HTTP server.
+rtl8139_args() { echo "-netdev user,id=n0 -device rtl8139,netdev=n0"; }
+rtl8139_cmds() { cat <<'EOF'
+rtl8139
+net
+dhcp
+net
+resolve example.com
+ping
+tcp
+EOF
+}
+rtl8139_want() { cat <<'EOF'
+has:RTL8139C+: up at
+has:NET: Realtek RTL8139C+
+line:DHCP ACK 10.0.2.15
+has:example.com is
+nore:example.com is not found
+has:Reply from 10.0.2.2
+has:Recv:
+EOF
+}
+
+# IPv6 (kernel/ipv6.fd) on the emulator's user network: up with the
+# link-local address watched for a duplicate and the prefix of the
+# emulator's router advertisement; echo to ourselves (::1) and to the
+# emulator; a datagram to the host side of QEMU and its answer; the host
+# side's unasked datagram answered (udpecho6); a page fetched over TCP; and
+# the idle poll taking a router advertisement by itself (ip6rs, then
+# ip6dump says gaok 1 before any command helps). The host side is
+# scripts/tests/ip6_peers.py: `serve` puts its servers into daemons on `::`
+# (the guest reaches them as fec0::2; their logs are /tmp/fides-ip6-peers-*)
+# which `report` prints. The ports are the IPv6 tests' alone.
+ipv6_args() { echo "-netdev user,id=n0 -device e1000,netdev=n0"; }
+ipv6_cmds() { cat <<EOF
+ip6
+ping6 ::1
+ping6 fec0::2
+@run python3 $(clients)/ip6_peers.py serve udp 8091
+@run python3 $(clients)/ip6_peers.py serve tcp 8093
+udp6 fec0::2 8091 knock
+udpecho6 8091
+tcp6 fec0::2 8093 /hello
+ip6rs
+@sleep 3
+ip6dump
+ip6
+@run python3 $(clients)/ip6_peers.py report udp 8091
+@run python3 $(clients)/ip6_peers.py report tcp 8093
+EOF
+}
+ipv6_want() { cat <<'EOF'
+has:IPv6 link-local fe80::5054:ff:fe12:3456: ours (no duplicate)
+has:IPv6 router fe80::2: prefix fec0::/64
+has:IPv6 global fec0::5054:ff:fe12:3456: ours (no duplicate)
+has:Reply from ::1: 32 bytes in
+has:Reply from fec0::2: 32 bytes in
+has:Answer from fec0::2 port 8091: knock
+has:From fec0::2 port 8091, 24 bytes: hello from the host side
+has:Answered with the same bytes
+has:Request: GET /hello HTTP/1.0
+has:Received 172 bytes; the first line: HTTP/1.0 200 OK
+has:The other side ended the connection
+has:one router solicitation goes out
+has:last dropped for 0; up 1 gaok 1
+has:router    fe80::2
+has:fec0::2  52:56:00:00:00:02
+has:udp 8091: udpecho6 OK
+has:tcp 8093: answered 200 OK, 172 bytes
+has:===== this side of QEMU
+nore:[kernel fault]
+nore:No answer
+nore:not sent
+nore:Not answered
+EOF
+}
+
+# A heap as long as the memory allows (user/bigheap.asm; `brk` in user.fd):
+# the break goes up 2 MB at a time, every page written and read back, until
+# the kernel has no more to give; then all of it is given back. With the
+# emulator's 256 MB the pool is 32 MB.
+bigheap_cmds() { cat <<'EOF'
+fs
+spawn 16
+@sleep 20
+jobs
+fs
+EOF
+}
+bigheap_want() { cat <<'EOF'
+has:bigheap: the heap begins at 0x4
+has:bigheap: no more memory 2 MB past
+has:bigheap (1) exited with 0
+nore:FAILED
+nore:[kernel fault]
+EOF
+}
+
+# The same on a machine of 2.6 GB: the RAM from 2 GB up is the page pool's
+# second extent (vm.fd), and at 64 MB a copy of the program (fork) checks
+# the copy of its heap, made in pages of 2 MB
+bigheapram_args() { echo "-m 2600"; }
+bigheapram_cmds() { cat <<'EOF'
+fs
+spawn 16
+@sleep 100
+jobs
+fs
+EOF
+}
+bigheapram_want() { cat <<'EOF'
+has:of 148992 pages free
+has:bigheap: the copy ended with 77
+has:bigheap: 512
+has:bigheap: no more memory 2 MB past 5
+has:bigheap (1) exited with 0
+nore:FAILED
+nore:[kernel fault]
+EOF
+}
+
+# A machine of 5 GB: the RAM above 4 GB, which the boot code does not map,
+# is mapped by the pool and handed out (vm_map_identity, the pool's third
+# extent); the heap takes 1.7 GB, the whole window a program has
+bigheap5g_args() { echo "-m 5G"; }
+bigheap5g_cmds() { cat <<'EOF'
+fs
+spawn 16
+@sleep 170
+jobs
+fs
+EOF
+}
+bigheap5g_want() { cat <<'EOF'
+has:of 1056768 pages free
+has:bigheap: the copy ended with 77
+has:bigheap: 1024
+has:bigheap: 1600
+has:bigheap: no more memory 2 MB past 17
+has:bigheap (1) exited with 0
+nore:FAILED
+nore:[kernel fault]
+EOF
+}
+
+# The keyboard for a program beside the shell (user/keyecho.asm, `focus N`
+# in user.fd): the keys typed are the focused program's while it waits for
+# one (keyecho ends with how many it was given); Esc ends it and the
+# keyboard is the shell's again; a focused program that never reads (counter)
+# leaves the keys to the shell; a program nobody gave the keyboard to asks
+# for five seconds and ends with 1
+keys_cmds() { cat <<'EOF'
+spawn 17 ; focus 1
+!ab
+@sleep 2
+jobs
+spawn 17 ; focus 2
+@sleep 1
+@sendkey esc
+@sleep 2
+jobs
+spawn 11 ; focus 3
+echo typed while counter runs
+end 3
+spawn 17
+@sleep 7
+jobs
+EOF
+}
+keys_want() { cat <<'EOF'
+line:while it reads, the keyboard is keyecho's; Esc ends it
+has:keyecho: ab
+has:keyecho (1) exited with 2
+line:the keyboard is the shell's again
+has:keyecho (2) was ended (end, or Esc)
+line: typed while counter runs
+has:while it reads, the keyboard is counter's; Esc ends it
+has:keyecho: no keyboard came
+has:keyecho (4) exited with 1
+nore:[kernel fault
+nore:FAILED
+EOF
+}
+
+# Sockets for a program beside the shell (user/socktest.asm; system calls 16
+# to 23 in user.fd): in the foreground every call answers -1; beside the
+# shell a page is fetched over TCP, a datagram is answered and a connection
+# is served — with the host side of QEMU listening and asking
+# (scripts/tests/sock_peers.py: a page on 8096, datagrams on 8097, a client
+# of the guest's 8098 through a forward) — while the shell goes on answering
+socks_args() { echo "-netdev user,id=n0,hostfwd=tcp:127.0.0.1:8098-:8098 -device e1000,netdev=n0"; }
+socks_cmds() { cat <<EOF
+run 18
+@run python3 $(clients)/sock_peers.py serve
+spawn 18 ; echo typed while it waits
+@sleep 25
+jobs
+@run python3 $(clients)/sock_peers.py report
+EOF
+}
+socks_want() { cat <<'EOF'
+has:socktest: FAILED at 1: connect(10.0.2.2, 8096) answered -1
+has:run: socktest exited with 1
+has:socktest: fetched over TCP: HTTP/1.0 200 OK
+has:socktest:   bytes received: 146
+has:socktest: datagram answered: knock from a program
+has:from 10.0.2.2:8097
+line:socktest: a client connected
+line:socktest: it asked: GET /from-the-host HTTP/1.0
+line:socktest: served a page to it
+line:socktest: all three went
+has:socktest (1) exited with 0
+line: typed while it waits
+has:tcp 8096: answered 200 OK, 146 bytes
+has:udp 8097: 'knock from a program' (20 bytes)
+has:the guest's server answered 'HTTP/1.0 200 OK'
+has:===== this side of QEMU
+nore:FAILED at 2
+nore:FAILED at 3
+nore:[kernel fault
+EOF
+}
+
 netservers_args() { echo "-netdev user,id=n0,hostfwd=tcp:127.0.0.1:8080-:8080,hostfwd=udp:127.0.0.1:9090-:9090 -device e1000,netdev=n0"; }
 netservers_cmds() { cat <<EOF
 net
-udpecho 9090
+~udpecho 9090
 @run python3 $(clients)/guest_clients.py udp 9090
-serve 8080
+~serve 8080
 @run python3 $(clients)/guest_clients.py tcp 8080
 @sendkey esc
 jobs
@@ -275,7 +512,7 @@ has:usb0
 has:/ (writable)
 has:wrote 16 bytes to u/s.txt
 line: from the stick
-line:S.TXT             16 B
+line:s.txt                   16 B
 EOF
 }
 
@@ -291,6 +528,30 @@ sata_want() { cat <<'EOF'
 has:sata0
 line:PROG.ELF             215 B
 has:Fides OS test disk (FAT32, no partition table)
+EOF
+}
+
+# The same disk, throttled by the emulator to one I/O a second — what a slow
+# drive, or one behind a USB bridge, looks like. A driver that gives up after
+# a number of reads of the status port gives up on it (kernel/wait.fd is why
+# it must not)
+slowdisk_args() { echo "-drive file=progdisk.img,format=raw,if=ide,throttling.iops-total=1"; }
+slowdisk_prep() { disk_prep; }
+slowdisk_cmds() { cat <<'EOF'
+disks
+mount ata0 0 rw
+mkdir t
+echo hi > t/a.txt
+cat t/a.txt
+EOF
+}
+slowdisk_want() { cat <<'EOF'
+has:ata0, 64 MB
+has:FAT32, writable
+has:wrote 4 bytes to t/a.txt
+line: hi
+nore:No disk found
+nore:Failed
 EOF
 }
 
@@ -380,7 +641,7 @@ line:599
 has:The ext4 volume is read-only
 has:files: the disk's README.TXT, its first line:
 has:Fides OS test disk (ext4, read-only)
-has:Not a FAT32 or ext4 volume this kernel reads: nothing mounted (it uses features the ext4 reader does not know)
+has:Not a FAT32, ext4, exFAT or NTFS volume this kernel reads: nothing mounted (it uses features the ext4 reader does not know)
 has:ext4: nothing is mounted
 has:Mounted: partition 0 of ata0, ext4, read-only
 EOF
@@ -424,7 +685,596 @@ has:pages of the pool free:
 EOF
 }
 
-CASES=(core fuzz files smap netclients netservers usb hub ext4 sata power reset uefi)
+# ─── the tools: the cipher's tests, a digest, the memory test, the disks ──
+tools_prep() { disk_prep; }
+tools_args() { echo "-drive file=progdisk.img,format=raw,if=ide"; }
+tools_cmds() { cat <<'EOF'
+cipher
+sha256 text:abc
+memtest quick
+identify 0
+smart 0
+EOF
+}
+tools_want() { cat <<'EOF'
+line:cipher: every test passed
+line:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  text:abc
+has:memtest: 191 MB,
+has:: no error
+has:model:    QEMU HARDDISK
+has:the disk's verdict: no threshold is exceeded
+has:nothing below a threshold
+EOF
+}
+
+# ─── NTFS, exFAT: read-only volumes, their files' digests against the
+# manifests the image makers print ("<digest>  <path>")
+# the digest a manifest gives a file
+mf() { awk -v f="$2" 'length($1) == 64 && $2 == f { print $1; exit }' "$1"; }
+
+ntfs_prep() {
+  [ -f "$WORK/ntfs.img" ] && return 0
+  "$PY" scripts/mkntfs.py "$WORK/ntfs.img" 24 > "$WORK/mkntfs.log" 2>&1
+}
+ntfs_args() { echo "-drive file=ntfs.img,format=raw,if=ide"; }
+ntfs_cmds() { cat <<'EOF'
+ntfs
+ls
+ls many
+ls big
+cat README.TXT
+cat mixedcase.txt
+sha256 contiguous.bin
+sha256 frag.txt
+sha256 sparse.bin
+sha256 compressed.txt
+sha256 zeros-in-the-middle.txt
+sha256 many-extents.bin
+sha256 elsewhere.bin
+sha256 many/file299.txt
+sha256 big/entry39.txt
+cd docs
+pwd
+ls deep
+cat intro.txt
+cat deep/deeper/bottom.txt
+cd /
+sha256 docs/intro.txt
+sha256 docs/deep/deeper/bottom.txt
+ls nope
+cat nope.txt
+EOF
+}
+ntfs_want() {
+  cat <<'EOF'
+has:(NTFS, read-only)
+line:file299.txt                 4 B
+line:entry39.txt                 3 B
+has:Made by scripts/mkntfs.py, as the file system is laid out
+has:mixed case
+line:/docs
+has:Not found
+nore:could not be read
+EOF
+  local f
+  for f in contiguous.bin frag.txt sparse.bin compressed.txt zeros-in-the-middle.txt many-extents.bin elsewhere.bin \
+           many/file299.txt big/entry39.txt docs/intro.txt docs/deep/deeper/bottom.txt; do
+    echo "has:$(mf "$WORK/mkntfs.log" "$f")  $f"
+  done
+}
+
+exfat_prep() {
+  [ -f "$WORK/exfat.img" ] && return 0
+  "$PY" scripts/mkexfat.py "$WORK/exfat.img" 24 > "$WORK/mkexfat.log" 2>&1
+}
+exfat_args() { echo "-drive file=exfat.img,format=raw,if=ide"; }
+exfat_cmds() { cat <<'EOF'
+exfat
+ls
+cd docs
+pwd
+ls deep
+cd deep/deeper
+pwd
+ls
+cd /
+sha256 docs/intro.txt
+sha256 docs/deep/nested.txt
+sha256 contiguous.bin
+sha256 frag.txt
+sha256 docs/deep/deeper/bottom.txt
+cat empty.txt
+cat nope.txt
+EOF
+}
+exfat_want() {
+  cat <<'EOF'
+has:(exFAT, read-only)
+has:/docs/deep/deeper
+has:Not found
+nore:could not be read
+EOF
+  local f
+  for f in contiguous.bin frag.txt docs/intro.txt docs/deep/nested.txt docs/deep/deeper/bottom.txt; do
+    echo "has:$(mf "$WORK/mkexfat.log" "$f")  $f"
+  done
+}
+
+# ─── the rescue stick: files and folders copied from an NTFS disk (disk 0,
+# NVMe: the kernel numbers it before the ATA one) to the FAT32 stick (disk
+# 1), read back from the stick and hashed against the manifest
+rescue_prep() {
+  ntfs_prep || return 1
+  [ -f "$WORK/rescue.img" ] && return 0
+  "$PY" scripts/mkdisk.py "$WORK/rescue.img" > "$WORK/rescue.mk.log" 2>&1
+}
+rescue_args() { echo "-drive file=rescue.img,format=raw,if=ide -drive file=ntfs.img,format=raw,if=none,id=nvme0 -device nvme,drive=nvme0,serial=ntfs0"; }
+rescue_cmds() { cat <<'EOF'
+copy many-extents.bin 1:mext.bin
+copy elsewhere.bin 1:else.bin
+copy docs 1:DOCS
+copy big 1:BIG
+mount 1 0
+ls
+ls docs
+ls docs/deep/deeper
+sha256 mext.bin
+sha256 else.bin
+sha256 docs/intro.txt
+sha256 big/entry39.txt
+cat docs/deep/deeper/bottom.txt
+EOF
+}
+rescue_want() {
+  cat <<'EOF'
+has:copy: 262144 bytes from many-extents.bin to disk 1, MEXT.BIN; read back the same
+has:copy: 3 files, 17 bytes, from docs to disk 1, DOCS
+has:copy: 40 files, 110 bytes, from big to disk 1, BIG
+has:ELSE.BIN             20480 B
+has:DOCS             0 B  <DIR>
+line:BOTTOM.TXT             7 B
+has:bottom
+nore:DIFFERS
+nore:not copied
+EOF
+  echo "has:$(mf "$WORK/mkntfs.log" many-extents.bin)  mext.bin"
+  echo "has:$(mf "$WORK/mkntfs.log" elsewhere.bin)  else.bin"
+  local f
+  for f in docs/intro.txt big/entry39.txt; do
+    echo "has:$(mf "$WORK/mkntfs.log" "$f")  $f"
+  done
+}
+
+# ─── the start-up file: the menu at boot (3 s, then the shell); `startup 2`
+# runs the kiosk's entry for ever, its watchdog ending the program at 5 s
+startup_prep() {
+  [ -f "$WORK/startup.img" ] && return 0
+  local nasm="${NASM:-}" d="$WORK/startup-user"
+  if [ -z "$nasm" ]; then
+    nasm="$(command -v nasm || true)"
+    if [ -z "$nasm" ] && command -v gcc > /dev/null 2>&1; then
+      [ -x "$(dirname "$(command -v gcc)")/nasm.exe" ] && nasm="$(dirname "$(command -v gcc)")/nasm.exe"
+    fi
+  fi
+  [ -n "$nasm" ] || { echo "error: no NASM (set NASM=<path>)"; return 1; }
+  mkdir -p "$d"
+  "$nasm" -f bin -o "$d/elfcount.bin" user/elfcount.asm || return 1
+  # The file as a stick's would be written (with CR LF, as Windows writes)
+  printf '# A kiosk: the menu for 3 s, then the shell; entry 2 for ever, 5 s each\r\ntitle Kiosk test\r\ntimeout 3\r\ndefault 1\r\nloop yes\r\nwatchdog 5\r\nentry Shell |\r\nentry Counter | elf COUNT.ELF\r\n' > "$d/STARTUP.TXT"
+  "$PY" scripts/mkdisk.py "$WORK/startup.img" "$d/elfcount.bin=COUNT.ELF" "$d/STARTUP.TXT=STARTUP.TXT" > "$WORK/startup.mk.log" 2>&1
+}
+startup_args() { echo "-drive file=startup.img,format=raw,if=ide"; }
+startup_cmds() { cat <<'EOF'
+startup 2
+@sendkey esc
+@sendkey esc
+@sendkey esc
+@sendkey esc
+@sendkey esc
+@sendkey esc
+@sendkey esc
+@sendkey esc
+@sendkey esc
+@sendkey esc
+@sendkey esc
+@sendkey esc
+@sendkey esc
+@sendkey esc
+@sendkey esc
+@sendkey esc
+ls
+EOF
+}
+startup_want() { cat <<'EOF'
+has:Fides OS - Kiosk test
+has:Starting in 3 s - the arrows and Enter, a number; Esc is the shell
+line:    2. Counter
+has:startup: entry 2
+has:watchdog: it has run for 5 s: it was ended, and starts again
+has:COUNT.ELF (2) was ended (end, or Esc)
+nore:kernel fault] at ip
+has:STARTUP.TXT
+EOF
+}
+
+# ─── the vault: made, files added, two generations in the two files, opened
+# again, a file of three chunks out again with its digest; the passphrase
+# typed at the prompt (which the typer does after its wait: there is no
+# prompt "> " to wait for)
+vault_prep() {
+  [ -f "$WORK/vault.img" ] && return 0
+  local d="$WORK/vault-src"
+  mkdir -p "$d"
+  "$PY" -c "import sys; open(sys.argv[1], 'wb').write(bytes((i * 7 + (i >> 8)) & 255 for i in range(150000)))" "$d/big.bin" || return 1
+  "$PY" scripts/mkdisk.py "$WORK/vault.img" "$d/big.bin=BIG.BIN" > "$WORK/vault.mk.log" 2>&1
+}
+vault_args() { echo "-drive file=vault.img,format=raw,if=ide"; }
+vault_cmds() { cat <<'EOF'
+mount 0 0 rw
+vault create 300
+correct horse battery
+correct horse battery
+vault add readme.txt
+vault add big.bin
+vault list
+vault save
+vault close
+vault open
+a wrong passphrase
+vault open
+correct horse battery
+vault extract big.bin as big2.bin
+vault remove readme.txt
+vault save
+vault close
+vault open
+correct horse battery
+vault list
+sha256 big.bin
+sha256 big2.bin
+EOF
+}
+vault_want() { cat <<'EOF'
+has:vault: generation 1 saved as VAULTA.VLT (2 files
+has:vault: the passphrase does not open it, or the files are damaged
+has:vault: open, generation 1 from VAULTA.VLT: 2 files
+has:vault: 150000 bytes written as big2.bin
+has:vault: generation 2 saved as VAULTB.VLT (1 files
+has:vault: open, generation 2 from VAULTB.VLT: 1 files
+has:8b194882fd4c9ac21acde9b27f7fcc891f2e2a65844ecea7eceea46fd3c19142  big2.bin
+has:8b194882fd4c9ac21acde9b27f7fcc891f2e2a65844ecea7eceea46fd3c19142  big.bin
+nore:correct horse battery
+nore:a wrong passphrase
+EOF
+}
+
+# ─── JPEG images: decoded, and the digest of the pixels against
+# scripts/jpegref.py's (a decoder written from the specification with the
+# same arithmetic); then the folder's images one by one
+jpeg_prep() {
+  [ -f "$WORK/jpeg.img" ] && return 0
+  local d=scripts/tests/jpeg args="" f
+  for f in a444 a420 a422 a440 odd photo tiny mand; do
+    args="$args $d/$f.jpg=$(printf '%s' "$f" | tr 'a-z' 'A-Z').JPG"
+  done
+  # A progressive file (the frame's marker of tiny.jpg made SOF2) and one cut
+  # short inside its image data
+  args="$args scripts/tests/jpeg/progressive.jpg=PROG.JPG scripts/tests/jpeg/cut.jpg=CUT.JPG"
+  # shellcheck disable=SC2086
+  "$PY" scripts/mkdisk.py "$WORK/jpeg.img" $args > "$WORK/jpeg.mk.log" 2>&1
+}
+jpeg_args() { echo "-drive file=jpeg.img,format=raw,if=ide"; }
+jpeg_cmds() { cat <<'EOF'
+view a444.jpg
+view a420.jpg
+view a422.jpg
+view odd.jpg
+view photo.jpg
+view tiny.jpg
+view mand.jpg
+view a440.jpg
+view nope.jpg
+view prog.jpg
+view cut.jpg
+slideshow 1
+EOF
+}
+jpeg_want() {
+  local f
+  for f in a444 a420 a422 a440 odd photo tiny mand; do
+    echo "has:the pixels' digest $("$PY" scripts/jpegref.py scripts/tests/jpeg/$f.jpg | cut -c1-64)"
+  done
+  cat <<'EOF'
+has:64x48 from 2554 bytes
+has:320x240 from 7895 bytes
+has:16x12 from 468 bytes
+has:nope.jpg: no such file
+has:slideshow of the current folder, 1 s each
+has:prog.jpg: a JPEG of a form not read here
+has:cut.jpg: the data ends early: the rest is shown grey, 16x12 from 271 bytes
+has:slideshow: 9 images shown of 10
+has:48x48 from 1656 bytes
+nore:[kernel fault]
+EOF
+}
+
+# ─── WAV files played: the codec's output written to a file by QEMU's `wav`
+# audio backend, read from the host side while QEMU runs (scripts/tests/
+# wav_check.py: the pitch, the length, the level on both channels, and no
+# silent gap in a tone)
+wav_prep() {
+  [ -f "$WORK/wav.img" ] && return 0
+  "$PY" scripts/mkdisk.py "$WORK/wav.img" \
+      scripts/tests/wav/tone300_48.wav=T300.WAV scripts/tests/wav/tone441.wav=T441.WAV \
+      scripts/tests/wav/tone600_8.wav=T600.WAV > "$WORK/wav.mk.log" 2>&1
+}
+wav_args() { echo "-drive file=wav.img,format=raw,if=ide -device intel-hda -device hda-duplex,audiodev=wav0 -audiodev wav,id=wav0,path=/tmp/fides-rec.wav"; }
+wav_cmds() { cat <<EOF
+play nope.wav
+play readme.txt
+play t300.wav
+play t441.wav
+@run python3 $(clients)/wav_check.py /tmp/fides-rec.wav expected=300:1,440:2
+jukebox
+EOF
+}
+wav_want() { cat <<'EOF'
+has:nope.wav: no such file
+has:readme.txt: not a WAV file
+has:T300.WAV: 48000 Hz, 2 channels, 16 bits, 1 s
+has:T441.WAV: 44100 Hz, 1 channel, 16 bits, 2 s
+has:(expected 300 Hz for 1 s) ok
+has:(expected 440 Hz for 2 s) ok
+has:jukebox of . (a key: the next; Esc: the end)
+has:T600.WAV: 8000 Hz, 1 channel, 8 bits, 1 s
+has:jukebox: 3 of 3 played to their end
+nore:[kernel fault]
+nore:BAD
+EOF
+}
+
+# ─── Users: a stick with users (scripts/mkusers.py) asks for a login at
+# its start; a user writes in the user's own folder alone, and cannot mount
+# another disk writable, copy to it, change the users or wipe a disk
+users_prep() {
+  [ -f "$WORK/users.img" ] || "$PY" scripts/mkusers.py "$WORK/users.img" admin:admin-secret:A alice:alice-pass:U > "$WORK/users.mk.log" 2>&1
+  [ -f "$WORK/usrdst.img" ] || "$PY" scripts/mkdisk.py "$WORK/usrdst.img" > "$WORK/usrdst.mk.log" 2>&1
+}
+# (The users' stick on NVMe, which the kernel numbers before the ATA disk, so
+# that it is the volume mounted at the start)
+users_args() { echo "-drive file=usrdst.img,format=raw,if=ide -drive file=users.img,format=raw,if=none,id=nvme0 -device nvme,drive=nvme0,serial=users0"; }
+users_cmds() { cat <<'EOF'
+nobody
+x
+alice
+nope
+alice
+alice-pass
+whoami
+mount 1 0 rw
+copy README.TXT 1:x.txt
+mount 0 0 rw
+mkdir x
+rm README.TXT
+user del admin
+wipe 0 YES
+user off YES
+logout
+nobody
+admin
+admin-secret
+whoami
+user
+user del alice
+passwd nobody
+EOF
+}
+users_want() { cat <<'EOF'
+line:login> nobody
+has:Wrong name or passphrase
+line:You are ALICE, a user: you may write in USERS\ALICE and in USERS\SHARED; everything else is read-only.
+line:ALICE (a user)
+has:Only the administrator may mount that disk writable
+has:copy: not allowed for this user
+has:Not allowed for this user: you may write in your own folder (USERS\NAME) and in USERS\SHARED
+has:Only the administrator may do that
+line:You are ADMIN, the administrator: everything may be written.
+line:ADMIN (the administrator)
+line:  ADMIN  300 rounds  administrator  (logged in)
+line:  ALICE  300 rounds
+line:removed ALICE; the user's folder stays
+line:No user of that name
+nore:[kernel fault]
+EOF
+}
+
+# ─── TLS: the client's parts against their vectors (kernel/tlsvec.fd), then
+# pages over TLS 1.3 from the test servers of scripts/netlab.sh: the chains
+# scripts/mktlspki.py makes, the two trusted ones named in ROOTS.PEM on the
+# disk (scripts/mkdisk.py), the other two refused
+tls_prep() {
+  [ -f scripts/tests/tlspki/a.chain.crt ] || "$PY" scripts/mktlspki.py scripts/tests/tlspki > "$WORK/tlspki.mk.log" 2>&1
+  if [ ! -f "$WORK/tlsdisk.img" ]; then
+    cat scripts/tests/tlspki/a.pem scripts/tests/tlspki/b.pem > "$WORK/roots.pem"
+    "$PY" scripts/mkdisk.py "$WORK/tlsdisk.img" "$WORK/roots.pem=ROOTS.PEM" > "$WORK/tlsdisk.mk.log" 2>&1
+  fi
+}
+tls_args() { echo "-drive file=tlsdisk.img,format=raw,if=ide -netdev user,id=n0 -device e1000,netdev=n0"; }
+tls_cmds() { cat <<'EOF'
+tls test
+fetch https://10.0.2.2:8443/hello
+fetch https://10.0.2.2:8444/hello
+fetch https://10.0.2.2:8447/hello
+fetch https://10.0.2.2:8445/hello
+fetch https://10.0.2.2:8446/hello
+fetch https://10.0.2.2:8443/chunked/3000
+fetch https://10.0.2.2:8443/redirect/300
+mount 0 0 rw
+fetch https://10.0.2.2:8443/size/70000 SAVED.TXT
+sha256 SAVED.TXT
+EOF
+}
+tls_want() { cat <<'EOF'
+line:TLS test: 26 of 26 right
+line:HTTP 200 OK
+line:Fides OS over TLS 1.3: hello from the test server.
+line:(fetch: 85 bytes)
+line:fetch: the certificate is not for the name asked for
+line:fetch: the chain ends at nobody in ROOTS.PEM
+line:(fetch: 3000 bytes)
+line:HTTP 302 Found
+line:(fetch: 300 bytes)
+line:fetch: 70000 bytes into SAVED.TXT
+has:42046f187652d1b789991e1cdcd30f5e64df5b8dab6c489e983afdf22f483c1b
+nore:[kernel fault]
+nore:WRONG
+EOF
+}
+
+# ─── ACPI S3 sleep & resume (FACS waking vector 0x9000 + system_wakeup) ──
+sleep_cmds() { cat <<'EOF'
+battery
+~sleep
+@info status
+@sleep 1
+@system_wakeup
+@sleep 2
+run 1
+EOF
+}
+sleep_want() { cat <<'EOF'
+has:S3 sleep   : available
+has:Entering ACPI S3 sleep
+has:Resumed from ACPI S3 sleep.
+has:Hello from user mode (ring 3)!
+has:run: hello exited with 0
+nore:[kernel fault]
+EOF
+}
+
+# ─── new commands: crypto, archives, media, text, math, disk, repl, netsec ──
+apps_prep() {
+  [ -f "$WORK/featdisk.img" ] && return 0
+  "$PY" scripts/mkfeat.py "$WORK/featdisk.img" > "$WORK/mkfeat.log" 2>&1
+}
+apps_args() { echo "-drive file=featdisk.img,format=raw,if=ide -netdev user,id=n0 -device e1000,netdev=n0"; }
+apps_cmds() { cat <<'EOF'
+mount 0 0 rw
+sha256 text:abc
+crc32 SAMPLE.TXT
+adler32 SAMPLE.TXT
+fnv1a SAMPLE.TXT
+git hash SAMPLE.TXT
+sign SAMPLE2.TXT mykey
+encrypt SAMPLE2.TXT mysecret
+decrypt SAMPLE2.TXT.ENC wrongpass
+decrypt SAMPLE2.TXT.ENC mysecret
+diff SAMPLE2.TXT SAMPLE2.TXT.ENC.DEC
+pass add site.com alice s3cr3t master1
+pass list wrong
+pass list master1
+joinkey 1 5053 2 6360 3 7271
+base64 enc Fides
+base64 dec RmlkZXM=
+hexenc enc AB
+urlenc enc a b
+rot13 Hello
+morse sos
+nato ok
+calc (2+3)*4+0x10
+convert 100 c f
+bits 255
+prime 97
+gcd 12 18
+fib 8
+ipcalc 192.168.1.10 24
+chmod_calc 644
+wc SAMPLE.TXT
+cmp SAMPLE.TXT SAMPLE2.TXT
+tr o 0 SAMPLE.TXT
+rg ^line.*os$ SAMPLE.TXT
+csv SAMPLE.CSV
+jsonfmt SAMPLE.JSN
+rss FEED.XML
+elfinfo SAMPLE.ELF
+isoinfo SAMPLE.ISO
+bmpview SAMPLE.BMP
+gifview SAMPLE.GIF
+flac SAMPLE.FLC
+stripmeta EXIF.JPG CLEAN.JPG
+zip ARCH.ZIP SAMPLE2.TXT
+unzip ARCH.ZIP
+untar SAMPLE.TAR
+cat FROMTAR.TXT
+sniff OUT.PCAP
+stat OUT.PCAP
+secpeek 0 0
+~repl
+!let a = 5
+!a + 10
+!a * 2
+!exit
+dhcp
+udpsend 10.0.2.2 9000 hi
+firewall on
+firewall off
+ramwipe
+EOF
+}
+apps_want() { cat <<'EOF'
+has:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  text:abc
+has:0x26ecbb24  SAMPLE.TXT
+has:0x6e610f0d  SAMPLE.TXT
+has:0x32dbee9847ee4973  SAMPLE.TXT
+has:git-sha256: d4aeef9f3fe30e3c6e41fa0bf52f576dac229a07b2157d7685d5264bbe059999
+has:SHA256-MAC: dee8392ca61a537b10e0ec2597395ab8814fc219599f23f416f3048ff76cb2ee
+has:decrypt: wrong passphrase or tampered file!
+has:Files are identical.
+has:pass: wrong master phrase
+has:site.com:alice:s3cr3t
+has:secret (text): AB
+line:RmlkZXM=
+line:Fides
+line:4142
+line:a%20b
+line:Uryyb
+has:... --- ...
+has:Oscar Kilo
+has:= 36  (0x24)
+line:212 f
+has:Popcount: 8
+has:(PRIME)
+has:GCD = 6 | LCM = 36
+line:0, 1, 1, 2, 3, 5, 8, 13
+has:Broadcast: 192.168.1.255
+line:rw-r--r--
+line:lines=3 words=11 bytes=46
+line:Differ at byte 26
+line:line 1 hell0 w0rld
+line:2: line 2 fides os
+has:Alice         | 95            | Paris
+has:"os": "Fides"
+has:[3] TLS Works
+has:Entry   : 0x400000
+has:FIDES_TEST_ISO
+line:BMP: 4x4, 24 bpp
+line:GIF (GIF89a): 16x12
+line:FLAC: 44100 Hz, 2 ch, 16 bits/sample
+has:removed 31 B metadata
+has:unzip: 1 file(s) extracted.
+has:extracted from tar archive
+has:File : OUT.PCAP
+has:Size : 24 B
+has:0x0:
+has:=> 15
+has:=> 10
+has:udpsend: sent.
+nore:[kernel fault]
+nore:panic:
+EOF
+}
+
+CASES=(core fuzz files smap netclients netservers rtl8139 ipv6 keys socks bigheap bigheapram bigheap5g usb hub ext4 sata slowdisk power reset sleep uefi tools ntfs exfat rescue startup vault jpeg wav users tls apps)
 [ "${1:-}" = "-l" ] && { printf '%s\n' "${CASES[@]}"; exit 0; }
 if [ $# -gt 0 ]; then CASES=("$@"); fi
 
@@ -468,16 +1318,16 @@ clients() { echo "$CLIENTS"; }
 
 fail=0
 for c in "${CASES[@]}"; do
-  want=$("${c}"_want)
   args=""
   type "${c}"_args > /dev/null 2>&1 && args=$("${c}"_args)
   if type "${c}"_prep > /dev/null 2>&1; then
     "${c}"_prep > "$WORK/$c.prep.log" 2>&1 || { echo "FAIL     $c: its images were not made (see $WORK/$c.prep.log)"; fail=$((fail + 1)); continue; }
   fi
+  want=$("${c}"_want)
   uefi=0
   [ "$c" = uefi ] && uefi=1
   lab=0
-  case "$c" in netclients|smap) lab=1 ;; esac
+  case "$c" in netclients|smap|rtl8139|tls) lab=1 ;; esac
   # One directory per case, holding what the boot names: the kernel, the
   # images, and the logs of this run
   log="$WORK/$c.serial.log"
@@ -487,6 +1337,10 @@ for c in "${CASES[@]}"; do
   [ -f "$WORK/progdisk.img" ] && cp "$WORK/progdisk.img" "$WORK/$c/"
   [ -f "$WORK/ext4disk.img" ] && cp "$WORK/ext4disk.img" "$WORK/$c/"
   [ -f "$WORK/ext4inline.img" ] && cp "$WORK/ext4inline.img" "$WORK/$c/"
+  # (the images of the other cases, each made by its own case's prep)
+  for img in ntfs exfat rescue startup vault jpeg wav users usrdst tlsdisk featdisk; do
+    [ -f "$WORK/$img.img" ] && cp "$WORK/$img.img" "$WORK/$c/"
+  done
   if [ -d "$WORK/usb" ]; then mkdir -p "$WORK/$c/usb"; cp "$WORK/usb/fides-os-usb.img" "$WORK/$c/usb/"; fi
   mapfile -t cmds < <("${c}"_cmds)
   # How long before QEMU is closed (seconds), at most: a case ends by itself
@@ -495,7 +1349,9 @@ for c in "${CASES[@]}"; do
   # less then). A case that prints much gets more.
   case "$c" in
     core) total=150 ;; fuzz) total=200 ;; files) total=220 ;; smap) total=220 ;;
-    netclients) total=170 ;; netservers) total=180 ;; usb|hub) total=140 ;; ext4) total=280 ;; sata) total=100 ;;
+    netclients) total=170 ;; netservers) total=180 ;; rtl8139) total=170 ;; ipv6) total=220 ;; keys) total=100 ;; socks) total=170 ;; bigheap) total=90 ;; bigheapram) total=200 ;; bigheap5g) total=290 ;; usb|hub) total=140 ;; ext4) total=330 ;; sata) total=100 ;;
+    slowdisk) total=200 ;;
+    tools) total=200 ;; ntfs) total=220 ;; exfat) total=160 ;; rescue) total=260 ;; startup) total=170 ;; vault) total=340 ;; jpeg) total=260 ;; wav) total=200 ;; users) total=240 ;; tls) total=220 ;; apps) total=360 ;;
     power|reset) total=70 ;; uefi) total=200 ;; *) total=180 ;;
   esac
   # shellcheck disable=SC2086

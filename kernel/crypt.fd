@@ -1,0 +1,1125 @@
+// kernel/crypt.fd — cryptography
+//
+// What the vault, the disk tools and the random source need, written here
+// since the kernel has no library to call on:
+//
+//   - SHA-256 (FIPS 180-4), streamed; and on it HMAC (RFC 2104) and
+//     PBKDF2 (RFC 8018): a file's digest, a key from a passphrase;
+//   - ChaCha20 (RFC 8439), Poly1305 (RFC 8439), and the two together as
+//     an authenticated cipher: the vault's content;
+//   - a generator for keys and salts, ChaCha20 again, seeded from the
+//     processor's own random instructions where it has them (RDRAND and
+//     RDSEED: reached through thirteen bytes of machine code, because the
+//     compiler's inline assembler has no name for them), and always from
+//     what is never twice the same while a machine runs.
+//
+// Everything is 32-bit arithmetic on 64-bit words, masked back to 32 bits
+// after each sum: the language's + and * stop on an overflow of 64 bits,
+// and nothing here comes near one. `cipher` runs the tests of each part
+// against answers that were made elsewhere (Python's hashlib, OpenSSL,
+// the RFCs' own).
+
+module crypt;
+
+use layout;
+use console;
+use fs;
+use rng;
+
+// ─── The page ─────────────────────────────────────────────────────────────
+// LM_CRYPT, from its start:
+
+const CR_K: i64 = 0;               // 512 bytes: SHA-256's 64 round constants, as words
+const CR_H0: i64 = 512;            // 64 bytes: the words a digest starts from
+const CR_END_BYTE: i64 = 576;      // the byte a digested message ends with (0x80), then zeroes
+const CR_LEN8: i64 = 600;          // 8 bytes: the message's length as its last block holds it
+const CR_ZEROS: i64 = 640;         // 64 bytes of 0
+const CR_W: i64 = 1024;            // 512 bytes: the message schedule of a block
+const CR_X: i64 = 1536;            // 128 bytes: ChaCha20's state
+const CR_S: i64 = 1664;            // 128 bytes: the state as the block began
+const CR_KS: i64 = 1792;           // 64 bytes: a block of the stream
+const CR_POLY: i64 = 1856;         // 128 bytes: Poly1305's context
+const CR_K0: i64 = 2048;           // 64 bytes: HMAC's key
+const CR_IPAD: i64 = 2112;         // 64 bytes
+const CR_OPAD: i64 = 2176;         // 64 bytes
+const CR_INNER: i64 = 2240;        // 32 bytes: the inner digest
+const CR_CTXH: i64 = 2288;         // 144 bytes: a SHA-256 context (HMAC's)
+const CR_CTXA: i64 = 2448;         // 144 bytes: a SHA-256 context (the kernel's own uses)
+const CR_SALT: i64 = 2600;         // 64 bytes: PBKDF2's salt and the block's number
+const CR_U: i64 = 2664;            // 32 bytes
+const CR_T: i64 = 2696;            // 32 bytes
+const CR_WANT: i64 = 2728;         // 16 bytes: the tag a text should have
+const CR_LENS: i64 = 2752;         // 16 bytes: the two lengths the tag signs
+const CR_BUF: i64 = 2768;          // 64 bytes: scratch
+const CR_KEY: i64 = 3072;          // 32 bytes: the generator's key
+const CR_NONCE: i64 = 3104;        // 12 bytes: its nonce
+const CR_CTXB: i64 = 3136;         // 144 bytes: a SHA-256 context (the tests')
+const CR_DIGEST: i64 = 3280;       // 32 bytes: a digest
+const CR_HEX: i64 = 3328;          // 128 bytes: bytes as hexadecimal
+const CR_ARGLEN: i64 = 3456;       // 8 bytes: how long the command's argument is
+const CR_STUB: i64 = 3840;         // 16 bytes: machine code (RDRAND or RDSEED, RET)
+
+// ─── 32-bit words ─────────────────────────────────────────────────────────
+
+var cr_tables_ready: i64 = 0;
+
+fn cr_add32(a: i64, b: i64) -> i64 {
+    return (a + b) & 0xFFFFFFFF;
+}
+
+// A 32-bit word turned left by n
+fn cr_rotl(x: i64, n: i64) -> i64 {
+    return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF;
+}
+
+// A 32-bit word turned right by n (SHA-256's sums; ChaCha20 turns left)
+fn cr_rotr(x: i64, n: i64) -> i64 {
+    return ((x >> n) | (x << (32 - n))) & 0xFFFFFFFF;
+}
+
+// A 32-bit word read the other way round (big-endian on the disk)
+fn cr_be32(x: i64) -> i64 {
+    var r: i64 = (x & 0xFF) << 24;
+    r = r | ((x & 0xFF00) << 8);
+    r = r | ((x >> 8) & 0xFF00);
+    r = r | ((x >> 24) & 0xFF);
+    return r;
+}
+
+// n bytes from `from` to `to`, one at a time
+pub fn cr_copy(from: i64, to: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(to + i, p_mem_read8(from + i));
+        i = i + 1;
+    }
+}
+
+// n bytes of 0 at `at`
+pub fn cr_zero(at: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(at + i, 0);
+        i = i + 1;
+    }
+}
+
+// A word kept for a comparison, as a 0-ended string at `at`
+pub fn cr_word(at: i64, s: str) -> void {
+    var i: i64 = 0;
+    while p_mem_read8(s as i64 + i) != 0 {
+        p_mem_write8(at + i, p_mem_read8(s as i64 + i));
+        i = i + 1;
+    }
+    p_mem_write8(at + i, 0);
+}
+
+// n bytes at `a` and at `b`: the same?
+pub fn cr_eq_n(a: i64, b: i64, n: i64) -> i64 {
+    var same: i64 = 1;
+    var i: i64 = 0;
+    while i < n {
+        if p_mem_read8(a + i) != p_mem_read8(b + i) { same = 0; }
+        i = i + 1;
+    }
+    return same;
+}
+
+// ─── SHA-256 ──────────────────────────────────────────────────────────────
+// A context is 144 bytes: the eight words (+0), the length so far (+64),
+// what is held back of the last block (+72, 64 bytes) and how much (+136).
+
+fn cr_k(i: i64, v: i64) -> void { p_mem_write64(LM_CRYPT + CR_K + i * 8, v); }
+
+fn cr_tables() -> void {
+    if cr_tables_ready == 1 { return; }
+    cr_k(0, 0x428a2f98); cr_k(1, 0x71374491); cr_k(2, 0xb5c0fbcf); cr_k(3, 0xe9b5dba5);
+    cr_k(4, 0x3956c25b); cr_k(5, 0x59f111f1); cr_k(6, 0x923f82a4); cr_k(7, 0xab1c5ed5);
+    cr_k(8, 0xd807aa98); cr_k(9, 0x12835b01); cr_k(10, 0x243185be); cr_k(11, 0x550c7dc3);
+    cr_k(12, 0x72be5d74); cr_k(13, 0x80deb1fe); cr_k(14, 0x9bdc06a7); cr_k(15, 0xc19bf174);
+    cr_k(16, 0xe49b69c1); cr_k(17, 0xefbe4786); cr_k(18, 0x0fc19dc6); cr_k(19, 0x240ca1cc);
+    cr_k(20, 0x2de92c6f); cr_k(21, 0x4a7484aa); cr_k(22, 0x5cb0a9dc); cr_k(23, 0x76f988da);
+    cr_k(24, 0x983e5152); cr_k(25, 0xa831c66d); cr_k(26, 0xb00327c8); cr_k(27, 0xbf597fc7);
+    cr_k(28, 0xc6e00bf3); cr_k(29, 0xd5a79147); cr_k(30, 0x06ca6351); cr_k(31, 0x14292967);
+    cr_k(32, 0x27b70a85); cr_k(33, 0x2e1b2138); cr_k(34, 0x4d2c6dfc); cr_k(35, 0x53380d13);
+    cr_k(36, 0x650a7354); cr_k(37, 0x766a0abb); cr_k(38, 0x81c2c92e); cr_k(39, 0x92722c85);
+    cr_k(40, 0xa2bfe8a1); cr_k(41, 0xa81a664b); cr_k(42, 0xc24b8b70); cr_k(43, 0xc76c51a3);
+    cr_k(44, 0xd192e819); cr_k(45, 0xd6990624); cr_k(46, 0xf40e3585); cr_k(47, 0x106aa070);
+    cr_k(48, 0x19a4c116); cr_k(49, 0x1e376c08); cr_k(50, 0x2748774c); cr_k(51, 0x34b0bcb5);
+    cr_k(52, 0x391c0cb3); cr_k(53, 0x4ed8aa4a); cr_k(54, 0x5b9cca4f); cr_k(55, 0x682e6ff3);
+    cr_k(56, 0x748f82ee); cr_k(57, 0x78a5636f); cr_k(58, 0x84c87814); cr_k(59, 0x8cc70208);
+    cr_k(60, 0x90befffa); cr_k(61, 0xa4506ceb); cr_k(62, 0xbef9a3f7); cr_k(63, 0xc67178f2);
+    p_mem_write64(LM_CRYPT + CR_H0, 0x6a09e667);
+    p_mem_write64(LM_CRYPT + CR_H0 + 8, 0xbb67ae85);
+    p_mem_write64(LM_CRYPT + CR_H0 + 16, 0x3c6ef372);
+    p_mem_write64(LM_CRYPT + CR_H0 + 24, 0xa54ff53a);
+    p_mem_write64(LM_CRYPT + CR_H0 + 32, 0x510e527f);
+    p_mem_write64(LM_CRYPT + CR_H0 + 40, 0x9b05688c);
+    p_mem_write64(LM_CRYPT + CR_H0 + 48, 0x1f83d9ab);
+    p_mem_write64(LM_CRYPT + CR_H0 + 56, 0x5be0cd19);
+    p_mem_write8(LM_CRYPT + CR_END_BYTE, 0x80);
+    cr_zero(LM_CRYPT + CR_END_BYTE + 1, 23);
+    cr_zero(LM_CRYPT + CR_ZEROS, 64);
+    cr_tables_ready = 1;
+}
+
+pub fn cr_sha_begin(c: i64) -> void {
+    cr_tables();
+    cr_copy(LM_CRYPT + CR_H0, c, 64);
+    p_mem_write64(c + 64, 0);
+    p_mem_write64(c + 136, 0);
+}
+
+// The turns a word takes in the two sums, written out: a call for each
+// of them cost more than the arithmetic (every call makes a frame)
+const CR_M32: i64 = 0xFFFFFFFF;
+
+// The message schedule of the block in the workspace
+fn cr_sha_schedule() -> void {
+    var w: i64 = LM_CRYPT + CR_W;
+    var i: i64 = 16;
+    while i < 64 {
+        var a: i64 = p_mem_read64(w + (i - 15) * 8);
+        var b: i64 = p_mem_read64(w + (i - 2) * 8);
+        var s0: i64 = (((a >> 7) | (a << 25)) ^ ((a >> 18) | (a << 14)) ^ (a >> 3)) & CR_M32;
+        var s1: i64 = (((b >> 17) | (b << 15)) ^ ((b >> 19) | (b << 13)) ^ (b >> 10)) & CR_M32;
+        var x: i64 = p_mem_read64(w + (i - 16) * 8);
+        var y: i64 = p_mem_read64(w + (i - 7) * 8);
+        p_mem_write64(w + i * 8, ((((x + s0) & CR_M32) + ((y + s1) & CR_M32)) & CR_M32));
+        i = i + 1;
+    }
+}
+
+// The sixty-four rounds of the block in the workspace, into the context
+fn cr_sha_rounds(c: i64) -> void {
+    var w: i64 = LM_CRYPT + CR_W;
+    var k: i64 = LM_CRYPT + CR_K;
+    var a: i64 = p_mem_read64(c);
+    var b: i64 = p_mem_read64(c + 8);
+    var q: i64 = p_mem_read64(c + 16);
+    var d: i64 = p_mem_read64(c + 24);
+    var e: i64 = p_mem_read64(c + 32);
+    var f: i64 = p_mem_read64(c + 40);
+    var g: i64 = p_mem_read64(c + 48);
+    var h: i64 = p_mem_read64(c + 56);
+    var i: i64 = 0;
+    while i < 64 {
+        var s1: i64 = (((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7))) & CR_M32;
+        var ch: i64 = (e & f) ^ ((e ^ CR_M32) & g);
+        var t1: i64 = (((h + s1) + ch) + p_mem_read64(k + i * 8) + p_mem_read64(w + i * 8)) & CR_M32;
+        var s0: i64 = (((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10))) & CR_M32;
+        var maj: i64 = (a & b) ^ (a & q) ^ (b & q);
+        var t2: i64 = (s0 + maj) & CR_M32;
+        h = g;
+        g = f;
+        f = e;
+        e = (d + t1) & CR_M32;
+        d = q;
+        q = b;
+        b = a;
+        a = (t1 + t2) & CR_M32;
+        i = i + 1;
+    }
+    p_mem_write64(c, (p_mem_read64(c) + a) & CR_M32);
+    p_mem_write64(c + 8, (p_mem_read64(c + 8) + b) & CR_M32);
+    p_mem_write64(c + 16, (p_mem_read64(c + 16) + q) & CR_M32);
+    p_mem_write64(c + 24, (p_mem_read64(c + 24) + d) & CR_M32);
+    p_mem_write64(c + 32, (p_mem_read64(c + 32) + e) & CR_M32);
+    p_mem_write64(c + 40, (p_mem_read64(c + 40) + f) & CR_M32);
+    p_mem_write64(c + 48, (p_mem_read64(c + 48) + g) & CR_M32);
+    p_mem_write64(c + 56, (p_mem_read64(c + 56) + h) & CR_M32);
+}
+
+// One block of 64 bytes at `p` into the context
+fn cr_sha_block(c: i64, p: i64) -> void {
+    var w: i64 = LM_CRYPT + CR_W;
+    var i: i64 = 0;
+    while i < 16 {
+        p_mem_write64(w + i * 8, cr_be32(p_mem_read32(p + i * 4)));
+        i = i + 1;
+    }
+    cr_sha_schedule();
+    cr_sha_rounds(c);
+}
+
+pub fn cr_sha_update(c: i64, data: i64, len: i64) -> void {
+    var held: i64 = p_mem_read64(c + 136);
+    var at: i64 = data;
+    var left: i64 = len;
+    while left > 0 {
+        if held == 64 {
+            cr_sha_block(c, c + 72);
+            p_mem_write64(c + 64, p_mem_read64(c + 64) + 64);
+            held = 0;
+        }
+        var take: i64 = 64 - held;
+        if take > left { take = left; }
+        cr_copy(at, c + 72 + held, take);
+        held = held + take;
+        at = at + take;
+        left = left - take;
+    }
+    p_mem_write64(c + 136, held);
+}
+
+// The digest of what was given: 32 bytes at `out`. The context is spent.
+pub fn cr_sha_end(c: i64, out: i64) -> void {
+    var total: i64 = p_mem_read64(c + 64) + p_mem_read64(c + 136);
+    var bits: i64 = total * 8;
+    cr_sha_update(c, LM_CRYPT + CR_END_BYTE, 1);
+    while p_mem_read64(c + 136) != 56 {
+        cr_sha_update(c, LM_CRYPT + CR_END_BYTE + 1, 1);
+    }
+    var i: i64 = 0;
+    while i < 8 {
+        p_mem_write8(LM_CRYPT + CR_LEN8 + i, (bits >> (56 - i * 8)) & 0xFF);
+        i = i + 1;
+    }
+    cr_sha_update(c, LM_CRYPT + CR_LEN8, 8);
+    // The last block is whole now: it goes through the rounds
+    cr_sha_block(c, c + 72);
+    i = 0;
+    while i < 8 {
+        // A digest is written word by word, the most significant byte first
+        p_mem_write32(out + i * 4, cr_be32(p_mem_read64(c + i * 8)));
+        i = i + 1;
+    }
+}
+
+// The digest of one buffer
+pub fn cr_sha_buf(data: i64, len: i64, out: i64) -> void {
+    cr_sha_begin(LM_CRYPT + CR_CTXA);
+    cr_sha_update(LM_CRYPT + CR_CTXA, data, len);
+    cr_sha_end(LM_CRYPT + CR_CTXA, out);
+}
+
+// n bytes at `from` as 2n hexadecimal letters and a 0 at `out`
+fn cr_hex_byte(b: i64, out: i64) -> void {
+    cr_nibble((b >> 4) & 0xF, out);
+    cr_nibble(b & 0xF, out + 1);
+}
+
+pub fn cr_hex(from: i64, n: i64, out: i64) -> void {
+    cr_zero(out, n * 2 + 1);
+    var i: i64 = 0;
+    while i < n {
+        cr_hex_byte(p_mem_read8(from + i), out + i * 2);
+        i = i + 1;
+    }
+}
+
+fn cr_nibble(v: i64, out: i64) -> void {
+    if v < 10 { p_mem_write8(out, 48 + v); }
+    if v >= 10 { p_mem_write8(out, 87 + v); }
+}
+
+// Whether the 0-ended strings at `a` and `b` are the same
+pub fn cr_same(a: i64, b: i64) -> i64 {
+    var i: i64 = 0;
+    var same: i64 = 1;
+    while p_mem_read8(a + i) != 0 || p_mem_read8(b + i) != 0 {
+        if p_mem_read8(a + i) != p_mem_read8(b + i) { same = 0; }
+        i = i + 1;
+    }
+    return same;
+}
+
+// ─── HMAC and PBKDF2 on SHA-256 ───────────────────────────────────────────
+
+// What the key's byte `i` is, in its 64 bytes (a longer key was hashed first)
+fn cr_key_byte(key: i64, klen: i64, i: i64) -> i64 {
+    if i < klen { return p_mem_read8(key + i); }
+    return 0;
+}
+
+// HMAC-SHA256 of `mlen` bytes at `m`, under `klen` bytes at `key`: 32 bytes
+// at `out`
+pub fn cr_hmac(key: i64, klen: i64, m: i64, mlen: i64, out: i64) -> void {
+    cr_tables();
+    if klen > 64 {
+        cr_sha_buf(key, klen, LM_CRYPT + CR_K0);
+        key = LM_CRYPT + CR_K0;
+        klen = 32;
+    }
+    var i: i64 = 0;
+    while i < 64 {
+        var b: i64 = cr_key_byte(key, klen, i);
+        p_mem_write8(LM_CRYPT + CR_IPAD + i, b ^ 0x36);
+        p_mem_write8(LM_CRYPT + CR_OPAD + i, b ^ 0x5C);
+        i = i + 1;
+    }
+    var ctx: i64 = LM_CRYPT + CR_CTXH;
+    cr_sha_begin(ctx);
+    cr_sha_update(ctx, LM_CRYPT + CR_IPAD, 64);
+    cr_sha_update(ctx, m, mlen);
+    cr_sha_end(ctx, LM_CRYPT + CR_INNER);
+    cr_sha_begin(ctx);
+    cr_sha_update(ctx, LM_CRYPT + CR_OPAD, 64);
+    cr_sha_update(ctx, LM_CRYPT + CR_INNER, 32);
+    cr_sha_end(ctx, out);
+}
+
+// 32 bytes from a passphrase and a salt, `rounds` times through HMAC:
+// PBKDF2 with HMAC-SHA256, its first block, the only one wanted. The salt
+// is at most 60 bytes.
+pub fn cr_pbkdf2(pass: i64, plen: i64, salt: i64, slen: i64, rounds: i64, out: i64) -> void {
+    if slen > 60 { slen = 60; }
+    if rounds < 1 { rounds = 1; }
+    var s: i64 = LM_CRYPT + CR_SALT;
+    var u: i64 = LM_CRYPT + CR_U;
+    var t: i64 = LM_CRYPT + CR_T;
+    cr_copy(salt, s, slen);
+    // INT(1): the block's number, four bytes, the most significant first
+    p_mem_write8(s + slen, 0);
+    p_mem_write8(s + slen + 1, 0);
+    p_mem_write8(s + slen + 2, 0);
+    p_mem_write8(s + slen + 3, 1);
+    cr_hmac(pass, plen, s, slen + 4, u);
+    cr_copy(u, t, 32);
+    var i: i64 = 1;
+    while i < rounds {
+        cr_hmac(pass, plen, u, 32, u);
+        var j: i64 = 0;
+        while j < 32 {
+            p_mem_write8(t + j, p_mem_read8(t + j) ^ p_mem_read8(u + j));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    cr_copy(t, out, 32);
+}
+
+// ─── ChaCha20 ─────────────────────────────────────────────────────────────
+
+// A quarter round on the four words a, b, c, d of the state
+fn cr_qr(a: i64, b: i64, c: i64, d: i64) -> void {
+    var x: i64 = LM_CRYPT + CR_X;
+    var v: i64 = 0;
+    v = cr_add32(p_mem_read64(x + a * 8), p_mem_read64(x + b * 8));
+    p_mem_write64(x + a * 8, v);
+    v = cr_rotl(p_mem_read64(x + d * 8) ^ v, 16);
+    p_mem_write64(x + d * 8, v);
+    v = cr_add32(p_mem_read64(x + c * 8), v);
+    p_mem_write64(x + c * 8, v);
+    v = cr_rotl(p_mem_read64(x + b * 8) ^ v, 12);
+    p_mem_write64(x + b * 8, v);
+    v = cr_add32(p_mem_read64(x + a * 8), v);
+    p_mem_write64(x + a * 8, v);
+    v = cr_rotl(p_mem_read64(x + d * 8) ^ v, 8);
+    p_mem_write64(x + d * 8, v);
+    v = cr_add32(p_mem_read64(x + c * 8), v);
+    p_mem_write64(x + c * 8, v);
+    v = cr_rotl(p_mem_read64(x + b * 8) ^ v, 7);
+    p_mem_write64(x + b * 8, v);
+}
+
+// One block of the stream of `key` (32 bytes), `counter` and `nonce` (12
+// bytes): 64 bytes at `out`
+pub fn cr_chacha_block(key: i64, counter: i64, nonce: i64, out: i64) -> void {
+    var x: i64 = LM_CRYPT + CR_X;
+    var s: i64 = LM_CRYPT + CR_S;
+    p_mem_write64(x, 0x61707865);
+    p_mem_write64(x + 8, 0x3320646e);
+    p_mem_write64(x + 16, 0x79622d32);
+    p_mem_write64(x + 24, 0x6b206574);
+    var i: i64 = 0;
+    while i < 8 {
+        p_mem_write64(x + 32 + i * 8, p_mem_read32(key + i * 4));
+        i = i + 1;
+    }
+    p_mem_write64(x + 96, counter & 0xFFFFFFFF);
+    i = 0;
+    while i < 3 {
+        p_mem_write64(x + 104 + i * 8, p_mem_read32(nonce + i * 4));
+        i = i + 1;
+    }
+    cr_copy(x, s, 128);
+    var r: i64 = 0;
+    while r < 10 {
+        cr_qr(0, 4, 8, 12);
+        cr_qr(1, 5, 9, 13);
+        cr_qr(2, 6, 10, 14);
+        cr_qr(3, 7, 11, 15);
+        cr_qr(0, 5, 10, 15);
+        cr_qr(1, 6, 11, 12);
+        cr_qr(2, 7, 8, 13);
+        cr_qr(3, 4, 9, 14);
+        r = r + 1;
+    }
+    i = 0;
+    while i < 16 {
+        p_mem_write32(out + i * 4, cr_add32(p_mem_read64(x + i * 8), p_mem_read64(s + i * 8)));
+        i = i + 1;
+    }
+}
+
+// The stream from `counter` on, XORed into `len` bytes of `data`, in place
+pub fn cr_chacha_xor(key: i64, counter: i64, nonce: i64, data: i64, len: i64) -> void {
+    var ks: i64 = LM_CRYPT + CR_KS;
+    var at: i64 = 0;
+    while at < len {
+        cr_chacha_block(key, counter + (at >> 6), nonce, ks);
+        var i: i64 = 0;
+        while i < 64 && at + i < len {
+            p_mem_write8(data + at + i, p_mem_read8(data + at + i) ^ p_mem_read8(ks + i));
+            i = i + 1;
+        }
+        at = at + 64;
+    }
+}
+
+// ─── Poly1305 ─────────────────────────────────────────────────────────────
+// A context (128 bytes): r as five limbs of 26 bits (+0), s (+40), the sum
+// as five limbs (+64), what is held back of the last block (+104, 16 bytes),
+// and how much (+120).
+
+pub fn cr_poly_begin(ctx: i64, key: i64) -> void {
+    p_mem_write64(ctx, p_mem_read32(key) & 0x3FFFFFF);
+    p_mem_write64(ctx + 8, (p_mem_read32(key + 3) >> 2) & 0x3FFFF03);
+    p_mem_write64(ctx + 16, (p_mem_read32(key + 6) >> 4) & 0x3FFC0FF);
+    p_mem_write64(ctx + 24, (p_mem_read32(key + 9) >> 6) & 0x3F03FFF);
+    p_mem_write64(ctx + 32, (p_mem_read32(key + 12) >> 8) & 0x00FFFFF);
+    cr_copy(key + 16, ctx + 40, 16);
+    cr_zero(ctx + 56, 72);
+}
+
+// The sum multiplied by r, modulo 2^130 - 5, as poly1305-donna does it with
+// 26-bit limbs: the top limb counts five times in the one below it
+fn cr_poly_mul(ctx: i64) -> void {
+    var h0: i64 = p_mem_read64(ctx + 64);
+    var h1: i64 = p_mem_read64(ctx + 72);
+    var h2: i64 = p_mem_read64(ctx + 80);
+    var h3: i64 = p_mem_read64(ctx + 88);
+    var h4: i64 = p_mem_read64(ctx + 96);
+    var r0: i64 = p_mem_read64(ctx);
+    var r1: i64 = p_mem_read64(ctx + 8);
+    var r2: i64 = p_mem_read64(ctx + 16);
+    var r3: i64 = p_mem_read64(ctx + 24);
+    var r4: i64 = p_mem_read64(ctx + 32);
+    var s1: i64 = r1 * 5;
+    var s2: i64 = r2 * 5;
+    var s3: i64 = r3 * 5;
+    var s4: i64 = r4 * 5;
+    var d0: i64 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+    var d1: i64 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+    var d2: i64 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+    var d3: i64 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+    var d4: i64 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+    var c: i64 = d0 >> 26;
+    h0 = d0 & 0x3FFFFFF;
+    d1 = d1 + c;
+    c = d1 >> 26;
+    h1 = d1 & 0x3FFFFFF;
+    d2 = d2 + c;
+    c = d2 >> 26;
+    h2 = d2 & 0x3FFFFFF;
+    d3 = d3 + c;
+    c = d3 >> 26;
+    h3 = d3 & 0x3FFFFFF;
+    d4 = d4 + c;
+    c = d4 >> 26;
+    h4 = d4 & 0x3FFFFFF;
+    h0 = h0 + c * 5;
+    c = h0 >> 26;
+    h0 = h0 & 0x3FFFFFF;
+    h1 = h1 + c;
+    p_mem_write64(ctx + 64, h0);
+    p_mem_write64(ctx + 72, h1);
+    p_mem_write64(ctx + 80, h2);
+    p_mem_write64(ctx + 88, h3);
+    p_mem_write64(ctx + 96, h4);
+}
+
+// The 16 bytes held added to the sum, with the 1 of a seventeenth byte
+// unless `last` (they end in that 1 themselves), then the multiplication
+fn cr_poly_block(ctx: i64, last: i64) -> void {
+    var m: i64 = ctx + 104;
+    var hibit: i64 = 0x1000000;
+    if last == 1 { hibit = 0; }
+    p_mem_write64(ctx + 64, p_mem_read64(ctx + 64) + (p_mem_read32(m) & 0x3FFFFFF));
+    p_mem_write64(ctx + 72, p_mem_read64(ctx + 72) + ((p_mem_read32(m + 3) >> 2) & 0x3FFFFFF));
+    p_mem_write64(ctx + 80, p_mem_read64(ctx + 80) + ((p_mem_read32(m + 6) >> 4) & 0x3FFFFFF));
+    p_mem_write64(ctx + 88, p_mem_read64(ctx + 88) + ((p_mem_read32(m + 9) >> 6) & 0x3FFFFFF));
+    p_mem_write64(ctx + 96, p_mem_read64(ctx + 96) + ((p_mem_read32(m + 12) >> 8) | hibit));
+    cr_poly_mul(ctx);
+}
+
+pub fn cr_poly_update(ctx: i64, m: i64, len: i64) -> void {
+    var held: i64 = p_mem_read64(ctx + 120);
+    var at: i64 = m;
+    var left: i64 = len;
+    while left > 0 {
+        if held == 16 {
+            cr_poly_block(ctx, 0);
+            held = 0;
+        }
+        var take: i64 = 16 - held;
+        if take > left { take = left; }
+        cr_copy(at, ctx + 104 + held, take);
+        held = held + take;
+        at = at + take;
+        left = left - take;
+    }
+    p_mem_write64(ctx + 120, held);
+}
+
+// The sum carried out and reduced below 2^130 - 5, with s added: 16 bytes
+// at `tag`
+pub fn cr_poly_end(ctx: i64, tag: i64) -> void {
+    var held: i64 = p_mem_read64(ctx + 120);
+    if held == 16 {
+        cr_poly_block(ctx, 0);
+        held = 0;
+    }
+    if held > 0 {
+        // The last block is short: a 1 right after its bytes, then zeroes
+        p_mem_write8(ctx + 104 + held, 1);
+        cr_zero(ctx + 104 + held + 1, 15 - held);
+        cr_poly_block(ctx, 1);
+    }
+    var h0: i64 = p_mem_read64(ctx + 64);
+    var h1: i64 = p_mem_read64(ctx + 72);
+    var h2: i64 = p_mem_read64(ctx + 80);
+    var h3: i64 = p_mem_read64(ctx + 88);
+    var h4: i64 = p_mem_read64(ctx + 96);
+    var c: i64 = h1 >> 26;
+    h1 = h1 & 0x3FFFFFF;
+    h2 = h2 + c;
+    c = h2 >> 26;
+    h2 = h2 & 0x3FFFFFF;
+    h3 = h3 + c;
+    c = h3 >> 26;
+    h3 = h3 & 0x3FFFFFF;
+    h4 = h4 + c;
+    c = h4 >> 26;
+    h4 = h4 & 0x3FFFFFF;
+    h0 = h0 + c * 5;
+    c = h0 >> 26;
+    h0 = h0 & 0x3FFFFFF;
+    h1 = h1 + c;
+    // The limbs now hold less than 2^130 + 2^26. Had they passed 2^130 (h1
+    // is then 2^26 exactly), 2^130 counts for 5; then, if they still hold
+    // 2^130 - 5 or more, that goes, limb by limb (no borrow: every limb is
+    // at least the one it loses)
+    if h1 >= 0x4000000 {
+        h1 = 0;
+        h0 = h0 + 5;
+        c = h0 >> 26;
+        h0 = h0 & 0x3FFFFFF;
+        h1 = c;
+    }
+    if h4 == 0x3FFFFFF && h3 == 0x3FFFFFF && h2 == 0x3FFFFFF && h1 == 0x3FFFFFF && h0 >= 0x3FFFFFB {
+        h0 = h0 - 0x3FFFFFB;
+        h1 = h1 - 0x3FFFFFF;
+        h2 = h2 - 0x3FFFFFF;
+        h3 = h3 - 0x3FFFFFF;
+        h4 = h4 - 0x3FFFFFF;
+    }
+    var w0: i64 = (h0 | (h1 << 26)) & 0xFFFFFFFF;
+    var w1: i64 = ((h1 >> 6) | (h2 << 20)) & 0xFFFFFFFF;
+    var w2: i64 = ((h2 >> 12) | (h3 << 14)) & 0xFFFFFFFF;
+    var w3: i64 = ((h3 >> 18) | (h4 << 8)) & 0xFFFFFFFF;
+    var f: i64 = w0 + p_mem_read32(ctx + 40);
+    w0 = f & 0xFFFFFFFF;
+    f = w1 + p_mem_read32(ctx + 44) + (f >> 32);
+    w1 = f & 0xFFFFFFFF;
+    f = w2 + p_mem_read32(ctx + 48) + (f >> 32);
+    w2 = f & 0xFFFFFFFF;
+    f = w3 + p_mem_read32(ctx + 52) + (f >> 32);
+    w3 = f & 0xFFFFFFFF;
+    p_mem_write32(tag, w0);
+    p_mem_write32(tag + 4, w1);
+    p_mem_write32(tag + 8, w2);
+    p_mem_write32(tag + 12, w3);
+}
+
+// ─── The authenticated cipher (RFC 8439, 2.8) ─────────────────────────────
+
+// The zeroes a length that is not a multiple of 16 needs before the next
+// part of what is signed
+fn cr_poly_pad(ctx: i64, len: i64) -> void {
+    var n: i64 = len % 16;
+    if n == 0 { return; }
+    cr_poly_update(ctx, LM_CRYPT + CR_ZEROS, 16 - n);
+}
+
+// The sum over what is signed: the associated data, then the text, then
+// their two lengths
+fn cr_poly_over(ctx: i64, aad: i64, alen: i64, data: i64, len: i64, tag: i64) -> void {
+    cr_poly_update(ctx, aad, alen);
+    cr_poly_pad(ctx, alen);
+    cr_poly_update(ctx, data, len);
+    cr_poly_pad(ctx, len);
+    p_mem_write64(LM_CRYPT + CR_LENS, alen);
+    p_mem_write64(LM_CRYPT + CR_LENS + 8, len);
+    cr_poly_update(ctx, LM_CRYPT + CR_LENS, 16);
+    cr_poly_end(ctx, tag);
+}
+
+// `len` bytes of `data` sealed in place under `key` and `nonce` (12
+// bytes), with `alen` bytes of `aad` signed: the 16-byte tag at `tag`
+pub fn cr_seal(key: i64, nonce: i64, aad: i64, alen: i64, data: i64, len: i64, tag: i64) -> void {
+    var ctx: i64 = LM_CRYPT + CR_POLY;
+    cr_chacha_block(key, 0, nonce, LM_CRYPT + CR_KS);
+    cr_poly_begin(ctx, LM_CRYPT + CR_KS);
+    cr_chacha_xor(key, 1, nonce, data, len);
+    cr_poly_over(ctx, aad, alen, data, len, tag);
+    cr_zero(ctx, 128);
+}
+
+// The other way: 0 and the `len` bytes at `data` in the clear when the tag
+// is the right one; -1 and nothing decrypted when it is not
+pub fn cr_open(key: i64, nonce: i64, aad: i64, alen: i64, data: i64, len: i64, tag: i64) -> i64 {
+    var ctx: i64 = LM_CRYPT + CR_POLY;
+    cr_chacha_block(key, 0, nonce, LM_CRYPT + CR_KS);
+    cr_poly_begin(ctx, LM_CRYPT + CR_KS);
+    cr_poly_over(ctx, aad, alen, data, len, LM_CRYPT + CR_WANT);
+    var diff: i64 = 0;
+    var i: i64 = 0;
+    while i < 16 {
+        diff = diff | (p_mem_read8(LM_CRYPT + CR_WANT + i) ^ p_mem_read8(tag + i));
+        i = i + 1;
+    }
+    cr_zero(ctx, 128);
+    if diff != 0 { return -1; }
+    cr_chacha_xor(key, 1, nonce, data, len);
+    return 0;
+}
+
+// ─── The generator ────────────────────────────────────────────────────────
+// Key and nonce of a ChaCha20 stream that moves on after every answer.
+// What it was seeded from: `cr_source`.
+
+var cr_seed_state: i64 = 0;
+var cr_source: i64 = 3;            // 3 what a running machine gives; 2 with RDRAND; 1 with RDRAND and RDSEED
+
+// What the processor says of itself: leaf 1's ecx (RDRAND is bit 30), leaf
+// 7's ebx (RDSEED is bit 18)
+fn cr_cpu_leaf1_ecx() -> i64 {
+    var r: i64 = 0;
+    var leaf: i64 = 1;
+    unsafe { r = asm!("push rbx; push rdx; mov rax, rcx; mov ecx, 0; cpuid; mov rax, rcx; pop rdx; pop rbx", in("rcx") leaf, out("rax") r); }
+    return r;
+}
+
+fn cr_cpu_leaf7_ebx() -> i64 {
+    var r: i64 = 0;
+    var leaf: i64 = 7;
+    unsafe { r = asm!("push rbx; push rdx; mov rax, rcx; mov ecx, 0; cpuid; mov rax, rbx; pop rdx; pop rbx", in("rcx") leaf, out("rax") r); }
+    return r;
+}
+
+fn cr_rdtsc() -> i64 {
+    var lo: i64 = 0;
+    var hi: i64 = 0;
+    unsafe { lo = asm!("rdtsc", out("rax") lo); }
+    unsafe { hi = asm!("rdtsc; mov rax, rdx", out("rax") hi); }
+    return (lo & 0xFFFFFFFF) | ((hi & 0xFFFFFFFF) << 32);
+}
+
+// Thirteen bytes of machine code at CR_STUB: RDRAND RAX (or RDSEED RAX,
+// seed 1); RDX pushed; RDX made 0 or -1 by the carry the instruction set;
+// RAX ANDed with it (a refused draw answers 0); RDX put back; RET. (The
+// language passes a second argument in RDX, so it is kept.)
+fn cr_stub(seed: i64) -> void {
+    var s: i64 = LM_CRYPT + CR_STUB;
+    p_mem_write8(s, 0x48); p_mem_write8(s + 1, 0x0F); p_mem_write8(s + 2, 0xC7);
+    if seed == 0 { p_mem_write8(s + 3, 0xF0); }
+    if seed == 1 { p_mem_write8(s + 3, 0xF8); }
+    p_mem_write8(s + 4, 0x52);                                          // PUSH RDX
+    p_mem_write8(s + 5, 0x48); p_mem_write8(s + 6, 0x19); p_mem_write8(s + 7, 0xD2);   // SBB RDX, RDX
+    p_mem_write8(s + 8, 0x48); p_mem_write8(s + 9, 0x21); p_mem_write8(s + 10, 0xD0);  // AND RAX, RDX
+    p_mem_write8(s + 11, 0x5A);                                         // POP RDX
+    p_mem_write8(s + 12, 0xC3);                                         // RET
+}
+
+fn cr_call(addr: i64) -> i64 {
+    var r: i64 = 0;
+    unsafe { r = asm!("call rcx", in("rcx") addr, out("rax") r); }
+    return r;
+}
+
+// A word from RDRAND, or from RDSEED (seed 1): 0 when the processor has
+// none, or refused ten times in a row
+fn cr_hw(seed: i64) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    cr_stub(seed);
+    while v == 0 && i < 10 {
+        v = cr_call(LM_CRYPT + CR_STUB);
+        i = i + 1;
+    }
+    return v;
+}
+
+// What is never twice the same while a machine runs, into the context:
+// the clock counter around a wait for the next interrupt, sixteen times
+fn cr_timing(ctx: i64) -> void {
+    var buf: i64 = LM_CRYPT + CR_BUF;
+    var i: i64 = 0;
+    while i < 16 {
+        var t0: i64 = cr_rdtsc();
+        p_hlt();
+        var t1: i64 = cr_rdtsc();
+        p_mem_write64(buf, t0);
+        p_mem_write64(buf + 8, t1);
+        p_mem_write64(buf + 16, p_mem_read32(LM_SCHED_STATE + 20));
+        p_mem_write64(buf + 24, random64());
+        cr_sha_update(ctx, buf, 32);
+        i = i + 1;
+    }
+}
+
+// The workspace of the stream and the sum, emptied
+fn cr_wipe() -> void {
+    cr_zero(LM_CRYPT + CR_X, 128);
+    cr_zero(LM_CRYPT + CR_S, 128);
+    cr_zero(LM_CRYPT + CR_KS, 64);
+    cr_zero(LM_CRYPT + CR_BUF, 64);
+}
+
+fn cr_seed() -> void {
+    cr_tables();
+    var ctx: i64 = LM_CRYPT + CR_CTXA;
+    var buf: i64 = LM_CRYPT + CR_BUF;
+    cr_source = 3;
+    cr_sha_begin(ctx);
+    if (cr_cpu_leaf1_ecx() & (1 << 30)) != 0 {
+        cr_source = 2;
+        if (cr_cpu_leaf7_ebx() & (1 << 18)) != 0 { cr_source = 1; }
+        var seed: i64 = 0;
+        while seed < cr_source {
+            var i: i64 = 0;
+            while i < 32 {
+                p_mem_write64(buf, cr_hw(seed));
+                cr_sha_update(ctx, buf, 8);
+                i = i + 1;
+            }
+            seed = seed + 1;
+        }
+    }
+    cr_timing(ctx);
+    cr_sha_end(ctx, LM_CRYPT + CR_KEY);
+    // The nonce: the digest of the key, not the key itself
+    cr_sha_buf(LM_CRYPT + CR_KEY, 32, buf);
+    cr_copy(buf, LM_CRYPT + CR_NONCE, 12);
+    cr_zero(ctx, 144);
+    cr_wipe();
+    cr_seed_state = 1;
+}
+
+// len bytes nobody can guess, at `out`: for keys, salts and nonces
+pub fn cr_random(out: i64, len: i64) -> void {
+    if cr_seed_state == 0 { cr_seed(); }
+    cr_chacha_xor(LM_CRYPT + CR_KEY, 1, LM_CRYPT + CR_NONCE, out, len);
+    // The next answer comes from a key this one cannot give: the key and
+    // the nonce move on
+    var b: i64 = LM_CRYPT + CR_BUF;
+    cr_chacha_block(LM_CRYPT + CR_KEY, 0, LM_CRYPT + CR_NONCE, b);
+    var i: i64 = 0;
+    while i < 32 {
+        p_mem_write8(LM_CRYPT + CR_KEY + i, p_mem_read8(LM_CRYPT + CR_KEY + i) ^ p_mem_read8(b + i));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 12 {
+        p_mem_write8(LM_CRYPT + CR_NONCE + i, p_mem_read8(LM_CRYPT + CR_NONCE + i) ^ p_mem_read8(b + 32 + i));
+        i = i + 1;
+    }
+    cr_wipe();
+}
+
+// ─── The tests ────────────────────────────────────────────────────────────
+
+var cr_fails: i64 = 0;
+
+// Poly1305's tag for 200 zero bytes under the key of RFC 8439: made with
+// Python's big integers
+const CR_POLY_200: str = "190d4d669731a00e03b88d2ac9f8d460";
+// The tag of the 200 bytes below, with one signed byte (0x50)
+const AEAD200_TAG: str = "e066454f9778cabec9ed4156b5bf3ae0";
+
+fn cr_check(name: str, got: i64, want: str) -> void {
+    con_puts("  ");
+    con_puts(name);
+    con_puts(": ");
+    if cr_same(got, want as i64) == 1 {
+        con_puts("ok");
+    } else {
+        con_puts("WRONG, got ");
+        con_putz(got);
+        cr_fails = cr_fails + 1;
+    }
+    con_putc(10);
+}
+
+// The hex of `n` bytes at `got`, against `want`
+fn cr_check_hex(name: str, got: i64, n: i64, want: str) -> void {
+    cr_zero(LM_CRYPT + CR_HEX, 128);
+    cr_hex(got, n, LM_CRYPT + CR_HEX);
+    var same: i64 = cr_eq_n(LM_CRYPT + CR_HEX, want as i64, n * 2);
+    var stray: i64 = p_mem_read8(LM_CRYPT + CR_HEX + n * 2);
+    if stray != 0 { same = 0; }
+    con_puts("  ");
+    con_puts(name);
+    con_puts(": ");
+    if same == 1 {
+        con_puts("ok");
+    } else {
+        con_puts("WRONG, got ");
+        con_putn(LM_CRYPT + CR_HEX, n * 2);
+        con_puts(" (after it: ");
+        print_dec(stray);
+        con_putc(41);
+        cr_fails = cr_fails + 1;
+    }
+    con_putc(10);
+}
+
+fn cr_test_sha(name: str, data: i64, len: i64, want: str) -> void {
+    var ctx: i64 = LM_CRYPT + CR_CTXB;
+    cr_sha_begin(ctx);
+    cr_sha_update(ctx, data, len);
+    cr_sha_end(ctx, LM_CRYPT + CR_DIGEST);
+    cr_check_hex(name, LM_CRYPT + CR_DIGEST, 32, want);
+}
+
+// The stream test of FIPS 180-2 (1283 bytes), given in pieces of odd sizes
+fn cr_test_stream() -> void {
+    var buf: i64 = LM_TOOL_FILE;
+    var i: i64 = 0;
+    while i < 1280 {
+        p_mem_write8(buf + i, i & 0xFF);
+        i = i + 1;
+    }
+    cr_copy("end" as i64, buf + 1280, 3);
+    var ctx: i64 = LM_CRYPT + CR_CTXB;
+    cr_sha_begin(ctx);
+    cr_sha_update(ctx, buf, 1);
+    cr_sha_update(ctx, buf + 1, 63);
+    cr_sha_update(ctx, buf + 64, 64);
+    cr_sha_update(ctx, buf + 128, 65);
+    cr_sha_update(ctx, buf + 193, 100);
+    cr_sha_update(ctx, buf + 293, 200);
+    cr_sha_update(ctx, buf + 493, 300);
+    cr_sha_update(ctx, buf + 793, 400);
+    cr_sha_update(ctx, buf + 1193, 90);
+    cr_sha_end(ctx, LM_CRYPT + CR_DIGEST);
+    cr_check_hex("sha256, a stream in pieces", LM_CRYPT + CR_DIGEST, 32, "a25f855d0e8c68251089654b64756e4d2f105ae5ad0d904e8b0a7481f1f0d5d4");
+}
+
+fn cr_test_hmac() -> void {
+    var buf: i64 = LM_TOOL_FILE;
+    var i: i64 = 0;
+    while i < 131 {
+        p_mem_write8(buf + i, 0xAA);
+        i = i + 1;
+    }
+    var m: str = "Test Using Larger Than Block-Size Key - Hash Key First";
+    cr_hmac(buf, 131, m as i64, 54, LM_CRYPT + CR_DIGEST);
+    cr_check_hex("hmac, a key of 131 bytes", LM_CRYPT + CR_DIGEST, 32, "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+}
+
+// The test of RFC 8439, 2.5.2
+fn cr_test_poly() -> void {
+    var buf: i64 = LM_TOOL_FILE;
+    var ctx: i64 = LM_CRYPT + CR_POLY;
+    var m: str = "Cryptographic Forum Research Group";
+    var key: i64 = buf + 2048;
+    // 85 d6 be 78 57 55 6d 33 7f 44 52 fe 42 d5 06 a8 01 03 80 8a fb 0d b2 fd 4a bf f6 af 41 49 f5 1b
+    p_mem_write32(key, 0x78BED685);
+    p_mem_write32(key + 4, 0x336D5557);
+    p_mem_write32(key + 8, 0xFE52447F);
+    p_mem_write32(key + 12, 0xA806D542);
+    p_mem_write32(key + 16, 0x8A800301);
+    p_mem_write32(key + 20, 0xFDB20DFB);
+    p_mem_write32(key + 24, 0xAFF6BF4A);
+    p_mem_write32(key + 28, 0x1BF54941);
+    cr_poly_begin(ctx, key);
+    cr_poly_update(ctx, m as i64, 34);
+    cr_poly_end(ctx, LM_CRYPT + CR_DIGEST);
+    cr_check_hex("poly1305, the RFC's message", LM_CRYPT + CR_DIGEST, 16, "a8061dc1305136c6c22b8baf0c0127a9");
+    // The same in pieces of five
+    cr_poly_begin(ctx, key);
+    var i: i64 = 0;
+    while i < 34 {
+        var take: i64 = 5;
+        if i + take > 34 { take = 34 - i; }
+        cr_poly_update(ctx, m as i64 + i, take);
+        i = i + take;
+    }
+    cr_poly_end(ctx, LM_CRYPT + CR_DIGEST);
+    cr_check_hex("poly1305, in pieces of five", LM_CRYPT + CR_DIGEST, 16, "a8061dc1305136c6c22b8baf0c0127a9");
+    // 200 zero bytes, given in one go and in pieces: the carries of many blocks
+    cr_zero(buf, 200);
+    cr_poly_begin(ctx, key);
+    cr_poly_update(ctx, buf, 200);
+    cr_poly_end(ctx, LM_CRYPT + CR_DIGEST);
+    cr_check_hex("poly1305, 200 zero bytes", LM_CRYPT + CR_DIGEST, 16, CR_POLY_200);
+    cr_poly_begin(ctx, key);
+    i = 0;
+    while i < 200 {
+        var take: i64 = 7;
+        if i + take > 200 { take = 200 - i; }
+        cr_poly_update(ctx, buf + i, take);
+        i = i + take;
+    }
+    cr_poly_end(ctx, LM_CRYPT + CR_DIGEST);
+    cr_check_hex("poly1305, the same in pieces of seven", LM_CRYPT + CR_DIGEST, 16, CR_POLY_200);
+}
+
+// The test of RFC 8439, 2.8.2, and two more made with Python
+fn cr_test_aead() -> void {
+    var buf: i64 = LM_TOOL_FILE;
+    var key: i64 = buf + 4096;
+    var nonce: i64 = buf + 4160;
+    var aad: i64 = buf + 4200;
+    var tag: i64 = buf + 4224;
+    var hex: i64 = LM_CRYPT + CR_HEX;
+    var pt: str = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    var i: i64 = 0;
+    while i < 32 {
+        p_mem_write8(key + i, 0x80 + i);
+        i = i + 1;
+    }
+    // The nonce 07 00 00 00 40 41 42 43 44 45 46 47, and what is signed
+    p_mem_write64(nonce, 0x4342414000000007);
+    p_mem_write32(nonce + 8, 0x47464544);
+    p_mem_write64(aad, 0xC3C2C1C053525150);
+    p_mem_write32(aad + 8, 0xC7C6C5C4);
+    cr_copy(pt as i64, buf, 114);
+    cr_seal(key, nonce, aad, 12, buf, 114, tag);
+    cr_check_hex("chacha20-poly1305, the text", buf, 32, "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6");
+    cr_check_hex("chacha20-poly1305, the tag", tag, 16, "1ae10b594f09e26a7e902ecbd0600691");
+    // The other way round
+    var r: i64 = cr_open(key, nonce, aad, 12, buf, 114, tag);
+    cr_word(hex, "ok");
+    if r != 0 { cr_word(hex, "refused"); }
+    if r == 0 && cr_eq_n(buf, pt as i64, 114) == 0 { cr_word(hex, "another text"); }
+    cr_check("chacha20-poly1305, opened again", hex, "ok");
+    // With one bit of the sealed text changed
+    cr_seal(key, nonce, aad, 12, buf, 114, tag);
+    p_mem_write8(buf + 5, p_mem_read8(buf + 5) ^ 1);
+    cr_word(hex, "refused");
+    if cr_open(key, nonce, aad, 12, buf, 114, tag) == 0 { cr_word(hex, "taken"); }
+    cr_check("chacha20-poly1305, a changed bit", hex, "refused");
+    // Ten bytes with nothing signed
+    cr_copy("0123456789" as i64, buf, 10);
+    cr_seal(key, nonce, aad, 0, buf, 10, tag);
+    cr_check_hex("chacha20-poly1305, ten bytes", buf, 10, "af4adb6e35c8768d2ddb");
+    cr_check_hex("chacha20-poly1305, their tag", tag, 16, "f4f6db65309a8fea83af328517ba1a64");
+    // Two hundred bytes (0..199), one byte signed: both pads of the sum
+    i = 0;
+    while i < 200 {
+        p_mem_write8(buf + i, i);
+        i = i + 1;
+    }
+    cr_seal(key, nonce, aad, 1, buf, 200, tag);
+    cr_check_hex("chacha20-poly1305, 200 bytes", buf, 16, "9f7aeb5e05f846bd1deb85f03a8c04a1");
+    cr_check_hex("chacha20-poly1305, a third tag", tag, 16, AEAD200_TAG);
+}
+
+// `cipher`: the tests, then where the generator's seed came from
+pub fn cmd_cipher() -> void {
+    con_putc(10);
+    con_puts("cipher: the tests, against answers made elsewhere\n");
+    cr_fails = 0;
+    cr_test_sha("sha256, nothing", LM_TOOL_FILE, 0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    cr_test_sha("sha256, abc", "abc" as i64, 3, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    cr_test_sha("sha256, two blocks", "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq" as i64, 56, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    cr_test_stream();
+    cr_hmac("Jefe" as i64, 4, "what do ya want for nothing?" as i64, 28, LM_CRYPT + CR_DIGEST);
+    cr_check_hex("hmac, Jefe", LM_CRYPT + CR_DIGEST, 32, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    cr_test_hmac();
+    cr_pbkdf2("password" as i64, 8, "salt" as i64, 4, 1, LM_CRYPT + CR_DIGEST);
+    cr_check_hex("pbkdf2, one round", LM_CRYPT + CR_DIGEST, 32, "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+    cr_pbkdf2("passwordPASSWORDpassword" as i64, 24, "saltSALTsaltSALTsaltSALTsaltSALTsalt" as i64, 36, 4096, LM_CRYPT + CR_DIGEST);
+    cr_check_hex("pbkdf2, 4096 rounds", LM_CRYPT + CR_DIGEST, 32, "348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1");
+    cr_test_poly();
+    cr_test_aead();
+    if cr_fails == 0 {
+        con_puts("cipher: every test passed\n");
+    } else {
+        con_puts("cipher: ");
+        print_dec(cr_fails);
+        con_puts(" test(s) WRONG\n");
+    }
+    // The generator
+    cr_random(LM_CRYPT + CR_DIGEST, 32);
+    cr_hex(LM_CRYPT + CR_DIGEST, 32, LM_CRYPT + CR_HEX);
+    con_puts("random bytes (ChaCha20, re-keyed after each answer): ");
+    con_putz(LM_CRYPT + CR_HEX);
+    con_putc(10);
+    con_puts("the seed: ");
+    if cr_source == 1 { con_puts("RDSEED, RDRAND, and the clock's jitter\n"); }
+    if cr_source == 2 { con_puts("RDRAND, and the clock's jitter (no RDSEED on this processor)\n"); }
+    if cr_source == 3 { con_puts("the clock's jitter only: this processor has no RDRAND, so this is unique but not secret against someone who can replay the boot\n"); }
+}
+
+// ─── Commands ─────────────────────────────────────────────────────────────
+
+// The rest of the command line after `skip` letters (the command's name):
+// where the argument starts in the input, and (at CR_ARGLEN) how long it
+// is, the spaces around it left out. 0 when there is none.
+fn cr_arg(input_len: i64, skip: i64) -> i64 {
+    var at: i64 = skip;
+    while at < input_len && input_get(at) == 32 { at = at + 1; }
+    var end: i64 = input_len;
+    while end > at && input_get(end - 1) == 32 { end = end - 1; }
+    p_mem_write64(LM_CRYPT + CR_ARGLEN, end - at);
+    if end <= at { return 0; }
+    return at;
+}
+
+// The digest of a file, read a piece at a time: 0, or -1
+pub fn cr_file_digest(kind: i64, ref: i64, size: i64, out: i64) -> i64 {
+    var ctx: i64 = LM_CRYPT + CR_CTXA;
+    var buf: i64 = LM_TOOL_FILE;
+    var at: i64 = 0;
+    cr_sha_begin(ctx);
+    while at < size {
+        var want: i64 = 32768;
+        if at + want > size { want = size - at; }
+        var got: i64 = fs_read_at(kind, ref, size, at, buf, want);
+        if got <= 0 { return -1; }
+        cr_sha_update(ctx, buf, got);
+        at = at + got;
+    }
+    cr_sha_end(ctx, out);
+    return 0;
+}
+
+// `sha256 <file>`: the file's digest (SHA-256); `sha256 text:<text>`: the
+// text's
+pub fn cmd_sha256(input_len: i64) -> void {
+    con_putc(10);
+    var at: i64 = cr_arg(input_len, 6);
+    var alen: i64 = p_mem_read64(LM_CRYPT + CR_ARGLEN);
+    if at == 0 {
+        con_puts("sha256 <file>: the file's digest (SHA-256); sha256 text:<text>\n");
+        return;
+    }
+    var name: i64 = INPUT_BUF_ADDR + at;
+    if alen > 5 && p_mem_read8(name) == 116 && p_mem_read8(name + 1) == 101 && p_mem_read8(name + 2) == 120 && p_mem_read8(name + 3) == 116 && p_mem_read8(name + 4) == 58 {
+        cr_sha_buf(name + 5, alen - 5, LM_CRYPT + CR_DIGEST);
+    } else {
+        var kind: i64 = fs_lookup(name, alen);
+        if kind == FS_NONE {
+            con_puts("sha256: no such file\n");
+            return;
+        }
+        if kind == FS_PROC {
+            con_puts("sha256: not a file of a disk or of the memory filesystem\n");
+            return;
+        }
+        if cr_file_digest(kind, p_mem_read64(LM_FS_REF), p_mem_read64(LM_FS_SIZE), LM_CRYPT + CR_DIGEST) != 0 {
+            con_puts("sha256: the file could not be read\n");
+            return;
+        }
+    }
+    cr_hex(LM_CRYPT + CR_DIGEST, 32, LM_CRYPT + CR_HEX);
+    con_putz(LM_CRYPT + CR_HEX);
+    con_puts("  ");
+    con_putn(name, alen);
+    con_putc(10);
+}

@@ -2,6 +2,23 @@
 
 > What is in the kernel, what is only modelled, what is missing, and what
 > to do next. State on November 29, 2026.
+>
+> December 1, 2026: a second batch was added at the level **built** and none
+> of it was run: 183 command words, described with their limits in
+> `command-reference.md`. Some of what "Not in the kernel" lists below now
+> exists at that level (sleep states, the battery, a touchpad probe, long
+> names on FAT32, a volume control, writing on exFAT, an MP3 decoder). The
+> direction of the project is in `editions.md`; `python3
+> scripts/command-list.py --check docs/command-reference.md` checks that
+> document against the source.
+>
+> December 1, in the evening, three things changed in paths that were run
+> before, and none of the three was run after the change: every power-off and
+> reset now wipes what the kernel used first (`ramwipe.fd`, asked from
+> `acpi.fd`: a power-off takes longer); the E1000 no longer takes every
+> unicast frame, and its address register is written at start; and a firewall
+> and a kill-switch are asked of every packet that leaves (`netfilter.fd`).
+> `threat-model.md` says what stands and what does not.
 
 ## How verified these are
 
@@ -29,9 +46,13 @@ Three levels, and every line below says which:
 | The firmware's memory map | `boot.fd` | run (OVMF) | the page pool keeps off what the firmware holds |
 | Shell | `shell.fd`, `shell_script.fd` | run | 98 commands, Tab completion, history, variables, `;`, `\|`, `>` |
 | Memory map | `layout.fd` | run | 125 regions, no overlap (`scripts/layout-check.py`) |
-| Allocators | `kalloc.fd`, `vm.fd` | run | compiler `p_malloc`, `heap_alloc`, `page_alloc`, buddy, slab, and the 32 MB page pool |
+| Allocators | `kalloc.fd`, `vm.fd` | run | compiler `p_malloc`, `heap_alloc`, `page_alloc`, buddy, slab, and the page pool: the 32 MB it always had, and the RAM from 2 GB up that the firmware or the loader says is free (584 MB on an emulator machine of 2.6 GB) |
+| Lines of two programs never interleaved | `console.fd` | run | a line buffer per kernel thread; `spawn 14`, `spawn 11` twice seen whole |
+| Waits bounded in time | `wait.fd`, `ata.fd` | run | a disk the emulator throttles to one I/O a second is found, mounted `rw` and written (`slowdisk`); the flush of a write is waited for |
+| The ATA disk by interrupt | `ata.fd`, `intr.fd` | run | IRQ14 routed through the I/O APIC and taken in `ata.fd`; in a traced boot each of the disk's 17 interrupts found the processor halted in the wait (`files`, `slowdisk`) |
 | Mappings above 4 GB | `vm.fd` | run (OVMF) | page tables from the pool, else from the page pool |
-| User programs in ring 3 | `user.fd`, `user_programs.fd`, `elf.fd` | run | fifteen built-in programs, flat files and ELF from a disk; capabilities asked at the gate |
+| User programs in ring 3 | `user.fd`, `user_programs.fd`, `elf.fd` | run | sixteen built-in programs, flat files and ELF from a disk; capabilities asked at the gate |
+| A heap as long as the memory allows | `user.fd`, `user/bigheap.asm` | run | `spawn 16`: 578 MB on an emulator machine of 2.6 GB, every page written and read back, in pages of 4 KB then of 2 MB; a forked copy checks the copy of it; all of it given back at the end (`bigheap`, `bigheapram`) |
 | Programs beside the shell | `user.fd`, `sched.fd`, `isr.fd` | run | `spawn`, `jobs`, `end`: up to four at once, each in an address space of its own, pre-empted; two seen taking turns |
 | `fork`, `exec`, `wait` | `user.fd` | run | a program beside the shell copies itself, is replaced by a file's program and keeps its number, waits for another's end; with SMEP and SMAP on too |
 | ELF anywhere, code not writable, data not executable | `user.fd`, `elf.fd`, `vm.fd` | run | a program linked at 0x400000; `nxtest` and a write into code refused; a fault ends the program only |
@@ -40,21 +61,34 @@ Three levels, and every line below says which:
 | Memory filesystem, `/proc`, a name space | `tmpfs.fd`, `fs.fd` | run | 64 files of up to 48 KB |
 | FAT32 | `vfs.fd`, `block.fd` | run | folders and paths, files up to 16 MB, read-only unless mounted `rw`; written, then found after a reboot |
 | ext4, read-only | `ext4.fd`, `block.fd`, `fs.fd` | run | a volume as `mkfs.ext4` makes it, on a whole disk; `ls`, `cd`, `pwd`, `cat`, a program's `open`; a 600-entry folder, a file with a hole, a long name, a write refused |
+| exFAT, read-only | `exfat.fd`, `rofs.fd` | run | a volume as `scripts/mkexfat.py` makes it: 312 files' digests; not a camera's or a phone's own (`exfat`) |
+| NTFS, read-only | `ntfs.fd`, `rofs.fd` | run | a volume as `scripts/mkntfs.py` makes it: files kept in their record, fragmented, sparse, compressed, kept in other records; folders as B-trees; 358 digests; never a volume Windows itself wrote (`ntfs`) |
+| `copy`, to another disk's FAT32 | `filetool.fd` | run | a file, or a folder with its subfolders, read back and compared; digests as the originals' (`rescue`); 8.3 names only |
+| Cryptography | `crypt.fd` | run | SHA-256, HMAC, PBKDF2, ChaCha20-Poly1305: twenty tests against answers made elsewhere (`tools`); not reviewed by anyone else |
+| The random source | `crypt.fd` | run | RDRAND and RDSEED with `-cpu max`; the clock's jitter otherwise |
+| The technician's stick | `disktool.fd`, `memtest.fd` | run | `memtest`, `identify`, `smart`, `diskhash`, `clone`, `wipe`, NVMe `erase`; ATA security erase never run (no emulator model) |
+| The start-up file | `shell.fd` | run | `STARTUP.TXT`: the menu, its timeout and default; the kiosk loop; the watchdog ending an `elf` process at 5 s and it coming back (`startup`) |
+| The vault | `vault.fd` | run | two generations in two files; a wrong passphrase refused; a file of three chunks out again with its digest (`vault`) |
+| JPEG images | `jpeg.fd` | run | eight images made with ffmpeg, the pixels' digests as `scripts/jpegref.py` gives them (`jpeg`); `view`, `slideshow` |
 | Disks and their partitions | `block.fd` | run | ATA, SATA, NVMe and USB the same from here up; MBR and EFI tables; the first FAT volume mounted at boot |
 | NVMe disk | `nvme.fd` | run | QEMU's NVMe device; reads and writes |
 | SATA disk (AHCI) | `ahci.fd` | run | QEMU's AHCI on the `q35` machine; reads and writes |
 | USB sticks | `xhci.fd` | run | SCSI over USB on `qemu-xhci`; the stick it boots from, and another one; reads and writes |
 | USB hubs | `xhci.fd` | run | a keyboard, a mouse and a stick behind one hub, by hand; the regression has a stick behind one |
 | Sound | `hda.fd` | run | QEMU's `intel-hda` with `hda-duplex`; tones measured in a recording |
+| WAV files played | `wav.fd`, `hda.fd` | run | five tones of `scripts/tests/wav` (8 to 96 kHz, 8 to 24 bits, mono and stereo), their pitch, length and both channels measured in a recording of the codec (`wav`); `play`, `jukebox`; never listened to |
 | PC speaker | `audio.fd` | run | `beep`, `audio`, `music` |
 | E1000 network, TCP as a stream | `net.fd`, `tcpstream.fd` | run | ARP, IPv4, ICMP, UDP send and receive, TCP open and listen, routing through the gateway; asked for frames while the shell waits |
 | DHCP, DNS, servers | `netproto.fd` | run | the whole DHCP exchange; `resolve` of a real name; `udpecho` and `serve` answered to clients on the host side; unserved ports refused at once |
 | Mail and SMS | `smtp.fd`, `smpp.fd` | run | against `scripts/tests/` servers |
 | Realtek RTL8168 | `rtl.fd` | built | no emulator model; the Lenovo's chip |
+| Realtek RTL8139C+ | `rtl8139.fd` | run | QEMU's `rtl8139` in C+ mode: DHCP, a name resolved, ping, a page fetched — the IPv4 stack over it (`rtl8139`) |
+| IPv6 | `ipv6.fd` | run | link-local and global addresses (a router's advertisement), a neighbor cache, `ping6`, UDP both ways, a page fetched over TCP (`ipv6`, 22 checks) |
 | Capability, message, domain, driver tables | `capability.fd`, `msg.fd`, `domain.fd`, `driver.fd` | run | self-tests; see "Modelled only" |
 | RAM disk | `initrd.fd` | run | one sector from sector 10 |
 | Soft off and reset | `acpi.fd` | run | from the FADT's registers and the DSDT's S5; `pc` and `q35` |
-| The regression | `scripts/qemu-regress.sh` | — | thirteen cases, one boot each: 13 of 13 on November 29, 2026, 129 checks |
+| S3 sleep | `acpi.fd`, `power.fd`, `s3_wake.asm` | run | entered through PM1a_CNT with a real-mode waking vector; woken by QEMU's monitor in the `sleep` case. Not on hardware |
+| The regression | `scripts/qemu-regress.sh` | — | thirty-three cases, one boot each: 28 of 29 on November 29, 2026, at night, 308 of 309 checks; `core`, `ext4`, `exfat`, `ntfs`, `tools`, `power`, `reset`, `sleep`, `users` and `tls` on December 1, 2026, on the rebuilt tree |
 
 ## Modelled only
 
@@ -75,16 +109,16 @@ change how the kernel runs beyond their tests:
 ## Not in the kernel
 
 A keyboard for programs beside the shell; a socket API for programs; guard
-pages; recording sound; interrupts for the disks, the USB controller, the
-sound controller and the network cards (each is polled; the network card
-whenever the shell waits); sleep states, the battery and the lid (they
-need a reader for ACPI's language); a second Ethernet chip for the
-emulator (the RTL8139C+, which QEMU has a model of: `rtl.fd` is for the
-RTL8168 only); a touchpad (I2C-HID) and Wi-Fi (the Lenovo's RTL8852BE
+pages; recording sound; sleep states, the battery and the lid (the ACPI
+language is read now, by `aml.fd`; nothing sleeps or watches the battery
+yet); a touchpad (I2C-HID) and Wi-Fi (the Lenovo's RTL8852BE
 needs firmware blobs); anything written on an ext4 volume, or its journal
 replayed; a page of a program shared with its forked copy (every page is
-copied); TLS; a random source fit for cryptography. And no run on
-hardware other than QEMU.
+copied); anything written on an ext4 volume; long names on
+FAT32 files the kernel writes; progressive JPEG; any sound format but
+WAV's PCM, and a volume control; a heartbeat from a program for the
+watchdog. And no run
+on hardware other than QEMU.
 
 ## Next
 
@@ -97,17 +131,18 @@ the stick, into memory, leaving no trace. In that order:
    `disks`, `dhcp`: the report of each says where to look. The network
    now asks for an address as a real one does (`dhcp`), but the Realtek
    chip's driver is untested: the first thing to read there is `rtl`.
-2. **Interrupts for the drivers.** NVMe, xHCI, HDA and the network cards
-   are polled; each has a message-signalled interrupt the controllers
-   know how to send (`intr.fd` has `intr_msi_address` and
-   `intr_msi_data`). This is what makes sound smooth and the shell idle.
+2. **Interrupts for the drivers.** Done for NVMe, xHCI, HDA and the E1000
+   (message-signalled through `intr.fd`; counted in QEMU on November 30):
+   each wait is ended by the device, and the processor halts meanwhile.
+   The other cards still count reads.
 3. **Make the capability tables real.** The compiler part is in
    (`compiler-patch/`); the kernel's real paths must go through the
    tables instead of around them.
 4. **Keep the regression honest.** `scripts/qemu-regress.sh` (written on
-   November 29) types thirteen cases, one boot each. Still verified by
+   November 29) types thirty-three cases, one boot each. Still verified by
    hand: the sound recording, and each driver on the second boot path.
-   A case for each new feature, and all of them before a release.
+   A case for each new feature, and all of them before a release. The six
+   added in the evening of the 29th: all eight pass, and in the one whole run of the final tree 28 of 29 cases do (the other is another session's `socks`, in progress)
 
 ## Later
 
@@ -115,7 +150,14 @@ The touchpad (ACPI's GPIO and I2C resources, I2C-HID); a page-fault
 handler for the kernel itself and demand paging (a process's pages come
 as `brk` and `mmap` ask, not as they are touched); a keyboard for
 programs beside the shell; pages shared between a program and its forked
-copy, written on a copy; TCP that serves more than a page; TLS; ext4
-written, and its journal; recording; power management (sleep, the
+copy, written on a copy; TCP that serves more than a page; ext4
+written, and its journal; TLS with SHA-384 and ECDSA certificates, several
+pages at a time and sessions taken up again; long names on FAT32 files the kernel writes (a
+copy then keeps a file's name); a copy that does not change the mount for
+every stage; a controller interrupt for the sound stream (it is fed by
+looking at its position between halts) and a volume control; MP3 and
+other formats, if a decoder can be had; progressive JPEG; a watchdog that hears a
+program's heartbeat; the timer taking an Esc only from a program's own
+frame; recording; power management (sleep, the
 battery, the lid); the Wi-Fi chip, if its firmware can be shipped; and
 anything else in the old wishlist.

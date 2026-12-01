@@ -20,6 +20,7 @@
 module block;
 
 use layout;
+use perm with { PhysMem };
 use console;
 use vm;
 use ata;
@@ -83,6 +84,17 @@ pub fn blk_read_many(disk: i64, lba: i64, count: i64, buf: i64) -> i64 {
     var kind: i64 = p_mem_read64(d);
     var unit: i64 = p_mem_read64(d + 8);
     // The drivers that cannot do several at once are asked once a block
+    if kind == BLK_NVME { return nvme_read_many(lba, count, buf); }
+    if kind == BLK_ATA {
+        var done: i64 = 0;
+        while done < count {
+            var n: i64 = count - done;
+            if n > 64 { n = 64; }
+            if ata_read_many(lba + done, n, buf + done * 512) < 0 { return -1; }
+            done = done + n;
+        }
+        return count;
+    }
     if kind == BLK_USB { return usb_storage_read_many(unit, lba, count, buf); }
     if kind == BLK_SATA { return ahci_read_many(unit, lba, count, buf); }
     var i: i64 = 0;
@@ -107,6 +119,45 @@ pub fn blk_write(disk: i64, lba: i64, buf: i64) -> i64 {
     return -1;
 }
 
+// Several blocks of a disk written from buf (one run of memory): the
+// number written, or -1
+pub fn blk_write_many(disk: i64, lba: i64, count: i64, buf: i64) -> i64 {
+    if disk < 0 || disk >= b_disks { return -1; }
+    var d: i64 = b_disk(disk);
+    if p_mem_read64(d + 24) != 1 { return -1; }
+    var kind: i64 = p_mem_read64(d);
+    var unit: i64 = p_mem_read64(d + 8);
+    if kind == BLK_USB {
+        var done: i64 = 0;
+        while done < count {
+            var n: i64 = count - done;
+            if n > 64 { n = 64; }
+            if usb_storage_write_many(unit, lba + done, n, buf + done * 512) < 0 { return -1; }
+            done = done + n;
+        }
+        return count;
+    }
+    if kind == BLK_SATA {
+        var done: i64 = 0;
+        while done < count {
+            var n: i64 = count - done;
+            if n > 2048 { n = 2048; }
+            if ahci_write_many(unit, lba + done, n, buf + done * 512) != 0 { return -1; }
+            done = done + n;
+        }
+        return count;
+    }
+    if kind == BLK_NVME { return nvme_write_many(lba, count, buf); }
+    var done: i64 = 0;
+    while done < count {
+        var n: i64 = count - done;
+        if n > 64 { n = 64; }
+        if ata_write_many(lba + done, n, buf + done * 512) < 0 { return -1; }
+        done = done + n;
+    }
+    return count;
+}
+
 pub fn blk_count() -> i64 { return b_disks; }
 pub fn blk_blocks(disk: i64) -> i64 {
     if disk < 0 || disk >= b_disks { return 0; }
@@ -114,6 +165,42 @@ pub fn blk_blocks(disk: i64) -> i64 {
 }
 pub fn blk_name(disk: i64) -> i64 { return b_disk(disk) + 32; }
 pub fn blk_kind(disk: i64) -> i64 { return p_mem_read64(b_disk(disk)); }
+pub fn blk_unit(disk: i64) -> i64 { return p_mem_read64(b_disk(disk) + 8); }
+
+pub fn blk_find_usb(unit: i64) -> i64 {
+    var i: i64 = 0;
+    while i < b_disks {
+        if p_mem_read64(b_disk(i)) == BLK_USB && p_mem_read64(b_disk(i) + 8) == unit { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// Whether a disk can be written to (1, or 0); 0 for no disk
+pub fn blk_writable(disk: i64) -> i64 {
+    if disk < 0 || disk >= b_disks { return 0; }
+    return p_mem_read64(b_disk(disk) + 24);
+}
+
+// A disk's table read again (after it was made anew)
+pub fn blk_rescan(disk: i64) -> void {
+    if disk < 0 || disk >= b_disks { return; }
+    b_scan(disk);
+}
+
+// A disk gone (a stick pulled out): its record is cleared, and a disk
+// attached later takes its place. What was mounted of it is not (the one
+// who asks unmounts first: vfs_put_away, blk_unmount).
+pub fn blk_detach(disk: i64) -> void {
+    if disk < 0 || disk >= b_disks { return; }
+    if b_mounted == disk { blk_unmount(); }
+    var i: i64 = 0;
+    while i < 256 {
+        p_mem_write8(b_disk(disk) + i, 0);
+        i = i + 1;
+    }
+    while b_disks > 0 && p_mem_read64(b_disk(b_disks - 1)) == 0 { b_disks = b_disks - 1; }
+}
 
 // ─── The disks' names ────────────────────────────────────────────────────
 
@@ -186,7 +273,7 @@ fn b_scan(n: i64) -> void {
                     var kind: i64 = 2;
                     var t: i64 = p_mem_read8(e + 4);
                     // FAT volumes, and Linux's (0x83: ext4 as a rule)
-                    if t == 0x0B || t == 0x0C || t == 0x0E || t == 0xEF || t == 0x83 { kind = 1; }
+                    if t == 0x07 || t == 0x0B || t == 0x0C || t == 0x0E || t == 0xEF || t == 0x83 { kind = 1; }
                     p_mem_write64(b_part(n, found) + 16, kind);
                     found = found + 1;
                 }
@@ -297,7 +384,11 @@ pub fn blk_part_blocks(disk: i64, p: i64) -> i64 { return p_mem_read64(b_part(di
 pub fn blk_attach(kind: i64, unit: i64, blocks: i64, writable: i64) -> i64 {
     if b_pages() != 0 { return -1; }
     if b_disks >= BLK_MAX { return -1; }
-    var n: i64 = b_disks;
+    // The record of a disk that is gone (a stick pulled out) is used again
+    var n: i64 = 0;
+    while n < b_disks && p_mem_read64(b_disk(n)) != 0 { n = n + 1; }
+    if n >= BLK_MAX { return -1; }
+    if n >= b_disks { b_disks = n + 1; }
     var d: i64 = b_disk(n);
     p_mem_write64(d, kind);
     p_mem_write64(d + 8, unit);
@@ -309,7 +400,6 @@ pub fn blk_attach(kind: i64, unit: i64, blocks: i64, writable: i64) -> i64 {
     while p_mem_read8(d + 32 + i) != 0 { i = i + 1; }
     p_mem_write8(d + 32 + i, 48 + unit);
     p_mem_write8(d + 32 + i + 1, 0);
-    b_disks = b_disks + 1;
     b_scan(n);
     return n;
 }
@@ -413,6 +503,8 @@ pub fn cmd_disks() -> void {
     }
     var n: i64 = 0;
     while n < b_disks {
+        // A disk that is gone left no number behind
+        if p_mem_read64(b_disk(n)) == 0 { n = n + 1; continue; }
         con_putc(32);
         con_putc(32);
         print_dec(n);
@@ -501,6 +593,10 @@ pub fn cmd_mount(input_len: i64) -> i64 {
     var index: i64 = blk_part_index(disk, part);
     if index < 0 { con_puts("No such partition (disks lists them)\n"); return -1; }
     if rw == 1 && p_mem_read64(b_disk(disk) + 24) != 1 { con_puts("That disk cannot be written\n"); return -1; }
+    if rw == 1 && perm_mount_ok(disk) == 0 {
+        con_puts("Only the administrator may mount that disk writable (a user writes on the stick alone, in the user's own folder)\n");
+        return -1;
+    }
     blk_mount(disk, blk_part_start(disk, index), blk_part_blocks(disk, index), rw);
     return 0;
 }

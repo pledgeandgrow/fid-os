@@ -15,8 +15,10 @@
 #   SETTLE (deciseconds of silence that end a command's output, default 15),
 #   TOTAL (seconds before QEMU is closed, default 30),
 #   NETLAB=1 to start the test servers of scripts/netlab.sh (an HTTP server,
-#   an SMTP sink, an SMPP simulator) next to QEMU and to append what they
-#   saw to the log,
+#   an SMTP sink, an SMPP simulator, HTTPS servers for the TLS client) next to
+#   QEMU and to append what they saw to the log,
+#   WRITEBACK=1 to copy each disk image ARGS names back to WORK as the guest
+#   left it (the default drops the guest's writes),
 #   WORK (where the kernel image and the logs go, default build; BIN, default
 #   WORK/kernel.bin). Another session may be building in build/ at the same
 #   time: give each its own WORK.
@@ -68,7 +70,8 @@ for c in "$@"; do
   printf '%s\n' "$c" >> "$CMDS_FILE"
 done
 
-case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) HOST=windows ;; *) HOST=other ;; esac
+export WRITEBACK="${WRITEBACK:-0}"
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) HOST=windows; export WSLENV="${WSLENV:+$WSLENV:}WRITEBACK" ;; *) HOST=other ;; esac
 QEMU="${QEMU:-qemu-system-x86_64}"
 QPRE=()
 if [ "$HOST" = windows ] && ! command -v "$QEMU" > /dev/null 2>&1; then

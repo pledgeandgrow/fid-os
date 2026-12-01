@@ -7,8 +7,11 @@
 // bit: software sets it to hand a descriptor to the chip, the chip
 // clears it when done.
 //
-// This driver is polled, not interrupted, and keeps to what a network
-// stack asks of a card: send a frame, say whether one arrived.
+// The stack polls this driver (net.fd) and keeps it to what a network stack
+// asks of a card: send a frame, say whether one arrived. The chip's
+// interrupt is let through too — a message (MSI) where it can write one,
+// else its line — and wakes whoever sleeps waiting for the network
+// (rtl_irq_start; net.fd's handler takes it).
 //
 // NOT VERIFIED ON HARDWARE, nor in the emulator: QEMU has no model of
 // this chip. It was written from the chip family's register set as the
@@ -24,6 +27,8 @@ use layout;
 use console;
 use pci;
 use vm;
+use wait;
+use intr;
 
 // Registers (offsets in the memory BAR)
 const RTL_MAC0: i64 = 0x00;          // the address, 6 bytes
@@ -32,7 +37,8 @@ const RTL_PHYAR: i64 = 0x10;         // a window onto the PHY: the register
 const RTL_TX_ADDR: i64 = 0x20;       // where the send ring begins (64 bits)
 const RTL_CHIP_CMD: i64 = 0x37;
 const RTL_TX_POLL: i64 = 0x38;
-const RTL_INTR_MASK: i64 = 0x3C;     // 16 bits (left shut: polling)
+const RTL_INTR_MASK: i64 = 0x3C;     // 16 bits (none let through until
+                                     // rtl_irq_start)
 const RTL_INTR_STATUS: i64 = 0x3E;   // 16 bits
 const RTL_TX_CONFIG: i64 = 0x40;
 const RTL_RX_CONFIG: i64 = 0x44;
@@ -65,6 +71,10 @@ var rtl_tx_buf: i64 = 0;
 var rtl_rx_next: i64 = 0;
 var rtl_rx_len: i64 = 0;
 var rtl_rx_buf: i64 = 0;
+var rtl_bus: i64 = 0;               // where the chip is on the bus (for its
+var rtl_dev: i64 = 0;               // interrupt)
+var rtl_func: i64 = 0;
+const RTL_RESET_MS: i64 = 100;      // its reset to end
 
 // The registers are of 8, 16 and 32 bits; the 16-bit ones are reached two
 // bytes at a time, as the chip family likes
@@ -74,6 +84,7 @@ fn rtl_w16(offset: i64, value: i64) -> void {
     rtl_w8(offset, value & 0xFF);
     rtl_w8(offset + 1, (value >> 8) & 0xFF);
 }
+fn rtl_r16(offset: i64) -> i64 { return rtl_r8(offset) | (rtl_r8(offset + 1) << 8); }
 fn rtl_w32(offset: i64, value: i64) -> void { p_mem_write32(rtl_base + offset, value); }
 fn rtl_r32(offset: i64) -> i64 { return p_mem_read32(rtl_base + offset); }
 
@@ -109,7 +120,8 @@ pub fn rtl_init() -> i64 {
         while dev < 32 && found < 0 {
             var func: i64 = 0;
             while func < 8 && found < 0 {
-                if pci_get_vendor(bus, dev, func) == 0x10EC {
+                // (Not the 8139C+: that one is rtl8139.fd's, with registers of its own)
+                if pci_get_vendor(bus, dev, func) == 0x10EC && pci_get_device(bus, dev, func) != 0x8139 {
                     if pci_get_class(bus, dev, func) == 2 && pci_get_subclass(bus, dev, func) == 0 {
                         found = bus * 2048 + dev * 8 + func;
                     }
@@ -124,14 +136,26 @@ pub fn rtl_init() -> i64 {
     var b: i64 = found / 2048;
     var d: i64 = (found / 8) % 32;
     var f: i64 = found % 8;
+    rtl_bus = b;
+    rtl_dev = d;
+    rtl_func = f;
 
-    // The registers: the chip has an I/O window first, then two memory
-    // ones; the registers are in the first memory one (the third BAR),
-    // which is where the Linux driver looks on the RTL8168
-    var bar: i64 = pci_config_read(b, d, f, 0x14);
-    if (bar & 1) != 0 { rtl_why = 2; return -1; }
-    rtl_base = bar & 0xFFFFFFF0;
-    if (bar & 0xF) == 4 { rtl_base = rtl_base | (pci_config_read(b, d, f, 0x18) << 32); }
+    // The registers: RTL8168/RTL8169/RTL8125 put MMIO in BAR 1 (0x14) or
+    // BAR 2 (0x18) depending on chip revision. Scan BARs 0..5 for the first
+    // non-zero memory BAR.
+    rtl_base = 0;
+    var boff: i64 = 0x10;
+    while boff <= 0x24 && rtl_base == 0 {
+        var bar: i64 = pci_config_read(b, d, f, boff);
+        if (bar & 1) == 0 && (bar & 0xFFFFFFF0) != 0 {
+            rtl_base = bar & 0xFFFFFFF0;
+            if (bar & 0x6) == 4 && boff < 0x24 {
+                rtl_base = rtl_base | (pci_config_read(b, d, f, boff + 4) << 32);
+            }
+        }
+        if (bar & 1) == 0 && (bar & 0x6) == 4 { boff = boff + 8; } else { boff = boff + 4; }
+    }
+    if rtl_base == 0 { rtl_why = 2; return -1; }
     // Where the registers are, if the machine has put them above the
     // first 4 GB (vm.fd)
     if vm_map_identity(rtl_base, 0x10000) != 0 { rtl_why = 2; return -1; }
@@ -140,14 +164,13 @@ pub fn rtl_init() -> i64 {
     var command: i64 = pci_config_read(b, d, f, 0x04);
     pci_config_write(b, d, f, 0x04, command | 0x6);
 
-    // Reset, and waited for (the bit clears itself)
+    // Reset, and waited for (the bit clears itself): a tenth of a second
     rtl_w8(RTL_CHIP_CMD, RTL_CMD_RESET);
-    var tries: i64 = 0;
-    while (rtl_r8(RTL_CHIP_CMD) & RTL_CMD_RESET) != 0 && tries < 10000000 {
-        tries = tries + 1;
-    }
+    var dl: i64 = wait_begin(RTL_RESET_MS);
+    while (rtl_r8(RTL_CHIP_CMD) & RTL_CMD_RESET) != 0 && wait_step(dl) == 0 { }
     if (rtl_r8(RTL_CHIP_CMD) & RTL_CMD_RESET) != 0 { rtl_why = 3; return -1; }
-    // No interrupts: every status cleared, none let through
+    // Every status cleared; none let through yet (rtl_irq_start lets them
+    // through once the stack is ready for the interrupt)
     rtl_w16(RTL_INTR_MASK, 0);
     rtl_w16(RTL_INTR_STATUS, 0xFFFF);
 
@@ -201,6 +224,33 @@ pub fn rtl_init() -> i64 {
     rtl_link = rtl_phy_read(1);
     rtl_ready = 1;
     return 0;
+}
+
+// ─── Its interrupt ────────────────────────────────────────────────────────
+
+// The chip's interrupts switched on, once the stack is ready to take them:
+// as it can, it writes a message to the processor (MSI) or raises its line,
+// which intr.fd sets up; and what it is to say of is let through, as the
+// Linux driver lets them (bits 0 to 6: a frame came, came in wrong, one was
+// sent, sent wrong, a frame was lost for no buffer, the link changed, the
+// receive FIFO ran over; and 14: a PCI error). Returns how the interrupt
+// comes (intr.fd's way of saying), or -1: none. (Not run on a real chip.)
+pub fn rtl_irq_start() -> i64 {
+    if rtl_ready == 0 { return -1; }
+    var how: i64 = intr_device_enable(rtl_bus, rtl_dev, rtl_func, INTR_VEC_NIC);
+    if how >= 0 {
+        rtl_w16(RTL_INTR_STATUS, 0xFFFF);
+        rtl_w16(RTL_INTR_MASK, 0x407F);
+    }
+    return how;
+}
+
+// The interrupt said taken: what the chip says happened is written back to
+// it, which clears it
+pub fn rtl_ack() -> void {
+    if rtl_base == 0 { return; }
+    var status: i64 = rtl_r16(RTL_INTR_STATUS);
+    if status != 0 { rtl_w16(RTL_INTR_STATUS, status); }
 }
 
 // ─── Frames ──────────────────────────────────────────────────────────────
@@ -290,17 +340,17 @@ pub fn cmd_rtl() -> void {
     con_puts("registers ");
     print_hex(rtl_base);
     con_puts(", address ");
-    print_hex(p_mem_read8(LM_NET_MAC));
+    print_hex8(p_mem_read8(LM_NET_MAC));
     con_puts(":");
-    print_hex(p_mem_read8(LM_NET_MAC + 1));
+    print_hex8(p_mem_read8(LM_NET_MAC + 1));
     con_puts(":");
-    print_hex(p_mem_read8(LM_NET_MAC + 2));
+    print_hex8(p_mem_read8(LM_NET_MAC + 2));
     con_puts(":");
-    print_hex(p_mem_read8(LM_NET_MAC + 3));
+    print_hex8(p_mem_read8(LM_NET_MAC + 3));
     con_puts(":");
-    print_hex(p_mem_read8(LM_NET_MAC + 4));
+    print_hex8(p_mem_read8(LM_NET_MAC + 4));
     con_puts(":");
-    print_hex(p_mem_read8(LM_NET_MAC + 5));
+    print_hex8(p_mem_read8(LM_NET_MAC + 5));
     con_putc(10);
     var link: i64 = rtl_phy_read(1);
     con_puts("  link: ");
@@ -315,4 +365,33 @@ pub fn cmd_rtl() -> void {
     print_dec(rtl_r32(RTL_RX_MISSED) & 0xFFFFFF);
     con_putc(10);
     rtl_r32(RTL_RX_MISSED);
+}
+
+// ─── The card's address, and the kill-switch ──────────────────────────────
+
+// The card's address changed: the six bytes at 0, written between the unlock
+// and the lock of the configuration, as the Linux driver writes them. 0, or
+// -1 when the card is not up. (No emulator has this card: not tried on one.)
+pub fn rtl_set_mac(mac: i64) -> i64 {
+    if rtl_ready == 0 { return -1; }
+    rtl_w8(RTL_CFG_UNLOCK, 0xC0);
+    var i: i64 = 0;
+    while i < 6 {
+        rtl_w8(RTL_MAC0 + i, p_mem_read8(mac + i));
+        i = i + 1;
+    }
+    rtl_w8(RTL_CFG_UNLOCK, 0x00);
+    return 0;
+}
+
+// The kill-switch at the card: sending and receiving stopped, and started
+// again. Nothing is done for a card that is not up.
+pub fn rtl_stop() -> void {
+    if rtl_ready == 0 { return; }
+    rtl_w8(RTL_CHIP_CMD, 0);
+}
+
+pub fn rtl_start() -> void {
+    if rtl_ready == 0 { return; }
+    rtl_w8(RTL_CHIP_CMD, RTL_CMD_TX | RTL_CMD_RX);
 }

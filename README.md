@@ -13,9 +13,11 @@ qemu-system-x86_64 -kernel build/kernel.bin -m 256 -serial stdio -no-reboot
 
 ## What it is
 
-- A kernel of 50 modules (one of them the memory map), about 23,600 lines,
-  that boots to an interactive shell with 102 commands on VGA text and the
-  serial port.
+- A kernel of 135 source files under `kernel/` (one of them the memory map),
+  about 68,500 lines, that boots to an interactive shell on VGA text and the
+  serial port: 102 commands that were exercised in QEMU, and 183 more command
+  words added on December 1 that are built and not run
+  (`docs/command-reference.md`).
 - Real paths to hardware, each exercised in QEMU: the PIT timer and PS/2
   keyboard through interrupts, preemptive kernel threads, ATA, SATA, NVMe
   and USB disks with their partition tables, FAT32 with folders and ext4
@@ -54,6 +56,15 @@ State on November 29, 2026.
   firmware (OVMF).
 - **Not run on real hardware.** Everything below marked "verified" was
   verified in the emulator only.
+- **December 1: a second batch, built and not run.** 183 command words in
+  `kernel/filecmds.fd` (files and volumes, images and sound, security and
+  privacy, network, tools), the long names of FAT32, writing on exFAT,
+  `format`, an MP3 decoder, a desktop, power by ACPI. Each is described with
+  its limits in `docs/command-reference.md`; several carry a name that
+  promises more than the code does. None of it is in the table below, and
+  `poweroff` and `reboot` now go through `power.fd` instead of the commands
+  the table was verified with. `docs/editions.md` says where the project is
+  going.
 
 | Area | In QEMU |
 |------|---------|
@@ -65,9 +76,11 @@ State on November 29, 2026.
 | A kernel fault ends one thread (`fault thread`) or one shell command (`fault shell`); the kernel goes on | verified |
 | The system-call gate under 150,000 hostile calls in each memory layout (`fuzz`), with no fault inside the kernel | verified |
 | Memory filesystem, `/proc`, FAT32 over ATA, NVMe, SATA and USB, with folders and paths, read-only unless mounted `rw`; files still there after a reboot | verified |
-| ext4 volumes read-only (ext2/3/4 as `mkfs.ext4` makes them: whole disks, MBR and GPT partitions), `ls`, `cd`, `pwd`, `cat`, a program's `open`; writes refused | verified on a volume made in WSL; a 600-entry folder, a long name, a file with a hole |
+| ext4 volumes (ext2/3/4 as `mkfs.ext4` makes them: whole disks, MBR and GPT partitions): read-only by default (`ls`, `cd`, `pwd`, `cat`, a program's `open`), and written when mounted `rw` (`touch`, `mkdir`, `copy`, `mv`, `rm`, `rmdir`, files grown block by block through extents, every checksum `metadata_csum` asks for kept right) | verified on volumes made in WSL: reading (a 600-entry folder, a long name, a file with a hole); writing — a 108 KB file copied, its digest the same, and `e2fsck -fn` on the image the kernel left finds nothing. A folder already indexed by hash is not changed; NTFS stays read-only |
 | USB hubs: a keyboard, a mouse and a stick behind one hub | verified by hand; the regression's `hub` case has the stick |
-| The regression as a script, 13 cases (`scripts/qemu-regress.sh`) | verified: 13 of 13 on November 29, 2026, 129 checks |
+| The regression as a script, 33 cases (`scripts/qemu-regress.sh`) | verified: 28 of 29 on November 29, 2026, at 23:41, in 36 minutes — 308 of 309 checks (the one miss was `socks`, a case another session was working on that evening). On December 1, 2026, the cases `core`, `ext4`, `exfat`, `ntfs`, `tools`, `power`, `reset`, `sleep`, `users` and `tls` pass on the rebuilt tree; the two new cases are `users` (login, a user's rights, the administrator) and `sleep` (S3 entered through QEMU's monitor and woken, a ring-3 program after it) |
+| exFAT volumes written (as cameras, phones and big drives have them): files made, written, copied, renamed, moved, removed; folders made and removed; the image the kernel left read by a reader written from the specification (`scripts/exfatls.py`): 312 files' digests, the allocation bitmap, every entry's checksum | verified on a volume made by `scripts/mkexfat.py` |
+| ACPI S3 sleep (suspend to RAM): `sleep` | verified in QEMU: the machine suspends (`VM status: paused (suspended)` in its monitor), wakes by the monitor's `system_wakeup`, and the kernel goes on (a ring-3 program ran after it). The battery, the lid and the temperature are found by name in the tables now (`battery` says where it read them): read on the Lenovo's own tables as far as QEMU can, as they need the laptop's embedded controller to answer. Not run on the laptop |
 | Disks: ATA, SATA (AHCI), NVMe, USB sticks; MBR and EFI partition tables | verified |
 | Network: DHCP (address, mask, gateway, name server), DNS, UDP received and answered, a TCP page served, connections refused at once when nobody has the port | verified, the servers from the host side of QEMU |
 | `poweroff` and `reboot` as the ACPI tables say them (FADT registers, the DSDT's S5) | verified on the `pc` and the `q35` machine |
@@ -109,7 +122,8 @@ ARGS="-smp 4" bash scripts/qemu-try.sh "smp test"
 `ARGS` holds extra QEMU arguments, `WORK` another directory than `build`
 for the image and the logs (another session may be building there), and
 `NETLAB=1` starts local test servers (HTTP, an SMTP sink, an SMPP
-simulator) next to QEMU. For the drivers:
+simulator, and five HTTPS servers for the TLS client when
+`scripts/mktlspki.py` has made their certificates) next to QEMU. For the drivers:
 
 ```bash
 ARGS="-device qemu-xhci -device usb-kbd -device usb-mouse" bash scripts/qemu-try.sh "usb" "mouse"
@@ -164,12 +178,12 @@ pieces of it are repeatable:
 - `python scripts/layout-check.py` checks that the memory map's regions
   do not overlap.
 
-Most of it is now one script, `scripts/qemu-regress.sh`: thirteen cases,
+Most of it is now one script, `scripts/qemu-regress.sh`: thirty-three cases,
 each one boot in QEMU with its own devices, the commands typed at the
 shell and what the serial log must hold.
 
 ```bash
-bash scripts/qemu-regress.sh           # every case: about 20 minutes on an idle machine
+bash scripts/qemu-regress.sh           # every case: about 40 minutes on an idle machine
 bash scripts/qemu-regress.sh -l        # their names
 bash scripts/qemu-regress.sh ext4 hub  # some of them
 ```
@@ -184,8 +198,17 @@ bash scripts/qemu-regress.sh ext4 hub  # some of them
 | `netservers` | the kernel's own servers, with clients on the host side: `udpecho`, `serve`, a port refused |
 | `usb` | a USB keyboard, mouse and stick on `qemu-xhci`; a file written on the stick |
 | `hub` | the stick behind a USB hub, the same file written (a keyboard and a mouse behind a hub were tried by hand) |
-| `ext4` | an ext4 volume (made by `scripts/mkext4.sh` in WSL) mounted read-only: `ls`, `cd`, `pwd`, `cat`, a program's `open`, a write refused; a second volume with a feature the reader does not know is refused with its reason |
+| `ext4` | an ext4 volume (made by `scripts/mkext4.sh` in WSL) mounted read-only: `ls`, `cd`, `pwd`, `cat`, a program's `open`, a write refused; a second volume with a feature the reader does not know is refused with its reason (writing to one is checked by hand with `e2fsck`, see the table above) |
+| `users`, `tls`, `sleep`, `apps` | login and a user's rights; the TLS 1.3 client against local servers and its own vectors; S3 sleep entered and woken; 49 checks across the new crypto, archive, media, text, math, disk, REPL, UDP and firewall/ramwipe commands |
 | `sata` | a SATA disk on the `q35` machine: `disks`, `ls`, `cat` |
+| `tools` | `cipher` (twenty tests, every one passed), `sha256 text:abc`, `memtest quick` (191 MB, no error), `identify`, `smart` |
+| `ntfs` | an NTFS volume made by `scripts/mkntfs.py`: the root, a folder of 300 names, eleven files' digests against the maker's manifest |
+| `exfat` | an exFAT volume made by `scripts/mkexfat.py`: folders nested, five digests against the manifest |
+| `rescue` | that NTFS disk beside a FAT32 one: two files and two folders copied to the FAT32 disk, read back there, their digests against the manifest |
+| `startup` | a stick with `STARTUP.TXT`: the menu at boot and its timeout; `startup 2` runs a program for ever, the watchdog ending it at 5 s; Esc in the pause comes back to the shell; no kernel fault |
+| `vault` | a vault made, two files added and saved, closed, a wrong passphrase refused, reopened, a file of three chunks extracted with its digest, one removed, the second generation opened |
+| `wav` | two WAV files played and the folder's three by `jukebox`, with what the codec plays recorded by QEMU's `wav` audio backend and read on the host side (`scripts/tests/wav_check.py`: pitch, length, both channels, no gap) |
+| `jpeg` | eight JPEG images of `scripts/tests/jpeg` decoded by `view`, each with the digest of its pixels as `scripts/jpegref.py` gives it; a name not there; a progressive file refused and said so; a file cut short in its data, shown to where it ends; `slideshow` over the folder |
 | `power`, `reset` | `poweroff` and `reboot` as the ACPI tables say them |
 | `uefi` | the USB stick's image through OVMF, with a network card: the loader's hand-over (`boot`), `disks`, `ls`, `dhcp`, a program beside the shell |
 
@@ -206,9 +229,9 @@ what was typed.
 | Threads and processes | `threads` `kt` `sched` `ps` `procs` `nice` `kill` `fork` |
 | Programs | `run` `programs` `elf` `grant` `spawn` `jobs` `end` |
 | Disk and files | `disk` `disks` `mount` `ls` `cd` `pwd` `mkdir` `rmdir` `cat` `touch` `rm` `write` `fs` `ext4` `ils` `itree` `icat` |
-| Devices | `pci` `apic` `acpi` `dma` `fb` `mouse` `smp` `boot` `nvme` `usb` `hda` `sound` `rtl` `beep` `audio` `music` |
+| Devices | `pci` `apic` `acpi` `dma` `fb` `mouse` `smp` `boot` `nvme` `usb` `hda` `sound` `rtl` `rtl8139` `beep` `audio` `music` |
 | Graphics and games | `gfxtest` `gfxdemo` `snake` |
-| Network | `net` `arp` `ping` `pstats` `dhcp` `resolve` `serve` `udpecho` `tcp` `mail` `mailf` `mailauth` `smtp` `sms` `smpp` `smppbind` |
+| Network | `net` `arp` `ping` `pstats` `dhcp` `resolve` `serve` `udpecho` `tcp` `mail` `mailf` `mailauth` `smtp` `sms` `smpp` `smppbind` `ip6` `ping6` `udpecho6` `udp6` `tcp6` `fetch` `fetchv` `tls` |
 | Fractal kernel | `caps` `capfs` `capcon` `capnet` `capkbd` `capfb` `caprtc` `cappci` `msg` `msgfs` `msgcon` `msgproc` `domains` `domtest` `drivers` `drvtest` `drvtest2` |
 
 Scripting: `name=value` and `$name`, `cmd1 ; cmd2`, `cmd1 | cmd2` (the first
@@ -354,6 +377,111 @@ a feature the reader does not know — data inside the inode, encryption,
 compression, blocks in clusters — is refused, and `ext4` says which. To
 make a test volume: `bash scripts/mkext4.sh ext4disk.img 64` (inside WSL,
 where `mkfs.ext4` is).
+| exFAT volumes read-only (as cameras, phones and big drives have them): `ls`, `cd`, `pwd`, `cat`, `sha256`; nothing writes | verified on a volume made by `scripts/mkexfat.py`, 312 files' digests against what the maker computed; not on a camera's or a phone's own |
+| NTFS volumes read-only (Windows' own): files kept in their record, fragmented, sparse, compressed, kept in other records through an attribute list; folders as B-trees; `ls`, `cd`, `pwd`, `cat`, `sha256`; an encrypted file refused with a reason | verified on a volume made by `scripts/mkntfs.py`, 358 files' digests against the maker's manifest (and its own second reader); never on a volume Windows itself wrote |
+| `copy`: a file, or a whole folder with its subfolders, from the mounted volume to another disk's FAT32, under 8.3 names, each copy read back and compared | verified from NTFS to FAT32 (single files; a folder three deep; folders of 40 and of 300 files); the copies' digests as the originals' |
+| SHA-256, HMAC, PBKDF2, ChaCha20-Poly1305; a random source (RDRAND and RDSEED where the processor has them, else a ChaCha20 generator seeded by the clock's jitter) | verified by twenty tests against answers made elsewhere, in the emulator with the default CPU and with `-cpu max`; not reviewed by anyone else |
+| `memtest`, `identify`, `smart`, `diskhash`, `clone`, `wipe`, `erase`: the technician's stick | verified in QEMU (a clone's copy read back in the guest); ATA security erase is not modelled by the emulator and was never run; no real disk was wiped |
+| `STARTUP.TXT`: a menu at boot (arrows, a number, a timeout), a kiosk loop, a watchdog by time | verified in QEMU: the menu and its default, the loop starting a program again, the watchdog ending an `elf` process at 5 s and its coming back |
+| `vault`: an encrypted vault on the stick (a key from the passphrase by PBKDF2, ChaCha20-Poly1305; two files, so that a save cut short loses nothing) | verified in QEMU: made, saved, closed, reopened, a wrong passphrase refused, a file of three chunks extracted with its digest; a save cut short was not tried |
+| JPEG images (`view`, `slideshow`): baseline JPEG, every sampling layout up to 4:1:1 | verified in QEMU on eight images made with ffmpeg (4:2:0, 4:2:2 and 4:4:0 — the form its encoder writes a 4:4:4 source in —, a size not a multiple of 8, 320×240, 16×12): the pixels' digest as a decoder written from the specification gives it, itself within 4 levels of ffmpeg's decode; a progressive file is refused and said so, and a file cut short shows to where its data ends. Restart intervals are read as the specification says, but no test image has one |
+| WAV files played (`play`, `jukebox`): PCM of 8, 16 and 24 bits, one or two channels, any rate from 8 to 96 kHz, brought to the controller's 48 kHz stereo | verified in QEMU on five tones made with ffmpeg (8, 22.05, 44.1, 48 and 96 kHz; 8, 16 and 24 bits; mono and stereo): in a recording of what the codec plays, each has its pitch, its length, the same level on both channels and no silent gap; the jukebox plays a folder's five in turn; a key goes on and Esc ends. Nothing was listened to, and the emulator's stream runs at about half its rate in wall-clock time (the recording is whole all the same) |
+
+**exFAT, read-only** (`exfat.fd`): the file system of cameras, phones and
+drives too large for FAT32, as Microsoft's specification lays it out (as
+Linux's `exfat_raw.h` has it): the boot region and its checksum, one FAT,
+the cluster heap, the up-case table, entry sets (a file's, its stream's,
+its name's). Files contiguous and in chains, long names, names outside
+ASCII, folders nested. `ls`, `cd`, `pwd`, `cat` and a program's `open`
+read it; nothing writes. To make a test volume: `python
+scripts/mkexfat.py exfatdisk.img 24` (it prints every file's digest).
+
+**NTFS, read-only** (`ntfs.fd`): Windows' own file system, as Linux's
+ntfs3 headers have the layouts: the boot sector, the MFT and its fix-ups,
+attributes resident and not, mapping pairs (runs, with holes for sparse
+files), `$ATTRIBUTE_LIST` when a file's attributes do not fit one record,
+a folder's index (`$I30`) in the root when it is small and otherwise as a
+B-tree of INDX blocks, compressed files in units of 16 clusters (LZNT1).
+A name is found through the tree as a search goes while it is ASCII or
+Latin-1, and by walking every name otherwise. A file Windows encrypted
+(EFS) is refused with a reason; `ntfs` shows the volume's "dirty" flag.
+`$UpCase` is not read: names are matched without regard to case as far as
+Latin-1 and shown as Latin-1 (other letters as `?`), so names in other
+scripts show wrong, though their files are read right. To make a test
+volume: `python scripts/mkntfs.py ntfsdisk.img 24 --check` (the check
+reads it back with a second reader and compares 358 digests).
+
+**The three are one thing to the rest of the kernel** (`rofs.fd`): a
+volume of one of them is mounted, or none; the shell's file commands and
+`copy` ask `rofs`, which asks the right one.
+
+**Copying out** (`filetool.fd`): `copy <from> <to>` copies a file of the
+mounted volume — FAT32 or one of the three read-only ones — to another
+disk's FAT32 volume (`copy README.TXT 1:README.TXT`), in stages of 256 KB
+between the two mounts (one volume is mounted at a time), under a short
+name when the name it is given is not one; the copy is then read back and
+compared byte for byte. `copy <folder> <disk>:<name>` copies a folder with
+everything in it (its names are listed first: about 8000 at once), a
+folder of the short name being made on the other disk for each; a folder
+that is there already is used as it is. Files copied get 8.3 names: a
+long name is not kept (FAT32 long names are read, not written).
+
+## A stick that does a job
+
+`STARTUP.TXT` in the root of the volume mounted at boot says what the
+machine is to do instead of waiting at the shell — a stick that is a
+sign, a photo frame, a kiosk. Its lines:
+
+```
+# a comment
+title Front desk                 what the menu is called
+timeout 10                       how long the menu waits for a key (0: for ever)
+default 1                        what starts when nothing was chosen (0: the shell)
+entry Signage | elf sign.elf     a line of the menu, and the shell's command it runs
+entry Slides | run slides.bin
+entry Memory test | memtest quick
+entry Shell |                    an empty command: the shell itself
+loop no                          yes: the command is run again whenever it ends
+watchdog 0                       with loop: a program ended and started again after so many seconds
+```
+
+In the menu: the arrows and Enter, or the number; Esc is the shell at
+once. With `loop yes`, the shell comes back when Esc is pressed in the
+pause before the program starts again, or when the program has ended at
+once five times running (one that is not there is not started for ever).
+`startup` shows the menu again; `startup <n>` runs entry `n` at once.
+
+`view <file>` puts a JPEG image on the screen (enlarged by a whole
+number when it is smaller than the screen, made smaller otherwise) and
+prints the digest of the pixels it made; `slideshow [folder] [seconds]`
+shows the JPEG images of a folder in turn (a key goes on, Esc ends). A
+photo frame is then `entry Photos | slideshow photos 10` in the
+start-up file, with `loop yes`.
+
+`play <file>` plays a WAV file and `jukebox [folder]` the WAV files of a
+folder in turn (a key goes on to the next, Esc ends): a jukebox is `entry
+Music | jukebox music`. The sound is brought to what the controller plays
+(48 kHz, 16 bits, two channels) by hand: one channel on both sides, the
+rate changed between two of the file's frames, 8-bit samples centred,
+24-bit ones cut to 16. There is no volume control and no other format.
+The watchdog ends a program by its time, not by its silence, and only
+ones the shell waits for as processes (`elf ...`): a program started with
+`run` runs in the shell's own address space, where what ends it is an Esc
+in the keyboard's ring — which the kernel takes in whichever context
+ticks first, not safely from a thread.
+
+`vault` keeps files on the stick encrypted (a FAT32 volume mounted `rw`):
+`vault create [rounds]` makes one (the passphrase is asked for twice and
+not shown; the key is derived from it by PBKDF2-HMAC-SHA256 with a random
+salt, 60000 rounds unless said — about 10 s per 20000 rounds in the
+emulator), `vault add <file>`, `vault list`, `vault remove <name>`,
+`vault save` (writes the next generation whole into the other of
+`VAULTA.VLT` and `VAULTB.VLT`, so that a save cut short leaves the one
+before as it was), `vault close` (the key blanked), `vault open`, `vault
+extract <name> [as <file>]`, `vault wipe YES`. A file goes through in
+chunks of 64 KB sealed one by one (ChaCha20-Poly1305), so it can be of
+any size; 100 entries at most, names of 63 letters at most. The passphrase
+is not echoed, and nothing of it is written anywhere.
 
 ## Booting from a USB stick
 
@@ -411,20 +539,58 @@ machine.** Two things are known about the first such try:
 
 | Module | For | How |
 |--------|-----|-----|
-| `nvme.fd` | NVMe solid-state disks | one admin queue, one I/O queue pair, polled; read and write through `block.fd` |
-| `ahci.fd` | SATA disks | ports reset one by one, identify, DMA reads and writes; `ahci` says where it stopped |
+| `nvme.fd` | NVMe solid-state disks | one admin queue, one I/O queue pair; the disk's message-signalled interrupt ends each wait, the processor halting meanwhile; read and write through `block.fd` |
+| `ahci.fd` | SATA disks | ports reset one by one, identify, DMA reads and writes, each ended by the port's interrupt; `ahci` says where it stopped |
 | `xhci.fd` | USB 3 host controllers | ports reset, each device addressed and described (through hubs: each port's route is in the slot's context, and a hub's ports are asked for a device, reset and given a feature by class requests); a boot keyboard and a boot mouse armed on their interrupt endpoints, a mass-storage device with its bulk endpoints (SCSI over USB: capacity, read, write); polled whenever a key or a move is looked for. `keyboard.fd` and `mouse.fd` take USB input as if it were PS/2 |
 | `block.fd` | the machine's disks | every disk the same from here up: a number of 512-byte blocks; partition tables (MBR, EFI) read; one volume mounted at a time, read-only unless `mount` says `rw` |
-| `hda.fd` | HD audio | a ring of commands to the codec and one of answers, the codec walked from the speaker's pin back to a converter, one output stream; `sound hz ms`, `hda` |
-| `rtl.fd` | Realtek RTL8168 | polled send and receive rings; used by the network stack when there is no E1000. **Untested** |
+| `hda.fd` | HD audio | a ring of commands to the codec and one of answers, the codec walked from the speaker's pin back to a converter, one output stream; each command ended by the codec's interrupt; `sound hz ms`, `hda` |
+| `rtl.fd` | Realtek RTL8168 | polled send and receive rings; used by the network stack when there is no E1000 and no 8139C+. **Untested** |
+| `rtl8139.fd` | Realtek RTL8139C+ | the C+ mode of the card: polled transmit and receive rings in the kernel's own memory; used by the network stack when there is no E1000. The emulator has the chip, so the whole IPv4 stack was exercised over it; `rtl8139` says what the driver found |
+| `ipv6.fd` | IPv6 | the link-local address (watched for a duplicate), the global address from a router's advertisement, a neighbor cache with solicitations and advertisements, ICMPv6 echo (`ping6`), UDP (`udp6`, `udpecho6`) and a TCP client of one connection (`tcp6`); frames of type 0x86DD come in through `net.fd`'s dispatcher |
+| `wait.fd` | waiting for a device | a deadline in milliseconds and a pause between two reads of a register, never a count of reads; `wait_ms` |
+| `ata.fd` | the ATA disk, by interrupt | the disk's own interrupt (IRQ14, routed by `intr.fd`) ends each wait: the processor halts while the disk works; every wait is bounded in time |
 | `boot.fd` | the loader's note | `boot_keeps`, `boot_rsdp`, the `boot` command |
+| `tlsclient.fd` | TLS 1.3 | X25519 with ChaCha20-Poly1305 or AES-128-GCM, HKDF over SHA-256, the server's certificates checked to a root in `ROOTS.PEM` on the boot volume and its name against them, the server's signature in the handshake checked: `fetch https://host[:port]/path [file]`, `fetchv` (the same, printing what the handshake derived), `tls test` (26 vectors of `tlsvec.fd`) |
+| `bignum.fd`, `curve.fd`, `aesgcm.fd`, `rsa.fd`, `x509.fd` | the parts of the TLS client | 16-bit limbs with Montgomery's product and powers (RSA keys to 4096 bits); X25519 (RFC 7748); AES-128 and GCM (GHASH a nibble at a time); RSA signatures checked, PKCS #1 v1.5 and PSS with SHA-256; DER, the fields of a certificate, its names, its time, and the roots read from PEM |
 | `netproto.fd` | DHCP, DNS, servers | the whole DHCP exchange (address, mask, gateway, name server, lease), a name to an address by DNS (`resolve`), a datagram answered (`udpecho`) and a page served over TCP (`serve`); on a stack that now keeps what comes in over UDP, listens (`net.fd`) and is asked for frames while the shell waits |
 | `intr.fd` | the I/O APIC | routes the timer, keyboard and mouse through it when ACPI gives one; the 8259 stays as the way in otherwise |
 | `ext4.fd` | ext4 volumes, read-only | the superblock, the group descriptors, inodes, a file's blocks through extents or the old pointers, folders as lists of checked entries; `ls`, `cd`, `pwd`, `cat` on it and a program's `open`; `ext4` says what is mounted or why it was refused |
 | `rng.fd` | random numbers | xorshift128+ seeded from the clock counter and the uptime; places a program's stack, heap and mapped pages; `random`, and system call 12 |
 
-Each reports where it stopped if it does (`nvme`, `usb`, `hda`, `rtl`),
-which is the first thing to read on real hardware.
+Each reports where it stopped if it does (`nvme`, `usb`, `hda`, `rtl`,
+`rtl8139`), which is the first thing to read on real hardware.
+
+## Memory
+
+Two rules keep a program's pages and the kernel's own memory apart
+(`vm.fd`, `user.fd`):
+
+- The kernel reaches all of its memory at the address where it is, and a
+  program's pages are mapped in the same tables, at the program's
+  addresses. So no frame the kernel may hand out lies where a program can
+  have a page. A program's pages are below 64 MB (its program) and between
+  64 MB and 2 GB (its heap, its `mmap` pages, its stack); the page pool is
+  the 32 MB the kernel always had, the RAM from 2 GB to 4 GB, and the RAM
+  above 4 GB (which the kernel maps itself as the pool is first set up,
+  up to 64 GB of it).
+- The RAM that is the kernel's to use is known from whoever started the
+  kernel (`boot.fd`): the firmware's memory map through the USB stick's
+  loader, else the Multiboot information. With nothing known, the pool is
+  the 32 MB. On a machine of 2.6 GB in the emulator it is 584 MB; on one
+  of 5 GB, 3.1 GB, of which 2 GB lie above 4 GB (`bigheap5g`: a heap of
+  1.7 GB, the whole window a program has).
+
+A program beside the shell has a heap as long as the memory allows, not
+16 MB: `brk` maps what the break needs, in pages of 4 KB for the first
+16 MB and in pages of 2 MB beyond, up to the `mmap` area. `spawn 16`
+(`user/bigheap.asm`) grows one until the memory is gone, a page at a time,
+and a copy of the program (fork) checks its copy of it: 578 MB on the
+2.6 GB machine, all of it given back when the program ends. The page
+tables of every address space are pages of the pool too, given back with
+the process: nothing of the kernel sits at a fixed address where a
+firmware might keep its own memory (a UEFI firmware kept its ACPI storage
+where a fixed pool of page tables used to be, and every table taken from
+the general pool instead was never given back).
 
 ## Memory map
 
@@ -449,6 +615,13 @@ This needs a compiler with [compiler-patch/](compiler-patch/README.md)
 applied; one without it accepts the names and checks nothing.
 `make check-caps` tells which kind of compiler is on the PATH.
 
+On December 1, in the evening, 124 modules held a grant: 123 for physical
+memory, 17 for ports, 2 for address spaces, 4 for interrupts; none held one
+it never calls (`python3 scripts/capability-audit.py` says of each). Almost
+every module needs `PhysMem` because the kernel's interfaces hand out raw
+addresses; `docs/threat-model.md` has the numbers and `docs/editions.md` says
+what that means for the design in `docs/fractal-vision.md`.
+
 ## Repository layout
 
 ```
@@ -458,28 +631,36 @@ boot/efi/         the USB stick's boot loader (C)
 user/             the ring-3 programs (assembly)
 extras/           sources outside the build (see extras/README.md)
 compiler-patch/  a compiler change the kernel's `use` lines rely on
-docs/             architecture, roadmap, fractal kernel vision
+docs/             architecture, roadmap, editions, feature roadmap, long roadmap, command reference, fractal kernel vision
 initrd/           mkinitrd.c: a RAM-disk packer (its binary is not kept)
 iso/              the grub.cfg template
-scripts/          build, boot test and QEMU scripts; mkusb, mkdisk, mkext4, netlab
-scripts/qemu-regress.sh   the regression: thirteen cases, one boot each
-scripts/tests/    the network test servers, and clients of the kernel's own
+scripts/          build, boot test and QEMU scripts; mkusb, mkdisk, mkext4, mkexfat, mkntfs, netlab
+scripts/qemu-regress.sh   the regression: thirty-three cases, one boot each
+scripts/tests/    the network test servers, clients of the kernel's own, jpeg/ (eight JPEG test images, a progressive one and one cut short) and wav/ (five WAV test tones)
+scripts/tests/wav_check.py  what a recording of the codec's output holds (the oracle of `play`)
+scripts/jpegref.py  a JPEG decoder written from the specification: the oracle of `view`
 Makefile
 ```
 
 ## Not in this kernel
 
-Guard pages; a heap that grows past 16 MB; a keyboard for programs beside
+Guard pages; a keyboard for programs beside
 the shell; a socket API for programs (they get the kernel's mail and SMS
-clients through the gate, not the stack); recording sound; interrupts for
-the disks, the USB controller, the sound controller and the network cards
-(each is polled: the network card whenever the shell waits, the others
-whenever something is asked of them); sleep states, the battery and the
-lid (they need a reader for ACPI's language); the Realtek Ethernet chip
-(`rtl.fd`, written for RTL8168, untested: the emulator has no model of
-it); the laptop's touchpad and Wi-Fi; anything written on an ext4 volume;
-a cryptographic random source, or TLS. Nothing has been tried on hardware
-other than QEMU.
+clients through the gate, not the stack); recording sound; S4 and the
+modern idle sleep (S3 is entered and woken from in QEMU; the battery,
+the lid and the temperature are read by name from the tables, not
+watched: nothing sleeps on a lid closing or wakes on one opening); the Realtek RTL8168 Ethernet
+chip (`rtl.fd`, written for it, untested: the emulator has no model of
+it; the 8139C+ is driven by `rtl8139.fd`); a TCP server over IPv6; the
+laptop's touchpad and Wi-Fi (`i2chid.fd` and `wifi.fd` find the devices
+and read their names, and no more: no pointer moves, nothing is sent or
+received over the air); anything written on an NTFS volume; a folder
+indexed by hash on ext4 (it is read, not changed); long names on FAT32 files
+the kernel writes; TLS beyond one page at a time over HTTP/1.1 (no SHA-384 or ECDSA certificate is taken, no session is taken up again, no client certificate is sent, and records are read one at a time); progressive and arithmetic-coded JPEG; any
+sound format but WAV's PCM, and a volume control. The random source is sound only with a
+processor's RDRAND: without one it is seeded by the clock's jitter, unique
+but not secret against someone who can replay a boot. Nothing has been
+tried on hardware other than QEMU.
 
 ## Graphics and games
 

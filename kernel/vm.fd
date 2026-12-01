@@ -30,7 +30,8 @@ pub const PTE_USER: i64 = 0x04;
 pub const PTE_PCD: i64 = 0x10;
 pub const PTE_HUGE: i64 = 0x80;
 pub const PTE_ADDR: i64 = 0x000FFFFFFFFFF000;      // an entry's address field: bits 12 to 51 (bit 63 is no-execute)
-pub const PTE_2MB_ADDR: i64 = 0xFFFFFFFFFFE00000;  // a 2 MB page's address
+pub const PTE_2MB_ADDR: i64 = 0xFFFFFFFFFFE00000;  // to build a 2 MB entry: bits 21 to 63
+pub const PTE_2MB_PHYS: i64 = 0x000FFFFFFFFFFE000; // to read one: the address it maps, bits 21 to 51 (the no-execute bit left out: with it, the address is no address)
 
 // Address of the PD entry that maps vaddr in the tables whose PML4 is at
 // pml4, or 0 if a level above it is missing (or is itself a huge page).
@@ -111,15 +112,14 @@ pub fn cmd_vm() -> void {
 
 // ─── Per-process address spaces ───────────────────────────────────────────
 // Each process slot of PROC_PML4_DIR holds [pml4 address:8][in use:8]. The
-// page tables of a process are 4 KB pages from the pool at LM_PT_POOL_BASE;
-// freed pages form a list through their first 8 bytes.
+// page tables of a process are pages of the page pool (pt_alloc, given back
+// with pt_free): never a page at a fixed address, which on some machines is
+// memory the firmware still holds (a UEFI firmware kept what it needed where
+// this pool used to be, and every table taken from the general pool instead
+// was never given back).
 
 pub const PROC_PML4_DIR: i64 = LM_PROC_PML4_DIR;
 pub const PROC_PML4_MAX: i64 = 64;
-pub const PT_POOL_BASE: i64 = LM_PT_POOL_BASE;
-pub const PT_POOL_END: i64 = LM_PT_POOL_END;
-pub var pt_pool_next: i64 = LM_PT_POOL_BASE;
-pub var pt_free_head: i64 = 0;
 
 pub fn vm_proc_init() -> void {
     var i: i64 = 0;
@@ -127,50 +127,27 @@ pub fn vm_proc_init() -> void {
         p_mem_write8(PROC_PML4_DIR + i, 0);
         i = i + 1;
     }
-    pt_pool_next = PT_POOL_BASE;
-    pt_free_head = 0;
     // Slot 0 is the kernel itself: the boot page tables
     p_mem_write64(PROC_PML4_DIR, KERNEL_PML4);
     p_mem_write64(PROC_PML4_DIR + 8, 1);
 }
 
+// Whether a page-table page is one of ours — a page of the pool — and not
+// one of the kernel's fixed tables (the boot code's, below 0x80000)
 fn pt_in_pool(addr: i64) -> i64 {
-    if addr >= PT_POOL_BASE && addr < PT_POOL_END { return 1; }
-    return 0;
+    if vm_pool_index(addr) < 0 { return 0; }
+    return 1;
 }
 
-// A zeroed 4 KB page for a page table: from the free list, else the next
-// page of the pool. Returns 0 when the pool is exhausted.
+// A zeroed 4 KB page for a page table: from the page pool. Returns 0 when
+// no page is left.
 fn pt_alloc() -> i64 {
-    var addr: i64 = pt_free_head;
-    if addr != 0 {
-        pt_free_head = p_mem_read64(addr);
-    } else {
-        // Past any page the firmware still holds (boot.fd)
-        while pt_pool_next < PT_POOL_END && boot_keeps(pt_pool_next, 0x1000) != 0 {
-            pt_pool_next = pt_pool_next + 0x1000;
-        }
-        if pt_pool_next >= PT_POOL_END {
-            // Used up, or held by the firmware (a UEFI firmware keeps what it
-            // needs where this pool is on some machines): a page of the
-            // general pool serves. It is not given back (only the pool's are)
-            return vm_alloc_page();
-        }
-        addr = pt_pool_next;
-        pt_pool_next = pt_pool_next + 0x1000;
-    }
-    var i: i64 = 0;
-    while i < 4096 {
-        p_mem_write8(addr + i, 0);
-        i = i + 1;
-    }
-    return addr;
+    return vm_alloc_page();
 }
 
 fn pt_free(addr: i64) -> void {
     if pt_in_pool(addr) == 0 { return; }
-    p_mem_write64(addr, pt_free_head);
-    pt_free_head = addr;
+    vm_free_page(addr);
 }
 
 // Create an address space for process slot `proc_slot`: a new PML4 whose
@@ -370,7 +347,7 @@ fn pt_for(pml4: i64, vaddr: i64) -> i64 {
         // One 2 MB page so far: a page table with the same mapping replaces it
         var pt: i64 = pt_alloc();
         if pt == 0 { return 0; }
-        var base: i64 = pt_entry & PTE_2MB_ADDR;
+        var base: i64 = pt_entry & PTE_2MB_PHYS;
         var i: i64 = 0;
         while i < 512 {
             p_mem_write64(pt + i * 8, (base + i * 0x1000) | PTE_PRESENT | PTE_WRITE);
@@ -429,71 +406,340 @@ pub fn vm_is_mapped(pml4: i64, vaddr: i64, user: i64) -> i64 {
 }
 
 // ─── Pages of memory for mappings ───────────────────────────────────────
-// Memory that nothing else uses (LM_PAGE_POOL), handed out one page at a
-// time for mappings that need their own backing: a program's mmap.
+// Memory that nothing else uses, handed out one page at a time for mappings
+// that need their own backing: a program's pages, the page tables of every
+// address space, what the drivers keep.
+//
+// The kernel reaches all of its memory at the address where it is (the boot
+// code maps the first 4 GB so), while a program's pages are mapped at the
+// addresses the program uses — in the same tables. So no frame of the pool
+// may be at an address a program can have: a program's page there would be
+// what the kernel itself finds when it goes to its own. A program's pages
+// are below 64 MB (its program, 0x10000-0x1FFFF) and between 64 MB and 2 GB
+// (its heap, its mmap pages, its stack: user.fd). Hence the two extents:
+//   A  LM_PAGE_POOL: 32 MB, what there always was, inside the kernel's own
+//      low memory, which no program's page is mapped over
+//   B  from 2 GB up to the top of the RAM below 4 GB, and only the pages
+//      that are the kernel's (boot.fd says which memory the firmware let go
+//      of; with nothing known there is no B)
+//   C  the RAM above 4 GB, which the boot code does not map: vm_map_identity
+//      maps it at its own address, whole, as the pool is first set up (before
+//      any program's tables are copied from the kernel's). Its bitmap is the
+//      first 2 MB of it. Up to 64 GB of it.
+// Each extent is a bitmap, a bit a page (1: taken). The first page that may
+// be free is remembered (pool_hint: no page below it is free), so that a
+// long run of taken pages is not walked again for every allocation.
+//
+// A page of 2 MB (vm_alloc_2m) is 512 pages of one extent from a multiple
+// of 512: every extent begins at a multiple of 2 MB and holds a whole
+// number of 2 MB pages, so such a run is one.
 
 pub const PAGE_POOL_BASE: i64 = LM_PAGE_POOL;
 pub const PAGE_POOL_COUNT: i64 = 8192;           // 8192 × 4 KB = 32 MB
 pub const PAGE_POOL_BITMAP: i64 = LM_PAGE_POOL_BITMAP;
+pub const POOL2_BASE: i64 = 0x80000000;          // 2 GB: above every address a program can have
+pub const POOL2_BITMAP: i64 = LM_POOL2;          // a bit a page of extent B
+pub const POOL2_MOST: i64 = 0x80000;             // 512K pages: the 2 GB between 2 GB and 4 GB
+pub const POOL2_BITMAP_BYTES: i64 = POOL2_MOST / 8;   // 64 KB
+pub const POOL3_BASE: i64 = 0x100000000;         // 4 GB: above what the boot code maps
+pub const POOL3_MOST: i64 = 0x1000000;           // 16M pages: 64 GB above 4 GB, the most this kernel takes
+pub const POOL3_BITMAP_BYTES: i64 = POOL3_MOST / 8;   // 2 MB, out of that RAM itself
 pub var page_pool_ready: i64 = 0;
+pub var pool2_count: i64 = 0;                    // pages of extent B (0: none)
+pub var pool3_count: i64 = 0;                    // pages of extent C (0: none)
+pub var pool3_bitmap: i64 = 0;                   // where the bitmap of extent C lies (0: none)
+pub var pool_hint: i64 = 0;                      // the first page that may be free
+
+// Where extent C's numbers begin
+fn vm_pool_c_start() -> i64 {
+    return PAGE_POOL_COUNT + pool2_count;
+}
+
+// The number of a pool page (its index), or -1: not one
+pub fn vm_pool_index(addr: i64) -> i64 {
+    if (addr & 0xFFF) != 0 { return -1; }
+    if addr >= PAGE_POOL_BASE && addr < PAGE_POOL_BASE + PAGE_POOL_COUNT * 0x1000 { return (addr - PAGE_POOL_BASE) / 0x1000; }
+    if pool2_count > 0 && addr >= POOL2_BASE && addr < POOL2_BASE + pool2_count * 0x1000 {
+        return PAGE_POOL_COUNT + (addr - POOL2_BASE) / 0x1000;
+    }
+    if pool3_count > 0 && addr >= POOL3_BASE && addr < POOL3_BASE + pool3_count * 0x1000 {
+        return vm_pool_c_start() + (addr - POOL3_BASE) / 0x1000;
+    }
+    return -1;
+}
+
+// The page of number n
+pub fn vm_pool_page(n: i64) -> i64 {
+    if n < PAGE_POOL_COUNT { return PAGE_POOL_BASE + n * 0x1000; }
+    if n < vm_pool_c_start() { return POOL2_BASE + (n - PAGE_POOL_COUNT) * 0x1000; }
+    return POOL3_BASE + (n - vm_pool_c_start()) * 0x1000;
+}
+
+// The byte of the bitmap that holds the bit of page n
+fn vm_pool_bit(n: i64) -> i64 {
+    if n < PAGE_POOL_COUNT { return PAGE_POOL_BITMAP + n / 8; }
+    if n < vm_pool_c_start() { return POOL2_BITMAP + (n - PAGE_POOL_COUNT) / 8; }
+    return pool3_bitmap + (n - vm_pool_c_start()) / 8;
+}
+
+// Pages in all the extents
+pub fn vm_pool_total() -> i64 {
+    return PAGE_POOL_COUNT + pool2_count + pool3_count;
+}
+
+// Zero memory with words
+fn vm_zero(addr: i64, len: i64) -> void {
+    var i: i64 = 0;
+    while i < len {
+        p_mem_write64(addr + i, 0);
+        i = i + 8;
+    }
+}
+
+// Extent B: the RAM from 2 GB to 4 GB at most, less every page that is not
+// the kernel's
+fn vm_pool_grow() -> void {
+    var top: i64 = boot_ram_top();
+    if top > POOL3_BASE { top = POOL3_BASE; }
+    var count: i64 = 0;
+    if top > POOL2_BASE { count = (top - POOL2_BASE) / 0x1000; }
+    if count > POOL2_MOST { count = POOL2_MOST; }
+    // Whole pages of 2 MB (the rest is nobody's)
+    count = count & (0 - 512);
+    if count <= 0 { return; }
+    pool2_count = count;
+    // All taken, then the kernel's pages given back bit by bit
+    var i: i64 = 0;
+    while i < POOL2_BITMAP_BYTES {
+        p_mem_write8(POOL2_BITMAP + i, 0xFF);
+        i = i + 1;
+    }
+    var r: i64 = 0;
+    while r < boot_ram_count {
+        var s: i64 = boot_ram_start(r);
+        var e: i64 = boot_ram_end(r);
+        if s < POOL2_BASE { s = POOL2_BASE; }
+        if e > POOL2_BASE + count * 0x1000 { e = POOL2_BASE + count * 0x1000; }
+        if s < e {
+            // Its pages, one at a time, from the first one wholly inside it
+            var first: i64 = (s + 0xFFF) & (0 - 0x1000);
+            var last: i64 = e & (0 - 0x1000);
+            if first < last {
+                var n: i64 = PAGE_POOL_COUNT + (first - POOL2_BASE) / 0x1000;
+                var stop: i64 = PAGE_POOL_COUNT + (last - POOL2_BASE) / 0x1000;
+                while n < stop {
+                    var b: i64 = vm_pool_bit(n);
+                    p_mem_write8(b, p_mem_read8(b) & ~(1 << (n % 8)));
+                    n = n + 1;
+                }
+            }
+        }
+        r = r + 1;
+    }
+}
+
+// Extent C: the RAM above 4 GB. It is mapped at its own address (the boot
+// code maps only the first 4 GB), each range of it whole, with tables that
+// are pages of the pool; then, as for B, all taken and the kernel's pages
+// given back. The bitmap is 2 MB of that RAM itself, marked taken.
+// (vm_map_identity allocates pages of the pool: A must be ready, and this
+// must run before any program's tables are copied from the kernel's.)
+fn vm_pool_grow3() -> void {
+    pool3_count = 0;
+    pool3_bitmap = 0;
+    var top: i64 = boot_ram_top();
+    if top <= POOL3_BASE { return; }
+    var count: i64 = (top - POOL3_BASE) / 0x1000;
+    if count > POOL3_MOST { count = POOL3_MOST; }
+    count = count & (0 - 512);
+    if count <= 0 { return; }
+    var limit: i64 = POOL3_BASE + count * 0x1000;
+    var r: i64 = 0;
+    while r < boot_ram_count {
+        var s: i64 = boot_ram_start(r);
+        var e: i64 = boot_ram_end(r);
+        if e > POOL3_BASE && s < limit {
+            if s < POOL3_BASE { s = POOL3_BASE; }
+            if e > limit { e = limit; }
+            if vm_map_identity(s, e - s) != 0 { return; }
+        }
+        r = r + 1;
+    }
+    // The bitmap: the first 2 MB, at a multiple of 2 MB, inside one range
+    r = 0;
+    while r < boot_ram_count && pool3_bitmap == 0 {
+        var s: i64 = boot_ram_start(r);
+        var e: i64 = boot_ram_end(r);
+        if e > POOL3_BASE && s < limit {
+            if s < POOL3_BASE { s = POOL3_BASE; }
+            if e > limit { e = limit; }
+            var b: i64 = (s + 0x1FFFFF) & (0 - 0x200000);
+            if b >= s && b + POOL3_BITMAP_BYTES <= e { pool3_bitmap = b; }
+        }
+        r = r + 1;
+    }
+    if pool3_bitmap == 0 { return; }
+    pool3_count = count;
+    var i: i64 = 0;
+    while i < POOL3_BITMAP_BYTES {
+        p_mem_write8(pool3_bitmap + i, 0xFF);
+        i = i + 1;
+    }
+    r = 0;
+    while r < boot_ram_count {
+        var s: i64 = boot_ram_start(r);
+        var e: i64 = boot_ram_end(r);
+        if e > POOL3_BASE && s < limit {
+            if s < POOL3_BASE { s = POOL3_BASE; }
+            if e > limit { e = limit; }
+            var first: i64 = (s + 0xFFF) & (0 - 0x1000);
+            var last: i64 = e & (0 - 0x1000);
+            if first < last {
+                var n: i64 = vm_pool_c_start() + (first - POOL3_BASE) / 0x1000;
+                var stop: i64 = vm_pool_c_start() + (last - POOL3_BASE) / 0x1000;
+                while n < stop {
+                    var b: i64 = vm_pool_bit(n);
+                    p_mem_write8(b, p_mem_read8(b) & ~(1 << (n % 8)));
+                    n = n + 1;
+                }
+            }
+        }
+        r = r + 1;
+    }
+    // The bitmap's own 512 pages are not given out
+    var n: i64 = vm_pool_c_start() + (pool3_bitmap - POOL3_BASE) / 0x1000;
+    while n < vm_pool_c_start() + (pool3_bitmap - POOL3_BASE) / 0x1000 + 512 {
+        var b: i64 = vm_pool_bit(n);
+        p_mem_write8(b, p_mem_read8(b) | (1 << (n % 8)));
+        n = n + 1;
+    }
+}
+
+// Once: the bitmaps. (Called by the first allocation; main calls it first
+// of all the same, so that every table copied from the kernel's after it
+// has the RAM above 4 GB.)
+pub fn vm_pool_init() -> void {
+    if page_pool_ready != 0 { return; }
+    page_pool_ready = 1;
+    vm_zero(PAGE_POOL_BITMAP, PAGE_POOL_COUNT / 8);
+    vm_pool_grow();
+    vm_pool_grow3();
+    // Pages of A the firmware still holds (boot.fd) are never given out:
+    // marked as in use from the start
+    var i: i64 = 0;
+    while i < PAGE_POOL_COUNT {
+        if boot_keeps(PAGE_POOL_BASE + i * 0x1000, 0x1000) != 0 {
+            var b: i64 = p_mem_read8(PAGE_POOL_BITMAP + i / 8);
+            p_mem_write8(PAGE_POOL_BITMAP + i / 8, b | (1 << (i % 8)));
+        }
+        i = i + 1;
+    }
+    pool_hint = 0;
+}
 
 // A zeroed page of memory: its physical address, or 0 when none is left
 pub fn vm_alloc_page() -> i64 {
-    if page_pool_ready == 0 {
-        var i: i64 = 0;
-        while i < PAGE_POOL_COUNT / 8 {
-            p_mem_write8(PAGE_POOL_BITMAP + i, 0);
-            i = i + 1;
-        }
-        // Pages the firmware still holds (boot.fd) are never given out:
-        // marked as in use from the start
-        i = 0;
-        while i < PAGE_POOL_COUNT {
-            if boot_keeps(PAGE_POOL_BASE + i * 0x1000, 0x1000) != 0 {
-                var b: i64 = p_mem_read8(PAGE_POOL_BITMAP + i / 8);
-                p_mem_write8(PAGE_POOL_BITMAP + i / 8, b | (1 << (i % 8)));
+    if page_pool_ready == 0 { vm_pool_init(); }
+    var n: i64 = pool_hint;
+    var total: i64 = vm_pool_total();
+    while n < total {
+        var b: i64 = vm_pool_bit(n);
+        var byte: i64 = p_mem_read8(b);
+        if byte == 0xFF {
+            // Eight taken pages at once
+            n = (n + 8) & (0 - 8);
+        } else {
+            // A free page in this byte
+            while (byte & (1 << (n % 8))) != 0 {
+                n = n + 1;
             }
-            i = i + 1;
-        }
-        page_pool_ready = 1;
-    }
-    var i: i64 = 0;
-    while i < PAGE_POOL_COUNT {
-        var byte: i64 = p_mem_read8(PAGE_POOL_BITMAP + i / 8);
-        if (byte & (1 << (i % 8))) == 0 {
-            p_mem_write8(PAGE_POOL_BITMAP + i / 8, byte | (1 << (i % 8)));
-            var addr: i64 = PAGE_POOL_BASE + i * 0x1000;
-            var j: i64 = 0;
-            while j < 4096 {
-                p_mem_write8(addr + j, 0);
-                j = j + 1;
-            }
+            p_mem_write8(b, byte | (1 << (n % 8)));
+            pool_hint = n + 1;
+            var addr: i64 = vm_pool_page(n);
+            vm_zero(addr, 0x1000);
             return addr;
         }
-        i = i + 1;
     }
     return 0;
 }
 
 // Give a page back
 pub fn vm_free_page(addr: i64) -> void {
-    if addr < PAGE_POOL_BASE { return; }
-    var i: i64 = (addr - PAGE_POOL_BASE) / 0x1000;
-    if i >= PAGE_POOL_COUNT { return; }
-    var byte: i64 = p_mem_read8(PAGE_POOL_BITMAP + i / 8);
-    p_mem_write8(PAGE_POOL_BITMAP + i / 8, byte & ~(1 << (i % 8)));
+    var n: i64 = vm_pool_index(addr);
+    if n < 0 { return; }
+    var b: i64 = vm_pool_bit(n);
+    p_mem_write8(b, p_mem_read8(b) & ~(1 << (n % 8)));
+    if n < pool_hint { pool_hint = n; }
+}
+
+// A zeroed page of 2 MB, or 0 when no extent has one whole
+pub fn vm_alloc_2m() -> i64 {
+    if page_pool_ready == 0 { vm_pool_init(); }
+    var blocks: i64 = vm_pool_total() / 512;
+    var j: i64 = 0;
+    while j < blocks {
+        var n: i64 = j * 512;
+        // The 64 bytes of its bits: all zero when it is free
+        var free: i64 = 1;
+        var k: i64 = 0;
+        var base: i64 = vm_pool_bit(n);
+        while k < 64 {
+            if p_mem_read8(base + k) != 0 { free = 0; k = 64; }
+            k = k + 1;
+        }
+        if free == 1 {
+            var k: i64 = 0;
+            while k < 64 {
+                p_mem_write8(base + k, 0xFF);
+                k = k + 1;
+            }
+            if n <= pool_hint { pool_hint = n + 512; }
+            var addr: i64 = vm_pool_page(n);
+            vm_zero(addr, 0x200000);
+            return addr;
+        }
+        j = j + 1;
+    }
+    return 0;
+}
+
+// Give a page of 2 MB back (its address: a multiple of 2 MB in the pool)
+pub fn vm_free_2m(addr: i64) -> void {
+    var n: i64 = vm_pool_index(addr);
+    if n < 0 { return; }
+    n = n & (0 - 512);
+    var base: i64 = vm_pool_bit(n);
+    var k: i64 = 0;
+    while k < 64 {
+        p_mem_write8(base + k, 0);
+        k = k + 1;
+    }
+    if n < pool_hint { pool_hint = n; }
 }
 
 // Pages of the pool that are free
 pub fn vm_free_pages() -> i64 {
+    if page_pool_ready == 0 { vm_pool_init(); }
     var total: i64 = 0;
-    var i: i64 = 0;
-    while i < PAGE_POOL_COUNT {
-        var byte: i64 = p_mem_read8(PAGE_POOL_BITMAP + i / 8);
-        if (byte & (1 << (i % 8))) == 0 { total = total + 1; }
-        i = i + 1;
+    var n: i64 = 0;
+    while n < vm_pool_total() {
+        var byte: i64 = p_mem_read8(vm_pool_bit(n));
+        if byte != 0xFF {
+            var k: i64 = 0;
+            while k < 8 {
+                if (byte & (1 << k)) == 0 { total = total + 1; }
+                k = k + 1;
+            }
+        }
+        n = n + 8;
     }
     return total;
+}
+
+// Pages of extent B (0 when the kernel knows nothing of the RAM above its own)
+pub fn vm_pool2_pages() -> i64 {
+    if page_pool_ready == 0 { vm_pool_init(); }
+    return pool2_count;
 }
 
 // The physical address a virtual address is mapped to in the tables whose
@@ -509,7 +755,7 @@ pub fn vm_physical(pml4: i64, vaddr: i64) -> i64 {
     if (e & PTE_HUGE) != 0 { return -2; }  // a 1 GB page
     e = p_mem_read64((e & PTE_ADDR) + pd_idx * 8);
     if (e & PTE_PRESENT) == 0 { return -1; }
-    if (e & PTE_HUGE) != 0 { return (e & PTE_2MB_ADDR) | (vaddr & 0x1FFFFF); }
+    if (e & PTE_HUGE) != 0 { return (e & PTE_2MB_PHYS) | (vaddr & 0x1FFFFF); }
     e = p_mem_read64((e & PTE_ADDR) + ((vaddr >> 12) & 0x1FF) * 8);
     if (e & PTE_PRESENT) == 0 { return -1; }
     return (e & PTE_ADDR) | (vaddr & 0xFFF);
@@ -614,7 +860,7 @@ pub fn cmd_mmap() -> void {
 
 // Map [addr, addr + len) at its own address in the kernel's tables, in
 // pages of 2 MB: ring 0 only. The page-table pages above them come from the
-// page-table pool. Returns 0, or -1 when the pool is empty.
+// page pool. Returns 0, or -1 when the pool is empty.
 pub fn vm_map_identity(addr: i64, len: i64) -> i64 {
     if addr + len <= 0x100000000 { return 0; }
     var at: i64 = addr - (addr & 0x1FFFFF);     // whole pages of 2 MB
@@ -648,21 +894,25 @@ pub fn vm_map_identity(addr: i64, len: i64) -> i64 {
 // (user.fd: programs as processes)
 
 // n pages of the pool next to each other, zeroed: the address of the first,
-// or 0 when there are not that many next to each other
+// or 0 when there are not that many next to each other. (A run lies in one
+// extent: the two are not next to each other in memory.)
 pub fn vm_alloc_pages(n: i64) -> i64 {
-    if page_pool_ready == 0 {
-        var one: i64 = vm_alloc_page();
-        if one == 0 { return 0; }
-        vm_free_page(one);
-    }
+    if n < 1 { return 0; }
+    if page_pool_ready == 0 { vm_pool_init(); }
+    var total: i64 = vm_pool_total();
     var i: i64 = 0;
-    while i + n <= PAGE_POOL_COUNT {
+    while i + n <= total {
+        // A run lies in one extent: at each extent's end, the next begins
+        if i < PAGE_POOL_COUNT && i + n > PAGE_POOL_COUNT { i = PAGE_POOL_COUNT; }
+        if pool3_count > 0 && i < vm_pool_c_start() && i + n > vm_pool_c_start() { i = vm_pool_c_start(); }
+        if i + n > total { return 0; }
         // Whether the n pages from i are all free
         var run: i64 = 0;
         var free: i64 = 1;
         while run < n {
-            var byte: i64 = p_mem_read8(PAGE_POOL_BITMAP + (i + run) / 8);
-            if (byte & (1 << ((i + run) % 8))) != 0 {
+            var m: i64 = i + run;
+            var byte: i64 = p_mem_read8(vm_pool_bit(m));
+            if (byte & (1 << (m % 8))) != 0 {
                 free = 0;
                 run = n;
             } else {
@@ -672,27 +922,25 @@ pub fn vm_alloc_pages(n: i64) -> i64 {
         if free == 1 {
             var k: i64 = 0;
             while k < n {
-                var bit: i64 = i + k;
-                var byte: i64 = p_mem_read8(PAGE_POOL_BITMAP + bit / 8);
-                p_mem_write8(PAGE_POOL_BITMAP + bit / 8, byte | (1 << (bit % 8)));
-                var addr: i64 = PAGE_POOL_BASE + bit * 0x1000;
-                var j: i64 = 0;
-                while j < 4096 {
-                    p_mem_write8(addr + j, 0);
-                    j = j + 1;
-                }
+                var m: i64 = i + k;
+                var byte: i64 = p_mem_read8(vm_pool_bit(m));
+                p_mem_write8(vm_pool_bit(m), byte | (1 << (m % 8)));
                 k = k + 1;
             }
-            return PAGE_POOL_BASE + i * 0x1000;
+            // (The run begins no lower than the first page that may be
+            // free, and nothing between the two is free)
+            if i <= pool_hint { pool_hint = i + n; }
+            var addr: i64 = vm_pool_page(i);
+            vm_zero(addr, n * 0x1000);
+            return addr;
         }
         i = i + 1;
     }
     return 0;
 }
 
-// A zeroed page for a page table, from the pool of them (or the general
-// pool when that is used up); 0 when none is left. Given back with
-// vm_table_free.
+// A zeroed page for a page table, from the page pool; 0 when none is
+// left. Given back with vm_table_free.
 pub fn vm_table_alloc() -> i64 {
     return pt_alloc();
 }

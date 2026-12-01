@@ -1,0 +1,400 @@
+// kernel/aesgcm.fd — AES-128 and GCM
+//
+// The other cipher of the TLS client (tlsclient.fd): RFC 8446's AES-128-GCM, the
+// suite every server has. AES-128 is FIPS 197 written out with its S-box; GCM
+// is SP 800-38D: the text under AES in counter mode, and a tag over what is
+// signed and the text, by GHASH.
+//
+// GHASH multiplies in GF(2^128) a nibble at a time with one table of 256
+// entries, in the bit order of the specification: a block is a polynomial
+// whose first bit counts least, which makes the step a shift to the right
+// with 0xE1 of the first byte added when a one falls off the end. The
+// arithmetic is on bytes, since the language's << and * stop on an overflow
+// of 64 bits, and nothing here comes near one.
+//
+// `tls test` checks a block against FIPS 197 and four cases against NIST's
+// (scripts/tests/tls_vectors.py).
+
+module aesgcm;
+
+use layout;
+
+// ─── LM_AESGCM ────────────────────────────────────────────────────────────
+
+const AG_SBOX: i64 = 0;              // 256 bytes: AES's S-box
+const AG_TAB: i64 = 0x200;           // 4096 bytes: GHASH's table, 256 × 16
+const AG_TT: i64 = 0x1300;           // 256 bytes: the modulus's multiples, while the table is made
+const AG_CC: i64 = 0x1400;           // 256 bytes: the corrections of a shift, while the table is made
+const AG_RC: i64 = 0x1500;           // 64 bytes: four shifts of 0xE1
+const AG_RK: i64 = 0x1600;           // 176 bytes: the round keys
+const AG_H: i64 = 0x1700;            // 16 bytes: the hash key E(0)
+const AG_Z: i64 = 0x1720;            // 16 bytes: the running sum
+const AG_V: i64 = 0x1740;            // 16 bytes: the block being multiplied
+const AG_CNT: i64 = 0x1760;          // 16 bytes: a counter block
+const AG_EKY0: i64 = 0x1780;         // 16 bytes: E(J0)
+const AG_TMP: i64 = 0x17A0;          // 16 bytes
+const AG_LEN: i64 = 0x17C0;          // 16 bytes: the two lengths
+const AG_PAD: i64 = 0x17E0;          // 16 bytes: the end of what is signed or sealed
+const AG_KS: i64 = 0x17F0;           // 16 bytes: a block that comes out of the cipher
+
+var ag_tables_ready: i64 = 0;
+
+fn ag_hex(c: i64) -> i64 {
+    if c >= 97 { return c - 87; }
+    return c - 48;
+}
+
+fn ag_zero(at: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(at + i, 0);
+        i = i + 1;
+    }
+}
+
+// n bytes from `from` to `to`
+pub fn ag_copy(from: i64, to: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(to + i, p_mem_read8(from + i));
+        i = i + 1;
+    }
+}
+
+fn ag_sbox(i: i64) -> i64 {
+    return p_mem_read8(LM_AESGCM + AG_SBOX + i);
+}
+
+fn ag_tables() -> void {
+    if ag_tables_ready == 1 { return; }
+    var s: i64 = "637c777bf26b6fc53001672bfed7ab76ca82c97dfa5947f0add4a2af9ca472c0b7fd9326363ff7cc34a5e5f171d8311504c723c31896059a071280e2eb27b27509832c1a1b6e5aa0523bd6b329e32f8453d100ed20fcb15b6acbbe394a4c58cfd0efaafb434d338545f9027f503c9fa851a3408f929d38f5bcb6da2110fff3d2cd0c13ec5f974417c4a77e3d645d197360814fdc222a908846eeb814de5e0bdbe0323a0a4906245cc2d3ac629195e479e7c8376d8dd54ea96c56f4ea657aae08ba78252e1ca6b4c6e8dd741f4bbd8b8a703eb5664803f60e613557b986c11d9ee1f8981169d98e949b1e87e9ce5528df8ca1890dbfe6426841992d0fb054bb16" as i64;
+    var i: i64 = 0;
+    while i < 256 {
+        p_mem_write8(LM_AESGCM + AG_SBOX + i, ag_hex(p_mem_read8(s + i * 2)) * 16 + ag_hex(p_mem_read8(s + i * 2 + 1)));
+        i = i + 1;
+    }
+    ag_tables_ready = 1;
+}
+
+// A byte times x in AES's field
+fn ag_xtime(b: i64) -> i64 {
+    var r: i64 = b << 1;
+    if (b & 0x80) != 0 { r = r ^ 0x1B; }
+    return r & 0xFF;
+}
+
+// ─── AES-128 ──────────────────────────────────────────────────────────────
+
+// The round keys of the 16-byte `key` (FIPS 197, 5.2): 176 bytes
+pub fn ag_expand(key: i64, rk: i64) -> void {
+    ag_tables();
+    ag_copy(key, rk, 16);
+    var i: i64 = 4;
+    var rcon: i64 = 1;
+    while i < 44 {
+        var t0: i64 = p_mem_read8(rk + (i - 1) * 4);
+        var t1: i64 = p_mem_read8(rk + (i - 1) * 4 + 1);
+        var t2: i64 = p_mem_read8(rk + (i - 1) * 4 + 2);
+        var t3: i64 = p_mem_read8(rk + (i - 1) * 4 + 3);
+        if (i % 4) == 0 {
+            // The word turned round, each byte through the S-box, the first with rcon
+            var a0: i64 = ag_sbox(t1);
+            var a1: i64 = ag_sbox(t2);
+            var a2: i64 = ag_sbox(t3);
+            var a3: i64 = ag_sbox(t0);
+            t0 = a0 ^ rcon;
+            t1 = a1;
+            t2 = a2;
+            t3 = a3;
+            rcon = ag_xtime(rcon);
+        }
+        p_mem_write8(rk + i * 4, p_mem_read8(rk + (i - 4) * 4) ^ t0);
+        p_mem_write8(rk + i * 4 + 1, p_mem_read8(rk + (i - 4) * 4 + 1) ^ t1);
+        p_mem_write8(rk + i * 4 + 2, p_mem_read8(rk + (i - 4) * 4 + 2) ^ t2);
+        p_mem_write8(rk + i * 4 + 3, p_mem_read8(rk + (i - 4) * 4 + 3) ^ t3);
+        i = i + 1;
+    }
+}
+
+// One block (16 bytes at `src`) under the round keys at `rk`, to `out`;
+// `out` may be `src`
+pub fn ag_encrypt(rk: i64, src: i64, out: i64) -> void {
+    var s: i64 = LM_AESGCM + AG_TMP;
+    var i: i64 = 0;
+    while i < 16 {
+        p_mem_write8(out + i, p_mem_read8(src + i) ^ p_mem_read8(rk + i));
+        i = i + 1;
+    }
+    var round: i64 = 1;
+    while round <= 10 {
+        // SubBytes and ShiftRows together: row r moves r places to the left
+        i = 0;
+        while i < 16 {
+            var r: i64 = i % 4;
+            var c: i64 = i / 4;
+            p_mem_write8(s + i, ag_sbox(p_mem_read8(out + r + 4 * ((c + r) % 4))));
+            i = i + 1;
+        }
+        if round < 10 {
+            // MixColumns: each column on its own, read from s into out
+            var col: i64 = 0;
+            while col < 4 {
+                var a0: i64 = p_mem_read8(s + col * 4);
+                var a1: i64 = p_mem_read8(s + col * 4 + 1);
+                var a2: i64 = p_mem_read8(s + col * 4 + 2);
+                var a3: i64 = p_mem_read8(s + col * 4 + 3);
+                p_mem_write8(out + col * 4, ag_xtime(a0) ^ (ag_xtime(a1) ^ a1) ^ a2 ^ a3);
+                p_mem_write8(out + col * 4 + 1, a0 ^ ag_xtime(a1) ^ (ag_xtime(a2) ^ a2) ^ a3);
+                p_mem_write8(out + col * 4 + 2, a0 ^ a1 ^ ag_xtime(a2) ^ (ag_xtime(a3) ^ a3));
+                p_mem_write8(out + col * 4 + 3, (ag_xtime(a0) ^ a0) ^ a1 ^ a2 ^ ag_xtime(a3));
+                col = col + 1;
+            }
+        } else {
+            ag_copy(s, out, 16);
+        }
+        i = 0;
+        while i < 16 {
+            p_mem_write8(out + i, p_mem_read8(out + i) ^ p_mem_read8(rk + round * 16 + i));
+            i = i + 1;
+        }
+        round = round + 1;
+    }
+}
+
+// ─── GHASH ─────────────────────────────────────────────────────────────────
+
+// The 16 bytes at `from` moved one place towards the last byte, the one that
+// falls off coming back as 0xE1 of the first byte: `out` may be `from`
+fn ag_step(out: i64, from: i64) -> void {
+    var last: i64 = p_mem_read8(from + 15) & 1;
+    // From the last byte on, so that `out` may be `from`
+    var i: i64 = 15;
+    while i >= 1 {
+        p_mem_write8(out + i, (p_mem_read8(from + i) >> 1) | ((p_mem_read8(from + i - 1) & 1) << 7));
+        i = i - 1;
+    }
+    p_mem_write8(out, p_mem_read8(from) >> 1);
+    if last == 1 {
+        p_mem_write8(out, p_mem_read8(out) ^ 0xE1);
+    }
+}
+
+// A nibble turned round: its first bit counts one
+fn ag_rev4(v: i64) -> i64 {
+    var r: i64 = 0;
+    if (v & 1) != 0 { r = r | 8; }
+    if (v & 2) != 0 { r = r | 4; }
+    if (v & 4) != 0 { r = r | 2; }
+    if (v & 8) != 0 { r = r | 1; }
+    return r;
+}
+
+// GHASH's table for the hash key at `h`: for each nibble that leaves and each
+// that is read, what the step adds
+fn ag_ghash_table(h: i64) -> void {
+    var tt: i64 = LM_AESGCM + AG_TT;
+    var cc: i64 = LM_AESGCM + AG_CC;
+    var rc: i64 = LM_AESGCM + AG_RC;
+    var tab: i64 = LM_AESGCM + AG_TAB;
+    ag_zero(tt, 256);
+    ag_zero(cc, 256);
+    ag_zero(rc, 64);
+    ag_zero(tab, 4096);
+    // The modulus's multiples: d's bits each one shift further
+    var d: i64 = 1;
+    while d < 16 {
+        ag_step(tt + d * 16, tt + (d / 2) * 16);
+        if (d & 1) != 0 {
+            var i: i64 = 0;
+            while i < 16 {
+                p_mem_write8(tt + d * 16 + i, p_mem_read8(tt + d * 16 + i) ^ p_mem_read8(h + i));
+                i = i + 1;
+            }
+        }
+        d = d + 1;
+    }
+    // Four shifts of 0xE1: what each bit of the nibble that leaves adds
+    p_mem_write8(rc + 3 * 16, 0xE1);
+    ag_step(rc + 2 * 16, rc + 3 * 16);
+    ag_step(rc + 1 * 16, rc + 2 * 16);
+    ag_step(rc, rc + 1 * 16);
+    var n: i64 = 0;
+    while n < 16 {
+        var k: i64 = 0;
+        while k < 4 {
+            if ((n >> k) & 1) != 0 {
+                var i: i64 = 0;
+                while i < 16 {
+                    p_mem_write8(cc + n * 16 + i, p_mem_read8(cc + n * 16 + i) ^ p_mem_read8(rc + k * 16 + i));
+                    i = i + 1;
+                }
+            }
+            k = k + 1;
+        }
+        d = 0;
+        while d < 16 {
+            var i: i64 = 0;
+            while i < 16 {
+                p_mem_write8(tab + (n * 16 + d) * 16 + i,
+                             p_mem_read8(cc + n * 16 + i) ^ p_mem_read8(tt + d * 16 + i));
+                i = i + 1;
+            }
+            d = d + 1;
+        }
+        n = n + 1;
+    }
+}
+
+// One nibble of the running sum at AG_Z: four places to the right, and what
+// the nibble that leaves and the one read (`nib`) add
+fn ag_digit(nib: i64) -> void {
+    var z: i64 = LM_AESGCM + AG_Z;
+    var n: i64 = p_mem_read8(z + 15) & 0x0F;
+    var i: i64 = 15;
+    while i >= 1 {
+        p_mem_write8(z + i, (p_mem_read8(z + i) >> 4) | ((p_mem_read8(z + i - 1) & 0x0F) << 4));
+        i = i - 1;
+    }
+    p_mem_write8(z, p_mem_read8(z) >> 4);
+    var u: i64 = LM_AESGCM + AG_TAB + (n * 16 + nib) * 16;
+    i = 0;
+    while i < 16 {
+        p_mem_write8(z + i, p_mem_read8(z + i) ^ p_mem_read8(u + i));
+        i = i + 1;
+    }
+}
+
+// len bytes at `data` (a multiple of 16) into the running sum: for each
+// block, the sum with the block XORed in is the polynomial multiplied, by
+// Horner's rule from its last nibble
+fn ag_ghash(data: i64, len: i64) -> void {
+    var z: i64 = LM_AESGCM + AG_Z;
+    var v: i64 = LM_AESGCM + AG_V;
+    var at: i64 = 0;
+    while at < len {
+        var i: i64 = 0;
+        while i < 16 {
+            p_mem_write8(v + i, p_mem_read8(z + i) ^ p_mem_read8(data + at + i));
+            i = i + 1;
+        }
+        ag_zero(z, 16);
+        var b: i64 = 15;
+        while b >= 0 {
+            ag_digit(ag_rev4(p_mem_read8(v + b) & 0x0F));
+            ag_digit(ag_rev4(p_mem_read8(v + b) >> 4));
+            b = b - 1;
+        }
+        at = at + 16;
+    }
+}
+
+// What is signed or sealed goes in whole blocks: the end of a short one
+// padded with zeroes
+fn ag_ghash_part(data: i64, len: i64) -> void {
+    var whole: i64 = len - (len % 16);
+    ag_ghash(data, whole);
+    if (len % 16) != 0 {
+        var pad: i64 = LM_AESGCM + AG_PAD;
+        ag_zero(pad, 16);
+        ag_copy(data + whole, pad, len % 16);
+        ag_ghash(pad, 16);
+    }
+}
+
+// The counter block, one more (16 bytes, the first the most significant)
+fn ag_count(cnt: i64) -> void {
+    var i: i64 = 15;
+    var carry: i64 = 1;
+    while i >= 0 && carry == 1 {
+        var v: i64 = p_mem_read8(cnt + i) + 1;
+        if v == 256 {
+            v = 0;
+        } else {
+            carry = 0;
+        }
+        p_mem_write8(cnt + i, v);
+        i = i - 1;
+    }
+}
+
+// len bytes at `data` under the stream of the counter blocks, in place
+fn ag_ctr(rk: i64, cnt: i64, data: i64, len: i64) -> void {
+    var ks: i64 = LM_AESGCM + AG_KS;
+    var at: i64 = 0;
+    while at < len {
+        ag_encrypt(rk, cnt, ks);
+        var i: i64 = 0;
+        while i < 16 && at + i < len {
+            p_mem_write8(data + at + i, p_mem_read8(data + at + i) ^ p_mem_read8(ks + i));
+            i = i + 1;
+        }
+        ag_count(cnt);
+        at = at + 16;
+    }
+}
+
+// The common part: the round keys, the hash key and its table, J0 and E(J0)
+fn ag_begin(key: i64, iv: i64) -> void {
+    ag_expand(key, LM_AESGCM + AG_RK);
+    ag_zero(LM_AESGCM + AG_TMP, 16);
+    ag_encrypt(LM_AESGCM + AG_RK, LM_AESGCM + AG_TMP, LM_AESGCM + AG_H);
+    ag_ghash_table(LM_AESGCM + AG_H);
+    var j0: i64 = LM_AESGCM + AG_EKY0;
+    ag_copy(iv, j0, 12);
+    ag_zero(j0 + 12, 3);
+    p_mem_write8(j0 + 15, 1);
+}
+
+// The tag over `alen` bytes of `aad` and `len` bytes of `text` (as sealed):
+// 16 bytes at `tag`
+fn ag_tag(aad: i64, alen: i64, text: i64, len: i64, tag: i64) -> void {
+    ag_zero(LM_AESGCM + AG_Z, 16);
+    ag_ghash_part(aad, alen);
+    ag_ghash_part(text, len);
+    var lens: i64 = LM_AESGCM + AG_LEN;
+    ag_zero(lens, 16);
+    var i: i64 = 0;
+    while i < 8 {
+        p_mem_write8(lens + i, ((alen * 8) >> (56 - i * 8)) & 0xFF);
+        p_mem_write8(lens + 8 + i, ((len * 8) >> (56 - i * 8)) & 0xFF);
+        i = i + 1;
+    }
+    ag_ghash(lens, 16);
+    ag_encrypt(LM_AESGCM + AG_RK, LM_AESGCM + AG_EKY0, LM_AESGCM + AG_KS);
+    i = 0;
+    while i < 16 {
+        p_mem_write8(tag + i, p_mem_read8(LM_AESGCM + AG_KS + i) ^ p_mem_read8(LM_AESGCM + AG_Z + i));
+        i = i + 1;
+    }
+}
+
+// ─── The cipher ────────────────────────────────────────────────────────────
+
+// `len` bytes of `data` sealed in place under the 16-byte `key` and the
+// 12-byte `iv`, with `alen` bytes of `aad` signed: the 16-byte tag at `tag`
+pub fn gcm_seal(key: i64, iv: i64, aad: i64, alen: i64, data: i64, len: i64, tag: i64) -> void {
+    ag_begin(key, iv);
+    ag_copy(LM_AESGCM + AG_EKY0, LM_AESGCM + AG_CNT, 16);
+    ag_count(LM_AESGCM + AG_CNT);
+    ag_ctr(LM_AESGCM + AG_RK, LM_AESGCM + AG_CNT, data, len);
+    ag_tag(aad, alen, data, len, tag);
+}
+
+// The other way: 0 and the `len` bytes at `data` in the clear when the tag
+// is the right one; -1 and nothing done when it is not
+pub fn gcm_open(key: i64, iv: i64, aad: i64, alen: i64, data: i64, len: i64, tag: i64) -> i64 {
+    ag_begin(key, iv);
+    var want: i64 = LM_AESGCM + AG_PAD;
+    ag_tag(aad, alen, data, len, want);
+    var diff: i64 = 0;
+    var i: i64 = 0;
+    while i < 16 {
+        diff = diff | (p_mem_read8(want + i) ^ p_mem_read8(tag + i));
+        i = i + 1;
+    }
+    if diff != 0 { return -1; }
+    ag_copy(LM_AESGCM + AG_EKY0, LM_AESGCM + AG_CNT, 16);
+    ag_count(LM_AESGCM + AG_CNT);
+    ag_ctr(LM_AESGCM + AG_RK, LM_AESGCM + AG_CNT, data, len);
+    return 0;
+}

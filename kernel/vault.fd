@@ -1,0 +1,792 @@
+// kernel/vault.fd — an encrypted vault on the stick
+//
+// Two files in the current folder of the FAT32 volume, VAULTA.VLT and
+// VAULTB.VLT, hold the vault: each is one generation of it, whole, and
+// `vault save` always writes the generation that follows into the file
+// that is not the one in use — so that a save cut short (the stick pulled
+// out, the power gone) leaves the generation before as it was, and
+// `vault open` takes the later generation that opens.
+//
+// A generation's file:
+//   128 bytes    "FIDESVLT", the version, the generation's number, the
+//                salt, the count of rounds of the key's derivation
+//   8220 bytes   the directory, sealed: [nonce 12][tag 16][ciphertext]
+//                (the directory in the clear is 8192 bytes: the count,
+//                then entries of a name (64 bytes) and a size (8))
+//   then         the files' records: each file in chunks of 64 KB, every
+//                chunk sealed on its own: [nonce 12][tag 16][ciphertext]
+// A record's place is known from the sizes before it.
+//
+// The key is PBKDF2-HMAC-SHA256(passphrase, salt, rounds); the cipher is
+// ChaCha20 and the tag Poly1305 (crypt.fd). The directory is bound to the
+// header it goes with (the AEAD's associated data); a chunk to its file's
+// name, its number and whether it is the last. Every sealing has a nonce
+// of its own from the kernel's generator; the records of files that stay
+// are copied as they are.
+//
+// Nothing is written unless the volume is mounted rw. While the vault is
+// open its key and directory are in memory (LM_VAULT_BUF); `vault close`
+// blanks them. A file can be of any size (it goes through in chunks); a
+// name is 63 letters at most, and there are 100 entries at most.
+
+module vault;
+
+use layout;
+use console;
+use fs;
+use vfs;
+use crypt;
+use keyboard;
+use isr;
+use isr;
+
+const V_KEY: i64 = LM_VAULT_BUF;            // 32: the key
+const V_SALT: i64 = LM_VAULT_BUF + 32;      // 16: the salt
+const V_DIR: i64 = LM_VAULT_BUF + 64;       // 8192: the directory in the clear
+const V_HDR: i64 = LM_VAULT_BUF + 8320;     // 128: a header as read, or as written
+const V_AAD: i64 = LM_VAULT_BUF + 8448;     // 76: what a chunk is bound to
+const V_CT: i64 = LM_VAULT_BUF + 8544;      // 8192: the directory's ciphertext
+const V_REC: i64 = LM_VAULT_BUF + 16736;    // 28: a record's nonce and tag
+const V_TOK: i64 = LM_VAULT_BUF + 16768;    // 128: the words of the command
+const V_KEEP: i64 = LM_VAULT_BUF + 16896;   // 2400: the entries kept (their numbers, their sources' kinds and refs)
+const V_BUF: i64 = LM_VAULT_BUF + 19328;    // 64 KB: a chunk going through
+
+const V_CHUNK: i64 = 65536;
+const V_DIR_SIZE: i64 = 8192;
+const V_MAX: i64 = 100;
+const V_NAME: i64 = 64;
+const V_ENT: i64 = 80;                      // an entry in memory: the name (64), the size (8), its record's place (8)
+const V_HEAD: i64 = 128;
+const V_START: i64 = V_HEAD + 28 + V_DIR_SIZE;
+// An entry's third field: the record's place in the open file; 1 when the
+// file was added since (its record is not written yet); 2 when removed
+const V_NEW: i64 = 1;
+const V_GONE: i64 = 2;
+
+pub var v_open: i64 = 0;
+var v_slot: i64 = 0;                        // the file the open generation is in
+var v_gen: i64 = 0;
+var v_rounds: i64 = 0;
+var v_file: i64 = 0;                        // the first cluster of that file (0: the generation was not saved yet)
+var v_file_size: i64 = 0;
+var v_n: i64 = 0;
+var v_dirty: i64 = 0;
+
+fn v_chunks(size: i64) -> i64 { return (size + V_CHUNK - 1) / V_CHUNK; }
+fn v_record(size: i64) -> i64 { return v_chunks(size) * 28 + size; }
+fn v_ent(i: i64) -> i64 { return V_DIR + 16 + i * V_ENT; }
+
+fn v_file_name(slot: i64) -> i64 {
+    if slot == 0 { return "VAULTA.VLT" as i64; }
+    return "VAULTB.VLT" as i64;
+}
+
+// How long the text at `at` is (to its 0)
+fn v_text_len(at: i64, max: i64) -> i64 {
+    var n: i64 = 0;
+    while n < max && p_mem_read8(at + n) != 0 { n = n + 1; }
+    return n;
+}
+
+fn v_copy(from: i64, to: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(to + i, p_mem_read8(from + i));
+        i = i + 1;
+    }
+}
+
+// The file of `slot`: its first cluster, 0 when there is none (its size in v_file_size)
+fn v_find(slot: i64) -> i64 {
+    v_file_size = 0;
+    var kind: i64 = fs_lookup(v_file_name(slot), 10);
+    if kind != FS_DISK { return 0; }
+    v_file_size = p_mem_read64(LM_FS_SIZE);
+    return p_mem_read64(LM_FS_REF);
+}
+
+// Whether the header at V_HDR is one of these files
+fn v_hdr_ok() -> i64 {
+    var i: i64 = 0;
+    while i < 8 {
+        if p_mem_read8(V_HDR + i) != p_mem_read8("FIDESVLT" as i64 + i) { return 0; }
+        i = i + 1;
+    }
+    if p_mem_read32(V_HDR + 8) != 1 { return 0; }
+    return 1;
+}
+
+fn v_writable() -> i64 {
+    if p_mem_read8(FAT_INITIALIZED) == 1 && fat32_writable() == 1 { return 1; }
+    con_puts("vault: the FAT32 volume has to be mounted writable for that (mount <disk> <partition> rw)\n");
+    return 0;
+}
+
+// A passphrase from the keyboard, not shown: its length at `buf`, or -1 (Esc)
+fn v_read_pass(buf: i64) -> i64 {
+    var n: i64 = 0;
+    while true {
+        var sc: i64 = kbd_read_scancode();
+        sc = kbd_process_modifiers(sc);
+        if sc == -1 { continue; }
+        if sc == 0x01 { return -1; }
+        var c: i64 = scancode_to_ascii(sc);
+        if c == 10 { return n; }
+        if c == 8 {
+            if n > 0 { n = n - 1; }
+        } else {
+            if c >= 32 && c < 127 && n < 127 {
+                p_mem_write8(buf + n, c);
+                n = n + 1;
+            }
+        }
+    }
+    return n;
+}
+
+// Whether two texts are the same letters
+fn v_same(a: i64, b: i64, n: i64) -> i64 {
+    var i: i64 = 0;
+    while i < n {
+        if p_mem_read8(a + i) != p_mem_read8(b + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// The entry named `name` (`len`), or -1
+fn v_find_entry(name: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < v_n {
+        var e: i64 = v_ent(i);
+        if p_mem_read64(e + 72) != V_GONE && v_text_len(e, V_NAME) == len && v_same(e, name, len) == 1 { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// The key from the passphrase and the salt in the header at V_HDR: 0, or -1
+// (the count of rounds is not one)
+fn v_derive(pass: i64, plen: i64) -> i64 {
+    var rounds: i64 = p_mem_read32(V_HDR + 32);
+    if rounds < 1 || rounds > 10000000 { return -1; }
+    v_rounds = rounds;
+    v_copy(V_HDR + 16, V_SALT, 16);
+    con_puts("vault: the key is derived (");
+    print_dec(rounds);
+    con_puts(" rounds)... ");
+    con_flush();
+    var t0: i64 = timer_ticks32();
+    cr_pbkdf2(pass, plen, V_SALT, 16, rounds, V_KEY);
+    print_dec((timer_ticks32() - t0) / 1000);
+    con_puts(" s\n");
+    return 0;
+}
+
+// ─── Open ─────────────────────────────────────────────────────────────────
+
+// The directory of the file whose header is at V_HDR (`first` its first
+// cluster, `size` its size) opened with the key: 0, or -1
+fn v_open_dir(first: i64, size: i64) -> i64 {
+    if size < V_START { return -1; }
+    if fs_read_at(FS_DISK, first, size, V_HEAD, V_REC, 28) != 28 { return -1; }
+    if fs_read_at(FS_DISK, first, size, V_HEAD + 28, V_CT, V_DIR_SIZE) != V_DIR_SIZE { return -1; }
+    if cr_open(V_KEY, V_REC, V_HDR, 48, V_CT, V_DIR_SIZE, V_REC + 12) != 0 { return -1; }
+    cr_copy(V_CT, V_DIR, V_DIR_SIZE);
+    var n: i64 = p_mem_read32(V_DIR);
+    if n > V_MAX { return -1; }
+    // Where each record is; and that they are all in the file
+    var at: i64 = V_START;
+    var i: i64 = 0;
+    while i < n {
+        var e: i64 = v_ent(i);
+        var sz: i64 = p_mem_read64(e + 64);
+        if sz < 0 { return -1; }
+        p_mem_write64(e + 72, at);
+        at = at + v_record(sz);
+        i = i + 1;
+    }
+    if at > size { return -1; }
+    v_n = n;
+    return 0;
+}
+
+// The vault opened with the passphrase `pass` (`plen`): 0, or -1
+fn v_open_vault(pass: i64, plen: i64) -> i64 {
+    // Both files' headers; the later generation is tried first
+    var first: i64 = 0;
+    var second: i64 = 1;
+    var gen0: i64 = 0;
+    var gen1: i64 = 0;
+    var f0: i64 = v_find(0);
+    var s0: i64 = v_file_size;
+    var f1: i64 = v_find(1);
+    var s1: i64 = v_file_size;
+    if f0 != 0 && s0 >= V_START && fs_read_at(FS_DISK, f0, s0, 0, V_HDR, V_HEAD) == V_HEAD && v_hdr_ok() == 1 {
+        gen0 = p_mem_read32(V_HDR + 12);
+    } else {
+        f0 = 0;
+    }
+    if f1 != 0 && s1 >= V_START && fs_read_at(FS_DISK, f1, s1, 0, V_HDR, V_HEAD) == V_HEAD && v_hdr_ok() == 1 {
+        gen1 = p_mem_read32(V_HDR + 12);
+    } else {
+        f1 = 0;
+    }
+    if f0 == 0 && f1 == 0 {
+        con_puts("vault: no VAULTA.VLT or VAULTB.VLT in this folder (`vault create` makes a vault)\n");
+        return -1;
+    }
+    if f0 == 0 || gen1 > gen0 {
+        first = 1;
+        second = 0;
+    }
+    var f: i64 = f0;
+    var s: i64 = s0;
+    var g: i64 = gen0;
+    if first == 1 {
+        f = f1;
+        s = s1;
+        g = gen1;
+    }
+    var r: i64 = -1;
+    if fs_read_at(FS_DISK, f, s, 0, V_HDR, V_HEAD) == V_HEAD && v_derive(pass, plen) == 0 {
+        if v_open_dir(f, s) == 0 {
+            v_slot = first;
+            v_gen = g;
+            v_file = f;
+            v_file_size = s;
+            v_dirty = 0;
+            v_open = 1;
+            return 0;
+        }
+    }
+    // The other file: an older generation, or the newer one left half
+    // written (its directory does not open)
+    f = f1;
+    s = s1;
+    g = gen1;
+    if second == 0 {
+        f = f0;
+        s = s0;
+        g = gen0;
+    }
+    if f != 0 {
+        if fs_read_at(FS_DISK, f, s, 0, V_HDR, V_HEAD) == V_HEAD && v_derive(pass, plen) == 0 {
+            if v_open_dir(f, s) == 0 {
+                con_puts("vault: the later file does not open (a save that was cut short, or damage): the generation before is taken\n");
+                v_slot = second;
+                v_gen = g;
+                v_file = f;
+                v_file_size = s;
+                v_dirty = 0;
+                v_open = 1;
+                return 0;
+            }
+        }
+    }
+    cr_zero(V_KEY, 32);
+    r = -1;
+    con_puts("vault: the passphrase does not open it, or the files are damaged\n");
+    return r;
+}
+
+// ─── Save ─────────────────────────────────────────────────────────────────
+
+// The record of a new file (`kind`, `ref`, `size`: its source; `name`: its
+// name in the directory), sealed chunk by chunk into the file being
+// written: 0, or -1
+fn v_put_new(kind: i64, ref: i64, size: i64, name: i64) -> i64 {
+    var c: i64 = v_chunks(size);
+    var k: i64 = 0;
+    while k < c {
+        var take: i64 = size - k * V_CHUNK;
+        if take > V_CHUNK { take = V_CHUNK; }
+        if fs_read_at(kind, ref, size, k * V_CHUNK, V_BUF, take) != take {
+            con_puts("\nvault: a file to be added could not be read\n");
+            return -1;
+        }
+        cr_zero(V_AAD, 76);
+        v_copy(name, V_AAD, V_NAME);
+        p_mem_write64(V_AAD + 64, k);
+        p_mem_write32(V_AAD + 72, 0);
+        if k == c - 1 { p_mem_write32(V_AAD + 72, 1); }
+        cr_random(V_REC, 12);
+        cr_seal(V_KEY, V_REC, V_AAD, 76, V_BUF, take, V_REC + 12);
+        if fat_writer_write(V_REC, 28) != 0 { return -1; }
+        if fat_writer_write(V_BUF, take) != 0 { return -1; }
+        con_putc(46);
+        k = k + 1;
+    }
+    return 0;
+}
+
+// The record of a file that stays, copied as it is from the open file
+// (`at`: its place; `size`: the file's size): 0, or -1
+fn v_copy_record(at: i64, size: i64) -> i64 {
+    var total: i64 = v_record(size);
+    var pos: i64 = 0;
+    while pos < total {
+        var take: i64 = total - pos;
+        if take > V_CHUNK { take = V_CHUNK; }
+        if fs_read_at(FS_DISK, v_file, v_file_size, at + pos, V_BUF, take) != take { return -1; }
+        if fat_writer_write(V_BUF, take) != 0 { return -1; }
+        pos = pos + take;
+    }
+    return 0;
+}
+
+// The generation that follows, written whole into the other file: 0, or -1
+fn v_save() -> i64 {
+    // What is kept, and where the new ones come from
+    var k: i64 = 0;
+    var bad: i64 = 0;
+    var i: i64 = 0;
+    while i < v_n && bad == 0 {
+        var e: i64 = v_ent(i);
+        var x: i64 = p_mem_read64(e + 72);
+        if x != V_GONE {
+            p_mem_write64(V_KEEP + k * 8, i);
+            if x == V_NEW {
+                var kind: i64 = fs_lookup(e, v_text_len(e, V_NAME));
+                if kind == FS_NONE || kind == FS_PROC {
+                    con_puts("vault: a file added is not found any more: ");
+                    con_putn(e, v_text_len(e, V_NAME));
+                    con_putc(10);
+                    bad = 1;
+                } else {
+                    p_mem_write64(V_KEEP + 800 + k * 16, kind);
+                    p_mem_write64(V_KEEP + 800 + k * 16 + 8, p_mem_read64(LM_FS_REF));
+                    p_mem_write64(e + 64, p_mem_read64(LM_FS_SIZE));
+                }
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    if bad != 0 { return -1; }
+    // The header of the generation
+    var gen: i64 = v_gen + 1;
+    cr_zero(V_HDR, V_HEAD);
+    v_copy("FIDESVLT" as i64, V_HDR, 8);
+    p_mem_write32(V_HDR + 8, 1);
+    p_mem_write32(V_HDR + 12, gen);
+    v_copy(V_SALT, V_HDR + 16, 16);
+    p_mem_write32(V_HDR + 32, v_rounds);
+    // The directory as it will be in the file, in V_BUF for now
+    cr_zero(V_BUF, V_DIR_SIZE);
+    p_mem_write32(V_BUF, k);
+    var total: i64 = V_START;
+    var j: i64 = 0;
+    while j < k {
+        var e: i64 = v_ent(p_mem_read64(V_KEEP + j * 8));
+        v_copy(e, V_BUF + 16 + j * V_ENT, V_NAME);
+        var sz: i64 = p_mem_read64(e + 64);
+        p_mem_write64(V_BUF + 16 + j * V_ENT + 64, sz);
+        total = total + v_record(sz);
+        j = j + 1;
+    }
+    // The other file; one there is removed first
+    var target: i64 = 0;
+    if v_file != 0 { target = 1 - v_slot; }
+    var name: i64 = v_file_name(target);
+    if fs_lookup(name, 10) == FS_DISK {
+        if fat32_delete_file(name, 10) != 0 {
+            con_puts("vault: the vault file of the generation to come could not be replaced\n");
+            return -1;
+        }
+    }
+    fat_writer_begin();
+    var r: i64 = 0;
+    if fat_writer_write(V_HDR, V_HEAD) != 0 { r = -1; }
+    if r == 0 {
+        cr_random(V_REC, 12);
+        cr_copy(V_BUF, V_CT, V_DIR_SIZE);
+        cr_seal(V_KEY, V_REC, V_HDR, 48, V_CT, V_DIR_SIZE, V_REC + 12);
+        if fat_writer_write(V_REC, 28) != 0 { r = -1; }
+        if r == 0 && fat_writer_write(V_CT, V_DIR_SIZE) != 0 { r = -1; }
+    }
+    con_puts("vault: writing ");
+    con_putn(name, 10);
+    con_putc(32);
+    j = 0;
+    while r == 0 && j < k {
+        var e: i64 = v_ent(p_mem_read64(V_KEEP + j * 8));
+        var sz: i64 = p_mem_read64(e + 64);
+        var x: i64 = p_mem_read64(e + 72);
+        if x == V_NEW {
+            r = v_put_new(p_mem_read64(V_KEEP + 800 + j * 16), p_mem_read64(V_KEEP + 800 + j * 16 + 8), sz, e);
+        } else {
+            r = v_copy_record(x, sz);
+        }
+        j = j + 1;
+    }
+    if r == 0 {
+        r = fat_writer_end(name, 10);
+    } else {
+        fat_writer_abort();
+    }
+    if r != 0 {
+        con_puts("\nvault: not saved (no room on the volume, or a write failed): the vault is as it was\n");
+        if fs_lookup(name, 10) == FS_DISK { fat32_delete_file(name, 10); }
+        return -1;
+    }
+    // The open generation is the new file
+    cr_copy(V_BUF, V_DIR, V_DIR_SIZE);
+    var at: i64 = V_START;
+    j = 0;
+    while j < k {
+        p_mem_write64(v_ent(j) + 72, at);
+        at = at + v_record(p_mem_read64(v_ent(j) + 64));
+        j = j + 1;
+    }
+    v_file = v_find(target);
+    v_slot = target;
+    v_gen = gen;
+    v_n = k;
+    v_dirty = 0;
+    con_putc(10);
+    con_puts("vault: generation ");
+    print_dec(gen);
+    con_puts(" saved as ");
+    con_putn(name, 10);
+    con_puts(" (");
+    print_dec(k);
+    con_puts(" files, ");
+    print_dec(total);
+    con_puts(" bytes)\n");
+    return 0;
+}
+
+// ─── Out ──────────────────────────────────────────────────────────────────
+
+// The entry `i` written in the clear as the file `dest` (`dlen`): 0, or -1
+fn v_extract(i: i64, dest: i64, dlen: i64) -> i64 {
+    var e: i64 = v_ent(i);
+    var size: i64 = p_mem_read64(e + 64);
+    var at: i64 = p_mem_read64(e + 72);
+    if at == V_NEW {
+        // Not in a file yet: it is where it was added from
+        con_puts("vault: that one was added and not saved yet: it is still the file it was added from\n");
+        return -1;
+    }
+    if fs_lookup(dest, dlen) == FS_DISK {
+        if fat32_delete_file(dest, dlen) != 0 {
+            con_puts("vault: the file of that name could not be replaced\n");
+            return -1;
+        }
+    }
+    fat_writer_begin();
+    var c: i64 = v_chunks(size);
+    var k: i64 = 0;
+    var r: i64 = 0;
+    while k < c && r == 0 {
+        var take: i64 = size - k * V_CHUNK;
+        if take > V_CHUNK { take = V_CHUNK; }
+        r = -1;
+        if fs_read_at(FS_DISK, v_file, v_file_size, at, V_REC, 28) == 28 {
+            if fs_read_at(FS_DISK, v_file, v_file_size, at + 28, V_BUF, take) == take {
+                cr_zero(V_AAD, 76);
+                v_copy(e, V_AAD, V_NAME);
+                p_mem_write64(V_AAD + 64, k);
+                p_mem_write32(V_AAD + 72, 0);
+                if k == c - 1 { p_mem_write32(V_AAD + 72, 1); }
+                if cr_open(V_KEY, V_REC, V_AAD, 76, V_BUF, take, V_REC + 12) == 0 {
+                    r = 0;
+                    if fat_writer_write(V_BUF, take) != 0 { r = -1; }
+                } else {
+                    con_puts("\nvault: a chunk does not open: the vault file was changed after it was written\n");
+                }
+            }
+        }
+        at = at + 28 + take;
+        k = k + 1;
+    }
+    if r == 0 {
+        r = fat_writer_end(dest, dlen);
+        if r == -3 { con_puts("\nvault: the name is not of the short form (8 letters, a dot, 3)\n"); }
+    } else {
+        fat_writer_abort();
+    }
+    if r != 0 {
+        con_puts("\nvault: not written\n");
+        return -1;
+    }
+    con_puts("vault: ");
+    print_dec(size);
+    con_puts(" bytes written as ");
+    con_putn(dest, dlen);
+    con_putc(10);
+    return 0;
+}
+
+fn v_close() -> void {
+    cr_zero(V_KEY, 32);
+    cr_zero(V_DIR, V_DIR_SIZE);
+    cr_zero(V_SALT, 16);
+    v_open = 0;
+    v_n = 0;
+    v_file = 0;
+    v_dirty = 0;
+}
+
+// ─── The command ──────────────────────────────────────────────────────────
+
+fn v_tok_start(n: i64) -> i64 { return p_mem_read64(V_TOK + n * 16); }
+fn v_tok_len(n: i64) -> i64 { return p_mem_read64(V_TOK + n * 16 + 8); }
+fn v_tok(n: i64) -> i64 { return INPUT_BUF_ADDR + v_tok_start(n); }
+
+fn v_usage() -> void {
+    con_puts("vault create [rounds] | open | list | add <file> | extract <name> [as <file>] | remove <name> | save | close | wipe YES\n");
+    con_puts("  The passphrase is asked for, and not shown. The vault is two files in this folder, VAULTA.VLT and VAULTB.VLT.\n");
+}
+
+fn v_list() -> void {
+    var i: i64 = 0;
+    var kept: i64 = 0;
+    var bytes: i64 = 0;
+    while i < v_n {
+        var e: i64 = v_ent(i);
+        var x: i64 = p_mem_read64(e + 72);
+        if x != V_GONE {
+            var n: i64 = v_text_len(e, V_NAME);
+            var k: i64 = 0;
+            while k < n {
+                con_putc(p_mem_read8(e + k));
+                k = k + 1;
+            }
+            while k < 32 {
+                con_putc(32);
+                k = k + 1;
+            }
+            print_dec(p_mem_read64(e + 64));
+            con_puts(" B");
+            if x == V_NEW { con_puts("  (added, not saved)"); }
+            con_putc(10);
+            kept = kept + 1;
+            bytes = bytes + p_mem_read64(e + 64);
+        }
+        i = i + 1;
+    }
+    if kept == 0 { con_puts("  (empty)\n"); }
+    con_puts("  ");
+    print_dec(kept);
+    con_puts(" files, ");
+    print_dec(bytes);
+    con_puts(" bytes\n");
+}
+
+pub fn cmd_vault(input_len: i64) -> void {
+    con_putc(10);
+    // The words of the command
+    var ntok: i64 = 0;
+    var at: i64 = 6;
+    while at < input_len && ntok < 8 {
+        while at < input_len && input_get(at) == 32 { at = at + 1; }
+        if at < input_len {
+            var s: i64 = at;
+            while at < input_len && input_get(at) != 32 { at = at + 1; }
+            p_mem_write64(V_TOK + ntok * 16, s);
+            p_mem_write64(V_TOK + ntok * 16 + 8, at - s);
+            ntok = ntok + 1;
+        }
+    }
+    var word: i64 = INPUT_BUF_ADDR + 6;
+    var wlen: i64 = input_len - 6;
+    if ntok > 0 {
+        word = v_tok(0);
+        wlen = v_tok_len(0);
+    } else {
+        wlen = 0;
+    }
+    if wlen == 0 {
+        if v_open == 1 {
+            con_puts("The vault is open: generation ");
+            print_dec(v_gen);
+            if v_file == 0 { con_puts(" (not saved yet)"); }
+            if v_dirty == 1 { con_puts(", changed since it was saved"); }
+            con_putc(10);
+        } else {
+            con_puts("No vault is open\n");
+        }
+        v_usage();
+        return;
+    }
+    if v_same(word, "list" as i64, wlen) == 1 && wlen == 4 {
+        if v_open == 0 { con_puts("vault: none is open (vault open)\n"); return; }
+        v_list();
+        return;
+    }
+    if v_same(word, "close" as i64, wlen) == 1 && wlen == 5 {
+        if v_open == 1 {
+            if v_dirty == 1 { con_puts("vault: closed without saving what changed (vault save before, next time)\n"); } else { con_puts("vault: closed; the key is blanked\n"); }
+            v_close();
+        } else {
+            con_puts("vault: none is open\n");
+        }
+        return;
+    }
+    if v_same(word, "create" as i64, wlen) == 1 && wlen == 6 {
+        if v_open == 1 { con_puts("vault: one is open already (vault close first)\n"); return; }
+        var rounds: i64 = 60000;
+        if ntok > 1 && v_tok_len(1) > 0 {
+            rounds = 0;
+            var i: i64 = 0;
+            var ok: i64 = 1;
+            while i < v_tok_len(1) {
+                var c: i64 = p_mem_read8(v_tok(1) + i);
+                if c < 48 || c > 57 { ok = 0; }
+                rounds = rounds * 10 + c - 48;
+                i = i + 1;
+            }
+            if ok == 0 || rounds < 100 || rounds > 10000000 {
+                con_puts("vault create [rounds]: 100 to 10000000 rounds for the key (60000; more is slower to open, and to guess)\n");
+                return;
+            }
+        }
+        con_puts("A passphrase for the vault (not shown; Esc gives up): ");
+        con_flush();
+        var n1: i64 = v_read_pass(V_BUF);
+        if n1 < 0 { con_puts("(given up)\n"); return; }
+        if n1 < 8 { con_puts("\nvault: eight letters at least\n"); return; }
+        con_puts("Once more: ");
+        con_flush();
+        var n2: i64 = v_read_pass(V_BUF + V_CHUNK);
+        if n2 < 0 { con_puts("(given up)\n"); return; }
+        if n2 != n1 || v_same(V_BUF, V_BUF + V_CHUNK, n1) == 0 {
+            cr_zero(V_BUF, V_CHUNK * 2);
+            con_puts("\nvault: the two were not the same: nothing made\n");
+            return;
+        }
+        cr_random(V_SALT, 16);
+        cr_zero(V_HDR, V_HEAD);
+        v_copy(V_SALT, V_HDR + 16, 16);
+        p_mem_write32(V_HDR + 32, rounds);
+        var r: i64 = v_derive(V_BUF, n1);
+        cr_zero(V_BUF, V_CHUNK * 2);
+        if r != 0 { con_puts("vault: the key could not be derived\n"); return; }
+        cr_zero(V_DIR, V_DIR_SIZE);
+        v_slot = 0;
+        v_gen = 0;
+        v_file = 0;
+        v_file_size = 0;
+        v_n = 0;
+        v_dirty = 1;
+        v_open = 1;
+        con_puts("vault: made, empty and open (generation 1 once `vault save` has written it; save writes VAULTA.VLT)\n");
+        return;
+    }
+    if v_same(word, "open" as i64, wlen) == 1 && wlen == 4 {
+        if v_open == 1 { con_puts("vault: one is open already (vault close first)\n"); return; }
+        if p_mem_read8(FAT_INITIALIZED) != 1 { con_puts("vault: no FAT32 volume is mounted\n"); return; }
+        con_puts("The passphrase (not shown; Esc gives up): ");
+        con_flush();
+        var n1: i64 = v_read_pass(V_BUF);
+        if n1 < 0 { con_puts("(given up)\n"); return; }
+        var r: i64 = v_open_vault(V_BUF, n1);
+        cr_zero(V_BUF, V_CHUNK);
+        if r != 0 { return; }
+        con_puts("vault: open, generation ");
+        print_dec(v_gen);
+        con_puts(" from ");
+        con_putn(v_file_name(v_slot), 10);
+        con_puts(": ");
+        print_dec(v_n);
+        con_puts(" files\n");
+        return;
+    }
+    if v_same(word, "add" as i64, wlen) == 1 && wlen == 3 {
+        if v_open == 0 { con_puts("vault: none is open (vault open)\n"); return; }
+        if ntok < 2 { con_puts("vault add <file>\n"); return; }
+        var name: i64 = v_tok(1);
+        var nlen: i64 = v_tok_len(1);
+        if nlen > 63 { con_puts("vault: a name is 63 letters at most\n"); return; }
+        var kind: i64 = fs_lookup(name, nlen);
+        if kind == FS_NONE || kind == FS_PROC {
+            con_puts("vault: no such file: ");
+            con_putn(name, nlen);
+            con_putc(10);
+            return;
+        }
+        if p_mem_read64(LM_FS_SIZE) < 0 {
+            con_puts("vault: not a file\n");
+            return;
+        }
+        if v_find_entry(name, nlen) >= 0 {
+            con_puts("vault: a file of that name is in it already (vault remove it first)\n");
+            return;
+        }
+        if v_n >= V_MAX { con_puts("vault: full (100 files)\n"); return; }
+        var e: i64 = v_ent(v_n);
+        cr_zero(e, V_ENT);
+        v_copy(name, e, nlen);
+        p_mem_write64(e + 64, p_mem_read64(LM_FS_SIZE));
+        p_mem_write64(e + 72, V_NEW);
+        v_n = v_n + 1;
+        v_dirty = 1;
+        con_puts("vault: ");
+        con_putn(name, nlen);
+        con_puts(" (");
+        print_dec(p_mem_read64(LM_FS_SIZE));
+        con_puts(" bytes) is in the open vault; `vault save` writes it into the next generation\n");
+        return;
+    }
+    if v_same(word, "remove" as i64, wlen) == 1 && wlen == 6 {
+        if v_open == 0 { con_puts("vault: none is open (vault open)\n"); return; }
+        if ntok < 2 { con_puts("vault remove <name>\n"); return; }
+        var i: i64 = v_find_entry(v_tok(1), v_tok_len(1));
+        if i < 0 { con_puts("vault: no such file in it\n"); return; }
+        p_mem_write64(v_ent(i) + 72, V_GONE);
+        v_dirty = 1;
+        con_puts("vault: gone from the open vault; `vault save` writes the rest as the next generation\n");
+        return;
+    }
+    if v_same(word, "extract" as i64, wlen) == 1 && wlen == 7 {
+        if v_open == 0 { con_puts("vault: none is open (vault open)\n"); return; }
+        if ntok < 2 { con_puts("vault extract <name> [as <file>]\n"); return; }
+        var i: i64 = v_find_entry(v_tok(1), v_tok_len(1));
+        if i < 0 { con_puts("vault: no such file in it\n"); return; }
+        if v_writable() == 0 { return; }
+        var dest: i64 = v_tok(1);
+        var dlen: i64 = v_tok_len(1);
+        if ntok >= 4 && v_tok_len(2) == 2 && v_same(v_tok(2), "as" as i64, 2) == 1 {
+            dest = v_tok(3);
+            dlen = v_tok_len(3);
+        }
+        v_extract(i, dest, dlen);
+        return;
+    }
+    if v_same(word, "save" as i64, wlen) == 1 && wlen == 4 {
+        if v_open == 0 { con_puts("vault: none is open (vault open)\n"); return; }
+        if v_writable() == 0 { return; }
+        v_save();
+        return;
+    }
+    if v_same(word, "wipe" as i64, wlen) == 1 && wlen == 4 {
+        if ntok < 2 || v_same(v_tok(1), "YES" as i64, 3) != 1 || v_tok_len(1) != 3 {
+            con_puts("vault wipe YES: both vault files removed for good (extract what is to be kept first)\n");
+            return;
+        }
+        if v_writable() == 0 { return; }
+        var s: i64 = 0;
+        while s < 2 {
+            if fs_lookup(v_file_name(s), 10) == FS_DISK {
+                if fat32_delete_file(v_file_name(s), 10) == 0 {
+                    con_puts("vault: removed ");
+                    con_putn(v_file_name(s), 10);
+                    con_putc(10);
+                } else {
+                    con_puts("vault: could not be removed: ");
+                    con_putn(v_file_name(s), 10);
+                    con_putc(10);
+                }
+            }
+            s = s + 1;
+        }
+        v_close();
+        return;
+    }
+    con_puts("vault: not understood: ");
+    con_putn(word, wlen);
+    con_putc(10);
+    v_usage();
+}

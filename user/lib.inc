@@ -59,6 +59,67 @@ sys_ticks:
 	int 0x80
 	ret
 
+; ─── Sockets: for a program beside the shell (spawn N); in the foreground ───
+; each answers -1. One TCP connection at a time, the program's while it has
+; it; each needs the network capability (`grant network on|off`). The calls
+; that wait let the shell and the other programs run meanwhile.
+
+; connect(address, port) -> 0, or -1. address: the IPv4 address as a number
+; (10.0.2.2 is 0x0A000202)
+sys_connect:
+	mov rax, 16
+	int 0x80
+	ret
+
+; send(buffer, length) -> what was acknowledged (at most 1400 bytes), or -1
+sys_send:
+	mov rax, 17
+	int 0x80
+	ret
+
+; receive(buffer, max, ms) -> the bytes that came (at most 16384); 0 the
+; other side ended the connection; -1 nothing came in time
+sys_recv:
+	mov rax, 18
+	int 0x80
+	ret
+
+; close() -> 0
+sys_tcpclose:
+	mov rax, 19
+	int 0x80
+	ret
+
+; listen(port) -> 0, or -1
+sys_listen:
+	mov rax, 20
+	int 0x80
+	ret
+
+; accept(ms) -> 0 a connection is open; -1 the socket was reset or is gone;
+; -2 nothing came in time
+sys_accept:
+	mov rax, 21
+	int 0x80
+	ret
+
+; sendto(buffer, length, port) -> the bytes sent, or -1. The buffer begins
+; with the destination's address (4 bytes) and port (2), both big-endian as
+; on the wire; the datagram follows (at most 512 bytes). It leaves from
+; `port`, which is where an answer comes back.
+sys_sendto:
+	mov rax, 22
+	int 0x80
+	ret
+
+; recvfrom(port, buffer, ms) -> what came: the sender's address (4 bytes)
+; and port (2) in front of the datagram (at most 512 bytes); -1 nothing came
+; in time
+sys_recvfrom:
+	mov rax, 23
+	int 0x80
+	ret
+
 ; print(rdi = address, rsi = length): to the console
 print:
 	mov rdx, rsi

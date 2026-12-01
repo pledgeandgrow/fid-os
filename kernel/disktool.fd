@@ -1,0 +1,873 @@
+// kernel/disktool.fd — the technician's tools
+//
+// What a disk says of itself (identify), what it says of its health
+// (smart: ATA's attributes for a disk behind AHCI or on the ATA channel,
+// the log page of an NVMe disk), a copy of a whole disk checked by
+// digests (clone), a disk's digest (diskhash), and two ways of making a
+// disk empty: written over pass by pass and read back (wipe), or erased
+// by its own firmware (erase: ATA's security erase, NVMe's format), then
+// looked at to see whether it did.
+//
+// A command that writes a disk wants the word YES at its end, and none of
+// them will touch the disk a volume is mounted from. The digests are
+// SHA-256 (crypt.fd). Reads and writes go 2048 blocks at a time through
+// LM_CLONE_BUF; the kernel is not switched away from meanwhile (the shell
+// holds the system call's lock), so a background program waits.
+
+module disktool;
+
+use layout;
+use console;
+use block;
+use perm with { PhysMem };
+use ahci;
+use ata;
+use nvme;
+use isr;
+use keyboard;
+use crypt;
+
+const DT_BUF: i64 = LM_CLONE_BUF;            // 1024 KB: 2048 blocks going through
+const DT_CHUNK: i64 = 2048;
+const DT_PAGE: i64 = LM_TOOL_STATE;          // 512 bytes: an identify block, SMART's data
+const DT_TOKENS: i64 = LM_TOOL_STATE + 512;  // 128 bytes: 8 words of the command line (16 bytes each: start, length)
+const DT_RAND: i64 = LM_TOOL_STATE + 640;    // 64 bytes: what a random pass is made of
+const DT_CTXA: i64 = LM_TOOL_STATE + 768;    // 144 bytes: a digest's context
+const DT_CTXB: i64 = LM_TOOL_STATE + 912;    // 144 bytes: another's
+
+var dt_ntok: i64 = 0;
+
+// ─── The command line ─────────────────────────────────────────────────────
+
+// The command line cut into words (at most 8): where each starts in the
+// input and how long it is
+fn dt_split(input_len: i64) -> void {
+    var i: i64 = 0;
+    dt_ntok = 0;
+    while i < input_len && dt_ntok < 8 {
+        while i < input_len && input_get(i) == 32 { i = i + 1; }
+        if i < input_len {
+            var s: i64 = i;
+            while i < input_len && input_get(i) != 32 { i = i + 1; }
+            p_mem_write64(DT_TOKENS + dt_ntok * 16, s);
+            p_mem_write64(DT_TOKENS + dt_ntok * 16 + 8, i - s);
+            dt_ntok = dt_ntok + 1;
+        }
+    }
+}
+
+fn dt_tok_start(n: i64) -> i64 { return p_mem_read64(DT_TOKENS + n * 16); }
+fn dt_tok_len(n: i64) -> i64 { return p_mem_read64(DT_TOKENS + n * 16 + 8); }
+
+// Word n as a number, -1 when it is none or not digits
+fn dt_number(n: i64) -> i64 {
+    if n < 0 || n >= dt_ntok { return -1; }
+    var s: i64 = dt_tok_start(n);
+    var l: i64 = dt_tok_len(n);
+    if l < 1 || l > 9 { return -1; }
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < l {
+        var c: i64 = input_get(s + i);
+        if c < 48 || c > 57 { return -1; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+// Whether word n is `w` (the small letters of either kind)
+fn dt_word(n: i64, w: str) -> i64 {
+    if n < 0 || n >= dt_ntok { return 0; }
+    var s: i64 = dt_tok_start(n);
+    var l: i64 = dt_tok_len(n);
+    var i: i64 = 0;
+    while p_mem_read8(w as i64 + i) != 0 {
+        if i >= l { return 0; }
+        var c: i64 = input_get(s + i);
+        if c >= 97 && c <= 122 { c = c - 32; }
+        if c != p_mem_read8(w as i64 + i) { return 0; }
+        i = i + 1;
+    }
+    if i != l { return 0; }
+    return 1;
+}
+
+// The disk word n names, or -1 (and a line saying why)
+fn dt_disk(n: i64) -> i64 {
+    var d: i64 = dt_number(n);
+    if d < 0 || d >= blk_count() {
+        con_puts("disktool: no such disk (`disks` lists them)\n");
+        return -1;
+    }
+    return d;
+}
+
+// Whether Esc was pressed since the last look (every key is dropped then)
+fn dt_esc() -> i64 {
+    var esc: i64 = 0;
+    var sc: i64 = kbd_poll_scancode();
+    while sc != -1 {
+        if sc == 0x01 { esc = 1; }
+        sc = kbd_poll_scancode();
+    }
+    return esc;
+}
+
+// ─── Printing ─────────────────────────────────────────────────────────────
+
+// A size in bytes, as so many MB, GB or TB (one decimal)
+fn dt_put_size(bytes: i64) -> void {
+    var mb: i64 = bytes / 1048576;
+    if mb < 1024 {
+        print_dec(mb);
+        con_puts(" MB");
+        return;
+    }
+    var gb10: i64 = bytes / 107374182;
+    if gb10 < 10240 {
+        print_dec(gb10 / 10);
+        con_putc(46);
+        print_dec(gb10 % 10);
+        con_puts(" GB");
+        return;
+    }
+    var tb10: i64 = bytes / 109951162778;
+    print_dec(tb10 / 10);
+    con_putc(46);
+    print_dec(tb10 % 10);
+    con_puts(" TB");
+}
+
+// A time in ticks (milliseconds), in seconds with one decimal
+fn dt_put_time(ms: i64) -> void {
+    print_dec(ms / 1000);
+    con_putc(46);
+    print_dec((ms % 1000) / 100);
+    con_puts(" s");
+}
+
+// `words` words of an ATA block as text (the letters of each word the
+// other way round), the spaces around them left out
+fn dt_put_ata_text(at: i64, words: i64) -> void {
+    // The spaces the disk pads its text with, at the end, are left out
+    var end: i64 = words * 2;
+    while end > 0 && p_mem_read8(at + end - 1) == 32 { end = end - 1; }
+    words = (end + 1) / 2;
+    var i: i64 = 0;
+    while i < words {
+        var hi: i64 = p_mem_read8(at + i * 2 + 1);
+        var lo: i64 = p_mem_read8(at + i * 2);
+        if hi >= 32 && hi < 127 { con_putc(hi); }
+        if lo >= 32 && lo < 127 { con_putc(lo); }
+        i = i + 1;
+    }
+}
+
+// `n` bytes at `at` as text, the spaces and zeroes around them left out
+fn dt_put_text(at: i64, n: i64) -> void {
+    var end: i64 = n;
+    while end > 0 && p_mem_read8(at + end - 1) <= 32 { end = end - 1; }
+    var i: i64 = 0;
+    while i < end {
+        var c: i64 = p_mem_read8(at + i);
+        if c < 32 || c > 126 { c = 46; }
+        con_putc(c);
+        i = i + 1;
+    }
+}
+
+// A digest as hexadecimal
+fn dt_put_digest(at: i64) -> void {
+    cr_hex(at, 32, LM_TOOL_STATE + 1088);
+    con_putz(LM_TOOL_STATE + 1088);
+}
+
+// What a disk is: its number, name, size
+fn dt_put_disk(d: i64) -> void {
+    print_dec(d);
+    con_putc(32);
+    con_putz(blk_name(d));
+    con_puts(", ");
+    dt_put_size(blk_blocks(d) * 512);
+    con_putc(10);
+}
+
+// ─── What a disk says of itself ───────────────────────────────────────────
+
+// The identify block of an ATA or SATA disk, or 0: `which` says whose
+fn dt_ata_identify(d: i64, buf: i64) -> i64 {
+    var kind: i64 = blk_kind(d);
+    if kind == BLK_ATA {
+        if ata_identify(buf) != 1 { return -1; }
+        return 0;
+    }
+    if kind == BLK_SATA {
+        var unit: i64 = p_mem_read64(blk_tab + d * 256 + 8);
+        return ahci_task(unit, 0xEC, 0, 0, buf, 512, 0);
+    }
+    return -1;
+}
+
+// A word of the identify block
+fn dt_id16(buf: i64, w: i64) -> i64 {
+    return p_mem_read16(buf + w * 2);
+}
+
+// `identify <disk>`: who made it, its serial number, its firmware, and
+// what it can do that these tools use
+fn dt_identify(d: i64) -> void {
+    var buf: i64 = DT_PAGE;
+    var kind: i64 = blk_kind(d);
+    dt_put_disk(d);
+    if kind == BLK_NVME {
+        if nvme_identify(1, DT_BUF) != 0 {
+            con_puts("  the disk did not answer identify\n");
+            return;
+        }
+        con_puts("  model:    ");
+        dt_put_text(DT_BUF + 24, 40);
+        con_puts("\n  serial:   ");
+        dt_put_text(DT_BUF + 4, 20);
+        con_puts("\n  firmware: ");
+        dt_put_text(DT_BUF + 64, 8);
+        con_putc(10);
+        return;
+    }
+    if kind == BLK_USB {
+        con_puts("  a USB stick: what it says of itself is asked over SCSI, not here\n");
+        return;
+    }
+    if dt_ata_identify(d, buf) != 0 {
+        con_puts("  the disk did not answer identify\n");
+        return;
+    }
+    con_puts("  model:    ");
+    dt_put_ata_text(buf + 54, 20);
+    con_putc(10);
+    con_puts("  serial:   ");
+    dt_put_ata_text(buf + 20, 10);
+    con_putc(10);
+    con_puts("  firmware: ");
+    dt_put_ata_text(buf + 46, 3);
+    con_putc(10);
+    con_puts("  LBA 48-bit: ");
+    if (dt_id16(buf, 83) & 0x400) != 0 { con_puts("yes"); } else { con_puts("no"); }
+    con_puts("; SMART: ");
+    if (dt_id16(buf, 82) & 0x1) != 0 { con_puts("yes"); } else { con_puts("no"); }
+    con_puts("; the security feature set: ");
+    if (dt_id16(buf, 82) & 0x2) != 0 { con_puts("yes"); } else { con_puts("no"); }
+    con_putc(10);
+    var security: i64 = dt_id16(buf, 129);
+    if (security & 0x8) != 0 { con_puts("  security: frozen (a power cycle, then a password, unfreezes it)\n"); }
+    if (security & 0x4) != 0 { con_puts("  security: locked\n"); }
+    if (security & 0x4) == 0 && (security & 0x2) != 0 { con_puts("  security: a password is set\n"); }
+    if (security & 0xE) == 0 { con_puts("  security: no password is set\n"); }
+}
+
+// ─── What a disk says of its health ───────────────────────────────────────
+
+// What the attributes of SMART are called on most disks (0: not one of those)
+fn dt_attr_name(id: i64) -> i64 {
+    if id == 1 { return "read error rate" as i64; }
+    if id == 2 { return "throughput" as i64; }
+    if id == 3 { return "spin-up time" as i64; }
+    if id == 4 { return "start/stop count" as i64; }
+    if id == 5 { return "reallocated sectors" as i64; }
+    if id == 7 { return "seek error rate" as i64; }
+    if id == 8 { return "seek time" as i64; }
+    if id == 9 { return "power-on hours" as i64; }
+    if id == 10 { return "spin retry" as i64; }
+    if id == 12 { return "power cycles" as i64; }
+    if id == 169 { return "remaining life" as i64; }
+    if id == 173 { return "wear" as i64; }
+    if id == 177 { return "wear-out count" as i64; }
+    if id == 181 { return "program failures" as i64; }
+    if id == 182 { return "erase failures" as i64; }
+    if id == 187 { return "reported uncorrectable" as i64; }
+    if id == 188 { return "command timeouts" as i64; }
+    if id == 190 { return "airflow temperature" as i64; }
+    if id == 192 { return "power-off retract" as i64; }
+    if id == 193 { return "load cycle count" as i64; }
+    if id == 194 { return "temperature" as i64; }
+    if id == 195 { return "hardware ECC recovered" as i64; }
+    if id == 196 { return "reallocated events" as i64; }
+    if id == 197 { return "pending sectors" as i64; }
+    if id == 198 { return "offline uncorrectable" as i64; }
+    if id == 199 { return "CRC errors" as i64; }
+    if id == 200 { return "write error rate" as i64; }
+    if id == 201 { return "soft read error rate" as i64; }
+    if id == 231 { return "life left" as i64; }
+    if id == 232 { return "life left (2)" as i64; }
+    if id == 241 { return "written" as i64; }
+    if id == 242 { return "read" as i64; }
+    return 0;
+}
+
+// The six bytes of an attribute's raw value, as one number
+fn dt_raw(at: i64) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 5;
+    while i >= 0 {
+        v = (v << 8) | p_mem_read8(at + i);
+        i = i - 1;
+    }
+    return v;
+}
+
+// One SMART command (feature `feat`, with 4F C2) on an ATA or SATA disk,
+// its one block of data at buf: 0, or -1. What it answers in the cylinder
+// registers is in ahci_task_file / ata_task_file.
+fn dt_smart_cmd(d: i64, feat: i64, buf: i64) -> i64 {
+    var kind: i64 = blk_kind(d);
+    var params: i64 = 0x4F | (0xC2 << 8);
+    // Switching on and the verdict move no data
+    var bytes: i64 = 512;
+    if feat == 0xD8 || feat == 0xDA { bytes = 0; }
+    if kind == BLK_ATA { return ata_task_data(0xB0, feat, params, buf, 0, bytes, 3000); }
+    if kind == BLK_SATA {
+        var unit: i64 = p_mem_read64(blk_tab + d * 256 + 8);
+        return ahci_task(unit, 0xB0, feat, params, buf, bytes, 0);
+    }
+    return -1;
+}
+
+// One attribute's line, and 1 when it is below its threshold (the
+// thresholds are in their own block, of the same shape)
+fn dt_put_attr(data: i64, threshs: i64, n: i64) -> i64 {
+    var a: i64 = data + 2 + n * 12;
+    var id: i64 = p_mem_read8(a);
+    if id == 0 { return 0; }
+    var value: i64 = p_mem_read8(a + 3);
+    var worst: i64 = p_mem_read8(a + 4);
+    var thresh: i64 = p_mem_read8(threshs + 2 + n * 12 + 1);
+    con_puts("  ");
+    print_dec(id);
+    con_puts("  ");
+    var name: i64 = dt_attr_name(id);
+    if name != 0 { con_putz(name); } else { con_puts("attribute"); }
+    con_puts(": value ");
+    print_dec(value);
+    con_puts(", worst ");
+    print_dec(worst);
+    con_puts(", threshold ");
+    print_dec(thresh);
+    con_puts(", raw ");
+    print_dec(dt_raw(a + 5));
+    if thresh != 0 && value < thresh { con_puts("   BELOW ITS THRESHOLD"); con_putc(10); return 1; }
+    con_putc(10);
+    return 0;
+}
+
+// SMART of an ATA or SATA disk: its attributes
+fn dt_smart_ata(d: i64) -> void {
+    var buf: i64 = DT_PAGE;
+    var threshs: i64 = LM_TOOL_STATE + 1400;
+    if dt_ata_identify(d, buf) != 0 {
+            con_puts("  the disk did not answer identify (its answer ");
+            print_hex(last_answer);
+            con_putc(41);
+            con_putc(10);
+        return;
+    }
+    if (dt_id16(buf, 82) & 0x1) == 0 {
+        con_puts("  the disk has no SMART\n");
+        return;
+    }
+    // Switched on first (a disk may come with it off: the emulator's does)
+    if dt_smart_cmd(d, 0xD8, buf) != 0 {
+        con_puts("  the disk refused to switch SMART on (task file ");
+        print_hex(ahci_task_file);
+        con_puts(", the port ");
+        print_hex(ahci_port_is);
+        con_putc(41);
+        con_putc(10);
+        return;
+    }
+    if dt_smart_cmd(d, 0xD1, threshs) != 0 || dt_smart_cmd(d, 0xD0, buf) != 0 {
+        con_puts("  the disk refused SMART READ DATA\n");
+        return;
+    }
+    var below: i64 = 0;
+    var n: i64 = 0;
+    while n < 30 {
+        below = below + dt_put_attr(buf, threshs, n);
+        n = n + 1;
+    }
+    // What is known by name: hours, cycles, the temperature
+    var temp: i64 = -1;
+    var hours: i64 = -1;
+    var cycles: i64 = -1;
+    n = 0;
+    while n < 30 {
+        var a: i64 = buf + 2 + n * 12;
+        var id: i64 = p_mem_read8(a);
+        if id == 9 { hours = dt_raw(a + 5); }
+        if id == 12 { cycles = dt_raw(a + 5); }
+        if id == 194 && (dt_raw(a + 5) & 0xFF) < 100 { temp = dt_raw(a + 5) & 0xFF; }
+        // Airflow temperature: most disks keep 100 less the degrees
+        if id == 190 && temp < 0 && p_mem_read8(a + 3) < 100 { temp = 100 - p_mem_read8(a + 3); }
+        n = n + 1;
+    }
+    con_puts("  power-on ");
+    if hours >= 0 { print_dec(hours); } else { con_puts("?"); }
+    con_puts(" h, ");
+    if cycles >= 0 { print_dec(cycles); } else { con_puts("?"); }
+    con_puts(" power cycles");
+    if temp >= 0 {
+        con_puts(", ");
+        print_dec(temp);
+        con_puts(" C");
+    }
+    con_putc(10);
+    // The disk's own verdict (SMART RETURN STATUS): 4F C2 in the two
+    // cylinder registers when nothing is below its threshold, F4 2C when
+    // something is
+    if dt_smart_cmd(d, 0xDA, buf) == 0 {
+        var tf: i64 = ahci_task_file;
+        if blk_kind(d) == BLK_ATA { tf = ata_task_file; }
+        // The two cylinder registers: on AHCI the upper half of what is
+        // kept (bits 16 to 31), on the ATA channel the low half
+        var regs: i64 = tf >> 16;
+        if blk_kind(d) == BLK_ATA { regs = tf & 0xFFFF; }
+        con_puts("  the disk's verdict: ");
+        if (regs & 0xFFFF) == 0xC24F { con_puts("no threshold is exceeded\n"); }
+        if (regs & 0xFFFF) == 0x2CF4 { con_puts("thresholds ARE exceeded\n"); below = below + 1; }
+        if (regs & 0xFFFF) != 0xC24F && (regs & 0xFFFF) != 0x2CF4 { con_puts("not in the form expected ("); print_hex(regs & 0xFFFF); con_puts(")\n"); }
+    }
+    if below == 0 {
+        con_puts("  nothing below a threshold\n");
+    } else {
+        con_puts("  ");
+        print_dec(below);
+        con_puts(" below: back the disk up and change it\n");
+    }
+}
+
+// A word of 64 bits little-endian
+fn dt_r64(at: i64) -> i64 { return p_mem_read64(at); }
+
+// The health log of an NVMe disk (its page 2)
+fn dt_smart_nvme(d: i64) -> void {
+    var buf: i64 = DT_PAGE;
+    if nvme_log(2, buf) != 0 {
+        con_puts("  the disk did not give its health log (its answer ");
+        print_hex(last_answer);
+        con_putc(41);
+        con_putc(10);
+        return;
+    }
+    var warn: i64 = p_mem_read8(buf);
+    con_puts("  temperature ");
+    print_dec(p_mem_read16(buf + 1) - 273);
+    con_puts(" C, spare ");
+    print_dec(p_mem_read8(buf + 3));
+    con_putc(37);
+    con_puts(" of ");
+    print_dec(p_mem_read8(buf + 4));
+    con_putc(37);
+    con_putc(10);
+    // Data units are a thousand blocks of 512 bytes
+    con_puts("  read ");
+    dt_put_size(dt_r64(buf + 32) * 512000);
+    con_puts(", written ");
+    dt_put_size(dt_r64(buf + 48) * 512000);
+    con_putc(10);
+    con_puts("  power cycles ");
+    print_dec(dt_r64(buf + 112));
+    con_puts(", power-on ");
+    print_dec(dt_r64(buf + 120));
+    con_puts(" h, unsafe shutdowns ");
+    print_dec(dt_r64(buf + 128));
+    con_putc(10);
+    con_puts("  media errors ");
+    print_dec(dt_r64(buf + 144));
+    con_puts(", error log entries ");
+    print_dec(dt_r64(buf + 176));
+    con_putc(10);
+    if warn != 0 {
+        con_puts("  WARNING:");
+        if (warn & 1) != 0 { con_puts(" spare below its threshold;"); }
+        if (warn & 2) != 0 { con_puts(" temperature above its threshold;"); }
+        if (warn & 4) != 0 { con_puts(" reliability degraded;"); }
+        if (warn & 8) != 0 { con_puts(" read-only;"); }
+        if (warn & 16) != 0 { con_puts(" volatile memory backup failed;"); }
+        con_putc(10);
+    } else {
+        con_puts("  no warning\n");
+    }
+}
+
+// `smart <disk>`
+fn dt_smart(d: i64) -> void {
+    var kind: i64 = blk_kind(d);
+    dt_put_disk(d);
+    if kind == BLK_NVME { dt_smart_nvme(d); return; }
+    if kind == BLK_ATA || kind == BLK_SATA { dt_smart_ata(d); return; }
+    con_puts("  a USB stick: its health is not asked over SCSI here (most report none)\n");
+}
+
+// ─── A disk's digest ──────────────────────────────────────────────────────
+
+// The digest of all a disk's blocks, into `out`: 0, or -1 (and -2 when Esc ended it)
+fn dt_hash_disk(d: i64, ctx: i64, out: i64) -> i64 {
+    var blocks: i64 = blk_blocks(d);
+    var at: i64 = 0;
+    cr_sha_begin(ctx);
+    while at < blocks {
+        var n: i64 = blocks - at;
+        if n > DT_CHUNK { n = DT_CHUNK; }
+        if blk_read_many(d, at, n, DT_BUF) != n { return -1; }
+        cr_sha_update(ctx, DT_BUF, n * 512);
+        at = at + n;
+        // A mark per 64 MB, and Esc
+        if (at & 131071) < DT_CHUNK {
+            con_putc(46);
+            if dt_esc() == 1 { con_puts("\n  ended by Esc\n"); return -2; }
+        }
+    }
+    cr_sha_end(ctx, out);
+    return 0;
+}
+
+// `diskhash <disk>`
+fn dt_diskhash(d: i64) -> void {
+    var t0: i64 = timer_ticks32();
+    dt_put_disk(d);
+    con_puts("  ");
+    var r: i64 = dt_hash_disk(d, DT_CTXA, DT_PAGE);
+    if r == 0 {
+        dt_put_digest(DT_PAGE);
+        con_puts("  in ");
+        dt_put_time(timer_ticks32() - t0);
+    }
+    con_putc(10);
+}
+
+// ─── A copy of a disk ─────────────────────────────────────────────────────
+
+// Whether a disk is one these tools may write: not the one a volume is
+// mounted from, and writable
+fn dt_writable(d: i64) -> i64 {
+    if blk_mounted() == d {
+        con_puts("  a volume of it is mounted: `mount` another first\n");
+        return 0;
+    }
+    if p_mem_read64(blk_tab + d * 256 + 24) != 1 {
+        con_puts("  the kernel cannot write it\n");
+        return 0;
+    }
+    return 1;
+}
+
+// 32 KB of a disk at a time in the copy: what the first disk gave at
+// DT_BUF, what the second disk gives back at DT_BUF + 512 KB
+const DT_COPY: i64 = 64;
+const DT_BACK: i64 = DT_BUF + 524288;
+
+// `clone <from> <to> YES`: every block of the first disk written to the
+// second, each piece of it read back at once and compared with the first
+fn dt_clone(from: i64, to: i64) -> void {
+    con_puts("from ");
+    dt_put_disk(from);
+    con_puts("to   ");
+    dt_put_disk(to);
+    if from == to {
+        con_puts("  the same disk twice\n");
+        return;
+    }
+    if blk_blocks(to) < blk_blocks(from) {
+        con_puts("  the second disk is the smaller one: nothing done\n");
+        return;
+    }
+    if dt_writable(to) == 0 { return; }
+    var t0: i64 = timer_ticks32();
+    con_puts("  copying, reading back, comparing ");
+    var blocks: i64 = blk_blocks(from);
+    var at: i64 = 0;
+    var r: i64 = 0;
+    while at < blocks && r == 0 {
+        var n: i64 = blocks - at;
+        if n > DT_COPY { n = DT_COPY; }
+        if blk_read_many(from, at, n, DT_BUF) != n { r = -1; }
+        if r == 0 {
+            if blk_write_many(to, at, n, DT_BUF) != n { r = -2; }
+        }
+        if r == 0 {
+            if blk_read_many(to, at, n, DT_BACK) != n { r = -4; }
+        }
+        if r == 0 {
+            var i: i64 = 0;
+            while i < n * 512 && r == 0 {
+                if p_mem_read64(DT_BUF + i) != p_mem_read64(DT_BACK + i) { r = -5; }
+                i = i + 8;
+            }
+        }
+        at = at + n;
+        if (at & 131071) < DT_COPY {
+            con_putc(46);
+            if dt_esc() == 1 { r = -3; }
+        }
+    }
+    if r == -1 { con_puts("\n  the first disk could not be read near block "); print_dec(at); con_putc(10); return; }
+    if r == -2 { con_puts("\n  the second disk could not be written near block "); print_dec(at); con_putc(10); return; }
+    if r == -3 { con_puts("\n  ended by Esc near block "); print_dec(at); con_puts(": the second disk holds a partial copy\n"); return; }
+    if r == -4 { con_puts("\n  the second disk could not be read back near block "); print_dec(at); con_putc(10); return; }
+    if r == -5 { con_puts("\n  THE SECOND DISK DOES NOT READ BACK WHAT THE FIRST GAVE near block "); print_dec(at); con_puts(": the copy is not to be trusted\n"); return; }
+    con_puts("\n  ");
+    dt_put_size(blocks * 512);
+    con_puts(" copied and read back the same, in ");
+    dt_put_time(timer_ticks32() - t0);
+    if blk_blocks(to) > blocks { con_puts("; the rest of the second disk is as it was"); }
+    con_putc(10);
+}
+
+// ─── Writing a disk over ──────────────────────────────────────────────────
+
+// What a pass writes at address `addr` (DT_BUF + at), for pattern `pat`:
+// 0 zeroes, 1 all ones, 2 the disk's own byte address there, 3 random
+// (64 bytes of them, changed per pass and mixed with the address)
+fn dt_pattern(pat: i64, at: i64, first_lba: i64) -> i64 {
+    if pat == 0 { return 0; }
+    if pat == 1 { return -1; }
+    if pat == 2 { return (first_lba * 512 + at) & 0x7FFFFFFFFFFFFFFF; }
+    var r: i64 = p_mem_read64(DT_RAND + (at & 56));
+    return r ^ ((first_lba * 512 + at) & 0x7FFFFFFFFFFFFFFF);
+}
+
+// One pass over the disk: every chunk filled with the pattern, written,
+// and (the last pass) read back to see that it is there
+fn dt_wipe_pass(d: i64, pat: i64, check: i64) -> i64 {
+    var blocks: i64 = blk_blocks(d);
+    var at: i64 = 0;
+    while at < blocks {
+        var n: i64 = blocks - at;
+        if n > DT_CHUNK { n = DT_CHUNK; }
+        var i: i64 = 0;
+        while i < n * 512 {
+            p_mem_write64(DT_BUF + i, dt_pattern(pat, i, at));
+            i = i + 8;
+        }
+        if blk_write_many(d, at, n, DT_BUF) != n { return -1; }
+        if check == 1 {
+            if blk_read_many(d, at, n, DT_BUF) != n { return -2; }
+            i = 0;
+            while i < n * 512 {
+                if p_mem_read64(DT_BUF + i) != dt_pattern(pat, i, at) { return -3; }
+                i = i + 8;
+            }
+        }
+        at = at + n;
+        if (at & 131071) < DT_CHUNK {
+            con_putc(46);
+            if dt_esc() == 1 { return -4; }
+        }
+    }
+    return 0;
+}
+
+// `wipe <disk> YES [passes]`: written over with zeroes, ones, the disk's
+// own addresses and random bytes (1 to 4 passes: the first ones are left
+// out), the last pass read back
+fn dt_wipe(d: i64, passes: i64) -> void {
+    dt_put_disk(d);
+    if dt_writable(d) == 0 { return; }
+    if passes < 1 { passes = 4; }
+    if passes > 4 { passes = 4; }
+    var first: i64 = 4 - passes;
+    var t0: i64 = timer_ticks32();
+    cr_random(DT_RAND, 64);
+    var pat: i64 = first;
+    var r: i64 = 0;
+    while pat < 4 && r == 0 {
+        con_puts("  pass ");
+        print_dec(pat - first + 1);
+        con_puts(" (");
+        if pat == 0 { con_puts("zeroes"); }
+        if pat == 1 { con_puts("ones"); }
+        if pat == 2 { con_puts("each byte's own address"); }
+        if pat == 3 { con_puts("random"); }
+        con_puts("): ");
+        var check: i64 = 0;
+        if pat == 3 { check = 1; }
+        r = dt_wipe_pass(d, pat, check);
+        con_puts(" ");
+        dt_put_time(timer_ticks32() - t0);
+        con_putc(10);
+        t0 = timer_ticks32();
+        pat = pat + 1;
+    }
+    if r == -1 { con_puts("  the disk refused a write\n"); return; }
+    if r == -2 { con_puts("  the disk could not be read back\n"); return; }
+    if r == -3 { con_puts("  WHAT WAS WRITTEN IS NOT WHAT READS BACK: the disk is failing, or it remaps blocks; erase it by its firmware, or destroy it\n"); return; }
+    if r == -4 { con_puts("  ended by Esc: part of the disk is still as it was\n"); return; }
+    con_puts("  the disk is written over and reads back so\n");
+}
+
+// ─── Erasing a disk by its firmware ───────────────────────────────────────
+
+// Whether the first 256 blocks of a disk read as nothing but zeroes
+fn dt_reads_zero(d: i64) -> i64 {
+    var n: i64 = 256;
+    if blk_blocks(d) < n { n = blk_blocks(d); }
+    if blk_read_many(d, 0, n, DT_BUF) != n { return -1; }
+    var i: i64 = 0;
+    while i < n * 512 {
+        if p_mem_read64(DT_BUF + i) != 0 { return 0; }
+        i = i + 8;
+    }
+    return 1;
+}
+
+// ATA's security erase on a disk behind AHCI or on the ATA channel: a
+// password of ours is set, the erase is asked for with it, and what the
+// disk then says is printed. Returns 0, or -1
+fn dt_erase_ata(d: i64) -> i64 {
+    var buf: i64 = DT_PAGE;
+    var kind: i64 = blk_kind(d);
+    var unit: i64 = p_mem_read64(blk_tab + d * 256 + 8);
+    // SECURITY SET PASSWORD: one block, whose first word says a password
+    // of the user, then the password (ours: FIDES, and zeroes)
+    cr_zero(buf, 512);
+    p_mem_write8(buf, 1);
+    p_mem_write8(buf + 1, 0);
+    cr_copy("FIDES" as i64, buf + 2, 5);
+    var r: i64 = -1;
+    if kind == BLK_ATA { r = ata_task(0xF1, 0x01, 0x01, buf, 1, 3000); }
+    if kind == BLK_SATA { r = ahci_task(unit, 0xF1, 0x01, 0x01, buf, 512, 1); }
+    if r != 0 {
+        con_puts("  the disk refused to take a password (frozen? it needs a power cycle first)\n");
+        return -1;
+    }
+    con_puts("  password taken; erasing (a disk takes seconds, a hard disk hours)...");
+    var t0: i64 = timer_ticks32();
+    var old_tries: i64 = ahci_wait_tries;
+    ahci_wait_tries = 4000000000;
+    if kind == BLK_ATA { r = ata_task_data(0xF4, 0x02, 0x01, buf, 0, 0, 3600000); }
+    if kind == BLK_SATA { r = ahci_task(unit, 0xF4, 0x02, 0x01, buf, 0, 0); }
+    ahci_wait_tries = old_tries;
+    con_puts(" ");
+    dt_put_time(timer_ticks32() - t0);
+    con_putc(10);
+    if r != 0 {
+        con_puts("  the disk did not finish the erase command\n");
+        return -1;
+    }
+    if dt_ata_identify(d, buf) == 0 {
+        con_puts("  security afterwards: ");
+        var security: i64 = dt_id16(buf, 129);
+        if (security & 0xE) == 0 { con_puts("no password is set\n"); }
+        if (security & 0x4) != 0 { con_puts("still locked (the password FIDES opens it)\n"); }
+        if (security & 0x4) == 0 && (security & 0x2) != 0 { con_puts("a password is still set\n"); }
+    }
+    return 0;
+}
+
+// `erase <disk> YES`: by the disk's own firmware; then looked at
+fn dt_erase(d: i64) -> void {
+    dt_put_disk(d);
+    if dt_writable(d) == 0 { return; }
+    var kind: i64 = blk_kind(d);
+    var r: i64 = -1;
+    if kind == BLK_USB {
+        con_puts("  a USB stick: no erase of its firmware is asked for here; `wipe` writes it over\n");
+        return;
+    }
+    if kind == BLK_NVME {
+        con_puts("  format with the user's data erased...");
+        var t0: i64 = timer_ticks32();
+        r = nvme_format(1);
+        con_puts(" ");
+        dt_put_time(timer_ticks32() - t0);
+        con_putc(10);
+        if r != 0 { con_puts("  the disk refused or failed the format\n"); return; }
+    } else {
+        if dt_ata_identify(d, DT_PAGE) != 0 || (dt_id16(DT_PAGE, 82) & 0x2) == 0 {
+            con_puts("  the disk has no security feature set: `wipe` writes it over\n");
+            return;
+        }
+        r = dt_erase_ata(d);
+        if r != 0 { return; }
+    }
+    // Whether it did: the first blocks read back
+    var z: i64 = dt_reads_zero(d);
+    con_puts("  its first 256 blocks read ");
+    if z == 1 { con_puts("as zeroes: erased\n"); }
+    if z == 0 { con_puts("other than zeroes: either they held none, or the disk did not erase; `wipe` makes sure\n"); }
+    if z < 0 { con_puts("not at all\n"); }
+}
+
+// ─── The commands ─────────────────────────────────────────────────────────
+
+// `smart <disk>`
+pub fn cmd_smart(input_len: i64) -> void {
+    con_putc(10);
+    dt_split(input_len);
+    var d: i64 = dt_disk(1);
+    if d < 0 { return; }
+    dt_smart(d);
+}
+
+// `identify <disk>`
+pub fn cmd_identify(input_len: i64) -> void {
+    con_putc(10);
+    dt_split(input_len);
+    var d: i64 = dt_disk(1);
+    if d < 0 { return; }
+    dt_identify(d);
+}
+
+// `diskhash <disk>`
+pub fn cmd_diskhash(input_len: i64) -> void {
+    con_putc(10);
+    dt_split(input_len);
+    var d: i64 = dt_disk(1);
+    if d < 0 { return; }
+    dt_diskhash(d);
+}
+
+// `clone <from> <to> YES`
+pub fn cmd_clone(input_len: i64) -> void {
+    con_putc(10);
+    if perm_is_admin(1) == 0 { return; }
+    dt_split(input_len);
+    var from: i64 = dt_disk(1);
+    if from < 0 { return; }
+    var to: i64 = dt_disk(2);
+    if to < 0 { return; }
+    if dt_word(3, "YES") != 1 {
+        con_puts("clone <from> <to> YES: the second disk is written over entirely; YES says so\n");
+        return;
+    }
+    dt_clone(from, to);
+}
+
+// `wipe <disk> YES [passes]`
+pub fn cmd_wipe(input_len: i64) -> void {
+    con_putc(10);
+    if perm_is_admin(1) == 0 { return; }
+    dt_split(input_len);
+    var d: i64 = dt_disk(1);
+    if d < 0 { return; }
+    if dt_word(2, "YES") != 1 {
+        con_puts("wipe <disk> YES [passes 1-4]: every block of the disk is written over; YES says so\n");
+        return;
+    }
+    var passes: i64 = dt_number(3);
+    if passes < 0 { passes = 4; }
+    dt_wipe(d, passes);
+}
+
+// `erase <disk> YES`
+pub fn cmd_erase(input_len: i64) -> void {
+    con_putc(10);
+    if perm_is_admin(1) == 0 { return; }
+    dt_split(input_len);
+    var d: i64 = dt_disk(1);
+    if d < 0 { return; }
+    if dt_word(2, "YES") != 1 {
+        con_puts("erase <disk> YES: the disk is emptied by its own firmware; YES says so\n");
+        return;
+    }
+    dt_erase(d);
+}

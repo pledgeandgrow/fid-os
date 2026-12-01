@@ -1,0 +1,602 @@
+// kernel/mkfs.fd — making a FAT32 or an exFAT volume on a disk
+//
+// `format <disk> <partition> <fat32|exfat> YES [name]`: what is on that
+// partition is replaced by an empty volume. YES is asked for, as nothing
+// of what was there is kept. Partition 0 is the whole disk: it gets a
+// table with one partition, from sector 2048 on, which holds the volume.
+//
+// FAT32, as the specification (Microsoft's; Linux's msdos layout) has it:
+// a boot sector with its backup and an FSInfo sector, two FATs, the root
+// directory as the first cluster. Clusters of 4 KB on a volume of 4 GB and
+// more (this kernel's FAT32 reader takes clusters up to 4 KB; a PC makes
+// them larger on a big volume), 2 KB from 256 MB, 1 KB below.
+//
+// exFAT, as exfat.fd reads it: the boot region and its backup with their
+// checksums, one FAT, the cluster heap with the allocation bitmap, the
+// up-case table (this kernel's own: Latin-1) and the root directory.
+// Clusters of 32 KB (128 KB from 512 GB).
+//
+// Only the file system's own tables are written: the room for files keeps
+// what it held (nothing points at it; `wipe` of disktool.fd clears a disk).
+// A volume mounted on the disk is put away and unmounted first.
+
+module mkfs;
+
+use layout;
+use console;
+use vm;
+use block;
+use clock;
+use isr;
+use vfs;
+use rofs;
+use perm with { PhysMem };
+
+const MK_SCAN_BUF: i64 = LM_SCANCODE_RING;
+const MK_SCAN_HEAD: i64 = LM_SCANCODE_HEAD;
+const MK_SCAN_TAIL: i64 = LM_SCANCODE_TAIL;
+
+var mk_buf: i64 = 0;         // 96 pages (384 KB)
+var mk_zero: i64 = 0;        // 32 pages (128 KB) of zero
+var mk_disk: i64 = 0;
+var mk_start: i64 = 0;       // where the volume starts on the disk
+var mk_vol: i64 = 0;         // its sectors
+
+const MK_BOOT: i64 = 0;          // in mk_buf: 32 KB, the boot sectors
+const MK_FAT: i64 = 32768;       // 16 KB: the first sectors of a FAT
+const MK_CLU: i64 = 65536;       // 128 KB: a cluster
+const MK_CLU2: i64 = 196608;     // 128 KB: another
+const MK_EXTRA: i64 = 327680;    // 64 KB: a table, a stamp
+
+// ─── Pieces ───────────────────────────────────────────────────────────────
+
+// n pool pages from `addr` given back
+fn mk_free_run(addr: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        vm_free_page(addr + i * 4096);
+        i = i + 1;
+    }
+}
+
+// A number of bytes as text: in GB, MB or KB, with two figures behind
+// the point
+pub fn mk_bytes(n: i64) -> void {
+    if n < 0 {
+        con_putc(63);
+        return;
+    }
+    if n >= 1073741824 {
+        print_dec(n / 1073741824);
+        con_putc(46);
+        var f: i64 = (n % 1073741824) / 10737418;
+        if f < 10 { con_putc(48); }
+        print_dec(f);
+        con_puts(" GB");
+        return;
+    }
+    if n >= 1048576 {
+        print_dec(n / 1048576);
+        con_putc(46);
+        var f: i64 = (n % 1048576) / 10486;
+        if f < 10 { con_putc(48); }
+        print_dec(f);
+        con_puts(" MB");
+        return;
+    }
+    print_dec(n / 1024);
+    con_puts(" KB");
+}
+
+fn mk_w16(addr: i64, value: i64) -> void {
+    p_mem_write16(addr, value & 0xFFFF);
+}
+
+fn mk_w32(addr: i64, value: i64) -> void {
+    p_mem_write32(addr, value & 0xFFFFFFFF);
+}
+
+fn mk_zero_bytes(addr: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(addr + i, 0);
+        i = i + 1;
+    }
+}
+
+// A literal into the buffer, byte by byte
+fn mk_text(addr: i64, lit: i64) -> void {
+    var i: i64 = 0;
+    while p_mem_read8(lit + i) != 0 {
+        p_mem_write8(addr + i, p_mem_read8(lit + i));
+        i = i + 1;
+    }
+}
+
+// Whether Esc was pressed since the last look (the other keys are left
+// where they are)
+fn mk_esc() -> i64 {
+    var tail: i64 = p_mem_read8(MK_SCAN_TAIL);
+    var head: i64 = p_mem_read8(MK_SCAN_HEAD);
+    while tail != head {
+        var next: i64 = tail + 1;
+        if next >= 16 { next = 0; }
+        if p_mem_read64(MK_SCAN_BUF + tail * 8) == 0x01 {
+            p_mem_write8(MK_SCAN_TAIL, next);
+            return 1;
+        }
+        tail = next;
+    }
+    return 0;
+}
+
+// n sectors from buf written to the volume's sector `at`: 0, or -1
+fn mk_write(at: i64, n: i64, buf: i64) -> i64 {
+    var r: i64 = blk_write_many(mk_disk, mk_start + at, n, buf);
+    if r != n { return -1; }
+    return 0;
+}
+
+// `n` sectors of zero from the volume's sector `at`, a dot every 4 MB:
+// 0; -1 a write failed; -2 ended by Esc
+fn mk_zeros(at: i64, n: i64) -> i64 {
+    var done: i64 = 0;
+    var r: i64 = 0;
+    while done < n && r == 0 {
+        var take: i64 = 256;
+        if take > n - done { take = n - done; }
+        r = mk_write(at + done, take, mk_zero);
+        done = done + take;
+        if done % 8192 == 0 && done < n {
+            con_putc(46);
+            if mk_esc() == 1 { r = -2; }
+        }
+    }
+    return r;
+}
+
+// A number for the volume's serial: the clock's stamp and the ticks, as
+// one that is not 0
+fn mk_serial() -> i64 {
+    clk_stamp(MK_EXTRA);
+    var s: i64 = p_mem_read32(MK_EXTRA);
+    s = (s ^ timer_ticks32()) & 0x7FFFFFFF;
+    if s == 0 { s = 1; }
+    return s;
+}
+
+// The checksum of a boot region's first eleven sectors (a 32-bit turn
+// right and a byte, but for three bytes of the first sector: its flags
+// and its percentage in use)
+fn mk_boot_checksum() -> i64 {
+    var sum: i64 = 0;
+    var s: i64 = 0;
+    while s < 11 {
+        var i: i64 = 0;
+        while i < 512 {
+            if s != 0 || (i != 106 && i != 107 && i != 112) {
+                sum = ((((sum << 31) | (sum >> 1)) & 0xFFFFFFFF) + p_mem_read8(mk_buf + MK_BOOT + s * 512 + i)) & 0xFFFFFFFF;
+            }
+            i = i + 1;
+        }
+        s = s + 1;
+    }
+    return sum;
+}
+
+// A table with one partition (the volume, from where mk_start says) in the
+// disk's first sector: 0, or -1
+fn mk_mbr(ptype: i64) -> i64 {
+    var m: i64 = mk_buf + MK_EXTRA;
+    mk_zero_bytes(m, 512);
+    var e: i64 = m + 446;
+    p_mem_write8(e, 0);
+    p_mem_write8(e + 1, 0xFE);
+    p_mem_write8(e + 2, 0xFF);
+    p_mem_write8(e + 3, 0xFF);
+    p_mem_write8(e + 4, ptype);
+    p_mem_write8(e + 5, 0xFE);
+    p_mem_write8(e + 6, 0xFF);
+    p_mem_write8(e + 7, 0xFF);
+    mk_w32(e + 8, mk_start);
+    mk_w32(e + 12, mk_vol);
+    p_mem_write8(m + 510, 0x55);
+    p_mem_write8(m + 511, 0xAA);
+    if blk_write_many(mk_disk, 0, 1, m) != 1 { return -1; }
+    return 0;
+}
+
+// ─── FAT32 ────────────────────────────────────────────────────────────────
+
+// The volume's name as FAT32 keeps it: 11 letters, capitals and spaces,
+// at `out`
+fn mk_fat_label(label: i64, llen: i64, out: i64) -> void {
+    var i: i64 = 0;
+    while i < 11 {
+        var c: i64 = 32;
+        if i < llen {
+            c = p_mem_read8(label + i);
+            if c >= 97 && c <= 122 { c = c - 32; }
+        }
+        p_mem_write8(out + i, c);
+        i = i + 1;
+    }
+}
+
+fn mk_fat32(label: i64, llen: i64) -> i64 {
+    var vol: i64 = mk_vol;
+    var spc: i64 = 8;
+    if vol < 8388608 { spc = 4; }
+    if vol < 2097152 { spc = 2; }
+    if vol < 524288 { spc = 1; }
+    // The size of a FAT: it holds an entry for every cluster, itself
+    // included (as scripts/fat32.py works it out)
+    var spf: i64 = 1;
+    while true {
+        var count: i64 = vol - 32 - 2 * spf;
+        var need: i64 = (count + 2 + 127) / 128;
+        if need <= spf { break; }
+        spf = need;
+    }
+    var clusters: i64 = (vol - 32 - 2 * spf) / spc;
+    if clusters < 65525 {
+        con_puts("format: too small for FAT32 (under about 33 MB): exFAT takes any size\n");
+        return -1;
+    }
+    var boot: i64 = mk_buf + MK_BOOT;
+    mk_zero_bytes(boot, 32768);
+    p_mem_write8(boot, 0xEB);
+    p_mem_write8(boot + 1, 0x3C);
+    p_mem_write8(boot + 2, 0x90);
+    mk_text(boot + 3, "MSWIN4.1" as i64);
+    mk_w16(boot + 11, 512);
+    p_mem_write8(boot + 13, spc);
+    mk_w16(boot + 14, 32);
+    p_mem_write8(boot + 16, 2);
+    mk_w16(boot + 17, 0);
+    mk_w16(boot + 19, 0);
+    p_mem_write8(boot + 21, 0xF8);
+    mk_w16(boot + 22, 0);
+    mk_w16(boot + 24, 63);
+    mk_w16(boot + 26, 255);
+    mk_w32(boot + 28, mk_start);
+    mk_w32(boot + 32, vol);
+    mk_w32(boot + 36, spf);
+    mk_w16(boot + 40, 0);
+    mk_w16(boot + 42, 0);
+    mk_w32(boot + 44, 2);
+    mk_w16(boot + 48, 1);
+    mk_w16(boot + 50, 6);
+    p_mem_write8(boot + 64, 0x80);
+    p_mem_write8(boot + 65, 0);
+    p_mem_write8(boot + 66, 0x29);
+    mk_w32(boot + 67, mk_serial());
+    mk_fat_label(label, llen, boot + 71);
+    mk_text(boot + 82, "FAT32   " as i64);
+    mk_w16(boot + 510, 0xAA55);
+    // The FSInfo sector: what is free is not said (0xFFFFFFFF)
+    var fs: i64 = boot + 512;
+    mk_text(fs, "RRaA" as i64);
+    mk_text(fs + 484, "rraA" as i64);
+    mk_w32(fs + 488, 0xFFFFFFFF);
+    mk_w32(fs + 492, 0xFFFFFFFF);
+    mk_text(fs + 506, "rrAa" as i64);
+    mk_w16(fs + 510, 0xAA55);
+    // The backup boot sector and its FSInfo (sectors 6 and 7)
+    var i: i64 = 0;
+    while i < 1024 {
+        p_mem_write8(boot + 3072 + i, p_mem_read8(boot + i));
+        i = i + 1;
+    }
+    var r: i64 = mk_write(0, 32, boot);
+    // Two FATs: the media byte and the end mark, the root's cluster, zero
+    var copy: i64 = 0;
+    while copy < 2 && r == 0 {
+        var fat: i64 = mk_buf + MK_FAT;
+        mk_zero_bytes(fat, 512);
+        mk_w32(fat, 0x0FFFFFF8);
+        mk_w32(fat + 4, 0x0FFFFFFF);
+        mk_w32(fat + 8, 0x0FFFFFFF);
+        r = mk_write(32 + copy * spf, 1, fat);
+        if r == 0 { r = mk_zeros(32 + copy * spf + 1, spf - 1); }
+        copy = copy + 1;
+    }
+    // The root directory: cluster 2, the volume's name in it
+    if r == 0 {
+        var root: i64 = mk_buf + MK_CLU2;
+        mk_zero_bytes(root, 4096);
+        mk_fat_label(label, llen, root);
+        p_mem_write8(root + 11, 0x08);
+        r = mk_write(32 + 2 * spf, spc, root);
+    }
+    if r == 0 {
+        con_puts("\nFAT32 volume made: ");
+        mk_bytes(vol * 512);
+        con_puts(", clusters of ");
+        print_dec(spc / 2);
+        con_puts(" KB (");
+        print_dec(clusters);
+        con_puts(" of them)\n");
+    }
+    return r;
+}
+
+// ─── exFAT ────────────────────────────────────────────────────────────────
+
+// The checksum of the up-case table (a 32-bit turn right and a byte)
+fn mk_upcase_checksum() -> i64 {
+    var sum: i64 = 0;
+    var i: i64 = 0;
+    while i < 1024 {
+        sum = ((((sum << 31) | (sum >> 1)) & 0xFFFFFFFF) + p_mem_read8(mk_buf + MK_CLU + i)) & 0xFFFFFFFF;
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn mk_exfat(label: i64, llen: i64) -> i64 {
+    var vol: i64 = mk_vol;
+    var shift: i64 = 6;
+    if vol > 1073741824 { shift = 7; }
+    var spc: i64 = 1 << shift;
+    var csize: i64 = spc * 512;
+    // The FAT holds every cluster the heap could hold, itself included
+    var c0: i64 = (vol - 24) / spc;
+    var fat_len: i64 = (c0 * 4 + 511) / 512;
+    var heap: i64 = 24 + fat_len;
+    var clusters: i64 = (vol - heap) / spc;
+    var bbytes: i64 = (clusters + 7) / 8;
+    var bc: i64 = (bbytes + csize - 1) / csize;
+    var ufirst: i64 = 2 + bc;
+    var rfirst: i64 = 3 + bc;
+    if clusters < rfirst + 1 {
+        con_puts("format: the volume is too small even for exFAT's own tables\n");
+        return -1;
+    }
+    var boot: i64 = mk_buf + MK_BOOT;
+    mk_zero_bytes(boot, 24 * 512);
+    p_mem_write8(boot, 0xEB);
+    p_mem_write8(boot + 1, 0x76);
+    p_mem_write8(boot + 2, 0x90);
+    mk_text(boot + 3, "EXFAT   " as i64);
+    p_mem_write64(boot + 64, mk_start);
+    p_mem_write64(boot + 72, vol);
+    mk_w32(boot + 80, 24);
+    mk_w32(boot + 84, fat_len);
+    mk_w32(boot + 88, heap);
+    mk_w32(boot + 92, clusters);
+    mk_w32(boot + 96, rfirst);
+    mk_w32(boot + 100, mk_serial());
+    mk_w16(boot + 104, 0x0100);
+    mk_w16(boot + 106, 0);
+    p_mem_write8(boot + 108, 9);
+    p_mem_write8(boot + 109, shift);
+    p_mem_write8(boot + 110, 1);
+    p_mem_write8(boot + 111, 0x80);
+    p_mem_write8(boot + 112, 0);
+    // The signature of the boot sector and of the eight after it
+    var s: i64 = 0;
+    while s < 10 {
+        mk_w16(boot + s * 512 + 510, 0xAA55);
+        s = s + 1;
+    }
+    // The checksum sector: the checksum in every word of it
+    var sum: i64 = mk_boot_checksum();
+    var i: i64 = 0;
+    while i < 512 {
+        mk_w32(boot + 11 * 512 + i, sum);
+        i = i + 4;
+    }
+    // The backup boot region
+    i = 0;
+    while i < 12 * 512 {
+        p_mem_write8(boot + 12 * 512 + i, p_mem_read8(boot + i));
+        i = i + 1;
+    }
+    var r: i64 = mk_write(0, 24, boot);
+    // The FAT: the two marks, then the bitmap's chain, the up-case table's
+    // cluster and the root's, each ending
+    if r == 0 {
+        var fat: i64 = mk_buf + MK_FAT;
+        mk_zero_bytes(fat, 16384);
+        mk_w32(fat, 0xFFFFFFF8);
+        mk_w32(fat + 4, 0xFFFFFFFF);
+        i = 0;
+        while i < bc {
+            var v: i64 = 3 + i;
+            if i + 1 >= bc { v = 0xFFFFFFFF; }
+            mk_w32(fat + (2 + i) * 4, v);
+            i = i + 1;
+        }
+        mk_w32(fat + ufirst * 4, 0xFFFFFFFF);
+        mk_w32(fat + rfirst * 4, 0xFFFFFFFF);
+        var head: i64 = fat_len;
+        if head > 16 { head = 16; }
+        r = mk_write(24, head, fat);
+        if r == 0 { r = mk_zeros(24 + head, fat_len - head); }
+    }
+    // The allocation bitmap: its own clusters, the up-case table's and the
+    // root's are in use
+    if r == 0 {
+        var clu: i64 = mk_buf + MK_CLU;
+        mk_zero_bytes(clu, csize);
+        i = 0;
+        while i < bc + 2 {
+            var a: i64 = clu + i / 8;
+            p_mem_write8(a, p_mem_read8(a) | (1 << (i % 8)));
+            i = i + 1;
+        }
+        r = mk_write(heap, spc, clu);
+        if r == 0 && bc > 1 { r = mk_zeros(heap + spc, (bc - 1) * spc); }
+    }
+    // The up-case table: Latin-1, the small letters with their capitals
+    if r == 0 {
+        var clu: i64 = mk_buf + MK_CLU;
+        mk_zero_bytes(clu, csize);
+        var c: i64 = 0;
+        while c < 256 {
+            var v: i64 = c;
+            if c >= 97 && c <= 122 { v = c - 32; }
+            if c >= 0xE0 && c <= 0xFE && c != 0xF7 { v = c - 32; }
+            mk_w32(clu + c * 4, v);
+            c = c + 1;
+        }
+        var upsum: i64 = mk_upcase_checksum();
+        r = mk_write(heap + (ufirst - 2) * spc, spc, clu);
+        // The root: the volume's name, the bitmap's entry, the table's
+        if r == 0 {
+            var root: i64 = mk_buf + MK_CLU2;
+            mk_zero_bytes(root, csize);
+            if llen > 0 {
+                p_mem_write8(root, 0x83);
+                p_mem_write8(root + 1, llen);
+                i = 0;
+                while i < llen {
+                    p_mem_write16(root + 2 + i * 2, p_mem_read8(label + i));
+                    i = i + 1;
+                }
+            }
+            p_mem_write8(root + 32, 0x81);
+            mk_w32(root + 32 + 20, 2);
+            p_mem_write64(root + 32 + 24, bbytes);
+            p_mem_write8(root + 64, 0x82);
+            mk_w32(root + 64 + 4, upsum);
+            mk_w32(root + 64 + 20, ufirst);
+            p_mem_write64(root + 64 + 24, 1024);
+            r = mk_write(heap + (rfirst - 2) * spc, spc, root);
+        }
+    }
+    if r == 0 {
+        con_puts("\nexFAT volume made: ");
+        mk_bytes(vol * 512);
+        con_puts(", clusters of ");
+        print_dec(csize / 1024);
+        con_puts(" KB (");
+        print_dec(clusters);
+        con_puts(" of them)\n");
+    }
+    return r;
+}
+
+// ─── The command ──────────────────────────────────────────────────────────
+
+// Whether a letter may be in a volume's name
+fn mk_label_char(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return 1; }
+    if c >= 97 && c <= 122 { return 1; }
+    if c >= 48 && c <= 57 { return 1; }
+    if c == 32 || c == 45 || c == 95 { return 1; }
+    return 0;
+}
+
+// The disk `disk`'s partition `part` (0: the whole disk) made an exFAT
+// volume (`exfat` 1) or a FAT32 one, named as the `llen` bytes at `label`
+// say (none: "FIDES"). Returns 0, or -1 (a line says why)
+pub fn mkfs_format(disk: i64, part: i64, exfat: i64, label: i64, llen: i64) -> i64 {
+    con_putc(10);
+    if disk < 0 || disk >= blk_count() || blk_kind(disk) == 0 {
+        con_puts("format: no such disk (`disks` lists them)\n");
+        return -1;
+    }
+    if blk_writable(disk) != 1 {
+        con_puts("format: that disk cannot be written\n");
+        return -1;
+    }
+    if perm_is_admin(1) == 0 { return -1; }
+    if llen > 11 {
+        con_puts("format: the name has 11 letters at most\n");
+        return -1;
+    }
+    var i: i64 = 0;
+    while i < llen {
+        if mk_label_char(p_mem_read8(label + i)) == 0 {
+            con_puts("format: the name holds letters, digits, spaces, - and _\n");
+            return -1;
+        }
+        i = i + 1;
+    }
+    // Where the volume goes
+    var whole: i64 = 1;
+    if part > 0 {
+        var index: i64 = blk_part_index(disk, part);
+        if index < 0 {
+            con_puts("format: no such partition (`disks` lists them; 0 is the whole disk)\n");
+            return -1;
+        }
+        whole = 0;
+        mk_start = blk_part_start(disk, index);
+        mk_vol = blk_part_blocks(disk, index);
+    } else {
+        if blk_blocks(disk) < 2048 + 2048 {
+            con_puts("format: the disk is too small for a table and a volume\n");
+            return -1;
+        }
+        mk_start = 2048;
+        mk_vol = blk_blocks(disk) - 2048;
+    }
+    if mk_vol > 4294967295 {
+        con_puts("format: the volume would have more sectors than either file system counts (2 TB)\n");
+        return -1;
+    }
+    // A volume of this disk mounted: put away and unmounted
+    if blk_mounted() == disk {
+        vfs_put_away();
+        rofs_forget();
+        rofs_none();
+        p_mem_write8(FAT_INITIALIZED, 0);
+        blk_unmount();
+        con_puts("format: the volume that was mounted on it is put away and unmounted\n");
+    }
+    mk_disk = disk;
+    mk_buf = vm_alloc_pages(96);
+    mk_zero = vm_alloc_pages(32);
+    if mk_buf == 0 || mk_zero == 0 {
+        if mk_buf != 0 { mk_free_run(mk_buf, 96); }
+        if mk_zero != 0 { mk_free_run(mk_zero, 32); }
+        mk_buf = 0;
+        mk_zero = 0;
+        con_puts("format: not enough memory free\n");
+        return -1;
+    }
+    con_puts("Formatting ");
+    con_putz(blk_name(disk));
+    con_puts(" partition ");
+    print_dec(part);
+    con_puts(" as ");
+    if exfat == 1 { con_puts("exFAT"); } else { con_puts("FAT32"); }
+    con_puts(": ");
+    var r: i64 = 0;
+    if whole == 1 {
+        var ptype: i64 = 0x0C;
+        if exfat == 1 { ptype = 0x07; }
+        r = mk_mbr(ptype);
+    }
+    if r == 0 {
+        if exfat == 1 {
+            r = mk_exfat(label, llen);
+        } else {
+            r = mk_fat32(label, llen);
+        }
+    }
+    mk_free_run(mk_buf, 96);
+    mk_free_run(mk_zero, 32);
+    mk_buf = 0;
+    mk_zero = 0;
+    if r == -2 {
+        con_puts("\nformat: ended by Esc: the volume is not complete, format it again to use the disk\n");
+        blk_rescan(disk);
+        return -1;
+    }
+    if r != 0 {
+        con_puts("\nformat: a write failed: the volume is not complete\n");
+        blk_rescan(disk);
+        return -1;
+    }
+    blk_rescan(disk);
+    con_puts("Done: `mount ");
+    print_dec(disk);
+    con_putc(32);
+    print_dec(part);
+    con_puts(" rw` mounts it\n");
+    return 0;
+}

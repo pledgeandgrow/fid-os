@@ -1,0 +1,838 @@
+// kernel/png.fd — PNG images
+//
+// A PNG file is a signature, then chunks: a length, a type, the data, a
+// check sum. IHDR says the size and the form; PLTE and tRNS the palette and
+// what is see-through in it; the IDAT chunks together hold the pixels,
+// squeezed by zlib's deflate (RFC 1950 and 1951); IEND ends it.
+//
+// Deflate is read here as Puff reads it (Mark Adler's small inflate, which
+// is in the public domain): bit by bit, the Huffman codes counted by
+// length. The pixels come out a row at a time into a window of the last
+// 32 KB (a back-reference reaches that far), each row is undone of its
+// filter with the row before it, and put into the image as three bytes a
+// pixel. jpeg.fd keeps the pixels and shows them: `view` and `slideshow`
+// take a PNG as they take a JPEG.
+//
+// Read: bit depths 1, 2, 4, 8 and 16; grey, a palette, grey with alpha,
+// RGB, RGB with alpha; the see-through parts put over black. Not read:
+// interlaced images. The check sums are not verified.
+
+module png;
+
+use layout;
+use console;
+use vm;
+use jpeg;
+
+// What is in the tables page (one of the pool, for the time of a decoding)
+const PN_LIT: i64 = 0;         // the literals' and lengths' codes: 16 counts, then the symbols (2 bytes each)
+const PN_DIST: i64 = 600;      // the distances' codes
+const PN_CL: i64 = 700;        // the code lengths' codes
+const PN_OFFS: i64 = 768;      // 16: where each length's symbols start, while a table is built
+const PN_LENS: i64 = 800;      // 19: the code lengths of the code lengths
+const PN_LENS2: i64 = 900;     // 320: the code lengths of a block's two tables
+const PN_LBASE: i64 = 1300;    // 29 × 4: a length code's base length, then (1416) its extra bits
+const PN_DBASE: i64 = 1536;    // 30 × 4: a distance code's base distance, then (1656) its extra bits
+const PN_PAL: i64 = 2048;      // 768: the palette
+const PN_TRNS: i64 = 2816;     // 256: the palette's alpha
+const PN_KEY: i64 = 3072;      // 12: the colour that is see-through, as 16-bit values
+
+var pn_t: i64 = 0;             // the tables page
+var pn_chunks: i64 = 0;        // a page: the IDAT chunks, 16 bytes each (where, how long)
+var pn_nchunks: i64 = 0;
+var pn_ci: i64 = 0;            // the chunk being read
+var pn_at: i64 = 0;            // the next byte in it
+var pn_bitbuf: i64 = 0;        // bits not yet used, the first in the lowest place
+var pn_bitcnt: i64 = 0;
+var pn_final: i64 = 0;         // the block being read is the last
+var pn_done: i64 = 0;          // the stream ended
+var pn_state: i64 = 0;         // 0 a block's head comes; 1 bytes copied as they are; 2 codes
+var pn_stored: i64 = 0;        // bytes still to copy as they are
+var pn_match_len: i64 = 0;     // a back-reference not yet copied whole
+var pn_match_dist: i64 = 0;
+var pn_bad: i64 = 0;
+
+var pn_w: i64 = 0;
+var pn_h: i64 = 0;
+var pn_depth: i64 = 8;
+var pn_ctype: i64 = 6;
+var pn_channels: i64 = 4;
+var pn_stride: i64 = 0;        // bytes in a row of pixels
+var pn_bpp: i64 = 1;           // bytes a pixel takes, for the filters (1 when fewer than 8 bits)
+var pn_rowlen: i64 = 0;        // a row as it comes: its filter byte, then the pixels
+var pn_pal_n: i64 = 0;
+var pn_has_key: i64 = 0;
+var pn_hist: i64 = 0;          // pages: the window (the last 32 KB, then a row)
+var pn_hist_cap: i64 = 0;
+var pn_wr: i64 = 0;            // what the window holds
+var pn_cur: i64 = 0;           // pages: a row undone of its filter, and the one before it
+var pn_prev: i64 = 0;
+var pn_why: i64 = 0;           // 1 no PNG; 2 broken, or too large; 3 a form not read; 4 interlaced; 5 no pages
+
+// ─── Pieces ───────────────────────────────────────────────────────────────
+
+fn pn_be32(at: i64) -> i64 {
+    return (p_mem_read8(at) << 24) | (p_mem_read8(at + 1) << 16) | (p_mem_read8(at + 2) << 8) | p_mem_read8(at + 3);
+}
+
+fn pn_be16(at: i64) -> i64 {
+    return (p_mem_read8(at) << 8) | p_mem_read8(at + 1);
+}
+
+// Whether four bytes at `at` say the literal `lit` (four letters)
+fn pn_type(at: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while i < 4 {
+        if p_mem_read8(at + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// The next byte of the data, over the IDAT chunks: -1 at the end
+fn pn_byte() -> i64 {
+    if pn_ci >= pn_nchunks { return -1; }
+    if pn_at >= p_mem_read64(pn_chunks + pn_ci * 16 + 8) {
+        pn_ci = pn_ci + 1;
+        pn_at = 0;
+        if pn_ci >= pn_nchunks { return -1; }
+    }
+    var b: i64 = p_mem_read8(p_mem_read64(pn_chunks + pn_ci * 16) + pn_at);
+    pn_at = pn_at + 1;
+    return b;
+}
+
+// n bits (1 to 25), the first bit of the data in the lowest place
+fn pn_bits(n: i64) -> i64 {
+    while pn_bitcnt < n {
+        var b: i64 = pn_byte();
+        if b < 0 {
+            pn_bad = 1;
+            return 0;
+        }
+        pn_bitbuf = pn_bitbuf | (b << pn_bitcnt);
+        pn_bitcnt = pn_bitcnt + 8;
+    }
+    var v: i64 = pn_bitbuf & ((1 << n) - 1);
+    pn_bitbuf = pn_bitbuf >> n;
+    pn_bitcnt = pn_bitcnt - n;
+    return v;
+}
+
+// ─── Huffman codes, as Puff has them ──────────────────────────────────────
+
+// The table at `t` made from `n` code lengths at `lens` (0: no code): the
+// codes not used when the set is not whole, -1 when it is too full
+fn pn_build(t: i64, lens: i64, n: i64) -> i64 {
+    var i: i64 = 0;
+    while i < 16 {
+        p_mem_write8(pn_t + t + i, 0);
+        i = i + 1;
+    }
+    var s: i64 = 0;
+    while s < n {
+        var l: i64 = p_mem_read8(lens + s);
+        if l > 15 { return -1; }
+        p_mem_write8(pn_t + t + l, p_mem_read8(pn_t + t + l) + 1);
+        s = s + 1;
+    }
+    if p_mem_read8(pn_t + t) == n { return 0; }
+    var left: i64 = 1;
+    var len: i64 = 1;
+    while len <= 15 {
+        left = (left << 1) - p_mem_read8(pn_t + t + len);
+        if left < 0 { return -1; }
+        len = len + 1;
+    }
+    var offs: i64 = pn_t + PN_OFFS;
+    p_mem_write16(offs + 2, 0);
+    len = 1;
+    while len < 15 {
+        p_mem_write16(offs + (len + 1) * 2, p_mem_read16(offs + len * 2) + p_mem_read8(pn_t + t + len));
+        len = len + 1;
+    }
+    s = 0;
+    while s < n {
+        var l: i64 = p_mem_read8(lens + s);
+        if l != 0 {
+            var o: i64 = p_mem_read16(offs + l * 2);
+            p_mem_write16(pn_t + t + 16 + o * 2, s);
+            p_mem_write16(offs + l * 2, o + 1);
+        }
+        s = s + 1;
+    }
+    return left;
+}
+
+// A symbol of the table at `t` from the data: -1 when the bits are no code
+fn pn_decode(t: i64) -> i64 {
+    var code: i64 = 0;
+    var first: i64 = 0;
+    var index: i64 = 0;
+    var len: i64 = 1;
+    while len <= 15 {
+        code = code | pn_bits(1);
+        if pn_bad != 0 { return -1; }
+        var count: i64 = p_mem_read8(pn_t + t + len);
+        if code - count < first {
+            return p_mem_read16(pn_t + t + 16 + (index + code - first) * 2);
+        }
+        index = index + count;
+        first = (first + count) << 1;
+        code = code << 1;
+        len = len + 1;
+    }
+    pn_bad = 1;
+    return -1;
+}
+
+// The tables of the blocks with fixed codes
+fn pn_fixed() -> void {
+    var lens: i64 = pn_t + PN_LENS2;
+    var s: i64 = 0;
+    while s < 144 {
+        p_mem_write8(lens + s, 8);
+        s = s + 1;
+    }
+    while s < 256 {
+        p_mem_write8(lens + s, 9);
+        s = s + 1;
+    }
+    while s < 280 {
+        p_mem_write8(lens + s, 7);
+        s = s + 1;
+    }
+    while s < 288 {
+        p_mem_write8(lens + s, 8);
+        s = s + 1;
+    }
+    if pn_build(PN_LIT, lens, 288) < 0 {
+        pn_bad = 1;
+        return;
+    }
+    s = 0;
+    while s < 30 {
+        p_mem_write8(lens + 300 + s, 5);
+        s = s + 1;
+    }
+    if pn_build(PN_DIST, lens + 300, 30) < 0 { pn_bad = 1; }
+}
+
+// The tables of a block that says its codes (the order of the code lengths'
+// code lengths is the specification's: each letter is its number and 48)
+fn pn_dynamic() -> void {
+    var hlit: i64 = pn_bits(5) + 257;
+    var hdist: i64 = pn_bits(5) + 1;
+    var hclen: i64 = pn_bits(4) + 4;
+    if pn_bad != 0 { return; }
+    if hlit > 286 || hdist > 30 {
+        pn_bad = 1;
+        return;
+    }
+    var order: i64 = "@AB08796:5;4<3=2>1?" as i64;
+    var lens: i64 = pn_t + PN_LENS2;
+    var i: i64 = 0;
+    while i < 320 {
+        p_mem_write8(lens + i, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < hclen {
+        p_mem_write8(pn_t + PN_LENS + p_mem_read8(order + i) - 48, pn_bits(3));
+        i = i + 1;
+    }
+    if pn_bad != 0 { return; }
+    if pn_build(PN_CL, pn_t + PN_LENS, 19) < 0 {
+        pn_bad = 1;
+        return;
+    }
+    // The code lengths of the two tables, with the three that repeat
+    var n: i64 = hlit + hdist;
+    i = 0;
+    while i < n && pn_bad == 0 {
+        var sym: i64 = pn_decode(PN_CL);
+        if pn_bad != 0 { break; }
+        if sym < 16 {
+            p_mem_write8(lens + i, sym);
+            i = i + 1;
+        } else {
+            var rep: i64 = 0;
+            var v: i64 = 0;
+            if sym == 16 {
+                if i == 0 {
+                    pn_bad = 1;
+                    break;
+                }
+                v = p_mem_read8(lens + i - 1);
+                rep = 3 + pn_bits(2);
+            }
+            if sym == 17 { rep = 3 + pn_bits(3); }
+            if sym == 18 { rep = 11 + pn_bits(7); }
+            if i + rep > n {
+                pn_bad = 1;
+                break;
+            }
+            while rep > 0 {
+                p_mem_write8(lens + i, v);
+                i = i + 1;
+                rep = rep - 1;
+            }
+        }
+    }
+    if pn_bad != 0 { return; }
+    if p_mem_read8(lens + 256) == 0 {
+        pn_bad = 1;
+        return;
+    }
+    if pn_build(PN_LIT, lens, hlit) < 0 {
+        pn_bad = 1;
+        return;
+    }
+    if pn_build(PN_DIST, lens + hlit, hdist) < 0 { pn_bad = 1; }
+}
+
+// ─── The stream ───────────────────────────────────────────────────────────
+
+fn pn_lbase(k: i64) -> i64 { return p_mem_read32(pn_t + PN_LBASE + k * 4); }
+fn pn_lext(k: i64) -> i64 { return p_mem_read32(pn_t + PN_LBASE + 116 + k * 4); }
+fn pn_dbase(k: i64) -> i64 { return p_mem_read32(pn_t + PN_DBASE + k * 4); }
+fn pn_dext(k: i64) -> i64 { return p_mem_read32(pn_t + PN_DBASE + 120 + k * 4); }
+
+// Up to `cap` bytes of the stream into `out` (which must be one end of the
+// window: a back-reference reaches from it): how many were written; a row
+// that ends in the middle of a back-reference goes on at the next call
+fn pn_inflate(out: i64, cap: i64) -> i64 {
+    var n: i64 = 0;
+    while n < cap && pn_done == 0 && pn_bad == 0 {
+        // The rest of a back-reference that filled the row before
+        while pn_match_len > 0 && n < cap && pn_bad == 0 {
+            if pn_match_dist > pn_wr + n {
+                pn_bad = 1;
+                break;
+            }
+            p_mem_write8(out + n, p_mem_read8(out + n - pn_match_dist));
+            n = n + 1;
+            pn_match_len = pn_match_len - 1;
+        }
+        if n >= cap || pn_bad != 0 { break; }
+        if pn_state == 0 {
+            // A block's head
+            var last: i64 = pn_bits(1);
+            var ty: i64 = pn_bits(2);
+            if pn_bad != 0 { break; }
+            if ty == 0 {
+                // Bytes as they are: to the edge of the byte, then a length and its contrary
+                pn_bitcnt = 0;
+                var a: i64 = pn_byte();
+                var b: i64 = pn_byte();
+                var c: i64 = pn_byte();
+                var d: i64 = pn_byte();
+                if a < 0 || b < 0 || c < 0 || d < 0 {
+                    pn_bad = 1;
+                    break;
+                }
+                var l: i64 = a | (b << 8);
+                if (l ^ 0xFFFF) != (c | (d << 8)) {
+                    pn_bad = 1;
+                    break;
+                }
+                pn_stored = l;
+                pn_state = 1;
+            } else {
+                if ty == 1 {
+                    pn_fixed();
+                } else {
+                    if ty == 2 { pn_dynamic(); } else { pn_bad = 1; }
+                }
+                if pn_bad != 0 { break; }
+                pn_state = 2;
+            }
+            pn_final = last;
+        }
+        if pn_state == 1 {
+            while pn_stored > 0 && n < cap {
+                var b: i64 = pn_byte();
+                if b < 0 {
+                    pn_bad = 1;
+                    break;
+                }
+                p_mem_write8(out + n, b);
+                n = n + 1;
+                pn_stored = pn_stored - 1;
+            }
+            if pn_stored == 0 {
+                pn_state = 0;
+                if pn_final == 1 { pn_done = 1; }
+            }
+        } else {
+            if pn_state == 2 {
+                var sym: i64 = pn_decode(PN_LIT);
+                if pn_bad != 0 { break; }
+                if sym < 256 {
+                    p_mem_write8(out + n, sym);
+                    n = n + 1;
+                } else {
+                    if sym == 256 {
+                        // The block's end
+                        pn_state = 0;
+                        if pn_final == 1 { pn_done = 1; }
+                    } else {
+                        if sym > 285 {
+                            pn_bad = 1;
+                            break;
+                        }
+                        var k: i64 = sym - 257;
+                        var length: i64 = pn_lbase(k) + pn_bits(pn_lext(k));
+                        var ds: i64 = pn_decode(PN_DIST);
+                        if pn_bad != 0 { break; }
+                        if ds > 29 {
+                            pn_bad = 1;
+                            break;
+                        }
+                        pn_match_dist = pn_dbase(ds) + pn_bits(pn_dext(ds));
+                        pn_match_len = length;
+                    }
+                }
+            }
+        }
+    }
+    return n;
+}
+
+// ─── The file ─────────────────────────────────────────────────────────────
+
+// A list of numbers in a literal ("3,4,5"), as 4-byte entries at `out`
+fn pn_list(lit: i64, out: i64, n: i64) -> void {
+    var at: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        var v: i64 = 0;
+        while p_mem_read8(lit + at) != 44 && p_mem_read8(lit + at) != 0 {
+            v = v * 10 + p_mem_read8(lit + at) - 48;
+            at = at + 1;
+        }
+        p_mem_write32(out + i * 4, v);
+        at = at + 1;
+        i = i + 1;
+    }
+}
+
+fn pn_load_base() -> void {
+    pn_list("3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258" as i64, pn_t + PN_LBASE, 29);
+    pn_list("0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0" as i64, pn_t + PN_LBASE + 116, 29);
+    pn_list("1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577" as i64, pn_t + PN_DBASE, 30);
+    pn_list("0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13" as i64, pn_t + PN_DBASE + 120, 30);
+}
+
+// The chunks of the file: what the image is, and where its data is. 0, or
+// -1 (pn_why says why)
+fn pn_parse(data: i64, len: i64) -> i64 {
+    var at: i64 = 8;
+    var seen_head: i64 = 0;
+    while at + 8 <= len {
+        var n: i64 = pn_be32(data + at);
+        var d: i64 = at + 8;
+        if n > 2147483647 || d + n + 4 > len {
+            pn_why = 2;
+            return -1;
+        }
+        var ty: i64 = data + at + 4;
+        if pn_type(ty, "IHDR" as i64) == 1 {
+            if n < 13 {
+                pn_why = 2;
+                return -1;
+            }
+            pn_w = pn_be32(d);
+            pn_h = pn_be32(d + 4);
+            pn_depth = p_mem_read8(d + 8);
+            pn_ctype = p_mem_read8(d + 9);
+            if p_mem_read8(d + 10) != 0 || p_mem_read8(d + 11) != 0 {
+                pn_why = 3;
+                return -1;
+            }
+            if p_mem_read8(d + 12) != 0 {
+                pn_why = 4;
+                return -1;
+            }
+            if pn_w < 1 || pn_h < 1 || pn_w * pn_h > 16777216 {
+                pn_why = 2;
+                return -1;
+            }
+            var ok: i64 = 1;
+            pn_channels = 1;
+            if pn_ctype == 2 { pn_channels = 3; }
+            if pn_ctype == 4 { pn_channels = 2; }
+            if pn_ctype == 6 { pn_channels = 4; }
+            if pn_ctype == 0 || pn_ctype == 4 {
+                if pn_depth != 1 && pn_depth != 2 && pn_depth != 4 && pn_depth != 8 && pn_depth != 16 { ok = 0; }
+            } else {
+                if pn_ctype == 3 {
+                    if pn_depth != 1 && pn_depth != 2 && pn_depth != 4 && pn_depth != 8 { ok = 0; }
+                } else {
+                    if pn_ctype == 2 || pn_ctype == 6 {
+                        if pn_depth != 8 && pn_depth != 16 { ok = 0; }
+                    } else {
+                        ok = 0;
+                    }
+                }
+            }
+            if ok == 0 {
+                pn_why = 3;
+                return -1;
+            }
+            var bits: i64 = pn_depth * pn_channels;
+            pn_stride = (pn_w * bits + 7) / 8;
+            pn_bpp = (bits + 7) / 8;
+            seen_head = 1;
+        } else {
+            if pn_type(ty, "PLTE" as i64) == 1 {
+                if n > 768 || n % 3 != 0 {
+                    pn_why = 2;
+                    return -1;
+                }
+                var i: i64 = 0;
+                while i < n {
+                    p_mem_write8(pn_t + PN_PAL + i, p_mem_read8(data + d + i));
+                    i = i + 1;
+                }
+                pn_pal_n = n / 3;
+            } else {
+                if pn_type(ty, "tRNS" as i64) == 1 {
+                    if pn_ctype == 3 {
+                        if n > 256 {
+                            pn_why = 2;
+                            return -1;
+                        }
+                        var i: i64 = 0;
+                        while i < 256 {
+                            var a: i64 = 255;
+                            if i < n { a = p_mem_read8(data + d + i); }
+                            p_mem_write8(pn_t + PN_TRNS + i, a);
+                            i = i + 1;
+                        }
+                    } else {
+                        // A colour that is see-through: grey (2 bytes), or red, green and blue (6)
+                        if (pn_ctype == 0 && n == 2) || (pn_ctype == 2 && n == 6) {
+                            p_mem_write32(pn_t + PN_KEY, pn_be16(data + d));
+                            p_mem_write32(pn_t + PN_KEY + 4, pn_be16(data + d + 2));
+                            p_mem_write32(pn_t + PN_KEY + 8, pn_be16(data + d + 4));
+                            pn_has_key = 1;
+                        }
+                    }
+                } else {
+                    if pn_type(ty, "IDAT" as i64) == 1 {
+                        if pn_nchunks >= 250 || n < 1 {
+                            pn_why = 2;
+                            return -1;
+                        }
+                        p_mem_write64(pn_chunks + pn_nchunks * 16, data + d);
+                        p_mem_write64(pn_chunks + pn_nchunks * 16 + 8, n);
+                        pn_nchunks = pn_nchunks + 1;
+                    } else {
+                        if pn_type(ty, "IEND" as i64) == 1 { break; }
+                    }
+                }
+            }
+        }
+        // The data, and the check sum
+        at = d + n + 4;
+    }
+    if seen_head == 0 || pn_nchunks == 0 {
+        pn_why = 1;
+        return -1;
+    }
+    if pn_ctype == 3 && pn_pal_n == 0 {
+        pn_why = 2;
+        return -1;
+    }
+    return 0;
+}
+
+// ─── Rows ─────────────────────────────────────────────────────────────────
+
+// Paeth's predictor
+fn pn_paeth(a: i64, b: i64, c: i64) -> i64 {
+    var p: i64 = a + b - c;
+    var pa: i64 = p - a;
+    var pb: i64 = p - b;
+    var pc: i64 = p - c;
+    if pa < 0 { pa = 0 - pa; }
+    if pb < 0 { pb = 0 - pb; }
+    if pc < 0 { pc = 0 - pc; }
+    if pa <= pb && pa <= pc { return a; }
+    if pb <= pc { return b; }
+    return c;
+}
+
+// A row as it came (`src`: its filter byte, then the pixels) undone of its
+// filter, with the row before it, into `dst`
+fn pn_unfilter(src: i64, dst: i64) -> void {
+    var f: i64 = p_mem_read8(src);
+    var i: i64 = 0;
+    while i < pn_stride {
+        var x: i64 = p_mem_read8(src + 1 + i);
+        var a: i64 = 0;
+        var c: i64 = 0;
+        if i >= pn_bpp {
+            a = p_mem_read8(dst + i - pn_bpp);
+            c = p_mem_read8(pn_prev + i - pn_bpp);
+        }
+        var b: i64 = p_mem_read8(pn_prev + i);
+        var v: i64 = x;
+        if f == 1 { v = x + a; }
+        if f == 2 { v = x + b; }
+        if f == 3 { v = x + ((a + b) >> 1); }
+        if f == 4 { v = x + pn_paeth(a, b, c); }
+        if f > 4 { pn_bad = 1; }
+        p_mem_write8(dst + i, v & 0xFF);
+        i = i + 1;
+    }
+}
+
+// Sample `idx` of a row (as many bits as the depth says; 0 to 65535)
+fn pn_sample(row: i64, idx: i64) -> i64 {
+    if pn_depth == 8 { return p_mem_read8(row + idx); }
+    if pn_depth == 16 { return pn_be16(row + idx * 2); }
+    var bit: i64 = idx * pn_depth;
+    var shift: i64 = 8 - pn_depth - (bit % 8);
+    return (p_mem_read8(row + bit / 8) >> shift) & ((1 << pn_depth) - 1);
+}
+
+// A sample as a byte
+fn pn_byte_of(v: i64) -> i64 {
+    if pn_depth == 16 { return v >> 8; }
+    if pn_depth == 8 { return v; }
+    if pn_depth == 4 { return v * 17; }
+    if pn_depth == 2 { return v * 85; }
+    if v != 0 { return 255; }
+    return 0;
+}
+
+// Whether a sample is the colour that is see-through
+fn pn_is_key(idx: i64, v: i64) -> i64 {
+    if pn_has_key == 0 { return 0; }
+    if p_mem_read32(pn_t + PN_KEY + idx * 4) == v { return 1; }
+    return 0;
+}
+
+// A row of pixels (`row`, without its filter byte) into the image's row `y`
+fn pn_put_row(row: i64, y: i64) -> void {
+    var o: i64 = j_image_buf() + y * pn_w * 3;
+    var x: i64 = 0;
+    while x < pn_w {
+        var r: i64 = 255;
+        var g: i64 = 255;
+        var b: i64 = 255;
+        var a: i64 = 255;
+        if pn_ctype == 0 {
+            var v: i64 = pn_sample(row, x);
+            g = pn_byte_of(v);
+            r = g;
+            b = g;
+            if pn_is_key(0, v) == 1 { a = 0; }
+        } else {
+            if pn_ctype == 2 {
+                var rv: i64 = pn_sample(row, x * 3);
+                var gv: i64 = pn_sample(row, x * 3 + 1);
+                var bv: i64 = pn_sample(row, x * 3 + 2);
+                r = pn_byte_of(rv);
+                g = pn_byte_of(gv);
+                b = pn_byte_of(bv);
+                if pn_is_key(0, rv) == 1 && pn_is_key(1, gv) == 1 && pn_is_key(2, bv) == 1 { a = 0; }
+            } else {
+                if pn_ctype == 3 {
+                    var ix: i64 = pn_sample(row, x);
+                    if ix < pn_pal_n {
+                        r = p_mem_read8(pn_t + PN_PAL + ix * 3);
+                        g = p_mem_read8(pn_t + PN_PAL + ix * 3 + 1);
+                        b = p_mem_read8(pn_t + PN_PAL + ix * 3 + 2);
+                    }
+                    a = p_mem_read8(pn_t + PN_TRNS + ix);
+                } else {
+                    if pn_ctype == 4 {
+                        var v: i64 = pn_sample(row, x * 2);
+                        g = pn_byte_of(v);
+                        r = g;
+                        b = g;
+                        a = pn_byte_of(pn_sample(row, x * 2 + 1));
+                    } else {
+                        r = pn_byte_of(pn_sample(row, x * 4));
+                        g = pn_byte_of(pn_sample(row, x * 4 + 1));
+                        b = pn_byte_of(pn_sample(row, x * 4 + 2));
+                        a = pn_byte_of(pn_sample(row, x * 4 + 3));
+                    }
+                }
+            }
+        }
+        // Over black
+        r = r * a / 255;
+        g = g * a / 255;
+        b = b * a / 255;
+        p_mem_write8(o, r);
+        p_mem_write8(o + 1, g);
+        p_mem_write8(o + 2, b);
+        o = o + 3;
+        x = x + 1;
+    }
+}
+
+// ─── The decoding ─────────────────────────────────────────────────────────
+
+// The pages of a decoding given back
+fn pn_free_run(addr: i64, pages: i64) -> void {
+    if addr == 0 { return; }
+    var i: i64 = 0;
+    while i < pages {
+        vm_free_page(addr + i * 4096);
+        i = i + 1;
+    }
+}
+
+// The PNG file at `data` (`len` bytes) decoded: the pixels as three bytes
+// each where jpeg.fd keeps them (j_image_begin), j_w and j_h. 0, or -1
+// (pn_why says why)
+pub fn png_decode(data: i64, len: i64) -> i64 {
+    pn_why = 0;
+    pn_pal_n = 0;
+    pn_has_key = 0;
+    if j_is_png_data(data, len) == 0 {
+        pn_why = 1;
+        return -1;
+    }
+    pn_t = vm_alloc_page();
+    pn_chunks = vm_alloc_page();
+    if pn_t == 0 || pn_chunks == 0 {
+        pn_why = 5;
+        pn_free_run(pn_t, 1);
+        pn_free_run(pn_chunks, 1);
+        pn_t = 0;
+        pn_chunks = 0;
+        return -1;
+    }
+    pn_load_base();
+    // No palette yet, nothing see-through in it
+    var i: i64 = 0;
+    while i < 768 {
+        p_mem_write8(pn_t + PN_PAL + i, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 256 {
+        p_mem_write8(pn_t + PN_TRNS + i, 255);
+        i = i + 1;
+    }
+    if pn_parse(data, len) != 0 {
+        pn_free_run(pn_t, 1);
+        pn_free_run(pn_chunks, 1);
+        pn_t = 0;
+        pn_chunks = 0;
+        return -1;
+    }
+    // zlib's head: the method (8: deflate), and a check on both bytes
+    pn_ci = 0;
+    pn_at = 0;
+    pn_bitbuf = 0;
+    pn_bitcnt = 0;
+    var cmf: i64 = pn_byte();
+    var flg: i64 = pn_byte();
+    if cmf < 0 || flg < 0 || (cmf & 15) != 8 || ((cmf * 256 + flg) % 31) != 0 || (flg & 32) != 0 {
+        pn_why = 3;
+        pn_free_run(pn_t, 1);
+        pn_free_run(pn_chunks, 1);
+        pn_t = 0;
+        pn_chunks = 0;
+        return -1;
+    }
+    // The image, the window, two rows
+    if j_image_begin(pn_w, pn_h) == 0 {
+        pn_why = 5;
+        pn_free_run(pn_t, 1);
+        pn_free_run(pn_chunks, 1);
+        pn_t = 0;
+        pn_chunks = 0;
+        return -1;
+    }
+    pn_rowlen = pn_stride + 1;
+    pn_hist_cap = 32768 + pn_rowlen;
+    var hist_pages: i64 = (pn_hist_cap + 4095) / 4096;
+    var row_pages: i64 = (pn_rowlen + 4095) / 4096;
+    pn_hist = vm_alloc_pages(hist_pages);
+    pn_cur = vm_alloc_pages(row_pages);
+    pn_prev = vm_alloc_pages(row_pages);
+    if pn_hist == 0 || pn_cur == 0 || pn_prev == 0 {
+        pn_why = 5;
+        pn_free_run(pn_hist, hist_pages);
+        pn_free_run(pn_cur, row_pages);
+        pn_free_run(pn_prev, row_pages);
+        pn_free_run(pn_t, 1);
+        pn_free_run(pn_chunks, 1);
+        pn_hist = 0;
+        pn_cur = 0;
+        pn_prev = 0;
+        pn_t = 0;
+        pn_chunks = 0;
+        return -1;
+    }
+    pn_state = 0;
+    pn_done = 0;
+    pn_final = 0;
+    pn_bad = 0;
+    pn_stored = 0;
+    pn_match_len = 0;
+    pn_wr = 0;
+    var y: i64 = 0;
+    var r: i64 = 0;
+    while y < pn_h && r == 0 {
+        // The window keeps the last 32 KB of what came out, then has room for a row
+        if pn_wr > 32768 {
+            var i: i64 = 0;
+            while i < 32768 {
+                p_mem_write8(pn_hist + i, p_mem_read8(pn_hist + pn_wr - 32768 + i));
+                i = i + 1;
+            }
+            pn_wr = 32768;
+        }
+        var got: i64 = pn_inflate(pn_hist + pn_wr, pn_rowlen);
+        if got != pn_rowlen {
+            r = -1;
+        } else {
+            pn_unfilter(pn_hist + pn_wr, pn_cur);
+            if pn_bad != 0 {
+                r = -1;
+            } else {
+                pn_put_row(pn_cur, y);
+                var i: i64 = 0;
+                while i < pn_stride {
+                    p_mem_write8(pn_prev + i, p_mem_read8(pn_cur + i));
+                    i = i + 1;
+                }
+                pn_wr = pn_wr + pn_rowlen;
+            }
+        }
+        y = y + 1;
+    }
+    pn_free_run(pn_hist, hist_pages);
+    pn_free_run(pn_cur, row_pages);
+    pn_free_run(pn_prev, row_pages);
+    pn_free_run(pn_t, 1);
+    pn_free_run(pn_chunks, 1);
+    pn_hist = 0;
+    pn_cur = 0;
+    pn_prev = 0;
+    pn_t = 0;
+    pn_chunks = 0;
+    if r != 0 {
+        pn_why = 2;
+        return -1;
+    }
+    return 0;
+}
+
+pub fn png_say_why() -> void {
+    if pn_why == 1 { con_puts("not a PNG file, or one with no pixels in it"); return; }
+    if pn_why == 2 { con_puts("a PNG with a broken chunk, or pixel data that is broken or ends early, or an image too large"); return; }
+    if pn_why == 3 { con_puts("a PNG of a form not read here (its bit depth, its colour type, its filters, or a dictionary in its data)"); return; }
+    if pn_why == 4 { con_puts("an interlaced PNG"); return; }
+    if pn_why == 5 { con_puts("no pages of the pool for an image this large"); return; }
+    con_puts("not read");
+}

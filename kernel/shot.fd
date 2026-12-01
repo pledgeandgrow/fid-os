@@ -1,0 +1,154 @@
+// kernel/shot.fd — Framebuffer screenshot encoder (`shot <file.png>`)
+//
+// Captures the active 32-bpp linear framebuffer into a valid 24-bit RGB PNG
+// (uncompressed zlib stored blocks, IEEE CRC-32, Adler-32) and writes it to
+// the mounted volume via fs_write_file.
+
+module shot;
+
+use layout;
+use console;
+use framebuffer;
+use fs;
+use vfs;
+use vm;
+use user;
+
+fn sh_w32be(p: i64, v: i64) -> void {
+    p_mem_write8(p, (v >> 24) & 0xFF);
+    p_mem_write8(p + 1, (v >> 16) & 0xFF);
+    p_mem_write8(p + 2, (v >> 8) & 0xFF);
+    p_mem_write8(p + 3, v & 0xFF);
+}
+
+fn sh_crc32(buf: i64, len: i64) -> i64 {
+    var crc: i64 = 0xFFFFFFFF;
+    var i: i64 = 0;
+    while i < len {
+        crc = crc ^ p_mem_read8(buf + i);
+        var b: i64 = 0;
+        while b < 8 {
+            if (crc & 1) != 0 { crc = (crc >> 1) ^ 0xEDB88320; }
+            else { crc = crc >> 1; }
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+    return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+}
+
+pub fn cmd_shot(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = 4;
+    while s < input_len && p_mem_read8(INPUT_BUF_ADDR + s) == 32 { s = s + 1; }
+    var e: i64 = input_len;
+    while e > s && p_mem_read8(INPUT_BUF_ADDR + e - 1) == 32 { e = e - 1; }
+    if e <= s { con_puts("usage: shot <file.png>\n"); return; }
+    if vfs_writable() != 1 { con_puts("shot: mount a writable volume first\n"); return; }
+
+    var fb: i64 = fb_read64(FB_ADDR);
+    var w: i64 = fb_read64(FB_WIDTH);
+    var h: i64 = fb_read64(FB_HEIGHT);
+    var pitch: i64 = fb_read64(FB_PITCH);
+    if fb == 0 || w == 0 || h == 0 || w > 1280 || h > 1024 {
+        con_puts("shot: no supported framebuffer active\n");
+        return;
+    }
+    var row_bytes: i64 = 1 + w * 3;
+    var raw_len: i64 = row_bytes * h;
+    var blocks: i64 = (raw_len + 65534) / 65535;
+    var idat_len: i64 = 2 + raw_len + blocks * 5 + 4;
+    var total: i64 = 8 + 25 + (12 + idat_len) + 12;
+    var pages: i64 = (total + 4095) / 4096;
+    var out: i64 = vm_alloc_pages(pages);
+    if out == 0 { con_puts("shot: out of memory\n"); return; }
+
+    // PNG signature
+    p_mem_write8(out, 137); p_mem_write8(out + 1, 80); p_mem_write8(out + 2, 78); p_mem_write8(out + 3, 71);
+    p_mem_write8(out + 4, 13); p_mem_write8(out + 5, 10); p_mem_write8(out + 6, 26); p_mem_write8(out + 7, 10);
+    var pos: i64 = 8;
+
+    // IHDR
+    sh_w32be(out + pos, 13); pos = pos + 4;
+    var ihdr_t: i64 = out + pos;
+    p_mem_write8(out + pos, 73); p_mem_write8(out + pos + 1, 72);
+    p_mem_write8(out + pos + 2, 68); p_mem_write8(out + pos + 3, 82); pos = pos + 4;
+    sh_w32be(out + pos, w); pos = pos + 4;
+    sh_w32be(out + pos, h); pos = pos + 4;
+    p_mem_write8(out + pos, 8);     // bit depth 8
+    p_mem_write8(out + pos + 1, 2); // color type 2 (RGB)
+    p_mem_write8(out + pos + 2, 0);
+    p_mem_write8(out + pos + 3, 0);
+    p_mem_write8(out + pos + 4, 0);
+    pos = pos + 5;
+    sh_w32be(out + pos, sh_crc32(ihdr_t, 17)); pos = pos + 4;
+
+    // IDAT
+    sh_w32be(out + pos, idat_len); pos = pos + 4;
+    var idat_t: i64 = out + pos;
+    p_mem_write8(out + pos, 73); p_mem_write8(out + pos + 1, 68);
+    p_mem_write8(out + pos + 2, 65); p_mem_write8(out + pos + 3, 84); pos = pos + 4;
+    // Zlib header (CM=8, CINFO=7, FCHECK)
+    p_mem_write8(out + pos, 0x78); p_mem_write8(out + pos + 1, 0x01); pos = pos + 2;
+
+    var s1: i64 = 1;
+    var s2: i64 = 0;
+    var rem: i64 = raw_len;
+    var ry: i64 = 0;
+    var rx: i64 = -1; // -1 = filter byte 0
+    while rem > 0 {
+        var chunk: i64 = rem;
+        if chunk > 65535 { chunk = 65535; }
+        var bfinal: i64 = 0;
+        if chunk == rem { bfinal = 1; }
+        p_mem_write8(out + pos, bfinal); pos = pos + 1;
+        p_mem_write8(out + pos, chunk & 0xFF); p_mem_write8(out + pos + 1, (chunk >> 8) & 0xFF); pos = pos + 2;
+        var nlen: i64 = chunk ^ 0xFFFF;
+        p_mem_write8(out + pos, nlen & 0xFF); p_mem_write8(out + pos + 1, (nlen >> 8) & 0xFF); pos = pos + 2;
+        var k: i64 = 0;
+        while k < chunk {
+            var b: i64 = 0;
+            if rx < 0 {
+                b = 0;
+                rx = 0;
+            } else {
+                var px_idx: i64 = rx / 3;
+                var ch: i64 = rx % 3;
+                var px: i64 = p_mem_read32(fb + ry * pitch + px_idx * 4);
+                if ch == 0 { b = (px >> 16) & 0xFF; }
+                else if ch == 1 { b = (px >> 8) & 0xFF; }
+                else { b = px & 0xFF; }
+                rx = rx + 1;
+                if rx >= w * 3 {
+                    rx = -1;
+                    ry = ry + 1;
+                }
+            }
+            p_mem_write8(out + pos, b); pos = pos + 1;
+            s1 = (s1 + b) % 65521;
+            s2 = (s2 + s1) % 65521;
+            k = k + 1;
+        }
+        rem = rem - chunk;
+    }
+    sh_w32be(out + pos, (s2 << 16) | s1); pos = pos + 4;
+    sh_w32be(out + pos, sh_crc32(idat_t, 4 + idat_len)); pos = pos + 4;
+
+    // IEND
+    sh_w32be(out + pos, 0); pos = pos + 4;
+    var iend_t: i64 = out + pos;
+    p_mem_write8(out + pos, 73); p_mem_write8(out + pos + 1, 69);
+    p_mem_write8(out + pos + 2, 78); p_mem_write8(out + pos + 3, 68); pos = pos + 4;
+    sh_w32be(out + pos, sh_crc32(iend_t, 4)); pos = pos + 4;
+
+    user_lock = 1;
+    var r: i64 = fs_write_file(INPUT_BUF_ADDR + s, e - s, out, pos);
+    user_lock = 0;
+    if r == 0 {
+        con_puts("shot: saved "); con_putn(INPUT_BUF_ADDR + s, e - s);
+        con_puts(" ("); print_dec(w); con_putc(120); print_dec(h); con_puts(", ");
+        print_dec(pos); con_puts(" B)\n");
+    } else {
+        con_puts("shot: write failed\n");
+    }
+}

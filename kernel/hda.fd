@@ -34,12 +34,16 @@ use console;
 use pci;
 use vm;
 use isr;
+use wait;
+use intr;
 
 // Registers (offsets from the BAR)
 const HDA_GCAP: i64 = 0x00;         // what the controller has
 const HDA_GCTL: i64 = 0x08;         // its reset bit (bit 0)
 const HDA_STATESTS: i64 = 0x0E;     // which codecs answered
-const HDA_INTCTL: i64 = 0x20;       // interrupt enable (none are used)
+const HDA_INTCTL: i64 = 0x20;       // which may ask for an interrupt (its
+                                     // own bit each; all of them, bit 31)
+const HDA_INTSTS: i64 = 0x24;       // what is asking for one now
 const HDA_CORBLBASE: i64 = 0x40;    // the ring of commands, and its pointers
 const HDA_CORBUBASE: i64 = 0x44;
 const HDA_CORBWP: i64 = 0x48;
@@ -94,6 +98,47 @@ var h_dac: i64 = 0;
 var h_pin: i64 = 0;
 var h_sd: i64 = 0;                  // the output stream's registers
 var h_number: i64 = 0;              // and its number
+var h_bit: i64 = 0;                 // its bit in the two interrupt registers
+
+// The controller's interrupt (vector 0x33): an answer of a codec's on its
+// ring, or a buffer of the stream played. It is a message (MSI) where the
+// controller can write one, which intr.fd sets up. The wait for an answer
+// halts the processor until it — or the timer's — and looks once more.
+var h_irq: i64 = 0;                 // how its interrupts come (0: none)
+pub var hda_irqs: i64 = 0;          // how many came, for `hda`
+pub var hda_volume: i64 = 100;     // 0 to 100: what part of every sample reaches the stream (`volume`)
+pub var hda_mute: i64 = 0;         // 1: silence (`mute`)
+
+// A sample (16 bits, as signed) brought to the volume: 0 to 65535
+pub fn hda_scale(v: i64) -> i64 {
+    if hda_mute == 1 || hda_volume <= 0 { return 0; }
+    if hda_volume >= 100 { return v & 0xFFFF; }
+    var s: i64 = v & 0xFFFF;
+    if s >= 0x8000 { s = s - 0x10000; }
+    s = s * hda_volume / 100;
+    return s & 0xFFFF;
+}
+
+// The volume set (0 to 100); `mute` is taken off with it
+pub fn hda_volume_set(v: i64) -> void {
+    if v < 0 { v = 0; }
+    if v > 100 { v = 100; }
+    hda_volume = v;
+    if v > 0 { hda_mute = 0; }
+}
+const HDA_CMD_MS: i64 = 100;        // an answer of a codec's: at most this
+
+@interrupt(0x33) fn hda_irq_handler() -> void {
+    hda_irqs = hda_irqs + 1;
+    if h_base != 0 {
+        // Both said taken: the answer ring's flags (overrun too), and the
+        // stream's status (a buffer played, an error)
+        var sts: i64 = h_r32(HDA_INTSTS);
+        if (sts & (1 << 30)) != 0 { h_w8(HDA_RIRBSTS, h_r8(HDA_RIRBSTS) & 0x3); }
+        if (sts & (1 << h_bit)) != 0 { h_w8(h_sd + SD_STS, h_r8(h_sd + SD_STS) & 0x1C); }
+    }
+    intr_eoi();
+}
 
 fn h_r8(offset: i64) -> i64 { return p_mem_read8(h_base + offset); }
 fn h_w8(offset: i64, value: i64) -> void { p_mem_write8(h_base + offset, value); }
@@ -118,11 +163,15 @@ fn hda_cmd(cad: i64, nid: i64, verb: i64, payload: i64) -> i64 {
     if h_corb_wp >= 256 { h_corb_wp = 0; }
     p_mem_write32(h_corb + h_corb_wp * 4, (cad << 28) | (nid << 20) | (verb << 8) | payload);
     h_w8(HDA_CORBWP, h_corb_wp);
-    var tries: i64 = 0;
+    // Waited for: looked at a few times at once (a codec answers at once),
+    // then the processor halts until an interrupt and looks again, never
+    // past the deadline
+    var dl: i64 = wait_begin(HDA_CMD_MS);
+    var quick: i64 = 0;
     var wp: i64 = h_rirb_rp;
     var answer: i64 = -1;
     var unasked: i64 = 1;
-    while unasked == 1 && tries < 2000000 {
+    while unasked == 1 && wait_past(dl) == 0 {
         wp = h_r8(HDA_RIRBWP);
         if wp != h_rirb_rp {
             h_rirb_rp = wp;
@@ -132,7 +181,16 @@ fn hda_cmd(cad: i64, nid: i64, verb: i64, payload: i64) -> i64 {
                 unasked = 0;
             }
         }
-        tries = tries + 1;
+        if unasked == 1 {
+            if quick < 24 {
+                wait_pause();
+                quick = quick + 1;
+            } else if wait_interrupts_on() == 1 {
+                p_hlt();
+            } else {
+                wait_pause();
+            }
+        }
     }
     return answer;
 }
@@ -254,7 +312,8 @@ fn hda_codec(cad: i64) -> i64 {
             // A pin: on, and its input from the widget before it open
             if kind == 4 {
                 hda_cmd(cad, node, 0x707, 0x40);
-                if (hda_param(cad, node, 0xC) & 0x10000) != 0 { hda_cmd(cad, node, 0x70C, 1); }
+                // Bit 1 (0x02) is EAPD (External Amplifier Power Down = ON)
+                if (hda_param(cad, node, 0xC) & 0x10000) != 0 { hda_cmd(cad, node, 0x70C, 2); }
                 var pin_in: i64 = hda_param(cad, node, 0xD);
                 hda_amp(cad, node, pin_in, 1, 0, 0);
             }
@@ -327,6 +386,7 @@ pub fn hda_init() -> i64 {
     var inputs: i64 = (gcap >> 12) & 0xF;
     h_sd = HDA_STREAMS + inputs * 32;
     h_number = inputs + 1;
+    h_bit = inputs;
 
     // Its memory
     h_corb = vm_alloc_page();
@@ -359,17 +419,24 @@ pub fn hda_init() -> i64 {
     h_w8(HDA_CORBRP + 1, 0);
     h_corb_wp = 0;
     h_w8(HDA_CORBWP, 0);
-    // The answer ring: started, told to count answers (each is taken as it
-    // comes, and the count starts again)
+    // The answer ring: started, told to count answers (one: every answer is
+    // to ask for an interrupt, and each is taken as it comes)
     h_w32(HDA_RIRBLBASE, h_rirb);
     h_w32(HDA_RIRBUBASE, 0);
     h_w8(HDA_RIRBSIZE, 0x42);
     h_w8(HDA_RIRBWP + 1, 0x80);
     h_rirb_rp = 0;
-    h_w16(HDA_RINTCNT, 0x40);
+    h_w16(HDA_RINTCNT, 1);
     h_w8(HDA_RIRBCTL, 0x03);
     h_w8(HDA_CORBCTL, 0x02);
-    h_w32(HDA_INTCTL, 0);
+    // Its interrupts: a message (MSI) to this processor — vector 0x33 —
+    // when the controller can write one, else its line through the I/O
+    // APIC; neither, none (the waits end on the timer's interrupt all the
+    // same). The answer ring may ask (bit 30), and all that may (bit 31);
+    // the stream joins once it is set up
+    h_irq = 0;
+    if intr_device_enable(b, d, f, INTR_VEC_HDA) >= 0 { h_irq = 1; }
+    if h_irq == 1 { h_w32(HDA_INTCTL, (1 << 31) | (1 << 30)); } else { h_w32(HDA_INTCTL, 0); }
 
     // A codec to speak to: the first that is there
     var codecs: i64 = h_r32(HDA_STATESTS) & 0x7F;
@@ -401,6 +468,7 @@ pub fn hda_init() -> i64 {
     h_w8(h_sd + SD_FORMAT + 1, HDA_FORMAT >> 8);
     h_w32(h_sd + SD_BDLPL, h_bdl);
     h_w32(h_sd + SD_BDLPU, 0);
+    if h_irq == 1 { h_w32(HDA_INTCTL, (1 << 31) | (1 << 30) | (1 << h_bit)); }
     return 0;
 }
 
@@ -432,7 +500,7 @@ pub fn hda_tone(freq: i64, ms: i64) -> i64 {
         if fade > 240 { fade = 240; }
         var left: i64 = frames - f;
         if left < fade { fade = left; }
-        var sample: i64 = shape * fade;
+        var sample: i64 = hda_scale(shape * fade);
         sample = (sample & 0xFFFF) | ((sample & 0xFFFF) << 16);
         var page: i64 = p_mem_read64(h_bdl + 2048 + (f >> 10) * 8);
         p_mem_write32(page + (f & 1023) * 4, sample);
@@ -519,8 +587,16 @@ pub fn cmd_hda() -> void {
     print_hex(h_r32(HDA_GCAP));
     con_puts(", its stream register reads ");
     print_hex(h_r32(h_sd));
-    con_puts(")");
-    con_putc(10);
+    con_puts(")\n");
+    if h_irq == 1 {
+        con_puts("  by interrupt: the controller's own (a message, or its line) end the waits; ");
+        print_dec(hda_irqs);
+        con_puts(" came so far\n");
+    } else {
+        con_puts("  no interrupt from the controller (why ");
+        print_dec(msi_why);
+        con_puts("): the waits end on the timer's\n");
+    }
     // C, E, G, C: an arpeggio
     con_puts("  playing C5 E5 G5 C6\n");
     hda_tone(523, 160);
@@ -567,4 +643,94 @@ pub fn cmd_sound(input_len: i64) -> void {
     print_dec(ms);
     con_puts(" ms\n");
     hda_tone(hz, ms);
+}
+
+// ─── Sound from samples, as it plays ──────────────────────────────────────
+//
+// The stream runs for good over the ring of the tone pages (HDA_PAGES pages
+// of 1024 frames), and a page may be filled again as soon as the stream has
+// left it: the stream's position (SD_LPIB: the bytes read from the ring,
+// from nothing again once it is round) says which page plays now. What is
+// filled is always the page after the one filled last, up to the one before
+// the one playing — at most 15 pages ahead, never the one playing. (The
+// emulator's model wraps the list by itself; a real controller is taken to
+// do the same, and no bit for it is set: not tried on one.) Each page's end
+// asks for an interrupt (the list's entries say so, and the stream's
+// "interrupt on completion" bit is on): it wakes the one who feeds, who
+// looks at the position then — as after each of the timer's.
+
+var h_filled: i64 = 0;        // the page filled last (the first is left silent: it plays at once)
+
+// The ring made silent and the stream started on it: 0, or -1
+pub fn hda_stream_begin() -> i64 {
+    if hda_ready == 0 { return -1; }
+    var i: i64 = 0;
+    while i < HDA_PAGES {
+        var page: i64 = p_mem_read64(h_bdl + 2048 + i * 8);
+        var k: i64 = 0;
+        while k < 512 {
+            p_mem_write64(page + k * 8, 0);
+            k = k + 1;
+        }
+        p_mem_write64(h_bdl + i * 16, page);
+        p_mem_write32(h_bdl + i * 16 + 8, 4096);
+        // Said of when it has been played (bit 0)
+        p_mem_write32(h_bdl + i * 16 + 12, 1);
+        i = i + 1;
+    }
+    h_w32(h_sd + SD_CBL, HDA_PAGES * 4096);
+    h_w8(h_sd + SD_LVI, HDA_PAGES - 1);
+    h_w8(h_sd + SD_STS, 0x1C);
+    h_filled = 0;
+    // Running (the first byte's bit 1). Then, where the controller
+    // interrupts, its "interrupt on completion" (the third byte's bit 2:
+    // written alone, as the third byte's top half is the stream's number)
+    if h_irq == 1 {
+        h_w8(h_sd + SD_CTL, 2);
+        h_w8(h_sd + 2, h_r8(h_sd + 2) | 4);
+    } else {
+        h_w8(h_sd + SD_CTL, 2);
+    }
+    return 0;
+}
+
+// Which page of the ring plays now (0 to HDA_PAGES - 1)
+pub fn hda_stream_page() -> i64 {
+    var cur: i64 = h_r32(h_sd + SD_LPIB) / 4096;
+    if cur < 0 || cur >= HDA_PAGES { cur = 0; }
+    return cur;
+}
+
+// The next page that may be filled (0 to HDA_PAGES - 1), or -1 while the
+// one after the last filled is the one playing
+pub fn hda_stream_free() -> i64 {
+    var next: i64 = h_filled + 1;
+    if next >= HDA_PAGES { next = 0; }
+    if next == hda_stream_page() { return -1; }
+    h_filled = next;
+    return next;
+}
+
+// Page `page` of the ring filled with `frames` frames (four bytes each) from
+// `data`, the rest of it silent
+pub fn hda_stream_fill(page: i64, data: i64, frames: i64) -> void {
+    var at: i64 = p_mem_read64(h_bdl + 2048 + page * 8);
+    if frames > 1024 { frames = 1024; }
+    var f: i64 = 0;
+    while f < 1024 {
+        var v: i64 = 0;
+        if f < frames { v = p_mem_read32(data + f * 4); }
+        // The volume: each sample's part of it
+        v = hda_scale(v & 0xFFFF) | (hda_scale(v >> 16) << 16);
+        p_mem_write32(at + f * 4, v);
+        f = f + 1;
+    }
+}
+
+// The stream stopped, and left ready for the next (its "interrupt on
+// completion" with it)
+pub fn hda_stream_end() -> void {
+    h_w8(h_sd + SD_CTL, 0);
+    h_w8(h_sd + 2, h_r8(h_sd + 2) & 0xFB);
+    h_w8(h_sd + SD_STS, 0x1C);
 }

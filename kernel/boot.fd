@@ -105,60 +105,250 @@ pub fn boot_is_all(kind: i64, addr: i64, len: i64) -> i64 {
     return 0;
 }
 
+// ─── The RAM there is ─────────────────────────────────────────────────────
+// Ranges of memory that are the kernel's to use, [start, end), from whoever
+// started the kernel: the USB stick's loader (the firmware's memory map: what
+// the firmware let go of), else the Multiboot information (its map of what is
+// available; failing that, the two sizes it always has). Without one of them
+// nothing is known, and the kernel keeps to its own fixed memory
+// (kernel/layout.fd). What is above 4 GB is not reached by the boot code's
+// page tables; vm.fd maps what it uses there itself.
+//
+// The ranges are found once, into a table of [start: 8][end: 8]. A range is
+// not clipped: it may begin below the kernel's memory and end above it, and
+// the kernel's fixed memory is not taken out of it (who asks must know what
+// is the kernel's: vm.fd's page pool does). A firmware's map is often in
+// many pieces; two that touch are one range here, so that the table (256
+// entries) holds a whole machine's.
+
+const BOOT_RAM_TABLE: i64 = LM_POOL2 + 0x20000;   // 256 × 16 bytes
+const BOOT_RAM_MAX: i64 = 256;
+pub var boot_ram_count: i64 = 0;
+var boot_ram_done: i64 = 0;
+
+fn boot_ram_add(start: i64, end: i64) -> void {
+    if start < 0 || end <= start { return; }
+    var i: i64 = 0;
+    while i < boot_ram_count {
+        var s: i64 = boot_ram_start(i);
+        var e: i64 = boot_ram_end(i);
+        // Inside one that is there already
+        if s <= start && end <= e { return; }
+        // Touching it, or overlapping it: the two become one
+        if start <= e && end >= s {
+            if start < s { p_mem_write64(BOOT_RAM_TABLE + i * 16, start); }
+            if end > e { p_mem_write64(BOOT_RAM_TABLE + i * 16 + 8, end); }
+            return;
+        }
+        i = i + 1;
+    }
+    if boot_ram_count < BOOT_RAM_MAX {
+        p_mem_write64(BOOT_RAM_TABLE + boot_ram_count * 16, start);
+        p_mem_write64(BOOT_RAM_TABLE + boot_ram_count * 16 + 8, end);
+        boot_ram_count = boot_ram_count + 1;
+    }
+}
+
+// The firmware's memory map, as the USB stick's loader copied it
+fn boot_ram_loader() -> i64 {
+    if boot_known() == 0 { return 0; }
+    var map: i64 = p_mem_read64(BOOT_BLOCK + 8);
+    var size: i64 = p_mem_read64(BOOT_BLOCK + 16);
+    var step: i64 = p_mem_read64(BOOT_BLOCK + 24);
+    if map == 0 || size <= 0 || step < 40 { return 0; }
+    var at: i64 = 0;
+    while at + 40 <= size {
+        var d: i64 = map + at;
+        if boot_type_is_free(p_mem_read32(d)) == 1 {
+            var start: i64 = p_mem_read64(d + 8);
+            boot_ram_add(start, start + p_mem_read64(d + 24) * 4096);
+        }
+        at = at + step;
+    }
+    return 1;
+}
+
+// The Multiboot information (the boot code keeps its magic at LM_BOOT_MAGIC
+// and where it is at 0x528): the map when there is one, else the two sizes
+fn boot_ram_mbi1() -> i64 {
+    if p_mem_read32(LM_BOOT_MAGIC) != 0x2BADB002 { return 0; }
+    var info: i64 = p_mem_read32(0x528);
+    if info < 0x1000 || info >= 0x100000000 { return 0; }
+    var flags: i64 = p_mem_read32(info);
+    if (flags & 0x40) != 0 {
+        // The map's address (offset 48) and length (44)
+        var at: i64 = p_mem_read32(info + 48);
+        var end: i64 = at + p_mem_read32(info + 44);
+        // Entries of their own size (at least 24): size, address, length, kind
+        while at + 24 <= end && at != 0 {
+            var size: i64 = p_mem_read32(at);
+            if size < 24 { size = 24; }
+            if p_mem_read32(at + 20) == 1 {
+                var start: i64 = p_mem_read64(at + 4);
+                boot_ram_add(start, start + p_mem_read64(at + 12));
+            }
+            at = at + size;
+        }
+        return 1;
+    }
+    if (flags & 1) != 0 {
+        // Below 1 MB, and above it in kilobytes (offsets 4 and 8)
+        var lower: i64 = p_mem_read32(info + 4);
+        boot_ram_add(0, lower * 1024);
+        boot_ram_add(0x100000, 0x100000 + p_mem_read32(info + 8) * 1024);
+        return 1;
+    }
+    return 0;
+}
+
+fn boot_ram_mbi2() -> i64 {
+    if p_mem_read32(LM_BOOT_MAGIC) != 0x36D76289 { return 0; }
+    var info: i64 = p_mem_read32(0x528);
+    if info < 0x1000 || info >= 0x100000000 { return 0; }
+    var end: i64 = info + p_mem_read32(info);
+    var at: i64 = info + 8;
+    var found: i64 = 0;
+    var lower: i64 = 0;
+    var upper: i64 = 0;
+    while at + 8 <= end {
+        var kind: i64 = p_mem_read16(at);
+        var size: i64 = p_mem_read32(at + 4);
+        if size < 8 {
+            at = end;
+        } else {
+            if kind == 6 {
+                // The map: entries of their own size from the tag's 16th byte
+                var entry: i64 = at + 16;
+                var esize: i64 = p_mem_read32(at + 8);
+                if esize < 24 { esize = 24; }
+                while entry + 24 <= at + size {
+                    if p_mem_read32(entry + 16) == 1 {
+                        var start: i64 = p_mem_read64(entry);
+                        boot_ram_add(start, start + p_mem_read64(entry + 8));
+                    }
+                    entry = entry + esize;
+                }
+                found = 1;
+            }
+            if kind == 4 {
+                lower = p_mem_read32(at + 8);
+                upper = p_mem_read32(at + 12);
+            }
+            if kind == 0 { at = end; } else { at = at + size; }
+        }
+    }
+    if found == 0 && (lower != 0 || upper != 0) {
+        boot_ram_add(0, lower * 1024);
+        boot_ram_add(0x100000, 0x100000 + upper * 1024);
+    }
+    return 1;
+}
+
+// Find the ranges, once
+pub fn boot_ram_find() -> void {
+    if boot_ram_done != 0 { return; }
+    boot_ram_done = 1;
+    boot_ram_count = 0;
+    if boot_ram_loader() != 0 { return; }
+    if boot_ram_mbi1() != 0 { return; }
+    boot_ram_mbi2();
+}
+
+// Is anything known of the RAM there is?
+pub fn boot_ram_known() -> i64 {
+    boot_ram_find();
+    if boot_ram_count > 0 { return 1; }
+    return 0;
+}
+
+pub fn boot_ram_start(n: i64) -> i64 {
+    return p_mem_read64(BOOT_RAM_TABLE + n * 16);
+}
+
+pub fn boot_ram_end(n: i64) -> i64 {
+    return p_mem_read64(BOOT_RAM_TABLE + n * 16 + 8);
+}
+
+// The end of the highest range: where the kernel's memory can end
+pub fn boot_ram_top() -> i64 {
+    boot_ram_find();
+    var top: i64 = 0;
+    var i: i64 = 0;
+    while i < boot_ram_count {
+        if boot_ram_end(i) > top { top = boot_ram_end(i); }
+        i = i + 1;
+    }
+    return top;
+}
+
+// Is every byte of the page at `addr` inside a range of the kernel's? (0
+// when nothing is known: then nothing outside the fixed memory is the
+// kernel's)
+pub fn boot_ram_free(addr: i64) -> i64 {
+    boot_ram_find();
+    var i: i64 = 0;
+    while i < boot_ram_count {
+        if boot_ram_start(i) <= addr && addr + 0x1000 <= boot_ram_end(i) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
 // The memory the kernel uses, by fixed address (kernel/layout.fd): what is
 // large and written at will, so that writing into firmware memory there
-// would hurt. Numbered low to high; `boot` names them by number.
+// would hurt. Numbered low to high; `boot` names them by number. (What the
+// page pool takes beyond them is never the firmware's: boot_ram_find.)
+const BOOT_REGIONS: i64 = 10;
+
 fn boot_region_start(n: i64) -> i64 {
-    if n == 0 { return 0x70000; }        // page tables, the TSS, the IDT's
-    if n == 1 { return 0x140000; }       // RAM disk, PCI, processes, pipes
-    if n == 2 { return 0x300000; }       // heap, scheduler, threads, user
-    if n == 3 { return 0x400000; }       // buddy allocator, page-table pool
-    if n == 4 { return 0x1000000; }      // the kernel image
-    if n == 5 { return 0x1800000; }      // graphics back buffer, tensors
-    if n == 6 { return 0x2000000; }      // the page pool
-    return 0;
+    if n == 0 { return 0x0; }           // the boot code's, the kernel's low tables and buffers, the stack
+    if n == 1 { return 0x140000; }      // RAM disk, PCI, processes, pipes
+    if n == 2 { return 0x200000; }      // a program being loaded
+    if n == 3 { return 0x240000; }      // the console, the newer modules, heap, scheduler, threads, user
+    if n == 4 { return 0x400000; }      // buddy allocator
+    if n == 5 { return 0x900000; }      // the tools
+    if n == 6 { return 0x1000000; }     // the kernel image
+    if n == 7 { return 0x1800000; }     // graphics back buffer, tensors
+    return 0x2000000;                   // the page pool's first extent
 }
 
 fn boot_region_end(n: i64) -> i64 {
     if n == 0 { return 0x90000; }
-    if n == 1 { return 0x1F0000; }
-    if n == 2 { return 0x364000; }
-    if n == 3 { return 0x910000; }
-    if n == 4 { return 0x10B0000; }
-    if n == 5 { return 0x1C00000; }      // the graphics back buffer ends at 0x1BFFFFF
-    if n == 6 { return 0x4000000; }
-    return 0;
+    if n == 1 { return 0x200000; }
+    if n == 2 { return 0x210000; }
+    if n == 3 { return 0x364000; }
+    if n == 4 { return 0x800000; }
+    if n == 5 { return 0xC00000; }
+    if n == 6 { return 0x1800000; }     // the kernel image, and what is after it up to the back buffer
+    if n == 7 { return 0x1C00000; }     // the graphics back buffer ends at 0x1BFFFFF
+    return 0x4000000;
 }
 
 // Its name, as the address of a literal
 fn boot_region_name(n: i64) -> i64 {
-    if n == 0 { return "page tables, the TSS and the stack" as i64; }
+    if n == 0 { return "boot code, kernel tables and buffers, the stack" as i64; }
     if n == 1 { return "process, PCI and pipe tables" as i64; }
-    if n == 2 { return "heap, scheduler and thread stacks" as i64; }
-    if n == 3 { return "buddy allocator and page-table pool" as i64; }
-    if n == 4 { return "kernel image" as i64; }
-    if n == 5 { return "graphics back buffer" as i64; }
+    if n == 2 { return "program load buffer" as i64; }
+    if n == 3 { return "console, modules, heap, scheduler and thread stacks" as i64; }
+    if n == 4 { return "buddy allocator" as i64; }
+    if n == 5 { return "tools" as i64; }
+    if n == 6 { return "kernel image" as i64; }
+    if n == 7 { return "graphics back buffer" as i64; }
     return "page pool" as i64;
 }
 
-// `boot`: whether the firmware's memory map is known, and whether any of
-// the kernel's fixed memory lies on what the firmware keeps
-pub fn cmd_boot() -> void {
-    con_putc(10);
-    if boot_known() == 0 {
-        con_puts("Boot: not started by the USB stick's loader; nothing is known of the firmware's memory.\n");
-        return;
-    }
-    con_puts("Boot: the firmware's memory map is known; ACPI tables at ");
-    print_hex(boot_rsdp());
-    con_putc(10);
+// Where the firmware keeps memory inside a region of the kernel's: how many
+// places, each one printed when `show` is set
+fn boot_overlap_count(show: i64) -> i64 {
+    if boot_known() == 0 { return 0; }
     var map: i64 = p_mem_read64(BOOT_BLOCK + 8);
     var size: i64 = p_mem_read64(BOOT_BLOCK + 16);
     var step: i64 = p_mem_read64(BOOT_BLOCK + 24);
-    var n: i64 = 0;
+    if map == 0 || size <= 0 || step < 40 { return 0; }
     var warnings: i64 = 0;
+    var n: i64 = 0;
     // Each region against each entry of the map
-    while n <= 6 {
+    while n < BOOT_REGIONS {
         var rs: i64 = boot_region_start(n);
         var re: i64 = boot_region_end(n);
         var at: i64 = 0;
@@ -169,26 +359,99 @@ pub fn cmd_boot() -> void {
             if rs < end && re > start {
                 if boot_type_is_free(p_mem_read32(d)) == 0 {
                     warnings = warnings + 1;
-                    var lo: i64 = start;
-                    if rs > lo { lo = rs; }
-                    var hi: i64 = end;
-                    if re < hi { hi = re; }
-                    con_puts("  the firmware keeps ");
-                    print_hex(lo);
-                    con_puts("-");
-                    print_hex(hi);
-                    con_puts(": inside the ");
-                    con_putz(boot_region_name(n));
-                    con_putc(10);
+                    if show != 0 {
+                        var lo: i64 = start;
+                        if rs > lo { lo = rs; }
+                        var hi: i64 = end;
+                        if re < hi { hi = re; }
+                        con_puts("  the firmware keeps ");
+                        print_hex(lo);
+                        con_puts("-");
+                        print_hex(hi);
+                        con_puts(": inside the ");
+                        con_putz(boot_region_name(n));
+                        con_putc(10);
+                    }
                 }
             }
             at = at + step;
         }
         n = n + 1;
     }
-    if warnings == 0 {
-        con_puts("  the kernel's memory is all its own\n");
+    return warnings;
+}
+
+// Said once, when the kernel starts: whether the firmware keeps any of the
+// memory the kernel's fixed tables are at (the page pools never take such
+// memory: boot_keeps and boot_ram_find)
+pub fn boot_warn_fixed() -> void {
+    var warnings: i64 = boot_overlap_count(1);
+    if warnings == 0 { return; }
+    con_puts("WARNING: the firmware keeps memory the kernel's own tables are at (above; `boot` says it again).\n");
+    con_puts("         nothing here can be moved: sleep and restart may not work on this machine.\n");
+}
+
+// `boot`: whether the firmware's memory map is known, and whether any of the
+// kernel's fixed memory lies on what the firmware keeps
+pub fn cmd_boot() -> void {
+    con_putc(10);
+    if boot_known() == 0 {
+        con_puts("Boot: not started by the USB stick's loader; the Multiboot information is at ");
+        print_hex(p_mem_read32(0x528));
+        con_puts(" (magic ");
+        print_hex(p_mem_read32(LM_BOOT_MAGIC));
+        con_puts(")\n");
     } else {
-        con_puts("  (the page pools skip those pages; the fixed tables cannot: say so if the machine misbehaves)\n");
+        con_puts("Boot: the firmware's memory map is known; ACPI tables at ");
+        print_hex(boot_rsdp());
+        con_putc(10);
+    }
+    // The RAM the kernel may use
+    boot_ram_find();
+    con_puts("  RAM that is the kernel's to use, below 4 GB: ");
+    var pages: i64 = 0;
+    var r: i64 = 0;
+    while r < boot_ram_count {
+        var s: i64 = boot_ram_start(r);
+        var e: i64 = boot_ram_end(r);
+        if s < 0x4000000 { s = 0x4000000; }
+        if e > 0x100000000 { e = 0x100000000; }
+        if e > s { pages = pages + (e - s) / 0x1000; }
+        r = r + 1;
+    }
+    print_dec(pages / 256);
+    con_puts(" MB in ");
+    print_dec(boot_ram_count);
+    con_puts(" ranges (");
+    var top: i64 = boot_ram_top();
+    print_dec(top / 0x100000);
+    con_puts(" MB of RAM at most");
+    if boot_ram_count >= BOOT_RAM_MAX { con_puts("; the table is full: some was not kept"); }
+    con_putc(41);
+    // Above 4 GB: mapped by the pool, up to what it takes
+    var high: i64 = 0;
+    r = 0;
+    while r < boot_ram_count {
+        var s: i64 = boot_ram_start(r);
+        var e: i64 = boot_ram_end(r);
+        if e > 0x100000000 {
+            if s < 0x100000000 { s = 0x100000000; }
+            if e > 0x100000000 + 0x400000000 { e = 0x100000000 + 0x400000000; }
+            high = high + e - s;
+        }
+        r = r + 1;
+    }
+    if high > 0 {
+        con_puts("  RAM above 4 GB, mapped and taken by the page pool: up to ");
+        print_dec(high / 0x100000);
+        con_puts(" MB\n");
+    }
+    con_putc(10);
+    if boot_known() == 0 { return; }
+    var warnings: i64 = boot_overlap_count(1);
+    if warnings == 0 {
+        con_puts("  the kernel's fixed memory is all its own\n");
+    } else {
+        con_puts("  (the page pools never take the firmware's memory; the fixed tables cannot move)\n");
     }
 }
