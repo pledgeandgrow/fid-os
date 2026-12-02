@@ -1206,7 +1206,9 @@ zip ARCH.ZIP SAMPLE2.TXT
 unzip ARCH.ZIP
 untar SAMPLE.TAR
 cat FROMTAR.TXT
-sniff OUT.PCAP
+~sniff OUT.PCAP
+@sleep 2
+@sendkey esc
 stat OUT.PCAP
 secpeek 0 0
 ~repl
@@ -1264,7 +1266,7 @@ has:removed 31 B metadata
 has:unzip: 1 file(s) extracted.
 has:extracted from tar archive
 has:File : OUT.PCAP
-has:Size : 24 B
+has:frame(s), written to OUT.PCAP
 has:0x0:
 has:=> 15
 has:=> 10
