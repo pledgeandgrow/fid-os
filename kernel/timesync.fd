@@ -1,0 +1,1013 @@
+// kernel/timesync.fd — the time, where it comes from, and whether it can be
+// trusted
+//
+// A certificate's dates mean nothing without a clock. Before December 7, 2026
+// a clock chip that said nothing (a machine whose battery is dead) let every
+// certificate through, and one that said a day long past made every
+// certificate fail as "not yet valid". Now:
+//
+//   clock                          the time, and where it is from
+//   clock set YYYY-MM-DD HH:MM:SS   the time typed (a day that could be today
+//                                  only: 2024 to 2099)
+//   clock zone +HH:MM | -HH:MM     the zone the time is shown in
+//   ntp <server>                   the time from an SNTP time server (UDP,
+//                                  port 123), and the clock set to it; the
+//                                  server last named is asked again when a
+//                                  connection needs the time
+//
+// Before a connection over TLS the clock must say a day that could be today.
+// When it does not, the time is asked for first: from the SNTP server last
+// named (never while a proxy is set, as UDP does not go through one), then
+// from the Date line of the site itself over plain HTTP (through the proxy
+// when one is set). Nothing gave the time: the connection is not made, and
+// the reason is said. The handshake asks again whatever the caller, so no
+// client of TLS can read a certificate's dates against a clock that says
+// nothing.
+//
+// The time is kept in memory: seconds since 1970 (UTC) and the tick count
+// when it was set. The machine's clock chip is never written, so a stick
+// leaves the clock of the machine as it found it. `date`, `time` and the time
+// stamped on files show the time kept here once something set it, and the
+// chip's before that.
+//
+// The zone shown: when the time is first had from the network and the chip's
+// day could be right, the difference between the two (to a quarter of an
+// hour) is taken for the zone the chip keeps, and shown from then on: a
+// machine whose chip says local time keeps showing local time. A chip that
+// said no day leaves the zone at UTC, for `clock zone` to change.
+//
+// Neither source is signed: whoever answers is believed (docs/threat-model.md).
+// That can make a certificate that was valid on another day pass; it cannot
+// make one.
+
+module timesync;
+
+use layout;
+use console;
+use vm;
+use net;
+use netproto;
+use tcpstream;
+use socksproxy;
+
+// The first and the last second that could be now: 2024-01-01 and 2100-01-01
+const TM_FIRST: i64 = 1704067200;
+const TM_LAST: i64 = 4102444800;
+
+// In tm_buf
+const TM_LINE: i64 = 1024;      // a line of an HTTP answer (512 bytes)
+const TM_SRV: i64 = 2048;       // the SNTP server last named (64 bytes)
+const TM_SRC: i64 = 2112;       // the name of what gave the time (64 bytes)
+const TM_SCR: i64 = 2304;       // a date broken down, and a token's end
+const TM_NX: i64 = 3000;        // where a figure ended
+
+var tm_zone: i64 = 0;           // minutes east of UTC in what is shown
+var tm_zone_known: i64 = 0;     // 1 once the zone is known (learned, or typed)
+var tm_set: i64 = 0;            // 1 once something gave the time
+var tm_sec: i64 = 0;            // seconds since 1970 (UTC) at the tick tm_tick
+var tm_tick: i64 = 0;
+var tm_from: i64 = 0;           // 1 SNTP, 2 the Date line of a site, 3 typed
+var tm_src_len: i64 = 0;
+var tm_srv_len: i64 = 0;        // the server last named to `ntp`
+var tm_pkt: i64 = 0;            // a datagram sent, and where its answer came from
+var tm_buf: i64 = 0;            // an HTTP request, a line, two names, a date
+var tm_port: i64 = 54000;
+
+fn tm_pages() -> i64 {
+    if tm_pkt == 0 {
+        tm_pkt = vm_alloc_page();
+        tm_buf = vm_alloc_page();
+        if tm_pkt == 0 || tm_buf == 0 { return -1; }
+    }
+    return 0;
+}
+
+fn tm_ticks() -> i64 {
+    return p_mem_read32(LM_SCHED_STATE + 20);
+}
+
+// ─── The clock chip ───────────────────────────────────────────────────────
+
+// The chip's time as six numbers at `out`: year, month (1 to 12), day (1 to
+// 31), hour, minute, second. 1 when they make a date, 0 when the chip says
+// nothing usable. Read with NMIs held off (the top bit of the index), as
+// every reader of the chip does; a read caught between two of the chip's
+// seconds, or while it changes its registers, is made again (four times at most)
+fn tm_rtc(out: i64) -> i64 {
+    var tries: i64 = 0;
+    var good: i64 = 0;
+    while tries < 4 && good == 0 {
+        tries = tries + 1;
+        p_outb(0x70, 0x8A);
+        var busy: i64 = p_inb(0x71) & 0x80;
+        if busy != 0 {
+            p_outb(0x70, 0x00);
+        } else {
+            p_outb(0x70, 0x8B);
+            var mode: i64 = p_inb(0x71);
+            p_outb(0x70, 0x80);
+            var s0: i64 = p_inb(0x71);
+            p_outb(0x70, 0x82);
+            var minute: i64 = p_inb(0x71);
+            p_outb(0x70, 0x84);
+            var hour: i64 = p_inb(0x71);
+            p_outb(0x70, 0x87);
+            var day: i64 = p_inb(0x71);
+            p_outb(0x70, 0x88);
+            var month: i64 = p_inb(0x71);
+            p_outb(0x70, 0x89);
+            var year: i64 = p_inb(0x71);
+            p_outb(0x70, 0x80);
+            var second: i64 = p_inb(0x71);
+            // Those reads held NMIs off: let them come again
+            p_outb(0x70, 0x00);
+            // In binary-coded decimal unless status B says the chip is not (bit 2)
+            if (mode & 4) == 0 {
+                s0 = (s0 >> 4) * 10 + (s0 & 15);
+                year = (year >> 4) * 10 + (year & 15);
+                month = (month >> 4) * 10 + (month & 15);
+                day = (day >> 4) * 10 + (day & 15);
+                hour = (hour >> 4) * 10 + (hour & 15);
+                minute = (minute >> 4) * 10 + (minute & 15);
+                second = (second >> 4) * 10 + (second & 15);
+            }
+            // A clock in two halves of twelve hours (bit 1 clear): the top bit of the hour says the afternoon
+            if (mode & 2) == 0 {
+                if (hour & 0x80) != 0 { hour = (hour & 0x7F) + 12; }
+            }
+            if year < 80 { year = year + 2000; } else { year = year + 1900; }
+            var again: i64 = 0;
+            if s0 != second { again = 1; }
+            if again == 0 {
+                if month < 1 || month > 12 || day < 1 || day > 31 { return 0; }
+                if hour > 23 || minute > 59 || second > 59 { return 0; }
+                p_mem_write64(out, year);
+                p_mem_write64(out + 8, month);
+                p_mem_write64(out + 16, day);
+                p_mem_write64(out + 24, hour);
+                p_mem_write64(out + 32, minute);
+                p_mem_write64(out + 40, second);
+                good = 1;
+            }
+        }
+    }
+    return good;
+}
+
+// ─── The calendar ─────────────────────────────────────────────────────────
+
+// Days from 1970-01-01 to a date of the Gregorian calendar (Howard Hinnant's
+// algorithm; every date of it is right, with the days before the first negative)
+fn tm_days(y: i64, m: i64, d: i64) -> i64 {
+    var yy: i64 = y;
+    var mp: i64 = m + 9;
+    if m > 2 {
+        mp = m - 3;
+    } else {
+        yy = yy - 1;
+    }
+    var era: i64 = yy / 400;
+    var yoe: i64 = yy - era * 400;
+    var doy: i64 = (153 * mp + 2) / 5 + d - 1;
+    var doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+// The date of the day `z` counted from 1970-01-01: the year, the month and
+// the day at `out`, as three numbers
+fn tm_civil(z: i64, out: i64) -> void {
+    var zz: i64 = z + 719468;
+    var era: i64 = zz / 146097;
+    var doe: i64 = zz - era * 146097;
+    var yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    var y: i64 = yoe + era * 400;
+    var doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    var mp: i64 = (5 * doy + 2) / 153;
+    var d: i64 = doy - (153 * mp + 2) / 5 + 1;
+    var m: i64 = mp + 3;
+    if mp >= 10 { m = mp - 9; }
+    if m <= 2 { y = y + 1; }
+    p_mem_write64(out, y);
+    p_mem_write64(out + 8, m);
+    p_mem_write64(out + 16, d);
+}
+
+// The time `u` (seconds since 1970) broken down at `out` (56 bytes): year,
+// month, day, hour, minute, second, and the day of the week (0 is Sunday)
+fn tm_split(u: i64, out: i64) -> void {
+    var days: i64 = u / 86400;
+    var s: i64 = u - days * 86400;
+    tm_civil(days, out);
+    p_mem_write64(out + 24, s / 3600);
+    p_mem_write64(out + 32, (s / 60) % 60);
+    p_mem_write64(out + 40, s % 60);
+    p_mem_write64(out + 48, (days + 4) % 7);
+}
+
+// The days of a month
+fn tm_month_days(y: i64, m: i64) -> i64 {
+    if m == 4 || m == 6 || m == 9 || m == 11 { return 30; }
+    if m != 2 { return 31; }
+    if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { return 29; }
+    return 28;
+}
+
+// Whether a time could be now
+pub fn tm_sane(u: i64) -> i64 {
+    if u < TM_FIRST { return 0; }
+    if u >= TM_LAST { return 0; }
+    return 1;
+}
+
+// A number in `digits` figures, zeros in front, at `out + at`: where it ends
+fn tm_num(out: i64, at: i64, value: i64, digits: i64) -> i64 {
+    var div: i64 = 1;
+    var k: i64 = 1;
+    while k < digits {
+        div = div * 10;
+        k = k + 1;
+    }
+    k = 0;
+    while k < digits {
+        p_mem_write8(out + at + k, 48 + (value / div) % 10);
+        div = div / 10;
+        k = k + 1;
+    }
+    return at + digits;
+}
+
+// ─── The time kept ────────────────────────────────────────────────────────
+
+// What the chip says, in seconds since 1970 as it keeps them; -1 when it says no date
+fn tm_chip() -> i64 {
+    if tm_pages() != 0 { return -1; }
+    if tm_rtc(tm_buf + TM_SCR) == 0 { return -1; }
+    var u: i64 = tm_days(p_mem_read64(tm_buf + TM_SCR), p_mem_read64(tm_buf + TM_SCR + 8), p_mem_read64(tm_buf + TM_SCR + 16)) * 86400;
+    u = u + p_mem_read64(tm_buf + TM_SCR + 24) * 3600 + p_mem_read64(tm_buf + TM_SCR + 32) * 60 + p_mem_read64(tm_buf + TM_SCR + 40);
+    return u;
+}
+
+// Now, in seconds since 1970 (UTC): the time as it is kept here; -1 when
+// nothing is known (the chip says no date, and nothing gave the time)
+pub fn tm_unix() -> i64 {
+    if tm_set == 1 {
+        return tm_sec + ((tm_ticks() - tm_tick) & 0xFFFFFFFF) / 1000;
+    }
+    return tm_chip();
+}
+
+// Today as the clock keeps it: YYYYMMDD; 0 when nothing is known
+pub fn tm_today() -> i64 {
+    if tm_pages() != 0 { return 0; }
+    var u: i64 = tm_unix();
+    if u < 0 { return 0; }
+    tm_civil(u / 86400, tm_buf + TM_SCR);
+    return p_mem_read64(tm_buf + TM_SCR) * 10000 + p_mem_read64(tm_buf + TM_SCR + 8) * 100 + p_mem_read64(tm_buf + TM_SCR + 16);
+}
+
+// Whether the clock says a day that could be today
+pub fn tm_sane_now() -> i64 {
+    return tm_sane(tm_unix());
+}
+
+// "YYYY-MM-DD HH:MM:SS" and a 0 at `out` (20 bytes; the caller gives 96: the
+// date is broken down at +32): the time `u`, in the zone `z` (minutes east of
+// UTC). No time: "-------- --:--:--"
+pub fn tm_text_z(out: i64, u: i64, z: i64) -> void {
+    var text: i64 = "-------- --:--:--" as i64;
+    if u < 0 {
+        var i: i64 = 0;
+        while i < 19 {
+            p_mem_write8(out + i, p_mem_read8(text + i));
+            i = i + 1;
+        }
+        p_mem_write8(out + 19, 0);
+        return;
+    }
+    tm_split(u + z * 60, out + 32);
+    var at: i64 = tm_num(out, 0, p_mem_read64(out + 32), 4);
+    p_mem_write8(out + at, 45);
+    at = tm_num(out, at + 1, p_mem_read64(out + 40), 2);
+    p_mem_write8(out + at, 45);
+    at = tm_num(out, at + 1, p_mem_read64(out + 48), 2);
+    p_mem_write8(out + at, 32);
+    at = tm_num(out, at + 1, p_mem_read64(out + 56), 2);
+    p_mem_write8(out + at, 58);
+    at = tm_num(out, at + 1, p_mem_read64(out + 64), 2);
+    p_mem_write8(out + at, 58);
+    at = tm_num(out, at + 1, p_mem_read64(out + 72), 2);
+    p_mem_write8(out + at, 0);
+}
+
+// The time `u` in the zone shown, said on the console (the pages must be there)
+fn tm_say(u: i64) -> void {
+    tm_text_z(tm_buf, u, tm_zone);
+    con_putz(tm_buf);
+}
+
+// The zone `z` (minutes east of UTC) as "UTC+01:00" or "UTC-05:30", said
+fn tm_zone_num_say(z: i64) -> void {
+    con_puts("UTC");
+    if z < 0 {
+        con_putc(45);
+        z = 0 - z;
+    } else {
+        con_putc(43);
+    }
+    if z / 60 < 10 { con_putc(48); }
+    print_dec(z / 60);
+    con_putc(58);
+    if z % 60 < 10 { con_putc(48); }
+    print_dec(z % 60);
+}
+
+// What gave the time kept, and how long ago, said
+fn tm_source_say() -> void {
+    if tm_from == 1 {
+        con_puts("SNTP server ");
+        con_putn(tm_buf + TM_SRC, tm_src_len);
+    } else {
+        if tm_from == 2 {
+            con_puts("the Date line of ");
+            con_putn(tm_buf + TM_SRC, tm_src_len);
+        } else {
+            con_puts("the time typed with clock set");
+        }
+    }
+    // The ticks are counted in milliseconds, in 32 bits
+    var age: i64 = ((tm_ticks() - tm_tick) & 0xFFFFFFFF) / 1000;
+    con_puts(", ");
+    if age < 120 {
+        print_dec(age);
+        if age == 1 { con_puts(" second ago"); } else { con_puts(" seconds ago"); }
+    } else {
+        print_dec(age / 60);
+        con_puts(" minutes ago");
+    }
+}
+
+// The time kept is `u` from now on. `what` says where it is from: 1 an SNTP
+// server, 2 the Date line of a site (whose name, `nlen` characters, is at
+// `name`), 3 typed. Said on the console
+fn tm_keep(u: i64, what: i64, name: i64, nlen: i64) -> void {
+    var before: i64 = tm_unix();
+    var zone_before: i64 = tm_zone;
+    // What the chip says against what was given: the zone the chip keeps, to
+    // a quarter of an hour (only while no zone is known, and from a chip
+    // whose day could be right)
+    if tm_zone_known == 0 && what != 3 {
+        var chip: i64 = tm_chip();
+        if tm_sane(chip) == 1 {
+            var d: i64 = chip - u;
+            var q: i64 = d / 900;
+            var r: i64 = d - q * 900;
+            if r >= 450 { q = q + 1; }
+            if r <= -450 { q = q - 1; }
+            if q >= -56 && q <= 56 {
+                tm_zone = q * 15;
+                tm_zone_known = 1;
+            }
+        }
+    }
+    tm_set = 1;
+    tm_sec = u;
+    tm_tick = tm_ticks();
+    tm_from = what;
+    var i: i64 = 0;
+    while i < nlen && i < 63 {
+        p_mem_write8(tm_buf + TM_SRC + i, p_mem_read8(name + i));
+        i = i + 1;
+    }
+    tm_src_len = i;
+    con_puts("clock: was ");
+    tm_text_z(tm_buf + TM_LINE, before, zone_before);
+    con_putz(tm_buf + TM_LINE);
+    con_puts(", now ");
+    tm_say(u);
+    con_puts(" (");
+    tm_zone_num_say(tm_zone);
+    con_puts("), ");
+    if what == 3 {
+        con_puts("typed");
+    } else {
+        con_puts("from ");
+        con_putn(tm_buf + TM_SRC, tm_src_len);
+        con_puts("; whoever answers is believed, the time is not signed");
+    }
+    con_putc(10);
+}
+
+// The time now as FAT and exFAT keep a file's (4 bytes at `out`: the time,
+// then the date), in the zone `z` (minutes east of UTC): 1 when a source or
+// `clock set` gave the time; 0 when the chip's time is to be used instead
+pub fn tm_stamp_z(out: i64, z: i64) -> i64 {
+    if tm_set == 0 { return 0; }
+    if tm_pages() != 0 { return 0; }
+    tm_split(tm_unix() + z * 60, tm_buf + TM_SCR);
+    var year: i64 = p_mem_read64(tm_buf + TM_SCR);
+    if year < 1980 || year > 2107 { return 0; }
+    var time: i64 = (p_mem_read64(tm_buf + TM_SCR + 24) << 11) | (p_mem_read64(tm_buf + TM_SCR + 32) << 5) | (p_mem_read64(tm_buf + TM_SCR + 40) / 2);
+    var date: i64 = ((year - 1980) << 9) | (p_mem_read64(tm_buf + TM_SCR + 8) << 5) | p_mem_read64(tm_buf + TM_SCR + 16);
+    p_mem_write8(out, time & 0xFF);
+    p_mem_write8(out + 1, (time >> 8) & 0xFF);
+    p_mem_write8(out + 2, date & 0xFF);
+    p_mem_write8(out + 3, (date >> 8) & 0xFF);
+    return 1;
+}
+
+// The same in the zone shown
+pub fn tm_stamp(out: i64) -> i64 {
+    return tm_stamp_z(out, tm_zone);
+}
+
+// ─── SNTP ─────────────────────────────────────────────────────────────────
+
+fn tm_w32(at: i64, v: i64) -> void {
+    p_mem_write8(at, (v >> 24) & 0xFF);
+    p_mem_write8(at + 1, (v >> 16) & 0xFF);
+    p_mem_write8(at + 2, (v >> 8) & 0xFF);
+    p_mem_write8(at + 3, v & 0xFF);
+}
+
+fn tm_r32(at: i64) -> i64 {
+    return (p_mem_read8(at) << 24) | (p_mem_read8(at + 1) << 16) | (p_mem_read8(at + 2) << 8) | p_mem_read8(at + 3);
+}
+
+// The time an SNTP server at `ip` gives (seconds since 1970, UTC): -1 when
+// nothing believable came (three questions, a second and a half apart), -2
+// when the question was not sent at all (the firewall refuses it: `proxy ...
+// only` leaves only the proxy's port). A client of version 4; the answer must
+// be a server's (mode 4) of a stratum of 1 to 15, from the address asked,
+// carrying the mark we sent
+fn tm_sntp(ip: i64) -> i64 {
+    if tm_pages() != 0 { return -1; }
+    if net_ready() != 0 { return -1; }
+    // (as for a question of DNS: the next hop's address is asked for first)
+    if net_resolve(net_next_hop(ip)) == 0 { return -1; }
+    var i: i64 = 0;
+    while i < 64 {
+        p_mem_write8(tm_pkt + i, 0);
+        i = i + 1;
+    }
+    p_mem_write8(tm_pkt, 0x23);
+    // Our mark in the transmit timestamp: a tick count, never 0
+    var mark: i64 = tm_ticks() | 1;
+    tm_w32(tm_pkt + 44, mark);
+    tm_port = tm_port + 1;
+    if tm_port > 54999 { tm_port = 54000; }
+    var u: i64 = -1;
+    var tries: i64 = 0;
+    while tries < 3 && u < 0 {
+        tries = tries + 1;
+        if udp_send(ip, 123, tm_port, tm_pkt, 48) < 0 { return -2; }
+        var start: i64 = tm_ticks();
+        var waiting: i64 = 1;
+        while waiting == 1 && u < 0 {
+            if tm_ticks() - start >= 1500 {
+                waiting = 0;
+            } else {
+                net_poll();
+                var n: i64 = udp_take(tm_port, tm_buf, 1024, tm_pkt + 2048, tm_pkt + 2052);
+                if n >= 48 {
+                    var ok: i64 = 1;
+                    if (p_mem_read8(tm_buf) & 7) != 4 { ok = 0; }
+                    // Stratum 0 is a refusal (the server's text says why): not asked again
+                    if p_mem_read8(tm_buf + 1) == 0 {
+                        ok = 0;
+                        tries = 3;
+                    }
+                    if p_mem_read8(tm_buf + 1) > 15 { ok = 0; }
+                    if p_mem_read32(tm_pkt + 2048) != ip || p_mem_read32(tm_pkt + 2052) != 123 { ok = 0; }
+                    if tm_r32(tm_buf + 24) != 0 || tm_r32(tm_buf + 28) != mark { ok = 0; }
+                    if ok == 1 {
+                        // 1900-01-01, where the protocol counts from, is 2208988800 seconds before 1970
+                        var secs: i64 = tm_r32(tm_buf + 40) - 2208988800;
+                        if tm_sane(secs) == 1 { u = secs; }
+                    }
+                }
+            }
+        }
+    }
+    return u;
+}
+
+// The same, the server given by a name or an address as text
+fn tm_sntp_name(name: i64, len: i64) -> i64 {
+    var ip: i64 = ts_parse_ip(name, len);
+    if ip < 0 {
+        ip = np_resolve(name, len);
+    }
+    if ip < 0 { return -1; }
+    return tm_sntp(ip);
+}
+
+// ─── The Date line of a site ──────────────────────────────────────────────
+
+// The letters of `text` (a literal, `as i64`) copied to `out` up to their 0
+// (which is not copied): how many
+fn tm_lit(out: i64, text: i64) -> i64 {
+    var i: i64 = 0;
+    while p_mem_read8(text + i) != 0 {
+        p_mem_write8(out + i, p_mem_read8(text + i));
+        i = i + 1;
+    }
+    return i;
+}
+
+// Whether the first `n` bytes at `a` are the letters of `text`, their case aside
+fn tm_ieq(a: i64, text: i64, n: i64) -> i64 {
+    var i: i64 = 0;
+    while i < n {
+        var c: i64 = p_mem_read8(a + i);
+        var t: i64 = p_mem_read8(text + i);
+        if c >= 97 && c <= 122 { c = c - 32; }
+        if t >= 97 && t <= 122 { t = t - 32; }
+        if c != t { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// The word that starts at `at + i`, or after the blanks that follow it: where
+// it starts (-1 when there is none before `at + len`); where it ends is
+// written to `end_out`
+fn tm_token(at: i64, len: i64, i: i64, end_out: i64) -> i64 {
+    while i < len && p_mem_read8(at + i) == 32 { i = i + 1; }
+    if i >= len { return -1; }
+    var e: i64 = i;
+    while e < len && p_mem_read8(at + e) != 32 { e = e + 1; }
+    p_mem_write64(end_out, e);
+    return i;
+}
+
+// `n` figures at `at`: their value, or -1 when one is not a figure
+fn tm_atoi(at: i64, n: i64) -> i64 {
+    if n < 1 || n > 4 { return -1; }
+    var v: i64 = 0;
+    var k: i64 = 0;
+    while k < n {
+        var c: i64 = p_mem_read8(at + k);
+        if c < 48 || c > 57 { return -1; }
+        v = v * 10 + c - 48;
+        k = k + 1;
+    }
+    return v;
+}
+
+// The month of its three letters ("Jan" to "Dec", their case aside); 0 when it is none of them
+fn tm_month(at: i64) -> i64 {
+    var names: i64 = "JanFebMarAprMayJunJulAugSepOctNovDec" as i64;
+    var m: i64 = 0;
+    while m < 12 {
+        if tm_ieq(at, names + m * 3, 3) == 1 { return m + 1; }
+        m = m + 1;
+    }
+    return 0;
+}
+
+// The time in a Date line ("Date: Sun, 07 Dec 2026 21:30:00 GMT"): seconds
+// since 1970 (UTC), or -1 when the line is not of that form (the zone must be
+// GMT or UTC)
+fn tm_http_time(at: i64, len: i64) -> i64 {
+    var end: i64 = tm_buf + TM_SCR + 48;
+    var s: i64 = tm_token(at, len, 5, end);
+    if s < 0 { return -1; }
+    // The day of the week is not checked
+    s = tm_token(at, len, p_mem_read64(end), end);
+    if s < 0 { return -1; }
+    var day: i64 = tm_atoi(at + s, p_mem_read64(end) - s);
+    s = tm_token(at, len, p_mem_read64(end), end);
+    if s < 0 { return -1; }
+    if p_mem_read64(end) - s < 3 { return -1; }
+    var month: i64 = tm_month(at + s);
+    s = tm_token(at, len, p_mem_read64(end), end);
+    if s < 0 { return -1; }
+    var year: i64 = tm_atoi(at + s, 4);
+    s = tm_token(at, len, p_mem_read64(end), end);
+    if s < 0 { return -1; }
+    if p_mem_read64(end) - s < 8 { return -1; }
+    var hour: i64 = tm_atoi(at + s, 2);
+    var minute: i64 = tm_atoi(at + s + 3, 2);
+    var second: i64 = tm_atoi(at + s + 6, 2);
+    if p_mem_read8(at + s + 2) != 58 || p_mem_read8(at + s + 5) != 58 { return -1; }
+    s = tm_token(at, len, p_mem_read64(end), end);
+    if s < 0 { return -1; }
+    var gmt: i64 = "GMT" as i64;
+    var utc: i64 = "UTC" as i64;
+    if tm_ieq(at + s, gmt, 3) == 0 && tm_ieq(at + s, utc, 3) == 0 { return -1; }
+    if day < 1 || month < 1 || year < 0 || hour < 0 || minute < 0 || second < 0 { return -1; }
+    if day > tm_month_days(year, month) || hour > 23 || minute > 59 || second > 59 { return -1; }
+    return tm_days(year, month, day) * 86400 + hour * 3600 + minute * 60 + second;
+}
+
+// An address as text (four numbers and dots) at `out`: how many characters
+fn tm_ip_text(out: i64, ip: i64) -> i64 {
+    tm_w32(tm_buf + TM_SCR, ip);
+    var at: i64 = 0;
+    var k: i64 = 0;
+    while k < 4 {
+        if k > 0 {
+            p_mem_write8(out + at, 46);
+            at = at + 1;
+        }
+        var v: i64 = p_mem_read8(tm_buf + TM_SCR + k);
+        if v >= 100 {
+            p_mem_write8(out + at, 48 + v / 100);
+            at = at + 1;
+        }
+        if v >= 10 {
+            p_mem_write8(out + at, 48 + (v / 10) % 10);
+            at = at + 1;
+        }
+        p_mem_write8(out + at, 48 + v % 10);
+        at = at + 1;
+        k = k + 1;
+    }
+    return at;
+}
+
+// The time in the Date line of what the site answers over HTTP (a HEAD of its
+// root, port 80; through the proxy when one is set): seconds since 1970, or -1
+fn tm_http_date(host: i64, hlen: i64, ip: i64) -> i64 {
+    if tm_pages() != 0 { return -1; }
+    var at: i64 = tm_lit(tm_buf, "HEAD / HTTP/1.1\r\nHost: " as i64);
+    if hlen > 0 {
+        var i: i64 = 0;
+        while i < hlen && i < 200 {
+            p_mem_write8(tm_buf + at + i, p_mem_read8(host + i));
+            i = i + 1;
+        }
+        at = at + i;
+    } else {
+        at = at + tm_ip_text(tm_buf + at, ip);
+    }
+    var tail: i64 = "\r\nUser-Agent: FidesOS/1.0\r\nConnection: close\r\n\r\n" as i64;
+    var req_len: i64 = at + tm_lit(tm_buf + at, tail);
+    // A site by its name, with no proxy: its address is asked for here
+    var a: i64 = ip;
+    if a < 0 && hlen > 0 && sp_on() == 0 {
+        a = np_resolve(host, hlen);
+        if a < 0 { return -1; }
+    }
+    if net_ready() != 0 { return -1; }
+    var sid: i64 = sp_connect(host, hlen, a, 80);
+    if sid < 0 { return -1; }
+    var u: i64 = -1;
+    if ts_send(sid, tm_buf, req_len) == req_len {
+        var go: i64 = 1;
+        var first: i64 = 1;
+        var date: i64 = "Date:" as i64;
+        while go == 1 {
+            var n: i64 = ts_read_line(sid, tm_buf + TM_LINE, 512, 5000);
+            if n <= 0 {
+                // The end of the lines, or of the stream: no Date line came
+                go = 0;
+            } else {
+                if first == 1 {
+                    // The line of the status
+                    first = 0;
+                } else {
+                    if tm_ieq(tm_buf + TM_LINE, date, 5) == 1 {
+                        u = tm_http_time(tm_buf + TM_LINE, n);
+                        go = 0;
+                    }
+                }
+            }
+        }
+    }
+    ts_close(sid);
+    return u;
+}
+
+// ─── Before a certificate is read ─────────────────────────────────────────
+
+// The clock must say a day that could be today before a certificate's dates
+// are read. 1 when it does. When it does not, the time is asked for — from
+// the SNTP server last named (never while a proxy is set: UDP does not go
+// through one), then from the Date line of the site (by its name, `hlen`
+// characters, or its address) over plain HTTP, through the proxy when one is
+// set — and what was done is said on the console. 0 when nothing gave the time
+pub fn tm_ensure(host: i64, hlen: i64, ip: i64) -> i64 {
+    var u: i64 = tm_unix();
+    if tm_sane(u) == 1 { return 1; }
+    if tm_pages() != 0 { return 0; }
+    con_puts("clock: the machine's clock chip says ");
+    if u < 0 {
+        con_puts("no date");
+    } else {
+        tm_say(u);
+    }
+    con_puts(": the time is asked for\n");
+    if tm_srv_len > 0 && sp_on() == 0 {
+        con_puts("  from SNTP server ");
+        con_putn(tm_buf + TM_SRV, tm_srv_len);
+        con_puts("...\n");
+        u = tm_sntp_name(tm_buf + TM_SRV, tm_srv_len);
+        if tm_sane(u) == 1 {
+            tm_keep(u, 1, tm_buf + TM_SRV, tm_srv_len);
+            return 1;
+        }
+    }
+    con_puts("  from the Date line of ");
+    var name: i64 = host;
+    var nlen: i64 = hlen;
+    if hlen > 0 {
+        con_putn(host, hlen);
+    } else {
+        // A site known by its address: its text is what is kept as the
+        // source (not in the line's place, which the answer overwrites)
+        name = tm_buf + TM_SCR + 64;
+        nlen = tm_ip_text(name, ip);
+        con_putn(name, nlen);
+    }
+    con_puts(" over HTTP...\n");
+    u = tm_http_date(host, hlen, ip);
+    if tm_sane(u) == 1 {
+        tm_keep(u, 2, name, nlen);
+        return 1;
+    }
+    con_puts("clock: nothing gave the time, and a certificate's dates cannot be checked\n");
+    con_puts("       against a clock that says that: the connection is not made.\n");
+    con_puts("       `ntp <server>` asks a time server; `clock set YYYY-MM-DD HH:MM:SS` takes the time by hand.\n");
+    return 0;
+}
+
+// The clock's day, said: for a certificate that failed its dates
+pub fn tm_note() -> void {
+    var u: i64 = tm_unix();
+    con_puts("       (the clock says ");
+    if u < 0 || tm_pages() != 0 {
+        con_puts("no date");
+    } else {
+        tm_say(u);
+        con_puts(", ");
+        if tm_set == 1 {
+            con_puts("from ");
+            tm_source_say();
+        } else {
+            con_puts("as the machine's clock chip says it, not checked against any source");
+        }
+    }
+    con_puts(")\n       `ntp <server>` asks a time server for the time; `clock set YYYY-MM-DD HH:MM:SS` takes it by hand.\n");
+}
+
+// ─── What the shell shows ─────────────────────────────────────────────────
+
+// "HH:MM:SS" now, in the zone shown, said ("--:--:--" when nothing is known)
+pub fn tm_show_time() -> void {
+    var u: i64 = tm_unix();
+    if u < 0 || tm_pages() != 0 {
+        con_puts("--:--:--");
+        return;
+    }
+    tm_split(u + tm_zone * 60, tm_buf + TM_SCR);
+    var hour: i64 = p_mem_read64(tm_buf + TM_SCR + 24);
+    var minute: i64 = p_mem_read64(tm_buf + TM_SCR + 32);
+    var second: i64 = p_mem_read64(tm_buf + TM_SCR + 40);
+    if hour < 10 { con_putc(48); }
+    print_dec(hour);
+    con_putc(58);
+    if minute < 10 { con_putc(48); }
+    print_dec(minute);
+    con_putc(58);
+    if second < 10 { con_putc(48); }
+    print_dec(second);
+}
+
+// "YYYY-MM-DD" now, in the zone shown, said ("----------" when nothing is known)
+pub fn tm_show_date() -> void {
+    var u: i64 = tm_unix();
+    if u < 0 || tm_pages() != 0 {
+        con_puts("----------");
+        return;
+    }
+    tm_split(u + tm_zone * 60, tm_buf + TM_SCR);
+    var year: i64 = p_mem_read64(tm_buf + TM_SCR);
+    var month: i64 = p_mem_read64(tm_buf + TM_SCR + 8);
+    var day: i64 = p_mem_read64(tm_buf + TM_SCR + 16);
+    print_dec(year);
+    con_putc(45);
+    if month < 10 { con_putc(48); }
+    print_dec(month);
+    con_putc(45);
+    if day < 10 { con_putc(48); }
+    print_dec(day);
+}
+
+// ─── The commands ─────────────────────────────────────────────────────────
+
+// `n` figures typed at INPUT_BUF_ADDR + i, the blanks before them skipped:
+// their value, or -1; where they end is written to TM_NX
+fn tm_figures(input_len: i64, i: i64, n: i64) -> i64 {
+    while i < input_len && input_get(i) == 32 { i = i + 1; }
+    var v: i64 = 0;
+    var k: i64 = 0;
+    while k < n {
+        if i >= input_len { return -1; }
+        var c: i64 = input_get(i);
+        if c < 48 || c > 57 { return -1; }
+        v = v * 10 + c - 48;
+        i = i + 1;
+        k = k + 1;
+    }
+    p_mem_write64(tm_buf + TM_NX, i);
+    return v;
+}
+
+// Whether the next character typed is `c` (the blanks before it skipped): 0,
+// or -1; where it ends is written to TM_NX
+fn tm_punct(input_len: i64, i: i64, c: i64) -> i64 {
+    while i < input_len && input_get(i) == 32 { i = i + 1; }
+    if i >= input_len || input_get(i) != c { return -1; }
+    p_mem_write64(tm_buf + TM_NX, i + 1);
+    return 0;
+}
+
+// Whether nothing but blanks follow
+fn tm_end(input_len: i64, i: i64) -> i64 {
+    while i < input_len && input_get(i) == 32 { i = i + 1; }
+    if i == input_len { return 1; }
+    return 0;
+}
+
+// "clock set YYYY-MM-DD HH:MM:SS", the figures starting at `at`: the time as
+// it is shown in the zone set (UTC until the zone is known)
+fn tm_cmd_set(input_len: i64, at: i64) -> void {
+    con_putc(10);
+    var y: i64 = tm_figures(input_len, at, 4);
+    if y >= 0 && tm_punct(input_len, p_mem_read64(tm_buf + TM_NX), 45) == 0 {
+        var month: i64 = tm_figures(input_len, p_mem_read64(tm_buf + TM_NX), 2);
+        if month >= 0 && tm_punct(input_len, p_mem_read64(tm_buf + TM_NX), 45) == 0 {
+            var day: i64 = tm_figures(input_len, p_mem_read64(tm_buf + TM_NX), 2);
+            if day >= 0 {
+                var hour: i64 = tm_figures(input_len, p_mem_read64(tm_buf + TM_NX), 2);
+                if hour >= 0 && tm_punct(input_len, p_mem_read64(tm_buf + TM_NX), 58) == 0 {
+                    var minute: i64 = tm_figures(input_len, p_mem_read64(tm_buf + TM_NX), 2);
+                    if minute >= 0 && tm_punct(input_len, p_mem_read64(tm_buf + TM_NX), 58) == 0 {
+                        var second: i64 = tm_figures(input_len, p_mem_read64(tm_buf + TM_NX), 2);
+                        if second >= 0 && tm_end(input_len, p_mem_read64(tm_buf + TM_NX)) == 1 {
+                            if month < 1 || month > 12 || day < 1 || day > tm_month_days(y, month) || hour > 23 || minute > 59 || second > 59 {
+                                con_puts("clock set: that is not a time of the calendar\n");
+                                return;
+                            }
+                            var u: i64 = tm_days(y, month, day) * 86400 + hour * 3600 + minute * 60 + second - tm_zone * 60;
+                            if tm_sane(u) == 0 {
+                                con_puts("clock set: that day cannot be today (a day of 2024 to 2099 only)\n");
+                                return;
+                            }
+                            // The zone stays as it is shown: it is not learned from the chip afterwards
+                            tm_zone_known = 1;
+                            tm_keep(u, 3, 0, 0);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    con_puts("clock set YYYY-MM-DD HH:MM:SS: the time by hand, in the zone shown (clock)\n");
+}
+
+// "clock zone +HH:MM" or "clock zone -HH:MM", the sign at `at`
+fn tm_cmd_zone(input_len: i64, at: i64) -> void {
+    con_putc(10);
+    var i: i64 = at;
+    while i < input_len && input_get(i) == 32 { i = i + 1; }
+    var sign: i64 = 1;
+    if i < input_len {
+        if input_get(i) == 45 {
+            sign = 0 - 1;
+            i = i + 1;
+        } else {
+            if input_get(i) == 43 { i = i + 1; }
+        }
+    }
+    var hour: i64 = tm_figures(input_len, i, 2);
+    if hour >= 0 && tm_punct(input_len, p_mem_read64(tm_buf + TM_NX), 58) == 0 {
+        var minute: i64 = tm_figures(input_len, p_mem_read64(tm_buf + TM_NX), 2);
+        if minute >= 0 && tm_end(input_len, p_mem_read64(tm_buf + TM_NX)) == 1 {
+            if minute > 59 || hour * 60 + minute > 840 {
+                con_puts("clock zone: a zone is at most fourteen hours from UTC\n");
+                return;
+            }
+            tm_zone = sign * (hour * 60 + minute);
+            tm_zone_known = 1;
+            con_puts("clock: shown as ");
+            tm_zone_num_say(tm_zone);
+            con_puts(" from now");
+            if tm_unix() >= 0 {
+                con_puts(": ");
+                tm_say(tm_unix());
+            }
+            con_putc(10);
+            return;
+        }
+    }
+    con_puts("clock zone +HH:MM (or -HH:MM): the zone the time is shown in\n");
+}
+
+// What the clock says, for `clock`
+fn tm_show() -> void {
+    var u: i64 = tm_unix();
+    if u < 0 {
+        con_puts("clock: no time is known: the machine's clock chip says no date, and nothing gave the time\n");
+    } else {
+        con_puts("clock: ");
+        tm_say(u);
+        con_puts(" (");
+        tm_zone_num_say(tm_zone);
+        con_puts("), ");
+        if tm_set == 1 {
+            con_puts("from ");
+            tm_source_say();
+        } else {
+            con_puts("as the machine's clock chip says it, not checked against any source");
+        }
+        con_putc(10);
+    }
+    if tm_sane(u) == 0 {
+        con_puts("       That day cannot be today: a certificate's dates cannot be checked against it.\n");
+        con_puts("       `ntp <server>` asks a time server for the time; `clock set YYYY-MM-DD HH:MM:SS` takes it by hand.\n");
+    }
+}
+
+// "clock", "clock set ...", "clock zone ..."
+pub fn tm_cmd_clock(input_len: i64) -> void {
+    if tm_pages() != 0 {
+        con_putc(10);
+        con_puts("clock: no page could be had\n");
+        return;
+    }
+    // What follows "clock": a blank and a word, or nothing
+    var i: i64 = 5;
+    while i < input_len && input_get(i) == 32 { i = i + 1; }
+    if i >= input_len {
+        con_putc(10);
+        tm_show();
+        return;
+    }
+    // "set" followed by a blank
+    if input_get(i) == 115 && input_get(i + 1) == 101 && input_get(i + 2) == 116 && input_get(i + 3) == 32 {
+        tm_cmd_set(input_len, i + 3);
+        return;
+    }
+    // "zone" followed by a blank
+    if input_get(i) == 122 && input_get(i + 1) == 111 && input_get(i + 2) == 110 && input_get(i + 3) == 101 && input_get(i + 4) == 32 {
+        tm_cmd_zone(input_len, i + 4);
+        return;
+    }
+    con_putc(10);
+    con_puts("clock [set YYYY-MM-DD HH:MM:SS | zone +HH:MM]\n");
+}
+
+// "ntp <server>": the time from an SNTP time server, and the clock set to it
+pub fn tm_cmd_ntp(input_len: i64) -> void {
+    con_putc(10);
+    if tm_pages() != 0 {
+        con_puts("ntp: no page could be had for the question\n");
+        return;
+    }
+    var at: i64 = 3;
+    while at < input_len && input_get(at) == 32 { at = at + 1; }
+    var len: i64 = input_len - at;
+    // The name ends before a last dot (a full name is written with one)
+    while len > 0 && (input_get(at + len - 1) == 32 || input_get(at + len - 1) == 46) {
+        len = len - 1;
+    }
+    if len > 0 {
+        if len > 63 {
+            con_puts("ntp: the server's name is too long (63 characters at most)\n");
+            return;
+        }
+        var i: i64 = 0;
+        while i < len {
+            p_mem_write8(tm_buf + TM_SRV + i, input_get(at + i));
+            i = i + 1;
+        }
+        tm_srv_len = len;
+    }
+    if tm_srv_len == 0 {
+        con_puts("ntp <server>: the time from an SNTP time server, and the clock set to it\n");
+        con_puts("       (ntp pool.ntp.org, or ntp 192.168.1.1; the server named is asked again\n");
+        con_puts("       when a connection needs the time)\n");
+        return;
+    }
+    con_puts("ntp: asking ");
+    con_putn(tm_buf + TM_SRV, tm_srv_len);
+    con_puts(" (SNTP over UDP, port 123)...\n");
+    var u: i64 = tm_sntp_name(tm_buf + TM_SRV, tm_srv_len);
+    if u == -2 {
+        con_puts("ntp: the question to ");
+        con_putn(tm_buf + TM_SRV, tm_srv_len);
+        con_puts(" was not sent: the firewall or a proxy set to `only` refuses it\n");
+        return;
+    }
+    if tm_sane(u) == 0 {
+        con_puts("ntp: no believable answer from ");
+        con_putn(tm_buf + TM_SRV, tm_srv_len);
+        con_puts(" (three questions were sent: is the address right, and is UDP\n");
+        con_puts("     port 123 let out? `proxy ... only` keeps everything but the proxy in)\n");
+        return;
+    }
+    tm_keep(u, 1, tm_buf + TM_SRV, tm_srv_len);
+}

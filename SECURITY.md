@@ -1,6 +1,6 @@
 # Security policy
 
-State on December 1, 2026.
+State on December 7, 2026.
 
 ## Supported versions
 
@@ -28,8 +28,20 @@ These are known and written down, not faults to report:
 - the names that promise more than the code (the threat model's list, and the
   command reference's);
 - kernel modules not isolated from one another;
-- Secure Boot off, an unsigned loader and kernel;
-- anything that needs physical access to a running machine.
+- Secure Boot on an unsigned stick, or `STARTUP.TXT` on a signed stick (with
+  `EFISIGN`, the loader and `kernel.bin` are signed and verified in QEMU, not
+  yet tried on real hardware);
+- anything that needs physical access to a running machine;
+- a time server or a site's Date line that lies (the time is not signed): it can make a certificate that
+  was valid on another day pass, not make one; a clock that says nothing fails a certificate's dates since
+  December 7, 2026;
+- a page, a style sheet, an HTTP answer or a TLS handshake that makes the kernel
+  fault: the browser's readers and the network stack run in kernel space, and a
+  fault in one ends the machine. Since December 7, 2026 their readers are put under
+  changed bytes by `fuzzread` (pages, style sheets, deflated streams, frames, TCP
+  segments, certificates, a program's segments, PNG and JPEG images; three faults
+  found are repaired). Not yet under changed bytes: the TLS handshake, HTTP
+  headers, the sound decoders.
 
 ## How to report
 

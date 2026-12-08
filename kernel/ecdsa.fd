@@ -1,0 +1,453 @@
+// kernel/ecdsa.fd — ECDSA signature verification for NIST P-256 and P-384
+//
+// Unified Montgomery 16-bit-limb Jacobian verifier (a = -3 mod p for both
+// secp256r1 and secp384r1), built on bignum.fd's Montgomery multiplier.
+//
+// Exports:
+//   ecdsa_verify(curve, pub, pub_len, digest, dlen, der_sig, slen) -> i64
+//     curve: 1 = P-256 (secp256r1, 65-byte uncompressed pubkey)
+//            2 = P-384 (secp384r1, 97-byte uncompressed pubkey)
+//     returns 1 if valid, 0 if invalid.
+
+module ecdsa;
+
+use bignum;
+use crypt;
+use vm;
+
+// Two allocated pool pages (8 KB) hold all field/curve parameters, points, and scratch.
+// Every slot is 64 bytes (fits up to 32 limbs = 512 bits; P-384 uses 24 limbs = 48 B).
+var ec_m: i64 = 0;
+var ec_L: i64 = 16;          // current limb count: 16 (P-256) or 24 (P-384)
+var ec_ninv: i64 = 0;        // -p^-1 mod 2^16
+var ec_ninv_n: i64 = 0;      // -n^-1 mod 2^16
+
+// Offsets inside ec_m (each slot 64 bytes unless noted):
+const EC_P: i64 = 0;         // prime p (limbs)
+const EC_N: i64 = 64;        // order n (limbs)
+const EC_B: i64 = 128;       // curve b in Montgomery form
+const EC_MMP: i64 = 192;     // R - p
+const EC_MMN: i64 = 256;     // R - n
+const EC_R2P: i64 = 320;     // R^2 mod p
+const EC_R2N: i64 = 384;     // R^2 mod n
+const EC_ONE: i64 = 448;     // 1 (normal)
+const EC_ONEM: i64 = 512;    // 1 in Montgomery form (R mod p)
+const EC_PM2: i64 = 576;     // p - 2 (big-endian bytes, 48 B)
+const EC_NM2: i64 = 640;     // n - 2 (big-endian bytes, 48 B)
+
+// Points (each 3 * 64 = 192 bytes: X, Y, Z)
+const EC_G: i64 = 768;       // base point G (Mont)
+const EC_Q: i64 = 960;       // public key Q (Mont)
+const EC_GQ: i64 = 1152;     // G + Q (Mont)
+const EC_ACC: i64 = 1344;    // accumulator point (Mont)
+const EC_TMPP: i64 = 1536;   // temp point (Mont)
+
+// Scalars & intermediates (64 B each)
+const EC_R: i64 = 1728;      // sig r (limbs)
+const EC_S: i64 = 1792;      // sig s (limbs)
+const EC_Z: i64 = 1856;      // hash z (limbs)
+const EC_W: i64 = 1920;      // s^-1 mod n (limbs)
+const EC_U1: i64 = 1984;     // z*w mod n (limbs)
+const EC_U2: i64 = 2048;     // r*w mod n (limbs)
+const EC_BYTES: i64 = 2112;  // 128 B byte scratch
+
+// Scratch slots for field & point arithmetic (16 slots of 64 B = 1024 B)
+const EC_T0: i64 = 2304;
+const EC_T1: i64 = 2368;
+const EC_T2: i64 = 2432;
+const EC_T3: i64 = 2496;
+const EC_T4: i64 = 2560;
+const EC_T5: i64 = 2624;
+const EC_T6: i64 = 2688;
+const EC_T7: i64 = 2752;
+const EC_T8: i64 = 2816;
+const EC_T9: i64 = 2880;
+const EC_T10: i64 = 2944;
+const EC_T11: i64 = 3008;
+const EC_MT: i64 = 3072;     // 128 B scratch for bn_mont
+const EC_POW: i64 = 3200;    // 1024 B scratch for bn_pow (needs 14*24+6 = 342 B)
+
+fn ec_ready() -> i64 {
+    if ec_m != 0 { return 0; }
+    ec_m = vm_alloc_pages(2);
+    if ec_m == 0 { return -1; }
+    cr_zero(ec_m, 8192);
+    return 0;
+}
+
+fn ec_hex(c: i64) -> i64 {
+    if c >= 97 { return c - 87; }
+    if c >= 65 { return c - 55; }
+    return c - 48;
+}
+
+fn ec_load_hex_bytes(hex: i64, nbytes: i64, dst: i64) -> void {
+    var i: i64 = 0;
+    while i < nbytes {
+        p_mem_write8(dst + i, (ec_hex(p_mem_read8(hex + i * 2)) << 4) | ec_hex(p_mem_read8(hex + i * 2 + 1)));
+        i = i + 1;
+    }
+}
+
+fn ec_load_hex_limbs(hex: i64, nbytes: i64, dst: i64) -> void {
+    ec_load_hex_bytes(hex, nbytes, ec_m + EC_BYTES);
+    bn_zero(dst, ec_L);
+    bn_from_be(ec_m + EC_BYTES, nbytes, dst);
+}
+
+fn ec_is_zero(a: i64) -> i64 {
+    var i: i64 = 0;
+    while i < ec_L {
+        if p_mem_read16(a + i * 2) != 0 { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn ec_eq(a: i64, b: i64) -> i64 {
+    var i: i64 = 0;
+    while i < ec_L {
+        if p_mem_read16(a + i * 2) != p_mem_read16(b + i * 2) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Compute R^2 mod m where R = 2^(16*L)
+fn ec_compute_r2(m: i64, mm: i64, out: i64) -> void {
+    bn_zero(out, ec_L);
+    p_mem_write16(out, 1);
+    var i: i64 = 0;
+    var total: i64 = 32 * ec_L;
+    while i < total {
+        bn_dbl(out, m, mm, ec_L);
+        i = i + 1;
+    }
+}
+
+// Field operations mod p (Montgomery form)
+fn ec_fmul(a: i64, b: i64, out: i64) -> void {
+    bn_mont(a, b, ec_m + EC_P, ec_L, ec_ninv, out, ec_m + EC_MT);
+}
+
+fn ec_to_m(a: i64, out: i64) -> void {
+    bn_mont(a, ec_m + EC_R2P, ec_m + EC_P, ec_L, ec_ninv, out, ec_m + EC_MT);
+}
+
+fn ec_from_m(a: i64, out: i64) -> void {
+    bn_mont(a, ec_m + EC_ONE, ec_m + EC_P, ec_L, ec_ninv, out, ec_m + EC_MT);
+}
+
+fn ec_fadd(a: i64, b: i64, out: i64) -> void {
+    var c: i64 = 0;
+    var i: i64 = 0;
+    while i < ec_L {
+        var s: i64 = p_mem_read16(a + i * 2) + p_mem_read16(b + i * 2) + c;
+        p_mem_write16(out + i * 2, s & 0xFFFF);
+        c = s >> 16;
+        i = i + 1;
+    }
+    if c == 1 {
+        bn_add(out, ec_m + EC_MMP, ec_L);
+    } else if bn_ge(out, ec_m + EC_P, ec_L) == 1 {
+        bn_sub(out, ec_m + EC_P, ec_L);
+    }
+}
+
+fn ec_fsub(a: i64, b: i64, out: i64) -> void {
+    if bn_ge(a, b, ec_L) == 1 {
+        bn_copy(a, out, ec_L);
+        bn_sub(out, b, ec_L);
+    } else {
+        // out = a + (p - b)
+        var tmp: i64 = ec_m + EC_T11;
+        bn_copy(ec_m + EC_P, tmp, ec_L);
+        bn_sub(tmp, b, ec_L);
+        ec_fadd(a, tmp, out);
+    }
+}
+
+fn ec_pt_copy(src: i64, dst: i64) -> void {
+    bn_copy(src, dst, ec_L);
+    bn_copy(src + 64, dst + 64, ec_L);
+    bn_copy(src + 128, dst + 128, ec_L);
+}
+
+fn ec_pt_inf(dst: i64) -> void {
+    bn_zero(dst, ec_L);
+    bn_copy(ec_m + EC_ONEM, dst + 64, ec_L);
+    bn_zero(dst + 128, ec_L);
+}
+
+// Jacobian point doubling (a = -3 mod p): dst = 2 * src (dst may alias src)
+fn ec_pt_dbl(src: i64, dst: i64) -> void {
+    var X1: i64 = src; var Y1: i64 = src + 64; var Z1: i64 = src + 128;
+    if ec_is_zero(Z1) == 1 || ec_is_zero(Y1) == 1 {
+        ec_pt_inf(dst);
+        return;
+    }
+    var delta: i64 = ec_m + EC_T0;
+    var gamma: i64 = ec_m + EC_T1;
+    var beta: i64 = ec_m + EC_T2;
+    var alpha: i64 = ec_m + EC_T3;
+    var t4: i64 = ec_m + EC_T4;
+    var t5: i64 = ec_m + EC_T5;
+    var b4: i64 = ec_m + EC_T6;
+    var X3: i64 = ec_m + EC_T7;
+    var Y3: i64 = ec_m + EC_T8;
+    var Z3: i64 = ec_m + EC_T9;
+
+    ec_fmul(Z1, Z1, delta);                 // delta = Z1^2
+    ec_fmul(Y1, Y1, gamma);                 // gamma = Y1^2
+    ec_fmul(X1, gamma, beta);               // beta = X1 * gamma
+    ec_fsub(X1, delta, t4);                 // X1 - delta
+    ec_fadd(X1, delta, t5);                 // X1 + delta
+    ec_fmul(t4, t5, t4);                    // (X1 - delta)(X1 + delta)
+    ec_fadd(t4, t4, t5);
+    ec_fadd(t5, t4, alpha);                 // alpha = 3*(X1^2 - Z1^4)
+    ec_fadd(beta, beta, t4);                // 2*beta
+    ec_fadd(t4, t4, b4);                    // 4*beta
+    ec_fadd(b4, b4, t5);                    // 8*beta
+    ec_fmul(alpha, alpha, t4);              // alpha^2
+    ec_fsub(t4, t5, X3);                    // X3 = alpha^2 - 8*beta
+    ec_fadd(Y1, Z1, t4);
+    ec_fmul(t4, t4, t5);                    // (Y1 + Z1)^2
+    ec_fsub(t5, gamma, t4);
+    ec_fsub(t4, delta, Z3);                 // Z3 = 2*Y1*Z1
+    ec_fsub(b4, X3, t4);
+    ec_fmul(alpha, t4, t5);                 // alpha*(4*beta - X3)
+    ec_fmul(gamma, gamma, t4);              // gamma^2
+    ec_fadd(t4, t4, t4);
+    ec_fadd(t4, t4, t4);
+    ec_fadd(t4, t4, t4);                    // 8*gamma^2
+    ec_fsub(t5, t4, Y3);
+
+    bn_copy(X3, dst, ec_L);
+    bn_copy(Y3, dst + 64, ec_L);
+    bn_copy(Z3, dst + 128, ec_L);
+}
+
+// Jacobian point addition: dst = p1 + p2 (dst may alias p1 or p2)
+fn ec_pt_add(p1: i64, p2: i64, dst: i64) -> void {
+    var X1: i64 = p1; var Y1: i64 = p1 + 64; var Z1: i64 = p1 + 128;
+    var X2: i64 = p2; var Y2: i64 = p2 + 64; var Z2: i64 = p2 + 128;
+    if ec_is_zero(Z1) == 1 { ec_pt_copy(p2, dst); return; }
+    if ec_is_zero(Z2) == 1 { ec_pt_copy(p1, dst); return; }
+
+    var Z1Z1: i64 = ec_m + EC_T0;
+    var Z2Z2: i64 = ec_m + EC_T1;
+    var U1: i64 = ec_m + EC_T2;
+    var U2: i64 = ec_m + EC_T3;
+    var S1: i64 = ec_m + EC_T4;
+    var S2: i64 = ec_m + EC_T5;
+    var H: i64 = ec_m + EC_T6;
+    var R: i64 = ec_m + EC_T7;
+    var HH: i64 = ec_m + EC_T8;
+    var HHH: i64 = ec_m + EC_T9;
+    var V: i64 = ec_m + EC_T10;
+
+    ec_fmul(Z1, Z1, Z1Z1);
+    ec_fmul(Z2, Z2, Z2Z2);
+    ec_fmul(X1, Z2Z2, U1);
+    ec_fmul(X2, Z1Z1, U2);
+    ec_fmul(Z2, Z2Z2, H);
+    ec_fmul(Y1, H, S1);
+    ec_fmul(Z1, Z1Z1, H);
+    ec_fmul(Y2, H, S2);
+    ec_fsub(U2, U1, H);
+    ec_fsub(S2, S1, R);
+    if ec_is_zero(H) == 1 {
+        if ec_is_zero(R) == 1 {
+            ec_pt_dbl(p1, dst);
+        } else {
+            ec_pt_inf(dst);
+        }
+        return;
+    }
+    ec_fmul(H, H, HH);
+    ec_fmul(H, HH, HHH);
+    ec_fmul(U1, HH, V);
+
+    // X3 = R^2 - HHH - 2*V (use Z1Z1 as X3, Z2Z2 as Y3, U2 as Z3)
+    ec_fmul(R, R, Z1Z1);
+    ec_fsub(Z1Z1, HHH, Z1Z1);
+    ec_fadd(V, V, U1);
+    ec_fsub(Z1Z1, U1, Z1Z1);
+
+    // Y3 = R*(V - X3) - S1*HHH
+    ec_fsub(V, Z1Z1, U1);
+    ec_fmul(R, U1, Z2Z2);
+    ec_fmul(S1, HHH, U1);
+    ec_fsub(Z2Z2, U1, Z2Z2);
+
+    // Z3 = Z1 * Z2 * H
+    ec_fmul(Z1, Z2, U1);
+    ec_fmul(U1, H, U2);
+
+    bn_copy(Z1Z1, dst, ec_L);
+    bn_copy(Z2Z2, dst + 64, ec_L);
+    bn_copy(U2, dst + 128, ec_L);
+}
+
+// Load curve parameters into ec_m: curve 1 = P-256, curve 2 = P-384
+fn ec_setup(curve: i64) -> i64 {
+    if ec_ready() != 0 { return -1; }
+    var clen: i64 = 32;
+    if curve == 1 {
+        ec_L = 16; clen = 32;
+        ec_load_hex_limbs("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff" as i64, 32, ec_m + EC_P);
+        ec_load_hex_limbs("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551" as i64, 32, ec_m + EC_N);
+        ec_load_hex_bytes("ffffffff00000001000000000000000000000000fffffffffffffffffffffffd" as i64, 32, ec_m + EC_PM2);
+        ec_load_hex_bytes("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254f" as i64, 32, ec_m + EC_NM2);
+        ec_load_hex_limbs("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b" as i64, 32, ec_m + EC_B);
+        ec_load_hex_limbs("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296" as i64, 32, ec_m + EC_G);
+        ec_load_hex_limbs("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5" as i64, 32, ec_m + EC_G + 64);
+    } else if curve == 2 {
+        ec_L = 24; clen = 48;
+        ec_load_hex_limbs("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff" as i64, 48, ec_m + EC_P);
+        ec_load_hex_limbs("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973" as i64, 48, ec_m + EC_N);
+        ec_load_hex_bytes("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000fffffffd" as i64, 48, ec_m + EC_PM2);
+        ec_load_hex_bytes("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52971" as i64, 48, ec_m + EC_NM2);
+        ec_load_hex_limbs("b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef" as i64, 48, ec_m + EC_B);
+        ec_load_hex_limbs("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7" as i64, 48, ec_m + EC_G);
+        ec_load_hex_limbs("3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f" as i64, 48, ec_m + EC_G + 64);
+    } else {
+        return -1;
+    }
+    ec_ninv = bn_ninv(ec_m + EC_P);
+    ec_ninv_n = bn_ninv(ec_m + EC_N);
+    bn_neg(ec_m + EC_P, ec_L, ec_m + EC_MMP);
+    bn_neg(ec_m + EC_N, ec_L, ec_m + EC_MMN);
+    ec_compute_r2(ec_m + EC_P, ec_m + EC_MMP, ec_m + EC_R2P);
+    ec_compute_r2(ec_m + EC_N, ec_m + EC_MMN, ec_m + EC_R2N);
+    bn_zero(ec_m + EC_ONE, ec_L);
+    p_mem_write16(ec_m + EC_ONE, 1);
+    ec_to_m(ec_m + EC_ONE, ec_m + EC_ONEM);
+    ec_to_m(ec_m + EC_B, ec_m + EC_B);
+    ec_to_m(ec_m + EC_G, ec_m + EC_G);
+    ec_to_m(ec_m + EC_G + 64, ec_m + EC_G + 64);
+    bn_copy(ec_m + EC_ONEM, ec_m + EC_G + 128, ec_L);
+    return clen;
+}
+
+// Parse DER SEQUENCE { INTEGER r, INTEGER s } into EC_R and EC_S (limbs). Returns 0 or -1.
+fn ec_parse_der_sig(sig: i64, slen: i64, clen: i64) -> i64 {
+    if slen < 8 || p_mem_read8(sig) != 0x30 { return -1; }
+    var p: i64 = 1;
+    var seqlen: i64 = p_mem_read8(sig + p); p = p + 1;
+    if seqlen >= 0x80 {
+        var nb: i64 = seqlen & 0x7F;
+        if nb != 1 || p >= slen { return -1; }
+        seqlen = p_mem_read8(sig + p); p = p + 1;
+    }
+    if p + seqlen > slen { return -1; }
+    var end: i64 = p + seqlen;
+    // First INTEGER: r
+    if p + 2 > end || p_mem_read8(sig + p) != 0x02 { return -1; }
+    var rlen: i64 = p_mem_read8(sig + p + 1); p = p + 2;
+    if rlen <= 0 || p + rlen > end { return -1; }
+    var rstart: i64 = sig + p;
+    p = p + rlen;
+    while rlen > 1 && p_mem_read8(rstart) == 0 { rstart = rstart + 1; rlen = rlen - 1; }
+    if rlen > clen { return -1; }
+    // Second INTEGER: s
+    if p + 2 > end || p_mem_read8(sig + p) != 0x02 { return -1; }
+    var sl: i64 = p_mem_read8(sig + p + 1); p = p + 2;
+    if sl <= 0 || p + sl > end { return -1; }
+    var sstart: i64 = sig + p;
+    while sl > 1 && p_mem_read8(sstart) == 0 { sstart = sstart + 1; sl = sl - 1; }
+    if sl > clen { return -1; }
+
+    bn_zero(ec_m + EC_R, ec_L);
+    bn_from_be(rstart, rlen, ec_m + EC_R);
+    bn_zero(ec_m + EC_S, ec_L);
+    bn_from_be(sstart, sl, ec_m + EC_S);
+    return 0;
+}
+
+// Return bit `b` (0..bits-1) of limb array `a`
+fn ec_bit(a: i64, b: i64) -> i64 {
+    return (p_mem_read16(a + (b >> 4) * 2) >> (b & 15)) & 1;
+}
+
+// Verify ECDSA signature over `digest` (dlen bytes) using uncompressed pubkey `pub` (pub_len bytes)
+// curve: 1 = P-256, 2 = P-384. Returns 1 if valid, 0 otherwise.
+pub fn ecdsa_verify(curve: i64, pubk: i64, pub_len: i64, digest: i64, dlen: i64, der_sig: i64, slen: i64) -> i64 {
+    var clen: i64 = ec_setup(curve);
+    if clen < 0 { return 0; }
+    if pub_len != 1 + 2 * clen || p_mem_read8(pubk) != 0x04 { return 0; }
+
+    // 1. Parse DER (r, s) and verify 1 <= r < n, 1 <= s < n
+    if ec_parse_der_sig(der_sig, slen, clen) != 0 { return 0; }
+    if ec_is_zero(ec_m + EC_R) == 1 || bn_ge(ec_m + EC_R, ec_m + EC_N, ec_L) == 1 { return 0; }
+    if ec_is_zero(ec_m + EC_S) == 1 || bn_ge(ec_m + EC_S, ec_m + EC_N, ec_L) == 1 { return 0; }
+
+    // 2. Load Q = (Qx, Qy), check 0 <= Qx,Qy < p and Qy^2 == Qx^3 - 3*Qx + b (mod p)
+    bn_zero(ec_m + EC_Q, ec_L);
+    bn_zero(ec_m + EC_Q + 64, ec_L);
+    bn_from_be(pubk + 1, clen, ec_m + EC_Q);
+    bn_from_be(pubk + 1 + clen, clen, ec_m + EC_Q + 64);
+    if bn_ge(ec_m + EC_Q, ec_m + EC_P, ec_L) == 1 { return 0; }
+    if bn_ge(ec_m + EC_Q + 64, ec_m + EC_P, ec_L) == 1 { return 0; }
+    ec_to_m(ec_m + EC_Q, ec_m + EC_Q);
+    ec_to_m(ec_m + EC_Q + 64, ec_m + EC_Q + 64);
+    bn_copy(ec_m + EC_ONEM, ec_m + EC_Q + 128, ec_L);
+
+    ec_fmul(ec_m + EC_Q + 64, ec_m + EC_Q + 64, ec_m + EC_T0);      // Qy^2
+    ec_fmul(ec_m + EC_Q, ec_m + EC_Q, ec_m + EC_T1);                // Qx^2
+    ec_fmul(ec_m + EC_T1, ec_m + EC_Q, ec_m + EC_T1);               // Qx^3
+    ec_fadd(ec_m + EC_Q, ec_m + EC_Q, ec_m + EC_T2);                // 2*Qx
+    ec_fadd(ec_m + EC_T2, ec_m + EC_Q, ec_m + EC_T2);               // 3*Qx
+    ec_fsub(ec_m + EC_T1, ec_m + EC_T2, ec_m + EC_T1);              // Qx^3 - 3*Qx
+    ec_fadd(ec_m + EC_T1, ec_m + EC_B, ec_m + EC_T1);               // + b
+    if ec_eq(ec_m + EC_T0, ec_m + EC_T1) == 0 { return 0; }
+
+    // 3. z = leftmost clen bytes of digest, reduced mod n
+    var zlen: i64 = dlen;
+    if zlen > clen { zlen = clen; }
+    bn_zero(ec_m + EC_Z, ec_L);
+    bn_from_be(digest, zlen, ec_m + EC_Z);
+    if bn_ge(ec_m + EC_Z, ec_m + EC_N, ec_L) == 1 { bn_sub(ec_m + EC_Z, ec_m + EC_N, ec_L); }
+
+    // 4. w = s^(n-2) mod n
+    bn_to_be(ec_m + EC_S, ec_L, clen, ec_m + EC_BYTES);
+    bn_pow(ec_m + EC_BYTES, clen, ec_m + EC_NM2, clen, ec_m + EC_N, ec_L, ec_m + EC_W, ec_m + EC_POW);
+
+    // u1 = z * w mod n, u2 = r * w mod n (via Montgomery mod n: mont(mont(a, R2_n), w) = a*w mod n!)
+    bn_mont(ec_m + EC_Z, ec_m + EC_R2N, ec_m + EC_N, ec_L, ec_ninv_n, ec_m + EC_T0, ec_m + EC_MT);
+    bn_mont(ec_m + EC_T0, ec_m + EC_W, ec_m + EC_N, ec_L, ec_ninv_n, ec_m + EC_U1, ec_m + EC_MT);
+    bn_mont(ec_m + EC_R, ec_m + EC_R2N, ec_m + EC_N, ec_L, ec_ninv_n, ec_m + EC_T0, ec_m + EC_MT);
+    bn_mont(ec_m + EC_T0, ec_m + EC_W, ec_m + EC_N, ec_L, ec_ninv_n, ec_m + EC_U2, ec_m + EC_MT);
+
+    // 5. Shamir's trick: R_pt = u1 * G + u2 * Q
+    ec_pt_add(ec_m + EC_G, ec_m + EC_Q, ec_m + EC_GQ);
+    ec_pt_inf(ec_m + EC_ACC);
+    var bit: i64 = clen * 8 - 1;
+    while bit >= 0 {
+        ec_pt_dbl(ec_m + EC_ACC, ec_m + EC_ACC);
+        var b1: i64 = ec_bit(ec_m + EC_U1, bit);
+        var b2: i64 = ec_bit(ec_m + EC_U2, bit);
+        if b1 == 1 && b2 == 1 {
+            ec_pt_add(ec_m + EC_ACC, ec_m + EC_GQ, ec_m + EC_ACC);
+        } else if b1 == 1 {
+            ec_pt_add(ec_m + EC_ACC, ec_m + EC_G, ec_m + EC_ACC);
+        } else if b2 == 1 {
+            ec_pt_add(ec_m + EC_ACC, ec_m + EC_Q, ec_m + EC_ACC);
+        }
+        bit = bit - 1;
+    }
+
+    // 6. Reject point at infinity
+    if ec_is_zero(ec_m + EC_ACC + 128) == 1 { return 0; }
+
+    // 7. Convert affine x = X * Z^-2 mod p, then reduce mod n and compare to r
+    ec_from_m(ec_m + EC_ACC + 128, ec_m + EC_T0);
+    bn_to_be(ec_m + EC_T0, ec_L, clen, ec_m + EC_BYTES);
+    bn_pow(ec_m + EC_BYTES, clen, ec_m + EC_PM2, clen, ec_m + EC_P, ec_L, ec_m + EC_T1, ec_m + EC_POW);
+    ec_to_m(ec_m + EC_T1, ec_m + EC_T1);            // Z^-1 (Mont)
+    ec_fmul(ec_m + EC_T1, ec_m + EC_T1, ec_m + EC_T2); // Z^-2 (Mont)
+    ec_fmul(ec_m + EC_ACC, ec_m + EC_T2, ec_m + EC_T0); // x (Mont)
+    ec_from_m(ec_m + EC_T0, ec_m + EC_T0);          // x (normal)
+    if bn_ge(ec_m + EC_T0, ec_m + EC_N, ec_L) == 1 { bn_sub(ec_m + EC_T0, ec_m + EC_N, ec_L); }
+    return ec_eq(ec_m + EC_T0, ec_m + EC_R);
+}

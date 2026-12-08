@@ -13,9 +13,9 @@ qemu-system-x86_64 -kernel build/kernel.bin -m 256 -serial stdio -no-reboot
 
 ## What it is
 
-- A kernel of 135 source files under `kernel/` (one of them the memory map),
-  about 68,500 lines, that boots to an interactive shell on VGA text and the
-  serial port: 102 commands that were exercised in QEMU, and 183 more command
+- A kernel of 138 source files under `kernel/` (one of them the memory map),
+  about 74,500 lines, that boots to an interactive shell on VGA text and the
+  serial port: 102 commands that were exercised in QEMU, and 187 more command
   words added on December 1 that are built and not run
   (`docs/command-reference.md`).
 - Real paths to hardware, each exercised in QEMU: the PIT timer and PS/2
@@ -65,6 +65,35 @@ State on November 29, 2026.
   `poweroff` and `reboot` now go through `power.fd` instead of the commands
   the table was verified with. `docs/editions.md` says where the project is
   going.
+- **December 7: run in QEMU, on none of it on hardware.** Secure Boot (a
+  stick signed with Fides OS's own key; the key put in from the loader's
+  menu); the kit for a first boot on a real machine (`sysreport FILE.TXT`,
+  `acpidump`); the browser over `https` on a screen of 1920 by 1200 and
+  with a part of style sheets (`browse -l` writes what the layout made);
+  and the reader of ACPI's language, which now takes the emulator's whole
+  table; the clock (`clock`, `ntp`), set from the network before a connection
+  over `https` when the machine's clock cannot be right, and a certificate's
+  dates no longer skipped when the clock says nothing; with a proxy set to
+  carry everything (`proxy ... only`, now a line of STARTUP.TXT), a capture
+  of the emulator's wire shows that nothing else leaves the card. The last
+  rows of the table say so.
+- **December 8: run in QEMU, on none of it on hardware.** The stick copied
+  whole into memory (`toram`, at a command and from a line of STARTUP.TXT):
+  the copy is block for block the stick's, a file written to it stays in
+  memory, and the stick can be taken out while the copy is still read. A
+  kernel signed with the running kernel's key (`update check`, `update
+  apply`): the right one is written over KERNEL.BIN and starts under Secure
+  Boot; every other is refused with its reason. Under Secure Boot's firmware
+  the system's own stick was not mounted until this day (the FAT32 tables
+  stood in memory that such a firmware keeps to itself; they are pages of the
+  page pool now). The readers under changed bytes ran further, and a made
+  JPEG that stopped the machine is repaired. The screen's font has small
+  letters: until this day every line was shown in capitals. The USB storage
+  driver gave the device 32-bit addresses and misread a block count: repaired
+  with `toram`. The desktop's keys and its lock were run through, and the
+  keyboard layouts are in the key translation. The regression, whole for the first time on one tree: 33 of 33 cases, 392 of 392 checks. A case for a power cut in the middle of a write and a soak were added and pass on the same kernel: after a cut the volume mounts again, is read and written to, and what was not being written is intact; the clusters the cut file had taken are lost until something reclaims them, and nothing does yet. Eight rounds of a soak leave the free pages as they were. One tree built twice in two
+  directories gave the same kernel (`docs/reproducible-builds.md`; one machine
+  only).
 
 | Area | In QEMU |
 |------|---------|
@@ -78,7 +107,7 @@ State on November 29, 2026.
 | Memory filesystem, `/proc`, FAT32 over ATA, NVMe, SATA and USB, with folders and paths, read-only unless mounted `rw`; files still there after a reboot | verified |
 | ext4 volumes (ext2/3/4 as `mkfs.ext4` makes them: whole disks, MBR and GPT partitions): read-only by default (`ls`, `cd`, `pwd`, `cat`, a program's `open`), and written when mounted `rw` (`touch`, `mkdir`, `copy`, `mv`, `rm`, `rmdir`, files grown block by block through extents, every checksum `metadata_csum` asks for kept right) | verified on volumes made in WSL: reading (a 600-entry folder, a long name, a file with a hole); writing — a 108 KB file copied, its digest the same, and `e2fsck -fn` on the image the kernel left finds nothing. A folder already indexed by hash is not changed; NTFS stays read-only |
 | USB hubs: a keyboard, a mouse and a stick behind one hub | verified by hand; the regression's `hub` case has the stick |
-| The regression as a script, 33 cases (`scripts/qemu-regress.sh`) | verified: 28 of 29 on November 29, 2026, at 23:41, in 36 minutes — 308 of 309 checks (the one miss was `socks`, a case another session was working on that evening). On December 1, 2026, the cases `core`, `ext4`, `exfat`, `ntfs`, `tools`, `power`, `reset`, `sleep`, `users` and `tls` pass on the rebuilt tree; the two new cases are `users` (login, a user's rights, the administrator) and `sleep` (S3 entered through QEMU's monitor and woken, a ring-3 program after it) |
+| The regression as a script, 36 cases (`scripts/qemu-regress.sh`) | verified: 33 of 33 on December 8, 2026, from 03:26 to 04:07 (392 of 392 checks) on one tree, the first whole passing run; the three cases added that day (a power cut in two boots, and a soak) ran on the same kernel after it and pass; 28 of 29 on November 29, 2026, at 23:41, in 36 minutes — 308 of 309 checks (the one miss was `socks`, a case another session was working on that evening). On December 1, 2026, the cases `core`, `ext4`, `exfat`, `ntfs`, `tools`, `power`, `reset`, `sleep`, `users` and `tls` pass on the rebuilt tree; the two new cases are `users` (login, a user's rights, the administrator) and `sleep` (S3 entered through QEMU's monitor and woken, a ring-3 program after it) |
 | exFAT volumes written (as cameras, phones and big drives have them): files made, written, copied, renamed, moved, removed; folders made and removed; the image the kernel left read by a reader written from the specification (`scripts/exfatls.py`): 312 files' digests, the allocation bitmap, every entry's checksum | verified on a volume made by `scripts/mkexfat.py` |
 | ACPI S3 sleep (suspend to RAM): `sleep` | verified in QEMU: the machine suspends (`VM status: paused (suspended)` in its monitor), wakes by the monitor's `system_wakeup`, and the kernel goes on (a ring-3 program ran after it). The battery, the lid and the temperature are found by name in the tables now (`battery` says where it read them): read on the Lenovo's own tables as far as QEMU can, as they need the laptop's embedded controller to answer. Not run on the laptop |
 | Disks: ATA, SATA (AHCI), NVMe, USB sticks; MBR and EFI partition tables | verified |
@@ -93,6 +122,12 @@ State on November 29, 2026.
 | `ping`, a TCP fetch, mail by SMTP (with `AUTH PLAIN`), SMS by SMPP | verified against local test servers |
 | Realtek RTL8168 Ethernet | **not verified**: the emulator has no model of the chip |
 | The Lenovo laptop's parts: touchpad, Wi-Fi, the Realtek codec's own quirks | not done or not verified |
+| Secure Boot: a stick signed with Fides OS's own key, and the key put in from the loader's menu | verified under OVMF on December 7, 2026: the signed stick boots with Secure Boot on, an unsigned stick is refused by the firmware, a tampered kernel by the loader; on December 8, 2026, under the firmware with SMM, the stick's own volume is mounted and a kernel written by `update apply` starts |
+| The browser over `https` (TLS 1.3) on a screen of 1920 by 1200, and a part of style sheets | verified on December 7, 2026: against a TLS server of the test, and on five written pages read back with `browse -l` |
+| The reader of ACPI's language (`amlload`, `amldump`, `aml`): the emulator's whole table, and 25 methods written for it | verified on December 7, 2026 |
+| `sysreport FILE.TXT`, `acpidump FILE.BIN` | verified under OVMF on December 7, 2026 |
+| The clock (`clock`, `ntp`): the time set from SNTP and from a site's Date line, through a proxy too; a certificate's dates never read against a clock that says nothing | verified on December 7, 2026, against a time server of the test and a clock chip started at 2000-01-01 |
+| With `proxy ... only`: nothing leaves the card but TCP to the proxy's port, from boot when STARTUP.TXT says so | verified on December 7, 2026 by a capture of the emulator's wire: 57 packets, every one to the proxy; `resolve`, `ping`, `ntp` and IPv6 refused; with the kill-switch on, nothing |
 
 ## Quick start
 
@@ -178,12 +213,12 @@ pieces of it are repeatable:
 - `python scripts/layout-check.py` checks that the memory map's regions
   do not overlap.
 
-Most of it is now one script, `scripts/qemu-regress.sh`: thirty-three cases,
+Most of it is now one script, `scripts/qemu-regress.sh`: thirty-six cases,
 each one boot in QEMU with its own devices, the commands typed at the
 shell and what the serial log must hold.
 
 ```bash
-bash scripts/qemu-regress.sh           # every case: about 40 minutes on an idle machine
+bash scripts/qemu-regress.sh           # every case: about an hour and a quarter on an idle machine
 bash scripts/qemu-regress.sh -l        # their names
 bash scripts/qemu-regress.sh ext4 hub  # some of them
 ```
@@ -517,11 +552,37 @@ UEFI=1 ARGS="-drive file=fides-os-usb.img,format=raw,if=none,id=stick -device us
 `ovmf` package) on a `q35` machine with a USB controller; files named in
 `ARGS` are looked up in `WORK`, so the stick image is put there.
 
+**The loader's menu** waits four seconds, and asks only the keyboard on the
+machine's own controller (a keyboard on USB is the firmware's to read, and is
+not asked). A key of 1 to 6 leaves a part of the start out this time — the
+other processors, USB 3, sound, the disks, the PS/2 mouse, or the larger
+display mode (1920 by 1200 at most) —, 0 all of them, T makes the kernel say
+each step on the screen, Enter starts at once; with no key everything starts,
+and none of it is kept.
+
+**A first boot on a machine that is not the emulator** is meant to end with
+the stick brought back: at the shell, `sysreport REPORT.TXT` writes what the
+machine has (every PCI device with its registers, the ACPI tables, the disks,
+USB, sound, the touchpad, the network cards, the battery, the lid, the heat,
+the sleep states), and `acpidump ACPI.BIN` the firmware's tables as they are.
+Both were run in the emulator only. `docs/roadmap.md` says what comes next.
+
 This is as far as it goes today: **it has not been tried on a real
 machine.** Two things are known about the first such try:
 
-- The loader is not signed. **Secure Boot must be switched off** in the
-  firmware's setup, or the firmware will not start it.
+- **Secure Boot.** A stick made without a signature starts only with Secure
+  Boot switched off in the firmware's setup. One made with
+  `EFISIGN="<key.pem> <cert.pem>" bash scripts/mkusb.sh` (the key made by
+  `scripts/sign-efi.py keygen`; it stays out of the tree and of the stick)
+  signs both the loader and `kernel.bin`, and embeds the certificate's digest
+  in the loader so a signed loader starts only a kernel signed with the same
+  key (`boot/efi/verify.c`). Where the firmware's lists of keys are open (no
+  key of the platform is set: Setup Mode), the loader's menu puts that key in
+  once (key E), and from then on the machine starts only what Fides OS signed.
+  In the emulator the signed stick enrolls its key and boots with Secure Boot
+  on, an unsigned stick is refused by the firmware, and a tampered kernel is
+  refused by the loader. Whether the Lenovo's setup can open its lists of
+  keys is not known: if it cannot, Secure Boot has to be switched off there.
 - The reference machine is a Lenovo 83JG (AMD Ryzen 7 250). Its parts
   and how far the kernel goes with each:
 
@@ -617,7 +678,9 @@ applied; one without it accepts the names and checks nothing.
 
 On December 1, in the evening, 124 modules held a grant: 123 for physical
 memory, 17 for ports, 2 for address spaces, 4 for interrupts; none held one
-it never calls (`python3 scripts/capability-audit.py` says of each). Almost
+it never calls (`python3 scripts/capability-audit.py` says of each). On
+December 2, after the desktop, browser and network work of that night, 129
+modules held one: still none unused. Almost
 every module needs `PhysMem` because the kernel's interfaces hand out raw
 addresses; `docs/threat-model.md` has the numbers and `docs/editions.md` says
 what that means for the design in `docs/fractal-vision.md`.
@@ -635,8 +698,9 @@ docs/             architecture, roadmap, editions, feature roadmap, long roadmap
 initrd/           mkinitrd.c: a RAM-disk packer (its binary is not kept)
 iso/              the grub.cfg template
 scripts/          build, boot test and QEMU scripts; mkusb, mkdisk, mkext4, mkexfat, mkntfs, netlab
-scripts/qemu-regress.sh   the regression: thirty-three cases, one boot each
-scripts/tests/    the network test servers, clients of the kernel's own, jpeg/ (eight JPEG test images, a progressive one and one cut short) and wav/ (five WAV test tones)
+scripts/qemu-regress.sh   the regression: thirty-six cases, one boot each (the power cut is two)
+scripts/tests/    the network test servers, clients of the kernel's own, jpeg/ (eight JPEG test images, a progressive one and one cut short) and wav/ (five WAV test tones); fatcut.py, what a power cut in the middle of a
+write left on a volume
 scripts/tests/wav_check.py  what a recording of the codec's output holds (the oracle of `play`)
 scripts/jpegref.py  a JPEG decoder written from the specification: the oracle of `view`
 Makefile

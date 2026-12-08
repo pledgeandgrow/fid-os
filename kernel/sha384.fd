@@ -1,0 +1,328 @@
+// kernel/sha384.fd — FIPS 180-4 SHA-384 and RFC 2104 HMAC-SHA384
+//
+// Uses unsigned 32-bit half-word pairs (hi, lo) for every 64-bit operation so
+// signed 64-bit addition/shift overflow traps in Fid can never trigger.
+//
+// Context layout (256 bytes, caller-provided):
+//   [0..63]   8 state words, each stored as 2 x u32 [hi, lo] (8 bytes per word)
+//   [64..71]  total message byte count (i64)
+//   [72..199] 128-byte block buffer
+//   [200..207] buffered byte count (0..127)
+//
+// Exports:
+//   sha384_begin(ctx)
+//   sha384_update(ctx, data, len)
+//   sha384_end(ctx, out)              // writes 48 bytes
+//   sha384_buf(data, len, out)        // writes 48 bytes
+//   hmac_sha384(key, klen, m, mlen, out) // writes 48 bytes
+
+module sha384;
+
+use vm;
+use crypt;
+
+// One allocated pool page holds constants + scratch:
+//   0..639     K[80] as (hi:u32, lo:u32) pairs
+//   640..1279  W[80] message schedule
+//   1280..1407 HMAC k0 (128 B)
+//   1408..1535 HMAC ipad (128 B)
+//   1536..1663 HMAC opad (128 B)
+//   1664..1727 HMAC inner digest (48 B)
+//   1728..1983 HMAC inner/outer context (256 B)
+//   2048..2303 sha384_buf one-shot context (256 B)
+//   2304..2367 working state a..h (8 x 8 B)
+//   2368..2495 scratch pairs (16 x 8 B)
+var s384_m: i64 = 0;
+
+const S384_K: i64 = 0;
+const S384_W: i64 = 640;
+const S384_K0: i64 = 1280;
+const S384_IPAD: i64 = 1408;
+const S384_OPAD: i64 = 1536;
+const S384_INNER: i64 = 1664;
+const S384_HCTX: i64 = 1728;
+const S384_BCTX: i64 = 2048;
+const S384_ST: i64 = 2304;
+const S384_T: i64 = 2368;
+
+fn s384_hex(c: i64) -> i64 {
+    if c >= 97 { return c - 87; }
+    if c >= 65 { return c - 55; }
+    return c - 48;
+}
+
+fn s384_u32_hex(s: i64) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < 8 {
+        v = (v << 4) | s384_hex(p_mem_read8(s + i));
+        i = i + 1;
+    }
+    return v;
+}
+
+fn s384_load_k_chunk(start: i64, cnt: i64, hex: i64) -> void {
+    var i: i64 = 0;
+    while i < cnt {
+        var off: i64 = s384_m + S384_K + (start + i) * 8;
+        p_mem_write32(off, s384_u32_hex(hex + i * 16));
+        p_mem_write32(off + 4, s384_u32_hex(hex + i * 16 + 8));
+        i = i + 1;
+    }
+}
+
+fn s384_init() -> void {
+    if s384_m != 0 { return; }
+    s384_m = vm_alloc_page();
+    if s384_m == 0 { return; }
+    cr_zero(s384_m, 4096);
+    s384_load_k_chunk(0, 16, "428a2f98d728ae227137449123ef65cdb5c0fbcfec4d3b2fe9b5dba58189dbbc3956c25bf348b53859f111f1b605d019923f82a4af194f9bab1c5ed5da6d8118d807aa98a303024212835b0145706fbe243185be4ee4b28c550c7dc3d5ffb4e272be5d74f27b896f80deb1fe3b1696b19bdc06a725c71235c19bf174cf692694" as i64);
+    s384_load_k_chunk(16, 16, "e49b69c19ef14ad2efbe4786384f25e30fc19dc68b8cd5b5240ca1cc77ac9c652de92c6f592b02754a7484aa6ea6e4835cb0a9dcbd41fbd476f988da831153b5983e5152ee66dfaba831c66d2db43210b00327c898fb213fbf597fc7beef0ee4c6e00bf33da88fc2d5a79147930aa72506ca6351e003826f142929670a0e6e70" as i64);
+    s384_load_k_chunk(32, 16, "27b70a8546d22ffc2e1b21385c26c9264d2c6dfc5ac42aed53380d139d95b3df650a73548baf63de766a0abb3c77b2a881c2c92e47edaee692722c851482353ba2bfe8a14cf10364a81a664bbc423001c24b8b70d0f89791c76c51a30654be30d192e819d6ef5218d69906245565a910f40e35855771202a106aa07032bbd1b8" as i64);
+    s384_load_k_chunk(48, 16, "19a4c116b8d2d0c81e376c085141ab532748774cdf8eeb9934b0bcb5e19b48a8391c0cb3c5c95a634ed8aa4ae3418acb5b9cca4f7763e373682e6ff3d6b2b8a3748f82ee5defb2fc78a5636f43172f6084c87814a1f0ab728cc702081a6439ec90befffa23631e28a4506cebde82bde9bef9a3f7b2c67915c67178f2e372532b" as i64);
+    s384_load_k_chunk(64, 16, "ca273eceea26619cd186b8c721c0c207eada7dd6cde0eb1ef57d4f7fee6ed17806f067aa72176fba0a637dc5a2c898a6113f9804bef90dae1b710b35131c471b28db77f523047d8432caab7b40c724933c9ebe0a15c9bebc431d67c49c100d4c4cc5d4becb3e42b6597f299cfc657e2a5fcb6fab3ad6faec6c44198c4a475817" as i64);
+}
+
+// 64-bit unsigned ops on (hi, lo) stored at 8-byte slots
+fn s384_add(a: i64, b: i64, dst: i64) -> void {
+    var alo: i64 = p_mem_read32(a + 4);
+    var blo: i64 = p_mem_read32(b + 4);
+    var lo: i64 = alo + blo;
+    var hi: i64 = (p_mem_read32(a) + p_mem_read32(b) + (lo >> 32)) & 0xFFFFFFFF;
+    p_mem_write32(dst, hi);
+    p_mem_write32(dst + 4, lo & 0xFFFFFFFF);
+}
+
+fn s384_rotr(src: i64, n: i64, dst: i64) -> void {
+    var hi: i64 = p_mem_read32(src);
+    var lo: i64 = p_mem_read32(src + 4);
+    if n < 32 {
+        var rhi: i64 = ((hi >> n) | (lo << (32 - n))) & 0xFFFFFFFF;
+        var rlo: i64 = ((lo >> n) | (hi << (32 - n))) & 0xFFFFFFFF;
+        p_mem_write32(dst, rhi);
+        p_mem_write32(dst + 4, rlo);
+    } else {
+        var m: i64 = n - 32;
+        var rhi: i64 = ((lo >> m) | (hi << (32 - m))) & 0xFFFFFFFF;
+        var rlo: i64 = ((hi >> m) | (lo << (32 - m))) & 0xFFFFFFFF;
+        p_mem_write32(dst, rhi);
+        p_mem_write32(dst + 4, rlo);
+    }
+}
+
+fn s384_shr(src: i64, n: i64, dst: i64) -> void {
+    var hi: i64 = p_mem_read32(src);
+    var lo: i64 = p_mem_read32(src + 4);
+    var rhi: i64 = (hi >> n) & 0xFFFFFFFF;
+    var rlo: i64 = ((lo >> n) | (hi << (32 - n))) & 0xFFFFFFFF;
+    p_mem_write32(dst, rhi);
+    p_mem_write32(dst + 4, rlo);
+}
+
+fn s384_xor3(a: i64, b: i64, c: i64, dst: i64) -> void {
+    p_mem_write32(dst, (p_mem_read32(a) ^ p_mem_read32(b) ^ p_mem_read32(c)) & 0xFFFFFFFF);
+    p_mem_write32(dst + 4, (p_mem_read32(a + 4) ^ p_mem_read32(b + 4) ^ p_mem_read32(c + 4)) & 0xFFFFFFFF);
+}
+
+fn s384_ch(e: i64, f: i64, g: i64, dst: i64) -> void {
+    var eh: i64 = p_mem_read32(e); var el: i64 = p_mem_read32(e + 4);
+    var fh: i64 = p_mem_read32(f); var fl: i64 = p_mem_read32(f + 4);
+    var gh: i64 = p_mem_read32(g); var gl: i64 = p_mem_read32(g + 4);
+    p_mem_write32(dst, ((eh & fh) ^ ((eh ^ 0xFFFFFFFF) & gh)) & 0xFFFFFFFF);
+    p_mem_write32(dst + 4, ((el & fl) ^ ((el ^ 0xFFFFFFFF) & gl)) & 0xFFFFFFFF);
+}
+
+fn s384_maj(a: i64, b: i64, c: i64, dst: i64) -> void {
+    var ah: i64 = p_mem_read32(a); var al: i64 = p_mem_read32(a + 4);
+    var bh: i64 = p_mem_read32(b); var bl: i64 = p_mem_read32(b + 4);
+    var ch: i64 = p_mem_read32(c); var cl: i64 = p_mem_read32(c + 4);
+    p_mem_write32(dst, ((ah & bh) ^ (ah & ch) ^ (bh & ch)) & 0xFFFFFFFF);
+    p_mem_write32(dst + 4, ((al & bl) ^ (al & cl) ^ (bl & cl)) & 0xFFFFFFFF);
+}
+
+fn s384_cp8(src: i64, dst: i64) -> void {
+    p_mem_write32(dst, p_mem_read32(src));
+    p_mem_write32(dst + 4, p_mem_read32(src + 4));
+}
+
+fn s384_r32be(p: i64) -> i64 {
+    return (p_mem_read8(p) << 24) | (p_mem_read8(p + 1) << 16) |
+           (p_mem_read8(p + 2) << 8) | p_mem_read8(p + 3);
+}
+
+fn s384_block(ctx: i64, blk: i64) -> void {
+    var W: i64 = s384_m + S384_W;
+    var T: i64 = s384_m + S384_T;
+    var i: i64 = 0;
+    while i < 16 {
+        p_mem_write32(W + i * 8, s384_r32be(blk + i * 8));
+        p_mem_write32(W + i * 8 + 4, s384_r32be(blk + i * 8 + 4));
+        i = i + 1;
+    }
+    while i < 80 {
+        s384_rotr(W + (i - 15) * 8, 1, T);
+        s384_rotr(W + (i - 15) * 8, 8, T + 8);
+        s384_shr(W + (i - 15) * 8, 7, T + 16);
+        s384_xor3(T, T + 8, T + 16, T + 24);         // s0
+        s384_rotr(W + (i - 2) * 8, 19, T);
+        s384_rotr(W + (i - 2) * 8, 61, T + 8);
+        s384_shr(W + (i - 2) * 8, 6, T + 16);
+        s384_xor3(T, T + 8, T + 16, T + 32);         // s1
+        s384_add(W + (i - 16) * 8, T + 24, T + 40);
+        s384_add(W + (i - 7) * 8, T + 32, T + 48);
+        s384_add(T + 40, T + 48, W + i * 8);
+        i = i + 1;
+    }
+    var st: i64 = s384_m + S384_ST;
+    cr_copy(ctx, st, 64);
+    var a: i64 = st; var b: i64 = st + 8; var c: i64 = st + 16; var d: i64 = st + 24;
+    var e: i64 = st + 32; var f: i64 = st + 40; var g: i64 = st + 48; var h: i64 = st + 56;
+    i = 0;
+    while i < 80 {
+        // S1 = rotr(e,14) ^ rotr(e,18) ^ rotr(e,41)
+        s384_rotr(e, 14, T); s384_rotr(e, 18, T + 8); s384_rotr(e, 41, T + 16);
+        s384_xor3(T, T + 8, T + 16, T + 24);
+        s384_ch(e, f, g, T + 32);
+        // t1 = h + S1 + ch + K[i] + W[i]
+        s384_add(h, T + 24, T + 40);
+        s384_add(T + 40, T + 32, T + 40);
+        s384_add(T + 40, s384_m + S384_K + i * 8, T + 40);
+        s384_add(T + 40, W + i * 8, T + 40);         // T+40 = t1
+        // S0 = rotr(a,28) ^ rotr(a,34) ^ rotr(a,39)
+        s384_rotr(a, 28, T); s384_rotr(a, 34, T + 8); s384_rotr(a, 39, T + 16);
+        s384_xor3(T, T + 8, T + 16, T + 48);
+        s384_maj(a, b, c, T + 56);
+        s384_add(T + 48, T + 56, T + 64);            // T+64 = t2
+        s384_cp8(g, h);
+        s384_cp8(f, g);
+        s384_cp8(e, f);
+        s384_add(d, T + 40, e);
+        s384_cp8(c, d);
+        s384_cp8(b, c);
+        s384_cp8(a, b);
+        s384_add(T + 40, T + 64, a);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 8 {
+        s384_add(ctx + i * 8, st + i * 8, ctx + i * 8);
+        i = i + 1;
+    }
+}
+
+pub fn sha384_begin(ctx: i64) -> void {
+    s384_init();
+    cr_zero(ctx, 256);
+    var iv: i64 = "cbbb9d5dc1059ed8629a292a367cd5079159015a3070dd17152fecd8f70e593967332667ffc00b318eb44a8768581511db0c2e0d64f98fa747b5481dbefa4fa4" as i64;
+    var i: i64 = 0;
+    while i < 8 {
+        p_mem_write32(ctx + i * 8, s384_u32_hex(iv + i * 16));
+        p_mem_write32(ctx + i * 8 + 4, s384_u32_hex(iv + i * 16 + 8));
+        i = i + 1;
+    }
+}
+
+pub fn sha384_update(ctx: i64, data: i64, len: i64) -> void {
+    if len <= 0 { return; }
+    var total: i64 = p_mem_read64(ctx + 64) + len;
+    p_mem_write64(ctx + 64, total);
+    var have: i64 = p_mem_read64(ctx + 200);
+    var at: i64 = 0;
+    if have > 0 {
+        var take: i64 = 128 - have;
+        if take > len { take = len; }
+        cr_copy(data, ctx + 72 + have, take);
+        have = have + take;
+        at = at + take;
+        if have == 128 {
+            s384_block(ctx, ctx + 72);
+            have = 0;
+        }
+    }
+    while at + 128 <= len {
+        s384_block(ctx, data + at);
+        at = at + 128;
+    }
+    if at < len {
+        var rem: i64 = len - at;
+        cr_copy(data + at, ctx + 72, rem);
+        have = rem;
+    }
+    p_mem_write64(ctx + 200, have);
+}
+
+pub fn sha384_end(ctx: i64, out: i64) -> void {
+    var total_bits: i64 = p_mem_read64(ctx + 64) * 8;
+    var have: i64 = p_mem_read64(ctx + 200);
+    p_mem_write8(ctx + 72 + have, 0x80);
+    have = have + 1;
+    if have > 112 {
+        while have < 128 { p_mem_write8(ctx + 72 + have, 0); have = have + 1; }
+        s384_block(ctx, ctx + 72);
+        have = 0;
+    }
+    while have < 120 { p_mem_write8(ctx + 72 + have, 0); have = have + 1; }
+    // Lower 64 bits of 128-bit bit length (upper 64 bits are 0)
+    var i: i64 = 0;
+    while i < 8 {
+        p_mem_write8(ctx + 72 + 120 + i, (total_bits >> (56 - i * 8)) & 0xFF);
+        i = i + 1;
+    }
+    s384_block(ctx, ctx + 72);
+    // SHA-384 outputs the first 6 words = 48 bytes, big-endian
+    i = 0;
+    while i < 6 {
+        var hi: i64 = p_mem_read32(ctx + i * 8);
+        var lo: i64 = p_mem_read32(ctx + i * 8 + 4);
+        p_mem_write8(out + i * 8, (hi >> 24) & 0xFF);
+        p_mem_write8(out + i * 8 + 1, (hi >> 16) & 0xFF);
+        p_mem_write8(out + i * 8 + 2, (hi >> 8) & 0xFF);
+        p_mem_write8(out + i * 8 + 3, hi & 0xFF);
+        p_mem_write8(out + i * 8 + 4, (lo >> 24) & 0xFF);
+        p_mem_write8(out + i * 8 + 5, (lo >> 16) & 0xFF);
+        p_mem_write8(out + i * 8 + 6, (lo >> 8) & 0xFF);
+        p_mem_write8(out + i * 8 + 7, lo & 0xFF);
+        i = i + 1;
+    }
+}
+
+pub fn sha384_buf(data: i64, len: i64, out: i64) -> void {
+    s384_init();
+    var ctx: i64 = s384_m + S384_BCTX;
+    sha384_begin(ctx);
+    sha384_update(ctx, data, len);
+    sha384_end(ctx, out);
+}
+
+// HMAC-SHA384 (RFC 2104, block size 128 bytes, digest size 48 bytes)
+pub fn hmac_sha384(key: i64, klen: i64, m: i64, mlen: i64, out: i64) -> void {
+    s384_init();
+    var k0: i64 = s384_m + S384_K0;
+    var ipad: i64 = s384_m + S384_IPAD;
+    var opad: i64 = s384_m + S384_OPAD;
+    var inner: i64 = s384_m + S384_INNER;
+    var ctx: i64 = s384_m + S384_HCTX;
+    cr_zero(k0, 128);
+    if klen > 128 {
+        sha384_begin(ctx);
+        sha384_update(ctx, key, klen);
+        sha384_end(ctx, k0);
+    } else {
+        cr_copy(key, k0, klen);
+    }
+    var i: i64 = 0;
+    while i < 128 {
+        var b: i64 = p_mem_read8(k0 + i);
+        p_mem_write8(ipad + i, b ^ 0x36);
+        p_mem_write8(opad + i, b ^ 0x5C);
+        i = i + 1;
+    }
+    sha384_begin(ctx);
+    sha384_update(ctx, ipad, 128);
+    sha384_update(ctx, m, mlen);
+    sha384_end(ctx, inner);
+    sha384_begin(ctx);
+    sha384_update(ctx, opad, 128);
+    sha384_update(ctx, inner, 48);
+    sha384_end(ctx, out);
+}

@@ -1,7 +1,24 @@
-// kernel/sysreport.fd — One-command hardware inventory & health report
+// kernel/sysreport.fd — the hardware report, for a first boot on a machine
+// that is not the emulator
 //
-//   sysreport [file.txt]   prints RAM, disks, USB, audio, network, touchpad,
-//                          and battery/thermal status (and optionally saves to file)
+//   sysreport               prints it
+//   sysreport FILE.TXT      writes it to FILE.TXT in the root of the volume
+//                           mounted as well (FAT32: the stick the system was
+//                           started from). The volume is made writable for
+//                           it and read-only again after; a file of that
+//                           name is replaced.
+//
+// What is in it: what the loader found (the firmware, Secure Boot, the
+// firmware's memory map, the RAM ranges) and the start step by step (so
+// that the stick says where a machine stopped, when it starts at all); the
+// display; every PCI device with where its registers are (the BARs as the
+// firmware placed them); the ACPI tables and the FADT's registers; the
+// processors; the disks; USB; sound; the touchpad; the network cards; the
+// battery, the lid, the heat, the sleep states. With `acpidump FILE.BIN`
+// the ACPI tables themselves go on the stick.
+//
+// One boot on the machine, and the stick brought back, then says what its
+// drivers need (boot/efi/loader.c says how such a stick is made).
 
 module sysreport;
 
@@ -18,39 +35,264 @@ use netsec;
 use fs;
 use vfs;
 use user;
+use pci;
+use acpi;
+use framebuffer;
+use boot;
+use smp;
+use wifi;
+use rtl;
+use rtl8139;
+use net;
 
-pub fn cmd_sysreport(input_len: i64) -> void {
-    con_puts("\n=== Fides OS Hardware & Health Report ===\n");
-    con_puts("Memory   : "); print_dec(vm_free_pages() * 4); con_puts(" KB free / ");
-    print_dec(vm_pool_total() * 4); con_puts(" KB total\n");
+var sr_writing: i64 = 0;      // 1 while the report goes to a file as well
+var sr_failed: i64 = 0;       // 2 when a piece could not be written
+var sr_parts: i64 = 0;        // parts written to the file so far
 
-    con_puts("Disks    : "); print_dec(blk_count()); con_puts(" attached\n");
-    var i: i64 = 0;
-    while i < blk_count() {
-        if blk_kind(i) != 0 {
-            con_puts("  disk "); print_dec(i); con_puts(": ");
-            mk_bytes(blk_blocks(i) * 512); con_putc(10);
+// Four hexadecimal digits
+fn sr_hex4(v: i64) -> void {
+    var k: i64 = 3;
+    while k >= 0 {
+        var d: i64 = (v >> (4 * k)) & 0xF;
+        if d < 10 {
+            con_putc(48 + d);
+        } else {
+            con_putc(87 + d);
         }
+        k = k - 1;
+    }
+}
+
+// What the console captured goes to the file, a part is counted, and the
+// capture begins again (it holds 8 KB: the report is longer than that).
+// Said on the screen meanwhile, so that a boot that writes the report is
+// not a silent one.
+fn sr_to_file() -> void {
+    if sr_writing != 1 { return; }
+    capture_stop();
+    var n: i64 = capture_get_len();
+    if n > 0 {
+        if fat_writer_write(capture_get_buf(), n) != 0 {
+            sr_failed = 2;
+            sr_writing = 0;
+        }
+    }
+    sr_parts = sr_parts + 1;
+    con_puts("  written: part ");
+    print_dec(sr_parts);
+    con_putc(10);
+    capture_start();
+}
+
+// A part of the report begins
+fn sr_section(title: str) -> void {
+    sr_to_file();
+    con_putc(10);
+    con_puts("=== ");
+    con_puts(title);
+    con_putc(10);
+}
+
+// The display: where, how wide and deep, how many bytes a line, and the
+// text rows and columns the kernel's 8 by 16 letters make of it
+fn sr_display() -> void {
+    cmd_fb();
+    var w: i64 = fb_read64(FB_WIDTH);
+    var h: i64 = fb_read64(FB_HEIGHT);
+    con_puts("  bytes a line: ");
+    print_dec(fb_read64(FB_PITCH));
+    con_puts("; text columns ");
+    print_dec(w / 8);
+    con_puts(", rows ");
+    print_dec(h / 16);
+    con_putc(10);
+}
+
+// Every PCI device with what a driver needs of it: where it is, its
+// identity, its class and revision, its command register (what it is allowed
+// to do), its interrupt; and where its registers are: the six BARs as the
+// firmware placed them (a 64-bit one takes two of the six), so that it is
+// seen at once whether a machine put them above the first 4 GB
+fn sr_pci_detail() -> void {
+    con_puts("Each device: where, identity, class:subclass:program, revision, command, interrupt pin and line; then its BARs.\n");
+    var i: i64 = 0;
+    while i < pci_device_count {
+        var packed_val: i64 = p_mem_read64(PCI_TABLE + i * 16 + 8);
+        var vendor: i64 = p_mem_read64(PCI_TABLE + i * 16) & 0xFFFF;
+        var device: i64 = (packed_val >> 48) & 0xFFFF;
+        var class_code: i64 = (packed_val >> 40) & 0xFF;
+        var subclass: i64 = (packed_val >> 32) & 0xFF;
+        var bus: i64 = (packed_val >> 16) & 0xFF;
+        var dev: i64 = (packed_val >> 8) & 0xFF;
+        var func: i64 = packed_val & 0xFF;
+        var rid: i64 = pci_config_read(bus, dev, func, 8);
+        con_puts("  ");
+        print_dec(bus);
+        con_putc(58);
+        print_dec(dev);
+        con_putc(46);
+        print_dec(func);
+        con_puts("  ");
+        sr_hex4(vendor);
+        con_putc(58);
+        sr_hex4(device);
+        con_puts("  class ");
+        sr_hex4(class_code * 256 + subclass);
+        con_putc(58);
+        sr_hex4((rid >> 8) & 0xFF);
+        con_puts("  rev ");
+        sr_hex4(rid & 0xFF);
+        con_puts("  cmd ");
+        sr_hex4(pci_config_read(bus, dev, func, 4) & 0xFFFF);
+        var il: i64 = pci_config_read(bus, dev, func, 0x3C);
+        con_puts("  pin ");
+        print_dec((il >> 8) & 0xFF);
+        con_puts(" line ");
+        print_dec(il & 0xFF);
+        con_putc(10);
+        con_puts("    ");
+        var k: i64 = 0;
+        while k < 6 {
+            var v: i64 = pci_config_read(bus, dev, func, 0x10 + 4 * k);
+            con_puts("BAR");
+            print_dec(k);
+            con_putc(32);
+            if (v & 1) == 0 {
+                if ((v & 7) == 4) && (k < 5) {
+                    // 64 bits: the next BAR holds the upper half
+                    v = (v & 0xFFFFFFFF) | (pci_config_read(bus, dev, func, 0x14 + 4 * k) << 32);
+                    print_hex(v);
+                    k = k + 1;
+                } else {
+                    sr_hex4(v >> 16);
+                    sr_hex4(v);
+                }
+            } else {
+                sr_hex4(v >> 16);
+                sr_hex4(v);
+            }
+            con_putc(32);
+            k = k + 1;
+        }
+        con_putc(10);
         i = i + 1;
     }
+    if pci_device_count == 0 {
+        con_puts("  none\n");
+    }
+}
 
-    con_puts("USB xHCI : ");
-    if xhci_ready == 1 {
-        con_puts("ready ("); print_dec(usb_storage_count()); con_puts(" stick(s))\n");
-    } else { con_puts("not active\n"); }
-
-    con_puts("Audio HDA: ");
-    if hda_ready == 1 { con_puts("ready (volume "); print_dec(hda_volume); con_puts("%)\n"); }
-    else { con_puts("not active\n"); }
-
-    con_puts("Touchpad : ");
-    if i2c_ready == 1 { con_puts("I2C-HID ready\n"); }
-    else { con_puts("not probed (run touchpad)\n"); }
-
+fn sr_report() -> void {
+    con_puts("=== Fides OS: the hardware report ===\n");
+    con_puts("Made on the machine itself by sysreport, for a machine that is not the emulator.\n");
+    sr_section("the loader, the firmware's memory map, the start step by step (boot)");
+    cmd_boot();
+    sr_section("memory (vm)");
+    con_puts("  ");
+    print_dec(vm_free_pages() * 4);
+    con_puts(" KB free of ");
+    print_dec(vm_pool_total() * 4);
+    con_puts(" KB in the page pools\n");
+    sr_section("the display (fb)");
+    sr_display();
+    sr_section("the PCI bus (pci)");
+    cmd_pci();
+    sr_section("every PCI device with where its registers are");
+    sr_pci_detail();
+    sr_section("the ACPI tables (acpi)");
+    cmd_acpi();
+    sr_section("the processors (smp)");
+    cmd_smp();
+    sr_section("the disks (disks)");
+    cmd_disks();
+    sr_section("USB (usb)");
+    cmd_xhci();
+    sr_section("sound (hda)");
+    cmd_hda();
+    sr_section("the touchpad (touchpad)");
+    cmd_touchpad();
+    sr_section("the network cards (rtl, rtl8139, wifi, net)");
+    cmd_rtl();
+    con_putc(10);
+    cmd_rtl8139();
+    con_putc(10);
+    cmd_wifi();
+    con_putc(10);
+    cmd_net();
+    sr_section("power: the battery, the lid, the heat, the sleep states (battery)");
+    cmd_battery();
+    sr_section("the firewall");
     con_puts("Firewall : ");
     if fw_enabled == 1 { con_puts("ON"); } else { con_puts("OFF"); }
     con_puts(" | Kill-switch: ");
     if fw_killswitch == 1 { con_puts("ACTIVE\n"); } else { con_puts("off\n"); }
+    con_puts("=== the end of the report ===\n");
+}
 
-    cmd_battery();
+pub fn cmd_sysreport(input_len: i64) -> void {
+    var to_file: i64 = 0;
+    var name: i64 = 0;
+    var nl: i64 = 0;
+    if input_len > 10 {
+        // "sysreport NAME": the name after the space
+        name = INPUT_BUF_ADDR + 10;
+        nl = input_len - 10;
+        to_file = 1;
+    }
+    if to_file == 0 {
+        con_putc(10);
+        sr_report();
+        return;
+    }
+    con_putc(10);
+    con_puts("Writing the report to ");
+    con_putn(name, nl);
+    con_putc(10);
+    sr_failed = 0;
+    sr_parts = 0;
+    // The volume writable for it, and as it was after
+    var was_rw: i64 = blk_mount_writable();
+    if blk_mount_set_rw(1) != 0 {
+        con_puts("sysreport: the volume mounted cannot be made writable (is a disk mounted?)\n");
+        return;
+    }
+    if fat32_writable() != 1 {
+        con_puts("sysreport: the volume mounted is not one this writes to (FAT32)\n");
+        if was_rw != 1 { blk_mount_set_rw(0); }
+        return;
+    }
+    // A file of that name is replaced
+    fat32_delete_file(name, nl);
+    fat_writer_begin();
+    sr_writing = 1;
+    capture_start();
+    sr_report();
+    capture_stop();
+    var n: i64 = capture_get_len();
+    if sr_writing == 1 {
+        if n > 0 {
+            if fat_writer_write(capture_get_buf(), n) != 0 { sr_failed = 2; }
+        }
+    }
+    sr_writing = 0;
+    var r: i64 = -9;
+    if sr_failed == 0 {
+        r = fat_writer_end(name, nl);
+    }
+    if r != 0 {
+        fat_writer_abort();
+    }
+    if was_rw != 1 { blk_mount_set_rw(0); }
+    con_putc(10);
+    if r == 0 {
+        con_puts("The report is on the stick as ");
+        con_putn(name, nl);
+        con_puts("\n");
+    } else {
+        con_puts("sysreport: the report could not be written to ");
+        con_putn(name, nl);
+        con_puts(" (");
+        print_dec(r);
+        con_puts(")\n");
+    }
 }

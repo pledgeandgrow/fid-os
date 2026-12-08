@@ -1,18 +1,24 @@
-// kernel/passmgr.fd — a small password store, and a keyed digest of a file
+// kernel/passmgr.fd — authenticated password store (ChaCha20-Poly1305 + PBKDF2)
+// and a keyed SHA-256 file digest (`sign`)
 //
-//   pass add <site> <user> <password> <masterkey>   a line "site:user:password"
-//                                                   added to PASS.FDB
-//   pass list <masterkey>                           the whole store printed,
-//                                                   passwords included
-//   sign <file> <key>                               SHA-256 of the key and the
-//                                                   file's bytes together, as
-//                                                   hex (nothing is written)
+// Format of PASS.FDB ("FPW2"):
+//   [0..3]   "FPW2"
+//   [4..19]  16-byte random salt (from cr_random, fresh on every save)
+//   [20..31] 12-byte random nonce (from cr_random, fresh on every save)
+//   [32..47] 16-byte Poly1305 AEAD tag (RFC 8439, AAD = header[0..32])
+//   [48..]   ChaCha20 ciphertext of plaintext lines "site\tuser\tpassword\n"
 //
-// What the store is: lines XORed with a keystream made from the master phrase
-// (PBKDF2-HMAC-SHA256, then SHA-256 of the key and a block number), with a
-// four-byte mark at the start that shows when the phrase is wrong. It is not
-// authenticated: a changed byte inside a line changes that line silently. The
-// words are given on the command line, in the open.
+// Key derivation: PBKDF2-HMAC-SHA256, 4096 rounds, 32-byte key.
+//
+// Commands:
+//   pass list [master]                      list sites & usernames (NEVER passwords)
+//   pass get <site> [master]                show one entry's password & copy to clipboard
+//   pass add <site> <user> [pw] [master]    add or update an entry (prompts hidden if omitted)
+//   pass gen <site> <user> [len] [master]   generate a strong random password & store it
+//   pass del <site> [master]                delete an entry and re-seal with fresh salt/nonce
+//   pass passwd [old] [new]                 re-encrypt PASS.FDB under a new master phrase
+//   pass lock                               wipe cached session master phrase & scratch
+//   sign <file> <key>                       SHA-256(key || file)
 
 module passmgr;
 
@@ -23,54 +29,45 @@ use vfs;
 use vm;
 use user;
 use crypt;
+use secstore;
+use clipboard;
 
-const PM_BUF: i64 = LM_GAME_SCRATCH + 8192; // 4 KB scratch
+const PM_HDR: i64 = 48;            // 4 magic + 16 salt + 12 nonce + 16 tag
+const PM_ROUNDS: i64 = 4096;
+const PM_MAX: i64 = 16000;         // max vault plaintext size (fits in 4 pages)
 
-// The keystream: SHA-256(key, block number), 32 bytes at a time, XORed
-fn pm_xor_stream(buf: i64, len: i64, key: i64, klen: i64) -> void {
-    var kbuf: i64 = LM_GAME_SCRATCH + 12288; // 128 B
-    var dig: i64 = LM_GAME_SCRATCH + 12416;  // 32 B
-    var off: i64 = 0;
-    var blk: i64 = 0;
-    while off < len {
-        var i: i64 = 0;
-        var kl: i64 = klen;
-        if kl > 100 { kl = 100; }
-        while i < kl { p_mem_write8(kbuf + i, p_mem_read8(key + i)); i = i + 1; }
-        p_mem_write8(kbuf + kl, blk & 0xFF);
-        p_mem_write8(kbuf + kl + 1, (blk >> 8) & 0xFF);
-        cr_sha_buf(kbuf, kl + 2, dig);
-        var j: i64 = 0;
-        while j < 32 && off < len {
-            p_mem_write8(buf + off, p_mem_read8(buf + off) ^ p_mem_read8(dig + j));
-            off = off + 1;
-            j = j + 1;
-        }
-        blk = blk + 1;
+var pm_page: i64 = 0;              // 1 page: [0..31] key, [32..287] cached master phrase,
+                                   // [288..295] cached len, [320..575] tmp phrase,
+                                   // [576..831] tmp pw, [832..1087] new phrase
+var pm_data: i64 = 0;              // 4 pages (16 KB): vault ciphertext / plaintext buffer
+
+fn pm_init() -> i64 {
+    if pm_page == 0 {
+        pm_page = vm_alloc_page();
+        if pm_page == 0 { return -1; }
+        cr_zero(pm_page, 4096);
+    }
+    if pm_data == 0 {
+        pm_data = vm_alloc_pages(4);
+        if pm_data == 0 { return -1; }
+        cr_zero(pm_data, 16384);
+    }
+    return 0;
+}
+
+fn pm_wipe_work() -> void {
+    if pm_page != 0 {
+        cr_zero(pm_page, 32);           // derived key
+        cr_zero(pm_page + 320, 768);    // temporary buffers
+    }
+    if pm_data != 0 {
+        cr_zero(pm_data, 16384);
     }
 }
 
-// The store's key from the master phrase: PBKDF2 with HMAC-SHA256, 1000
-// rounds, over a salt fixed for this store; then the keystream
-fn pm_crypt(buf: i64, len: i64, master: i64, mlen: i64) -> void {
-    var key: i64 = LM_GAME_SCRATCH + 12448;    // 32 bytes
-    var salt: i64 = LM_GAME_SCRATCH + 12480;   // 8 bytes
-    p_mem_write64(salt, 0x3153534150444946);   // "FIDPASS1"
-    cr_pbkdf2(master, mlen, salt, 8, 1000, key);
-    pm_xor_stream(buf, len, key, 32);
-    var i: i64 = 0;
-    while i < 32 { p_mem_write8(key + i, 0); i = i + 1; }
-}
-
-// "FDBX" at the start of the store's clear text
-fn pm_mark_put() -> void {
-    p_mem_write8(PM_BUF, 70); p_mem_write8(PM_BUF + 1, 68);
-    p_mem_write8(PM_BUF + 2, 66); p_mem_write8(PM_BUF + 3, 88);
-}
-
-fn pm_mark_ok() -> i64 {
-    if p_mem_read8(PM_BUF) == 70 && p_mem_read8(PM_BUF + 1) == 68 && p_mem_read8(PM_BUF + 2) == 66 && p_mem_read8(PM_BUF + 3) == 88 { return 1; }
-    return 0;
+pub fn pm_lock_all() -> void {
+    if pm_page != 0 { cr_zero(pm_page, 4096); }
+    if pm_data != 0 { cr_zero(pm_data, 16384); }
 }
 
 fn pm_wstart(at: i64, lim: i64) -> i64 {
@@ -95,88 +92,447 @@ fn pm_eq(at: i64, len: i64, lit: i64) -> i64 {
     return 1;
 }
 
+fn pm_mem_eq(a: i64, alen: i64, b: i64, blen: i64) -> i64 {
+    if alen != blen { return 0; }
+    var i: i64 = 0;
+    while i < alen {
+        if p_mem_read8(a + i) != p_mem_read8(b + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn pm_num(at: i64, len: i64) -> i64 {
+    if len <= 0 || len > 4 { return -1; }
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(INPUT_BUF_ADDR + at + i);
+        if c < 48 || c > 57 { return -1; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+// Obtain master phrase: use explicit CLI argument if given (slen > 0), else
+// cached session phrase, else prompt hidden. Writes into pm_page+320, returns length or -1.
+fn pm_get_master(s: i64, slen: i64, prompt: str) -> i64 {
+    var dst: i64 = pm_page + 320;
+    if slen > 0 {
+        var n: i64 = slen;
+        if n > 250 { n = 250; }
+        cr_copy(INPUT_BUF_ADDR + s, dst, n);
+        p_mem_write8(dst + n, 0);
+        return n;
+    }
+    var cached: i64 = p_mem_read64(pm_page + 288);
+    if cached > 0 && cached <= 250 {
+        cr_copy(pm_page + 32, dst, cached);
+        p_mem_write8(dst + cached, 0);
+        return cached;
+    }
+    con_puts(prompt);
+    con_flush();
+    var l: i64 = ss_read_hidden(dst, 250);
+    if l <= 0 { return -1; }
+    // Cache for the session until `pass lock`
+    cr_copy(dst, pm_page + 32, l);
+    p_mem_write64(pm_page + 288, l);
+    return l;
+}
+
+fn pm_forget_cache() -> void {
+    if pm_page != 0 {
+        cr_zero(pm_page + 32, 264);
+    }
+}
+
+// Open PASS.FDB into pm_data + PM_HDR using master phrase at `m` (`mlen`).
+// Returns: >= 0 plaintext length; -1 no file yet; -2 bad format/corrupt; -3 wrong master or tampered tag.
+fn pm_open(m: i64, mlen: i64) -> i64 {
+    user_lock = 1;
+    var k: i64 = fs_lookup("PASS.FDB" as i64, 8);
+    var sz: i64 = 0;
+    var got: i64 = 0;
+    if k != FS_NONE && k != FS_PROC {
+        var ref: i64 = p_mem_read64(LM_FS_REF);
+        sz = p_mem_read64(LM_FS_SIZE);
+        if sz >= PM_HDR && sz <= PM_MAX + PM_HDR {
+            got = fs_read_at(k, ref, sz, 0, pm_data, sz);
+        }
+    }
+    user_lock = 0;
+    if k == FS_NONE || k == FS_PROC { return -1; }
+    if got != sz || sz < PM_HDR { return -2; }
+    if p_mem_read8(pm_data) != 70 || p_mem_read8(pm_data + 1) != 80 ||
+       p_mem_read8(pm_data + 2) != 87 || p_mem_read8(pm_data + 3) != 50 {
+        return -2;
+    }
+    var key: i64 = pm_page;
+    cr_pbkdf2(m, mlen, pm_data + 4, 16, PM_ROUNDS, key);
+    var plen: i64 = sz - PM_HDR;
+    var ok: i64 = cr_open(key, pm_data + 20, pm_data, 32, pm_data + PM_HDR, plen, pm_data + 32);
+    cr_zero(key, 32);
+    if ok != 0 {
+        cr_zero(pm_data, sz);
+        return -3;
+    }
+    return plen;
+}
+
+// Seal plaintext of length `plen` already at `pm_data + PM_HDR` with a fresh
+// random salt and nonce under master phrase `m` (`mlen`), and write PASS.FDB.
+fn pm_save(m: i64, mlen: i64, plen: i64) -> i64 {
+    if vfs_writable() != 1 { return -2; }
+    p_mem_write8(pm_data, 70);      // 'F'
+    p_mem_write8(pm_data + 1, 80);  // 'P'
+    p_mem_write8(pm_data + 2, 87);  // 'W'
+    p_mem_write8(pm_data + 3, 50);  // '2'
+    cr_random(pm_data + 4, 16);     // fresh 16-byte salt
+    cr_random(pm_data + 20, 12);    // fresh 12-byte nonce
+    var key: i64 = pm_page;
+    cr_pbkdf2(m, mlen, pm_data + 4, 16, PM_ROUNDS, key);
+    cr_seal(key, pm_data + 20, pm_data, 32, pm_data + PM_HDR, plen, pm_data + 32);
+    cr_zero(key, 32);
+    user_lock = 1;
+    var r: i64 = fs_write_file("PASS.FDB" as i64, 8, pm_data, PM_HDR + plen);
+    user_lock = 0;
+    return r;
+}
+
+// Remove any line matching `site` (`slen`) from plaintext buffer at `buf` (`plen`).
+// Returns new plaintext length; sets `removed_flag` via return? We return new length
+// and caller compares with old `plen`.
+fn pm_strip_site(buf: i64, plen: i64, site: i64, slen: i64) -> i64 {
+    var rpos: i64 = 0;
+    var wpos: i64 = 0;
+    while rpos < plen {
+        var lend: i64 = rpos;
+        while lend < plen && p_mem_read8(buf + lend) != 10 { lend = lend + 1; }
+        var tab1: i64 = rpos;
+        while tab1 < lend && p_mem_read8(buf + tab1) != 9 { tab1 = tab1 + 1; }
+        var line_next: i64 = lend;
+        if line_next < plen { line_next = line_next + 1; }
+        if pm_mem_eq(buf + rpos, tab1 - rpos, site, slen) == 0 {
+            var k: i64 = rpos;
+            while k < line_next {
+                p_mem_write8(buf + wpos, p_mem_read8(buf + k));
+                wpos = wpos + 1;
+                k = k + 1;
+            }
+        }
+        rpos = line_next;
+    }
+    return wpos;
+}
+
+// Append "site\tuser\tpassword\n" to plaintext buffer at `buf` (`plen`). Returns new length or -1 if full.
+fn pm_append_entry(buf: i64, plen: i64, site: i64, slen: i64, usr: i64, ulen: i64, pw: i64, pwlen: i64) -> i64 {
+    var need: i64 = slen + ulen + pwlen + 3;
+    if plen + need > PM_MAX { return -1; }
+    var p: i64 = plen;
+    cr_copy(site, buf + p, slen); p = p + slen;
+    p_mem_write8(buf + p, 9); p = p + 1;
+    cr_copy(usr, buf + p, ulen); p = p + ulen;
+    p_mem_write8(buf + p, 9); p = p + 1;
+    cr_copy(pw, buf + p, pwlen); p = p + pwlen;
+    p_mem_write8(buf + p, 10); p = p + 1;
+    return p;
+}
+
+// Generate `n` strong random characters from a 72-char printable alphabet into `out`
+fn pm_gen_pw(out: i64, n: i64) -> void {
+    var alpha: i64 = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%&*-_=+?" as i64;
+    var alen: i64 = 69;
+    var rnd: i64 = pm_page + 1200;
+    cr_random(rnd, n);
+    var i: i64 = 0;
+    while i < n {
+        var b: i64 = p_mem_read8(rnd + i);
+        p_mem_write8(out + i, p_mem_read8(alpha + (b % alen)));
+        i = i + 1;
+    }
+    p_mem_write8(out + n, 0);
+    cr_zero(rnd, n);
+}
+
+fn pm_usage() -> void {
+    con_puts("usage (authenticated ChaCha20-Poly1305 vault PASS.FDB):\n");
+    con_puts("  pass list [master]                       list sites & users (passwords hidden)\n");
+    con_puts("  pass get <site> [master]                 show password for one site & copy to clipboard\n");
+    con_puts("  pass add <site> <user> [pw] [master]     add or update entry (prompts hidden if omitted)\n");
+    con_puts("  pass gen <site> <user> [len] [master]    generate random password and save\n");
+    con_puts("  pass del <site> [master]                 remove an entry\n");
+    con_puts("  pass passwd [old] [new]                  change master phrase (re-encrypts store)\n");
+    con_puts("  pass lock                                wipe cached session master phrase from RAM\n");
+}
+
 pub fn cmd_pass(input_len: i64) -> void {
     con_putc(10);
+    if pm_init() != 0 { con_puts("pass: out of memory\n"); return; }
     var s1: i64 = pm_wstart(4, input_len);
     var l1: i64 = pm_wlen(s1, input_len);
+
+    if l1 == 4 && pm_eq(s1, 4, "lock" as i64) == 1 {
+        pm_lock_all();
+        con_puts("pass: locked (master phrase and work buffers wiped).\n");
+        return;
+    }
+
+    if l1 == 4 && pm_eq(s1, 4, "list" as i64) == 1 {
+        var s2: i64 = pm_wstart(s1 + l1, input_len); var l2: i64 = pm_wlen(s2, input_len);
+        var mlen: i64 = pm_get_master(s2, l2, "Master phrase: ");
+        if mlen <= 0 { con_puts("pass: cancelled\n"); return; }
+        var plen: i64 = pm_open(pm_page + 320, mlen);
+        if plen == -1 { con_puts("pass: no PASS.FDB found\n"); pm_wipe_work(); return; }
+        if plen == -2 { con_puts("pass: PASS.FDB is damaged or an unsupported format\n"); pm_wipe_work(); return; }
+        if plen == -3 {
+            pm_forget_cache();
+            con_puts("pass: wrong master phrase or tampered PASS.FDB (tag mismatch)\n");
+            pm_wipe_work();
+            return;
+        }
+        var buf: i64 = pm_data + PM_HDR;
+        con_puts("Stored accounts (passwords hidden; use `pass get <site>`):\n");
+        var pos: i64 = 0;
+        var idx: i64 = 0;
+        while pos < plen {
+            var lend: i64 = pos;
+            while lend < plen && p_mem_read8(buf + lend) != 10 { lend = lend + 1; }
+            var tab1: i64 = pos;
+            while tab1 < lend && p_mem_read8(buf + tab1) != 9 { tab1 = tab1 + 1; }
+            var tab2: i64 = tab1 + 1;
+            while tab2 < lend && p_mem_read8(buf + tab2) != 9 { tab2 = tab2 + 1; }
+            if tab1 > pos && tab2 <= lend {
+                idx = idx + 1;
+                con_puts("  "); print_dec(idx); con_puts(". ");
+                con_putn(buf + pos, tab1 - pos);
+                con_puts("  (");
+                if tab1 + 1 < tab2 { con_putn(buf + tab1 + 1, tab2 - tab1 - 1); }
+                con_puts(")\n");
+            }
+            pos = lend + 1;
+        }
+        if idx == 0 { con_puts("  (empty)\n"); }
+        pm_wipe_work();
+        return;
+    }
+
+    if l1 == 3 && pm_eq(s1, 3, "get" as i64) == 1 {
+        var s2: i64 = pm_wstart(s1 + l1, input_len); var l2: i64 = pm_wlen(s2, input_len);
+        var s3: i64 = pm_wstart(s2 + l2, input_len); var l3: i64 = pm_wlen(s3, input_len);
+        if l2 == 0 { con_puts("usage: pass get <site> [master]\n"); return; }
+        var mlen: i64 = pm_get_master(s3, l3, "Master phrase: ");
+        if mlen <= 0 { con_puts("pass: cancelled\n"); return; }
+        var plen: i64 = pm_open(pm_page + 320, mlen);
+        if plen == -1 { con_puts("pass: no PASS.FDB found\n"); pm_wipe_work(); return; }
+        if plen == -2 { con_puts("pass: PASS.FDB is damaged or an unsupported format\n"); pm_wipe_work(); return; }
+        if plen == -3 {
+            pm_forget_cache();
+            con_puts("pass: wrong master phrase or tampered PASS.FDB (tag mismatch)\n");
+            pm_wipe_work();
+            return;
+        }
+        var buf: i64 = pm_data + PM_HDR;
+        var pos: i64 = 0;
+        var found: i64 = 0;
+        while pos < plen {
+            var lend: i64 = pos;
+            while lend < plen && p_mem_read8(buf + lend) != 10 { lend = lend + 1; }
+            var tab1: i64 = pos;
+            while tab1 < lend && p_mem_read8(buf + tab1) != 9 { tab1 = tab1 + 1; }
+            var tab2: i64 = tab1 + 1;
+            while tab2 < lend && p_mem_read8(buf + tab2) != 9 { tab2 = tab2 + 1; }
+            if pm_mem_eq(buf + pos, tab1 - pos, INPUT_BUF_ADDR + s2, l2) == 1 {
+                con_puts("Site     : "); con_putn(buf + pos, tab1 - pos); con_putc(10);
+                con_puts("User     : ");
+                if tab1 + 1 < tab2 { con_putn(buf + tab1 + 1, tab2 - tab1 - 1); }
+                con_putc(10);
+                var pw_at: i64 = tab2 + 1;
+                var pw_len: i64 = lend - pw_at;
+                if pw_len < 0 { pw_len = 0; }
+                con_puts("Password : ");
+                if pw_len > 0 {
+                    con_putn(buf + pw_at, pw_len);
+                    clip_set(buf + pw_at, pw_len);
+                }
+                con_puts("\n(copied to clipboard)\n");
+                found = 1;
+                break;
+            }
+            pos = lend + 1;
+        }
+        if found == 0 { con_puts("pass: site not found\n"); }
+        pm_wipe_work();
+        return;
+    }
+
     if l1 == 3 && pm_eq(s1, 3, "add" as i64) == 1 {
         var s2: i64 = pm_wstart(s1 + l1, input_len); var l2: i64 = pm_wlen(s2, input_len);
         var s3: i64 = pm_wstart(s2 + l2, input_len); var l3: i64 = pm_wlen(s3, input_len);
         var s4: i64 = pm_wstart(s3 + l3, input_len); var l4: i64 = pm_wlen(s4, input_len);
         var s5: i64 = pm_wstart(s4 + l4, input_len); var l5: i64 = pm_wlen(s5, input_len);
-        if l2 == 0 || l3 == 0 || l4 == 0 || l5 == 0 {
-            con_puts("usage: pass add <site> <user> <password> <masterkey>\n");
+        if l2 == 0 || l3 == 0 {
+            con_puts("usage: pass add <site> <user> [password] [master]\n");
             return;
         }
         if vfs_writable() != 1 { con_puts("pass: mount a writable volume first\n"); return; }
-        var cur: i64 = 0;
-        user_lock = 1;
-        var k: i64 = fs_lookup("PASS.FDB" as i64, 8);
-        if k != FS_NONE && k != FS_PROC {
-            var ref: i64 = p_mem_read64(LM_FS_REF);
-            var sz: i64 = p_mem_read64(LM_FS_SIZE);
-            if sz > 0 && sz < 3800 {
-                cur = fs_read_at(k, ref, sz, 0, PM_BUF, sz);
-            }
-        }
-        user_lock = 0;
-        if cur > 0 {
-            // The store as it is, opened with the phrase given: a phrase that
-            // is wrong would have the whole store re-sealed unreadable
-            pm_crypt(PM_BUF, cur, INPUT_BUF_ADDR + s5, l5);
-            if pm_mark_ok() == 0 {
-                con_puts("pass: wrong master phrase, or PASS.FDB is damaged; nothing was changed\n");
-                return;
-            }
+        var pw_buf: i64 = pm_page + 576;
+        var pw_len: i64 = 0;
+        if l4 > 0 {
+            pw_len = l4;
+            if pw_len > 250 { pw_len = 250; }
+            cr_copy(INPUT_BUF_ADDR + s4, pw_buf, pw_len);
         } else {
-            pm_mark_put();
-            cur = 4;
+            con_puts("Entry password (hidden): "); con_flush();
+            pw_len = ss_read_hidden(pw_buf, 250);
+            if pw_len <= 0 { con_puts("pass: cancelled\n"); pm_wipe_work(); return; }
         }
-        var i: i64 = 0;
-        while i < l2 { p_mem_write8(PM_BUF + cur, p_mem_read8(INPUT_BUF_ADDR + s2 + i)); cur = cur + 1; i = i + 1; }
-        p_mem_write8(PM_BUF + cur, 58); cur = cur + 1;
-        i = 0;
-        while i < l3 { p_mem_write8(PM_BUF + cur, p_mem_read8(INPUT_BUF_ADDR + s3 + i)); cur = cur + 1; i = i + 1; }
-        p_mem_write8(PM_BUF + cur, 58); cur = cur + 1;
-        i = 0;
-        while i < l4 { p_mem_write8(PM_BUF + cur, p_mem_read8(INPUT_BUF_ADDR + s4 + i)); cur = cur + 1; i = i + 1; }
-        p_mem_write8(PM_BUF + cur, 10); cur = cur + 1;
-        pm_crypt(PM_BUF, cur, INPUT_BUF_ADDR + s5, l5);
-        user_lock = 1;
-        var r: i64 = fs_write_file("PASS.FDB" as i64, 8, PM_BUF, cur);
-        user_lock = 0;
-        if r == 0 { con_puts("pass: the entry is in PASS.FDB\n"); }
+        var mlen: i64 = pm_get_master(s5, l5, "Master phrase: ");
+        if mlen <= 0 { con_puts("pass: cancelled\n"); pm_wipe_work(); return; }
+        var plen: i64 = pm_open(pm_page + 320, mlen);
+        if plen == -2 { con_puts("pass: PASS.FDB is damaged or an unsupported format; nothing changed\n"); pm_wipe_work(); return; }
+        if plen == -3 {
+            pm_forget_cache();
+            con_puts("pass: wrong master phrase or tampered PASS.FDB; nothing changed\n");
+            pm_wipe_work();
+            return;
+        }
+        if plen == -1 { plen = 0; }
+        var buf: i64 = pm_data + PM_HDR;
+        plen = pm_strip_site(buf, plen, INPUT_BUF_ADDR + s2, l2);
+        plen = pm_append_entry(buf, plen, INPUT_BUF_ADDR + s2, l2, INPUT_BUF_ADDR + s3, l3, pw_buf, pw_len);
+        if plen < 0 { con_puts("pass: store full\n"); pm_wipe_work(); return; }
+        var r: i64 = pm_save(pm_page + 320, mlen, plen);
+        pm_wipe_work();
+        if r == 0 { con_puts("pass: entry sealed in PASS.FDB (ChaCha20-Poly1305)\n"); }
         else { con_puts("pass: write failed\n"); }
         return;
     }
-    if l1 == 4 && pm_eq(s1, 4, "list" as i64) == 1 {
+
+    if l1 == 3 && pm_eq(s1, 3, "gen" as i64) == 1 {
         var s2: i64 = pm_wstart(s1 + l1, input_len); var l2: i64 = pm_wlen(s2, input_len);
-        if l2 == 0 { con_puts("usage: pass list <masterkey>\n"); return; }
-        user_lock = 1;
-        var k: i64 = fs_lookup("PASS.FDB" as i64, 8);
-        var cur: i64 = 0;
-        if k != FS_NONE {
-            var ref: i64 = p_mem_read64(LM_FS_REF);
-            var sz: i64 = p_mem_read64(LM_FS_SIZE);
-            if sz > 0 && sz < 4000 { cur = fs_read_at(k, ref, sz, 0, PM_BUF, sz); }
-        }
-        user_lock = 0;
-        if cur <= 0 { con_puts("pass: no PASS.FDB found\n"); return; }
-        pm_crypt(PM_BUF, cur, INPUT_BUF_ADDR + s2, l2);
-        if cur < 4 || pm_mark_ok() == 0 {
-            con_puts("pass: wrong master phrase, or PASS.FDB is damaged\n");
+        var s3: i64 = pm_wstart(s2 + l2, input_len); var l3: i64 = pm_wlen(s3, input_len);
+        var s4: i64 = pm_wstart(s3 + l3, input_len); var l4: i64 = pm_wlen(s4, input_len);
+        var s5: i64 = pm_wstart(s4 + l4, input_len); var l5: i64 = pm_wlen(s5, input_len);
+        if l2 == 0 || l3 == 0 {
+            con_puts("usage: pass gen <site> <user> [length 8..64] [master]\n");
             return;
         }
-        con_puts("pass: the store as it stands, passwords included:\n");
-        var i: i64 = 4;
-        while i < cur {
-            var c: i64 = p_mem_read8(PM_BUF + i);
-            if c == 10 || (c >= 32 && c < 127) { con_putc(c); }
-            i = i + 1;
+        if vfs_writable() != 1 { con_puts("pass: mount a writable volume first\n"); return; }
+        var pwlen: i64 = 20;
+        var ms: i64 = s4; var ml: i64 = l4;
+        if l4 > 0 {
+            var n: i64 = pm_num(s4, l4);
+            if n >= 8 && n <= 64 {
+                pwlen = n;
+                ms = s5; ml = l5;
+            }
         }
+        var mlen: i64 = pm_get_master(ms, ml, "Master phrase: ");
+        if mlen <= 0 { con_puts("pass: cancelled\n"); return; }
+        var plen: i64 = pm_open(pm_page + 320, mlen);
+        if plen == -2 { con_puts("pass: PASS.FDB is damaged\n"); pm_wipe_work(); return; }
+        if plen == -3 {
+            pm_forget_cache();
+            con_puts("pass: wrong master phrase or tampered PASS.FDB\n");
+            pm_wipe_work();
+            return;
+        }
+        if plen == -1 { plen = 0; }
+        var pw_buf: i64 = pm_page + 576;
+        pm_gen_pw(pw_buf, pwlen);
+        var buf: i64 = pm_data + PM_HDR;
+        plen = pm_strip_site(buf, plen, INPUT_BUF_ADDR + s2, l2);
+        plen = pm_append_entry(buf, plen, INPUT_BUF_ADDR + s2, l2, INPUT_BUF_ADDR + s3, l3, pw_buf, pwlen);
+        if plen < 0 { con_puts("pass: store full\n"); pm_wipe_work(); return; }
+        var r: i64 = pm_save(pm_page + 320, mlen, plen);
+        if r == 0 {
+            clip_set(pw_buf, pwlen);
+            con_puts("pass: generated & sealed for "); con_putn(INPUT_BUF_ADDR + s2, l2);
+            con_puts(": "); con_putn(pw_buf, pwlen); con_puts("\n(copied to clipboard)\n");
+        } else {
+            con_puts("pass: write failed\n");
+        }
+        pm_wipe_work();
         return;
     }
-    con_puts("usage:\n  pass add <site> <user> <password> <masterkey>\n  pass list <masterkey>\n");
+
+    if l1 == 3 && pm_eq(s1, 3, "del" as i64) == 1 {
+        var s2: i64 = pm_wstart(s1 + l1, input_len); var l2: i64 = pm_wlen(s2, input_len);
+        var s3: i64 = pm_wstart(s2 + l2, input_len); var l3: i64 = pm_wlen(s3, input_len);
+        if l2 == 0 { con_puts("usage: pass del <site> [master]\n"); return; }
+        if vfs_writable() != 1 { con_puts("pass: mount a writable volume first\n"); return; }
+        var mlen: i64 = pm_get_master(s3, l3, "Master phrase: ");
+        if mlen <= 0 { con_puts("pass: cancelled\n"); return; }
+        var plen: i64 = pm_open(pm_page + 320, mlen);
+        if plen < 0 {
+            if plen == -3 { pm_forget_cache(); con_puts("pass: wrong master phrase or tampered PASS.FDB\n"); }
+            else { con_puts("pass: could not open PASS.FDB\n"); }
+            pm_wipe_work();
+            return;
+        }
+        var buf: i64 = pm_data + PM_HDR;
+        var nlen: i64 = pm_strip_site(buf, plen, INPUT_BUF_ADDR + s2, l2);
+        if nlen == plen {
+            con_puts("pass: site not found\n");
+            pm_wipe_work();
+            return;
+        }
+        var r: i64 = pm_save(pm_page + 320, mlen, nlen);
+        pm_wipe_work();
+        if r == 0 { con_puts("pass: entry removed and store re-sealed.\n"); }
+        else { con_puts("pass: write failed\n"); }
+        return;
+    }
+
+    if l1 == 6 && pm_eq(s1, 6, "passwd" as i64) == 1 {
+        if vfs_writable() != 1 { con_puts("pass: mount a writable volume first\n"); return; }
+        var s2: i64 = pm_wstart(s1 + l1, input_len); var l2: i64 = pm_wlen(s2, input_len);
+        var s3: i64 = pm_wstart(s2 + l2, input_len); var l3: i64 = pm_wlen(s3, input_len);
+        var old_len: i64 = 0;
+        if l2 > 0 {
+            old_len = l2;
+            if old_len > 250 { old_len = 250; }
+            cr_copy(INPUT_BUF_ADDR + s2, pm_page + 320, old_len);
+        } else {
+            con_puts("Current master phrase: "); con_flush();
+            old_len = ss_read_hidden(pm_page + 320, 250);
+        }
+        if old_len <= 0 { con_puts("pass: cancelled\n"); pm_wipe_work(); return; }
+        var plen: i64 = pm_open(pm_page + 320, old_len);
+        if plen < 0 {
+            pm_forget_cache();
+            if plen == -3 { con_puts("pass: wrong master phrase or tampered PASS.FDB\n"); }
+            else { con_puts("pass: could not open PASS.FDB\n"); }
+            pm_wipe_work();
+            return;
+        }
+        var new_buf: i64 = pm_page + 832;
+        var new_len: i64 = 0;
+        if l3 > 0 {
+            new_len = l3;
+            if new_len > 250 { new_len = 250; }
+            cr_copy(INPUT_BUF_ADDR + s3, new_buf, new_len);
+        } else {
+            con_puts("New master phrase: "); con_flush();
+            new_len = ss_read_hidden(new_buf, 250);
+        }
+        if new_len <= 0 { con_puts("pass: cancelled\n"); pm_wipe_work(); return; }
+        var r: i64 = pm_save(new_buf, new_len, plen);
+        if r == 0 {
+            cr_copy(new_buf, pm_page + 32, new_len);
+            p_mem_write64(pm_page + 288, new_len);
+            con_puts("pass: master phrase changed (PASS.FDB re-encrypted).\n");
+        } else {
+            con_puts("pass: write failed\n");
+        }
+        pm_wipe_work();
+        return;
+    }
+
+    pm_usage();
 }
 
 pub fn cmd_sign(input_len: i64) -> void {

@@ -1,0 +1,661 @@
+// kernel/fuzzer.fd — the readers of what comes from outside, fed changed bytes
+// until one of them breaks
+//
+//   fuzzread                   the targets
+//   fuzzread <target> <file>   ten thousand rounds: a seed changed, and the
+//                              reader asked to read it, again and again
+//   fuzzread <target> <file> <rounds> <first> [v]
+//
+// Targets, each a reader the kernel offers to bytes it did not make:
+//   frame     an Ethernet frame as the card brings it (net.fd: ARP, IPv4,
+//             ICMP, UDP, TCP; and IPv6)
+//   tcp       a TCP segment (net.fd)
+//   html      a page (webdoc.fd)          css      a style sheet (webdoc.fd)
+//   jpeg      an image (jpeg.fd)          png      an image (png.fd)
+//   x509      a certificate (x509.fd)     elf, elf2  a program's first and
+//             second loadable segment (elf.fd)
+//   inflate   a deflated stream (zip.fd)
+//
+// The seed file is a container: records of four bytes (a length, big-endian)
+// and that many bytes; each round takes one record, changes one to eight
+// things in it (a bit, a byte, a number of two or four bytes, a block moved,
+// bytes cut or put in; half of the places within the first sixty-four bytes,
+// where the headers are) and asks the reader.
+//
+// The changed bytes end where a page of guard bytes begins, and what lies
+// before them is a guard too: a reader that writes outside what it was given
+// is caught and said, with the round to play again. A round that breaks the
+// kernel ends the command with the kernel's own message; the round is played
+// again alone (`1 <round>`), with `v` to see each round started. One that
+// never returns is found the same way.
+//
+// What a reader *reads* outside its bytes is not seen unless it is far enough
+// to fault: the guards are written, not unmapped.
+
+module fuzzer;
+
+use layout;
+use console;
+use vm;
+use fs;
+use jpeg;
+use png;
+use x509;
+use zip;
+use webdoc;
+use net;
+use elf;
+
+const FZ_MAX: i64 = 262144;        // the most a seed may be
+const FZ_SLACK: i64 = 256;         // how much longer a round may make it
+const FZ_MARK: i64 = 0xA5;         // the guard bytes
+const FZ_FILE: i64 = 4194304;      // the most the container may be
+const FZ_RECS: i64 = 64;           // the most records a container holds
+const FZ_OUT: i64 = 65536;         // what inflate may write at most
+
+var fz_file: i64 = 0;              // the container
+var fz_recs: i64 = 0;              // FZ_RECS pairs: where a record is, how long
+var fz_nrec: i64 = 0;
+var fz_data: i64 = 0;              // FZ_MAX + FZ_SLACK bytes, a guard page on each side
+var fz_end: i64 = 0;               // where the input always ends (the guard begins)
+var fz_out: i64 = 0;               // inflate's output, a guard page on each side
+var fz_scratch: i64 = 0;           // two pages for inflate
+var fz_info: i64 = 0;              // a page: the certificate's places, an ELF segment's
+var fz_bytes: i64 = 0;             // eight bytes a round may set
+var fz_nums: i64 = 0;              // fourteen four-byte numbers
+var fz_s: i64 = 1;                 // the generator's state
+var fz_at: i64 = 0;                // where the changed input starts
+var fz_len: i64 = 0;               // and how long it is
+var fz_which: i64 = 0;             // the target of the run
+var fz_accepted: i64 = 0;          // rounds whose reader said 0
+
+// ─── The generator ────────────────────────────────────────────────────────
+
+// xorshift64 over 63 bits (shifts and exclusions alone: no sum to overflow,
+// and no sign bit to be shifted down): the same stream as scripts/fuzzreplay.py makes
+fn fz_rand() -> i64 {
+    fz_s = (fz_s ^ (fz_s << 13)) & 0x7FFFFFFFFFFFFFFF;
+    fz_s = fz_s ^ (fz_s >> 7);
+    fz_s = (fz_s ^ (fz_s << 17)) & 0x7FFFFFFFFFFFFFFF;
+    return fz_s;
+}
+
+// The generator set for a round: every round its own stream
+fn fz_srand(round: i64) -> void {
+    fz_s = round + 0x5DEECE66126;
+    var i: i64 = 0;
+    while i < 8 {
+        fz_rand();
+        i = i + 1;
+    }
+}
+
+// A place in the input: half of them among its first sixty-four bytes
+fn fz_pos() -> i64 {
+    if fz_len <= 1 { return 0; }
+    var r: i64 = fz_rand();
+    if fz_len > 64 && (r & 1) == 1 {
+        return (r >> 8) & 63;
+    }
+    return ((r >> 8) & 0xFFFFFFFF) % fz_len;
+}
+
+// ─── Memory ───────────────────────────────────────────────────────────────
+
+fn fz_fill(at: i64, len: i64) -> void {
+    var i: i64 = 0;
+    while i < len {
+        p_mem_write8(at + i, FZ_MARK);
+        i = i + 1;
+    }
+}
+
+fn fz_pages() -> i64 {
+    if fz_data != 0 { return 0; }
+    fz_file = vm_alloc_pages(FZ_FILE / 4096);
+    fz_recs = vm_alloc_page();
+    fz_info = vm_alloc_page();
+    fz_scratch = vm_alloc_pages(2);
+    fz_bytes = vm_alloc_page();
+    fz_nums = vm_alloc_page();
+    var area: i64 = vm_alloc_pages(FZ_MAX / 4096 + 3);
+    var out: i64 = vm_alloc_pages(FZ_OUT / 4096 + 2);
+    if fz_file == 0 || fz_recs == 0 || fz_info == 0 || fz_scratch == 0 || fz_bytes == 0 || fz_nums == 0 { return -1; }
+    if area == 0 || out == 0 { return -1; }
+    fz_data = area + 4096;
+    fz_end = fz_data + FZ_MAX + FZ_SLACK;
+    fz_out = out + 4096;
+    // The guards
+    fz_fill(area, 4096);
+    fz_fill(fz_end, 4096);
+    fz_fill(out, 4096);
+    fz_fill(fz_out + FZ_OUT, 4096);
+    fz_fill(fz_data, FZ_MAX + FZ_SLACK);
+    // Eight bytes a round may set: 0, FF, 1, 7F, 80, 81, C0, FE
+    p_mem_write64(fz_bytes + 0, 0); p_mem_write64(fz_bytes + 8, 0xFF); p_mem_write64(fz_bytes + 16, 1);
+    p_mem_write64(fz_bytes + 24, 0x7F); p_mem_write64(fz_bytes + 32, 0x80); p_mem_write64(fz_bytes + 40, 0x81);
+    p_mem_write64(fz_bytes + 48, 0xC0); p_mem_write64(fz_bytes + 56, 0xFE);
+    // Fourteen numbers of two or four bytes
+    p_mem_write64(fz_nums + 0, 0); p_mem_write64(fz_nums + 8, 1); p_mem_write64(fz_nums + 16, 2);
+    p_mem_write64(fz_nums + 24, 0x7F); p_mem_write64(fz_nums + 32, 0x80); p_mem_write64(fz_nums + 40, 0xFF);
+    p_mem_write64(fz_nums + 48, 0x100); p_mem_write64(fz_nums + 56, 0x7FFF); p_mem_write64(fz_nums + 64, 0x8000);
+    p_mem_write64(fz_nums + 72, 0xFFFF); p_mem_write64(fz_nums + 80, 0x10000); p_mem_write64(fz_nums + 88, 0x7FFFFFFF);
+    p_mem_write64(fz_nums + 96, 0x80000000); p_mem_write64(fz_nums + 104, 0xFFFFFFFF);
+    return 0;
+}
+
+// Whether a place still holds the guard's byte
+fn fz_marked(at: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len {
+        if p_mem_read8(at + i) != FZ_MARK { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// What the guards hold, as one number: the page before the input, everything
+// between it and the input, the page after; with inflate, its two pages too
+fn fz_guard_sum() -> i64 {
+    var sum: i64 = 0;
+    var a: i64 = fz_data - 4096;
+    while a + 8 <= fz_at {
+        sum = sum ^ p_mem_read64(a);
+        a = a + 8;
+    }
+    a = fz_end;
+    while a < fz_end + 4096 {
+        sum = sum ^ p_mem_read64(a);
+        a = a + 8;
+    }
+    if fz_which == 10 {
+        a = fz_out - 4096;
+        while a < fz_out {
+            sum = sum ^ p_mem_read64(a);
+            a = a + 8;
+        }
+        a = fz_out + FZ_OUT;
+        while a < fz_out + FZ_OUT + 4096 {
+            sum = sum ^ p_mem_read64(a);
+            a = a + 8;
+        }
+    }
+    // The last sixteen bytes before the input, one by one (the input's start
+    // is not on a multiple of eight)
+    if fz_marked(fz_at - 16, 16) == 0 { sum = sum ^ 1; }
+    return sum;
+}
+
+// A guard changed: said, with where; the guards made again
+fn fz_guard_say(which: i64, round: i64, before: i64) -> void {
+    con_puts("fuzzread ");
+    fz_say_which(which);
+    con_puts(": round ");
+    print_dec(round);
+    con_puts(" WROTE OUTSIDE ITS INPUT (to play again: fuzzread <target> <file> 1 ");
+    print_dec(round);
+    con_puts(" v)\n");
+    var shown: i64 = 0;
+    var a: i64 = fz_data - 4096;
+    while a < fz_data + 4096 && shown < 16 {
+        if p_mem_read8(a) != FZ_MARK {
+            con_puts("  the page before: at ");
+            print_hex(a);
+            con_puts(": ");
+            print_hex(p_mem_read8(a));
+            con_putc(10);
+            shown = shown + 1;
+        }
+        a = a + 1;
+    }
+    if fz_marked(fz_at - 64, 64) == 0 {
+        con_puts("  the bytes just before the input (at ");
+        print_hex(fz_at);
+        con_puts(") changed\n");
+    }
+    a = fz_end;
+    while a < fz_end + 4096 && shown < 16 {
+        if p_mem_read8(a) != FZ_MARK {
+            con_puts("  the page after (the input ends at ");
+            print_hex(fz_end);
+            con_puts("): at ");
+            print_hex(a);
+            con_puts(": ");
+            print_hex(p_mem_read8(a));
+            con_putc(10);
+            shown = shown + 1;
+        }
+        a = a + 1;
+    }
+    if which == 10 && (fz_marked(fz_out - 4096, 4096) == 0 || fz_marked(fz_out + FZ_OUT, 4096) == 0) {
+        con_puts("  inflate's output ran into one of its guards\n");
+    }
+    con_puts("  (the sum before the round was ");
+    print_hex(before);
+    con_puts(")\n");
+    fz_fill(fz_data - 4096, 4096);
+    fz_fill(fz_end, 4096);
+    fz_fill(fz_out - 4096, 4096);
+    fz_fill(fz_out + FZ_OUT, 4096);
+    fz_fill(fz_data, FZ_MAX + FZ_SLACK);
+}
+
+// ─── The seeds ────────────────────────────────────────────────────────────
+
+// The container at `name` (length `nlen`) read, its records found: how many;
+// -1 when it could not be read (or no page could be had), -2 when it is not
+// a container of seeds (no record, or one longer than allowed)
+fn fz_load(name: i64, nlen: i64) -> i64 {
+    if fz_pages() != 0 { return -1; }
+    var len: i64 = fs_read(name, nlen, fz_file, FZ_FILE);
+    if len <= 0 { return -1; }
+    var at: i64 = 0;
+    var n: i64 = 0;
+    while at + 4 <= len && n < FZ_RECS {
+        var l: i64 = (p_mem_read8(fz_file + at) << 24) | (p_mem_read8(fz_file + at + 1) << 16) | (p_mem_read8(fz_file + at + 2) << 8) | p_mem_read8(fz_file + at + 3);
+        if l < 1 || l > FZ_MAX || at + 4 + l > len { return -2; }
+        p_mem_write64(fz_recs + n * 16, fz_file + at + 4);
+        p_mem_write64(fz_recs + n * 16 + 8, l);
+        n = n + 1;
+        at = at + 4 + l;
+    }
+    fz_nrec = n;
+    if n == 0 { return -2; }
+    return n;
+}
+
+// A record put at the end of the area, as this round's input
+fn fz_take() -> void {
+    var i: i64 = ((fz_rand() >> 8) & 0xFFFFFFFF) % fz_nrec;
+    var from: i64 = p_mem_read64(fz_recs + i * 16);
+    var l: i64 = p_mem_read64(fz_recs + i * 16 + 8);
+    fz_len = l;
+    fz_at = fz_end - l;
+    var k: i64 = 0;
+    while k < l {
+        p_mem_write8(fz_at + k, p_mem_read8(from + k));
+        k = k + 1;
+    }
+}
+
+// The seed number `which` put at the end of the area, unchanged
+fn fz_take_seed(which: i64) -> void {
+    fz_len = p_mem_read64(fz_recs + which * 16 + 8);
+    fz_at = fz_end - fz_len;
+    var from: i64 = p_mem_read64(fz_recs + which * 16);
+    var k: i64 = 0;
+    while k < fz_len {
+        p_mem_write8(fz_at + k, p_mem_read8(from + k));
+        k = k + 1;
+    }
+}
+
+// ─── The changes ──────────────────────────────────────────────────────────
+
+// One to eight changes
+fn fz_mutate() -> void {
+    var k: i64 = 1 + (fz_rand() & 7);
+    while k > 0 {
+        var r: i64 = fz_rand();
+        var op: i64 = (r >> 48) & 7;
+        if op == 0 {
+            fz_flip();
+        } else {
+            if op == 1 || op == 4 {
+                fz_byte();
+            } else {
+                if op == 2 || op == 5 {
+                    fz_number();
+                } else {
+                    if op == 3 {
+                        fz_block();
+                    } else {
+                        fz_length();
+                    }
+                }
+            }
+        }
+        k = k - 1;
+    }
+}
+
+// One bit turned
+fn fz_flip() -> void {
+    var p: i64 = fz_pos();
+    p_mem_write8(fz_at + p, p_mem_read8(fz_at + p) ^ (1 << (fz_rand() & 7)));
+}
+
+// A byte set to one of eight
+fn fz_byte() -> void {
+    var p: i64 = fz_pos();
+    p_mem_write8(fz_at + p, p_mem_read64(fz_bytes + (fz_rand() & 7) * 8));
+}
+
+// A number of two or four bytes, as either endianness has it
+fn fz_number() -> void {
+    if fz_len < 4 { return; }
+    var wide: i64 = 2 + ((fz_rand() & 1) * 2);
+    var p: i64 = fz_pos();
+    if p + wide > fz_len { p = fz_len - wide; }
+    var v: i64 = p_mem_read64(fz_nums + (((fz_rand() >> 4) & 15) % 14) * 8);
+    var big: i64 = fz_rand() & 1;
+    var i: i64 = 0;
+    while i < wide {
+        var shift: i64 = i * 8;
+        if big == 1 { shift = (wide - 1 - i) * 8; }
+        p_mem_write8(fz_at + p + i, (v >> shift) & 0xFF);
+        i = i + 1;
+    }
+}
+
+// A block of one to thirty-two bytes copied to another place
+fn fz_block() -> void {
+    if fz_len < 4 { return; }
+    var r: i64 = fz_rand();
+    var dst: i64 = ((r >> 8) & 0xFFFFFFFF) % fz_len;
+    var src: i64 = ((fz_rand() >> 8) & 0xFFFFFFFF) % fz_len;
+    var n: i64 = 1 + (fz_rand() & 31);
+    var room: i64 = fz_len - dst;
+    if src > dst { room = fz_len - src; }
+    if n > room { n = room; }
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(fz_at + dst + i, p_mem_read8(fz_at + src + i));
+        i = i + 1;
+    }
+}
+
+// One to sixteen bytes cut out, or put in
+fn fz_length() -> void {
+    var n: i64 = 1 + (fz_rand() & 15);
+    var r: i64 = fz_rand();
+    if (r & 1) == 1 || fz_len + n > FZ_MAX + FZ_SLACK {
+        // Cut: what is before the place moves up to the input's end, and
+        // what follows the cut is then in place already
+        if fz_len <= n + 1 { return; }
+        var p: i64 = ((r >> 8) & 0xFFFFFFFF) % (fz_len - n);
+        var old: i64 = fz_at;
+        fz_len = fz_len - n;
+        fz_at = fz_end - fz_len;
+        var i: i64 = p;
+        while i > 0 {
+            i = i - 1;
+            p_mem_write8(fz_at + i, p_mem_read8(old + i));
+        }
+        return;
+    }
+    // Put in: the input grows towards the guards before it; what is before
+    // the place is copied down, the rest is in place already
+    var q: i64 = ((r >> 8) & 0xFFFFFFFF) % fz_len;
+    var before: i64 = fz_at;
+    fz_at = fz_at - n;
+    fz_len = fz_len + n;
+    var i: i64 = 0;
+    while i < q {
+        p_mem_write8(fz_at + i, p_mem_read8(before + i));
+        i = i + 1;
+    }
+    var fill: i64 = 0;
+    if ((r >> 40) & 1) == 1 { fill = 0xFF; }
+    while i < q + n {
+        p_mem_write8(fz_at + i, fill);
+        i = i + 1;
+    }
+}
+
+// ─── The readers ──────────────────────────────────────────────────────────
+
+// The reader of target `which` asked to read the input; what it answered
+fn fz_read(which: i64) -> i64 {
+    if which == 1 { return eth_handle_frame(fz_at, fz_len); }
+    if which == 2 { return tcp_handle(fz_at, fz_len, 0x0A000202); }
+    if which == 3 {
+        if wd_alloc() != 0 { return -1; }
+        wd_begin(1000);
+        wd_parse(fz_at, fz_len);
+        return 0;
+    }
+    if which == 4 {
+        if wd_alloc() != 0 { return -1; }
+        wd_begin(1000);
+        wd_css_parse(fz_at, fz_len);
+        return 0;
+    }
+    if which == 5 { return jpeg_decode(fz_at, fz_len); }
+    if which == 6 { return png_decode(fz_at, fz_len); }
+    if which == 7 { return x509_parse(fz_at, fz_len, fz_info); }
+    if which == 8 { return elf_load_segment(fz_at, fz_len, 0, fz_info); }
+    if which == 9 { return elf_load_segment(fz_at, fz_len, 1, fz_info); }
+    return z_inflate(fz_at, fz_len, fz_out, FZ_OUT, fz_scratch);
+}
+
+fn fz_eq(at: i64, len: i64, word: i64) -> i64 {
+    var n: i64 = 0;
+    while p_mem_read8(word + n) != 0 { n = n + 1; }
+    if len != n { return 0; }
+    var i: i64 = 0;
+    while i < n {
+        var c: i64 = p_mem_read8(at + i);
+        if c >= 65 && c <= 90 { c = c + 32; }
+        if c != p_mem_read8(word + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// What the bytes at `at` hold, as a small number (to compare a round with
+// scripts/fuzzreplay.py, which makes the same bytes)
+fn fz_sum(at: i64, len: i64) -> i64 {
+    var x: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        x = ((x ^ p_mem_read8(at + i)) & 0xFFFF) + 0x9E37;
+        i = i + 1;
+    }
+    return x;
+}
+
+// The target's number from its name; 0 when there is none
+fn fz_which_of(name: i64, len: i64) -> i64 {
+    if fz_eq(name, len, "frame" as i64) == 1 { return 1; }
+    if fz_eq(name, len, "tcp" as i64) == 1 { return 2; }
+    if fz_eq(name, len, "html" as i64) == 1 { return 3; }
+    if fz_eq(name, len, "css" as i64) == 1 { return 4; }
+    if fz_eq(name, len, "jpeg" as i64) == 1 { return 5; }
+    if fz_eq(name, len, "png" as i64) == 1 { return 6; }
+    if fz_eq(name, len, "x509" as i64) == 1 { return 7; }
+    if fz_eq(name, len, "elf" as i64) == 1 { return 8; }
+    if fz_eq(name, len, "elf2" as i64) == 1 { return 9; }
+    if fz_eq(name, len, "inflate" as i64) == 1 { return 10; }
+    return 0;
+}
+
+// The target's name, said
+fn fz_say_which(which: i64) -> void {
+    if which == 1 { con_puts("frame"); }
+    if which == 2 { con_puts("tcp"); }
+    if which == 3 { con_puts("html"); }
+    if which == 4 { con_puts("css"); }
+    if which == 5 { con_puts("jpeg"); }
+    if which == 6 { con_puts("png"); }
+    if which == 7 { con_puts("x509"); }
+    if which == 8 { con_puts("elf"); }
+    if which == 9 { con_puts("elf2"); }
+    if which == 10 { con_puts("inflate"); }
+}
+
+// ─── The command ──────────────────────────────────────────────────────────
+
+fn fz_word_start(at: i64, input_len: i64) -> i64 {
+    while at < input_len && input_get(at) == 32 { at = at + 1; }
+    return at;
+}
+
+fn fz_word_len(at: i64, input_len: i64) -> i64 {
+    var e: i64 = at;
+    while e < input_len && input_get(e) != 32 { e = e + 1; }
+    return e - at;
+}
+
+// The number typed at `at` (length `len`); -1 when it is not one
+fn fz_number_typed(at: i64, len: i64) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = input_get(at + i);
+        if c < 48 || c > 57 { return -1; }
+        v = v * 10 + c - 48;
+        i = i + 1;
+    }
+    if i == 0 { return -1; }
+    return v;
+}
+
+// "fuzzread <target> <file> [rounds] [first] [v]"
+pub fn cmd_fuzz(input_len: i64) -> void {
+    con_putc(10);
+    // Past the command's own word
+    var s: i64 = fz_word_start(fz_word_len(0, input_len), input_len);
+    var l: i64 = fz_word_len(s, input_len);
+    if l == 0 {
+        con_puts("fuzzread <target> <container of seeds> [rounds] [first] [v]: a seed changed, a reader asked\n");
+        con_puts("  frame    an Ethernet frame as the card brings it (ARP, IPv4, ICMP, UDP, TCP, IPv6)\n");
+        con_puts("  tcp      a TCP segment\n");
+        con_puts("  html     a page            css      a style sheet\n");
+        con_puts("  jpeg     an image          png      an image\n");
+        con_puts("  x509     a certificate     elf, elf2  a program's loadable segments\n");
+        con_puts("  inflate  a deflated stream\n");
+        con_puts("The container: records of a four-byte length (big-endian) and that many bytes.\n");
+        con_puts("A kernel fault ends the command: play the round again alone with `1 <round>`, `v` to\n");
+        con_puts("see each round start. Without `v` a line comes every 64 rounds.\n");
+        con_puts("Rounds 0: the seeds themselves, unchanged, and what the reader says of each.\n");
+        return;
+    }
+    var which: i64 = fz_which_of(INPUT_BUF_ADDR + s, l);
+    if which == 0 {
+        con_puts("fuzzread: no such target (fuzzread alone lists them)\n");
+        return;
+    }
+    var s2: i64 = fz_word_start(s + l, input_len);
+    var l2: i64 = fz_word_len(s2, input_len);
+    if l2 == 0 {
+        con_puts("fuzzread: a container of seeds (fuzzread alone says how it is made)\n");
+        return;
+    }
+    var n: i64 = fz_load(INPUT_BUF_ADDR + s2, l2);
+    if n == -1 {
+        con_puts("fuzzread: the file could not be read (or no page could be had)\n");
+        return;
+    }
+    if n < 0 {
+        con_puts("fuzzread: the file is not a container of seeds\n");
+        return;
+    }
+    var s3: i64 = fz_word_start(s2 + l2, input_len);
+    var l3: i64 = fz_word_len(s3, input_len);
+    var rounds: i64 = 10000;
+    if l3 > 0 {
+        rounds = fz_number_typed(s3, l3);
+        if rounds < 0 { rounds = 10000; }
+    }
+    var s4: i64 = fz_word_start(s3 + l3, input_len);
+    var l4: i64 = fz_word_len(s4, input_len);
+    var first: i64 = 1;
+    if l4 > 0 {
+        first = fz_number_typed(s4, l4);
+        if first < 1 { first = 1; }
+    }
+    var s5: i64 = fz_word_start(s4 + l4, input_len);
+    var verbose: i64 = 0;
+    if s5 < input_len && (input_get(s5) == 118 || input_get(s5) == 86) { verbose = 1; }
+    fz_which = which;
+    fz_accepted = 0;
+    con_puts("fuzzread ");
+    fz_say_which(which);
+    con_puts(": ");
+    print_dec(n);
+    con_puts(" seeds");
+    if rounds == 0 {
+        // The seeds themselves, unchanged: what the reader says of each
+        // (a seed it refuses is no seed)
+        con_puts(", unchanged\n");
+        con_flush();
+        var seed: i64 = 0;
+        while seed < n {
+            fz_take_seed(seed);
+            var r: i64 = fz_read(which);
+            con_puts("  seed ");
+            print_dec(seed + 1);
+            con_puts(" (");
+            print_dec(fz_len);
+            con_puts(" bytes): ");
+            print_dec(r);
+            con_putc(10);
+            if which == 6 && r != 0 {
+                con_puts("    ");
+                png_say_why();
+            }
+            seed = seed + 1;
+        }
+        return;
+    }
+    con_puts(", rounds ");
+    print_dec(first);
+    con_puts(" to ");
+    print_dec(first + rounds - 1);
+    con_putc(10);
+    con_flush();
+    var round: i64 = first;
+    var done: i64 = 0;
+    var stop: i64 = 0;
+    while done < rounds && stop == 0 {
+        fz_srand(round);
+        fz_take();
+        fz_mutate();
+        if verbose == 1 {
+            con_puts("round ");
+            print_dec(round);
+            con_puts(" (");
+            print_dec(fz_len);
+            con_puts(" bytes, ");
+            print_hex(fz_sum(fz_at, fz_len));
+            con_puts(") started\n");
+            con_flush();
+        }
+        var before: i64 = fz_guard_sum();
+        var r: i64 = fz_read(which);
+        if verbose == 1 {
+            con_puts("  answered ");
+            print_dec(r);
+            con_putc(10);
+        }
+        if r == 0 { fz_accepted = fz_accepted + 1; }
+        if fz_guard_sum() != before {
+            fz_guard_say(which, round, before);
+            stop = 1;
+        }
+        done = done + 1;
+        // Said every sixty-four rounds: a round that breaks the kernel is
+        // then within sixty-four of the last line said
+        if verbose == 0 && done % 64 == 0 {
+            con_puts("fuzzread ");
+            fz_say_which(which);
+            con_puts(": round ");
+            print_dec(round);
+            con_puts(" done, ");
+            print_dec(fz_accepted);
+            con_puts(" read without a refusal\n");
+            con_flush();
+        }
+        round = round + 1;
+    }
+    con_puts("fuzzread ");
+    fz_say_which(which);
+    con_puts(": ");
+    print_dec(done);
+    con_puts(" rounds to ");
+    print_dec(round - 1);
+    con_puts(", ");
+    print_dec(fz_accepted);
+    con_puts(" read without a refusal\n");
+}

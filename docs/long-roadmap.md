@@ -16,17 +16,17 @@ These are large, multi-week / multi-month subsystems moved out of the short-term
 
 ## Privacy, Anonymity & Cryptography
 - Native Tor onion-routing client (directory consensus, 3-hop circuits, `.onion`); `docs/threat-model.md` says the three ways to route through Tor and what each needs
-- Full WireGuard VPN tunnel (Noise_IKpsk2, BLAKE2s, UDP transport, routing)
+- Full WireGuard VPN tunnel (Noise_IKpsk2, BLAKE2s, UDP transport, routing) — built December 2026; run in QEMU against a peer written for it, not against a real WireGuard (feature roadmap 82)
 - DNS-over-HTTPS (DoH) & DNS-over-TLS (DoT) integrated into `net.fd`
 - OpenPGP key generation, signing, and asymmetric encryption
 - TPM 2.0 PCR measurement & sealed-key unsealing
 - Plausible-deniability decoy hidden vault volume
 
 ## Networking & Protocols
-- Full SSH-2.0 encrypted transport (`NEWKEYS`, ChaCha20-Poly1305, Ed25519/password auth, PTY)
-- SFTP / SCP secure file transfer client
-- Full IMAP/POP3/SMTP email client over TLS 1.3
-- BitTorrent peer-wire & DHT client
+- Full SSH-2.0 encrypted transport (`NEWKEYS`, ChaCha20-Poly1305, Ed25519/password auth, PTY) — built with password auth and a shell channel, December 2026; run in QEMU against a server written for it (91)
+- SFTP / SCP secure file transfer client — SFTP built and run in QEMU against a server written for it; SCP not built (92)
+- Full IMAP/POP3/SMTP email client over TLS 1.3 — SMTP and IMAP over TLS built and run in QEMU against a server written for it; POP3 is plain still (94)
+- BitTorrent peer-wire & DHT client — the peer wire with one peer of an HTTP tracker built and run in QEMU against a seeder written for it; no DHT (96)
 - Live PCAP packet sniffer wired into `net.fd` RX/TX paths
 - Full Git client over HTTPS (packfile, clone, commit, push)
 

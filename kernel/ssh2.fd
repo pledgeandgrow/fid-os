@@ -1,35 +1,101 @@
-// kernel/ssh2.fd — SSH-2.0 Binary Packet Framing & KEXINIT Exchange (Roadmap 91)
+// kernel/ssh2.fd — SSH-2.0 client (curve25519-sha256, rsa-sha2-256 host key
+// verification, chacha20-poly1305@openssh.com, password auth, exec, SFTP v3)
 //
-//   ssh2 <ip> [port]   connects over TCP, exchanges SSH-2.0 banners, sends an
-//                      RFC 4253 SSH_MSG_KEXINIT packet proposing curve25519-sha256
-//                      and chacha20-poly1305@openssh.com, and reads the server's
-//                      KEXINIT packet length and type.
+// Commands:
+//   ssh2 <user>@<host> <port> <pass> <cmd...>
+//   sftp <user>@<host> <port> <pass> <ls|get|put> [remote] [local]
 
 module ssh2;
 
-use layout;
 use console;
+use layout;
+use crypt;
+use curve;
+use rsa;
 use tcpstream;
-use rng;
-use netsec;
+use netproto;
+use socksproxy;
+use fs;
+use rofs;
+use vfs;
+use perm;
+use keyboard;
+use wait;
+use outf;
 
-fn s2_wstart(at: i64, lim: i64) -> i64 {
-    while at < lim && p_mem_read8(INPUT_BUF_ADDR + at) == 32 { at = at + 1; }
-    return at;
+const SH_INBUF: i64 = 0x80000;
+const SH_ST: i64 = LM_SSH2_SCRATCH;
+const SH_TX_MAIN: i64 = 0;
+const SH_TX_HDR: i64 = 32;
+const SH_RX_MAIN: i64 = 64;
+const SH_RX_HDR: i64 = 96;
+const SH_H: i64 = 128;
+const SH_PRIV: i64 = 160;
+const SH_PUB: i64 = 192;
+const SH_SHARED: i64 = 224;
+const SH_KMP: i64 = 256;
+const SH_SID: i64 = 304;
+const SH_TXSEQ: i64 = 312;
+const SH_RXSEQ: i64 = 320;
+const SH_ENC: i64 = 328;
+const SH_KMP_LEN: i64 = 336;
+const SH_PCHAN: i64 = 344;
+const SH_NONCE: i64 = 352;
+const SH_POLYKEY: i64 = 368;
+const SH_MAC: i64 = 432;
+const SH_MAC2: i64 = 448;
+const SH_SHA: i64 = 464;
+const SH_POLY: i64 = 720;
+const SH_SIDENT: i64 = 976;
+const SH_SIDENT_LEN: i64 = 1232;
+
+const SH_CKEX: i64 = LM_SSH2_SCRATCH + 0x600;
+const SH_SKEX: i64 = LM_SSH2_SCRATCH + 0xA00;
+const SH_TX: i64 = LM_SSH2_SCRATCH + 0x1200;
+const SH_RX: i64 = LM_SSH2_SCRATCH + 0x3200;
+const SH_SFTP: i64 = LM_SSH2_SCRATCH + 0x5200;
+const SH_TMP: i64 = LM_SSH2_SCRATCH + 0x6200;
+
+fn sh_be32(p: i64) -> i64 {
+    return (p_mem_read8(p) << 24) | (p_mem_read8(p + 1) << 16) | (p_mem_read8(p + 2) << 8) | p_mem_read8(p + 3);
 }
 
-fn s2_wlen(at: i64, lim: i64) -> i64 {
-    var e: i64 = at;
-    while e < lim && p_mem_read8(INPUT_BUF_ADDR + e) != 32 { e = e + 1; }
-    return e - at;
+fn sh_put32(p: i64, v: i64) -> void {
+    p_mem_write8(p, (v >> 24) & 0xFF);
+    p_mem_write8(p + 1, (v >> 16) & 0xFF);
+    p_mem_write8(p + 2, (v >> 8) & 0xFF);
+    p_mem_write8(p + 3, v & 0xFF);
 }
 
-fn s2_num(at: i64, len: i64) -> i64 {
-    if len <= 0 || len > 5 { return -1; }
+fn sh_put64(p: i64, v: i64) -> void {
+    sh_put32(p, (v >> 32) & 0xFFFFFFFF);
+    sh_put32(p + 4, v & 0xFFFFFFFF);
+}
+
+fn sh_put_str(p: i64, s: i64, slen: i64) -> i64 {
+    sh_put32(p, slen);
+    cr_copy(s, p + 4, slen);
+    return 4 + slen;
+}
+
+fn sh_wstart(pos: i64, len: i64) -> i64 {
+    var i: i64 = pos;
+    while i < len && p_mem_read8(SH_INBUF + i) == 32 { i = i + 1; }
+    return i;
+}
+
+fn sh_wlen(pos: i64, len: i64) -> i64 {
+    var i: i64 = pos;
+    while i < len && p_mem_read8(SH_INBUF + i) != 32 { i = i + 1; }
+    return i - pos;
+}
+
+fn sh_parse_dec(addr: i64, len: i64) -> i64 {
+    if len <= 0 { return -1; }
     var v: i64 = 0;
     var i: i64 = 0;
     while i < len {
-        var c: i64 = p_mem_read8(INPUT_BUF_ADDR + at + i);
+        var c: i64 = p_mem_read8(addr + i);
         if c < 48 || c > 57 { return -1; }
         v = v * 10 + (c - 48);
         i = i + 1;
@@ -37,73 +103,1146 @@ fn s2_num(at: i64, len: i64) -> i64 {
     return v;
 }
 
-fn s2_w32be(p: i64, v: i64) -> void {
-    p_mem_write8(p, (v >> 24) & 0xFF);
-    p_mem_write8(p + 1, (v >> 16) & 0xFF);
-    p_mem_write8(p + 2, (v >> 8) & 0xFF);
-    p_mem_write8(p + 3, v & 0xFF);
+fn sh_eq(a: i64, alen: i64, s: i64, slen: i64) -> i64 {
+    if alen != slen { return 0; }
+    return cr_eq_n(a, s, alen);
 }
 
-fn s2_put_nl(p: i64, s: i64, n: i64) -> i64 {
-    s2_w32be(p, n);
-    var i: i64 = 0;
-    while i < n { p_mem_write8(p + 4 + i, p_mem_read8(s + i)); i = i + 1; }
-    return p + 4 + n;
+fn sh_nonce(seq: i64) -> void {
+    var np: i64 = SH_ST + SH_NONCE;
+    sh_put32(np, 0);
+    sh_put64(np + 4, seq);
 }
 
-pub fn cmd_ssh2(input_len: i64) -> void {
-    con_putc(10);
-    var s1: i64 = s2_wstart(4, input_len); var l1: i64 = s2_wlen(s1, input_len);
-    var s2: i64 = s2_wstart(s1 + l1, input_len); var l2: i64 = s2_wlen(s2, input_len);
-    var ip: i64 = ts_parse_ip(INPUT_BUF_ADDR + s1, l1);
-    var port: i64 = 22;
-    if l2 > 0 { port = s2_num(s2, l2); }
-    if ip < 0 || port <= 0 || port > 65535 { con_puts("usage: ssh2 <ip> [port]\n"); return; }
-    if fw_port_allowed(port) == 0 { con_puts("ssh2: blocked by firewall/kill-switch\n"); return; }
-    var sid: i64 = ts_connect(ip, port);
-    if sid < 0 { con_puts("ssh2: connection failed\n"); return; }
-    ts_send(sid, "SSH-2.0-FidesOS_1.0\r\n" as i64, 21);
-    var buf: i64 = LM_GAME_SCRATCH + 32128; // 512 B
-    var n: i64 = ts_read_line(sid, buf, 256, 3000);
-    if n <= 0 { con_puts("ssh2: no banner\n"); ts_close(sid); return; }
-    con_puts("Server: "); con_putn(buf, n); con_putc(10);
+// Send an SSH binary packet (payload at `pay`, length `plen`).
+// Returns 0 on success, -1 on error.
+fn sh_send_pkt(pay: i64, plen: i64) -> i64 {
+    var sid: i64 = p_mem_read64(SH_ST + SH_SID);
+    var seq: i64 = p_mem_read64(SH_ST + SH_TXSEQ);
+    var enc: i64 = p_mem_read64(SH_ST + SH_ENC);
 
-    // Build RFC 4253 SSH_MSG_KEXINIT (msg 20)
-    var p: i64 = buf + 5;
-    p_mem_write8(p, 20); p = p + 1;
-    var i: i64 = 0;
-    while i < 16 { p_mem_write8(p + i, random64() & 0xFF); i = i + 1; }
-    p = p + 16;
-    p = s2_put_nl(p, "curve25519-sha256" as i64, 17);
-    p = s2_put_nl(p, "ssh-ed25519" as i64, 11);
-    p = s2_put_nl(p, "chacha20-poly1305@openssh.com" as i64, 29);
-    p = s2_put_nl(p, "chacha20-poly1305@openssh.com" as i64, 29);
-    p = s2_put_nl(p, "hmac-sha2-256" as i64, 13);
-    p = s2_put_nl(p, "hmac-sha2-256" as i64, 13);
-    p = s2_put_nl(p, "none" as i64, 4);
-    p = s2_put_nl(p, "none" as i64, 4);
-    p = s2_put_nl(p, "" as i64, 0);
-    p = s2_put_nl(p, "" as i64, 0);
-    p_mem_write8(p, 0); p = p + 1;       // first_kex_packet_follows = 0
-    s2_w32be(p, 0); p = p + 4;           // reserved = 0
-    var payload_len: i64 = p - (buf + 5);
-    var pad: i64 = 8 - ((5 + payload_len) % 8);
+    var pad: i64 = 8 - ((plen + 1) % 8);
     if pad < 4 { pad = pad + 8; }
-    i = 0;
-    while i < pad { p_mem_write8(p + i, 0); i = i + 1; }
-    s2_w32be(buf, 1 + payload_len + pad);
-    p_mem_write8(buf + 4, pad);
-    ts_send(sid, buf, 5 + payload_len + pad);
+    var pkt_len: i64 = 1 + plen + pad;
 
-    if ts_read_exact(sid, buf, 6, 3000) == 6 {
-        var plen: i64 = (p_mem_read8(buf) << 24) | (p_mem_read8(buf + 1) << 16) |
-                        (p_mem_read8(buf + 2) << 8) | p_mem_read8(buf + 3);
-        var mtype: i64 = p_mem_read8(buf + 5);
-        con_puts("ssh2: received packet len="); print_dec(plen);
-        con_puts(" msg="); print_dec(mtype);
-        if mtype == 20 { con_puts(" (SSH_MSG_KEXINIT OK)\n"); } else { con_putc(10); }
+    sh_put32(SH_TX, pkt_len);
+    p_mem_write8(SH_TX + 4, pad);
+    cr_copy(pay, SH_TX + 5, plen);
+    cr_random(SH_TX + 5 + plen, pad);
+
+    if enc == 0 {
+        if ts_send(sid, SH_TX, 4 + pkt_len) < 0 { return -1; }
     } else {
-        con_puts("ssh2: no KEXINIT reply\n");
+        sh_nonce(seq);
+        cr_chacha_xor(SH_ST + SH_TX_HDR, 0, SH_ST + SH_NONCE, SH_TX, 4);
+        cr_chacha_block(SH_ST + SH_TX_MAIN, 0, SH_ST + SH_NONCE, SH_ST + SH_POLYKEY);
+        cr_chacha_xor(SH_ST + SH_TX_MAIN, 1, SH_ST + SH_NONCE, SH_TX + 4, pkt_len);
+        cr_poly_begin(SH_ST + SH_POLY, SH_ST + SH_POLYKEY);
+        cr_poly_update(SH_ST + SH_POLY, SH_TX, 4 + pkt_len);
+        cr_poly_end(SH_ST + SH_POLY, SH_TX + 4 + pkt_len);
+        if ts_send(sid, SH_TX, 4 + pkt_len + 16) < 0 { return -1; }
     }
-    ts_close(sid);
+    p_mem_write64(SH_ST + SH_TXSEQ, seq + 1);
+    return 0;
+}
+
+// The line typed at the shell of ssh2; the name the side there knows an open
+// file by; a piece of the file put
+const SH_LINE: i64 = LM_SSH2_SCRATCH + 0x6A80;    // 256 B
+const SH_HND: i64 = LM_SSH2_SCRATCH + 0x6B80;     // 256 B
+const SH_FCHUNK: i64 = LM_SSH2_SCRATCH + 0x7800;  // 2048 B
+
+// ─── What comes off the stream, a packet at a time ───────────────────────
+
+// Bytes of what came are held at SH_RX from the next packet's start (whole
+// or not). sh_recv_pkt waits for a whole one; the shell of ssh2 asks
+// without waiting (sh_poll_pkt), so that the keyboard is looked at between
+// two packets. A packet is 4 + 7500 + 16 bytes at the most; SH_RX has 8192.
+var sh_rx_have: i64 = 0;       // how many bytes are held
+var sh_rx_at: i64 = 0;         // where the next one starts (the one taken is left for its reader)
+const SH_RX_SIZE: i64 = 0x2000;
+const SH_HDR: i64 = LM_SSH2_SCRATCH + 0x6F10;   // 4 B: a sealed packet's length, as it is opened
+
+// The network asked once, and what the stream then has moved after the
+// bytes held. How many came; -1 when the stream has ended, with nothing
+// more to come
+fn sh_fill() -> i64 {
+    var sid: i64 = p_mem_read64(SH_ST + SH_SID);
+    var got: i64 = 0;
+    var guard: i64 = 0;
+    while guard < 64 {
+        ts_pump(sid);
+        var have: i64 = ts_have(sid);
+        if have <= 0 { break; }
+        var room: i64 = SH_RX_SIZE - sh_rx_have;
+        if room <= 0 { break; }
+        if have > room { have = room; }
+        var n: i64 = ts_read(sid, SH_RX + sh_rx_have, have, 1);
+        if n <= 0 { break; }
+        sh_rx_have = sh_rx_have + n;
+        got = got + n;
+        guard = guard + 1;
+    }
+    if ts_ended(sid) != 0 && ts_have(sid) == 0 { return -1; }
+    return got;
+}
+
+// The packet held at SH_RX opened: its tag looked at when the packets are
+// sealed, its bytes unsealed, the count of what came moved on. Its
+// payload's length, or -1
+fn sh_open_pkt(pkt_len: i64) -> i64 {
+    var seq: i64 = p_mem_read64(SH_ST + SH_RXSEQ);
+    if p_mem_read64(SH_ST + SH_ENC) != 0 {
+        sh_nonce(seq);
+        cr_chacha_block(SH_ST + SH_RX_MAIN, 0, SH_ST + SH_NONCE, SH_ST + SH_POLYKEY);
+        cr_poly_begin(SH_ST + SH_POLY, SH_ST + SH_POLYKEY);
+        cr_poly_update(SH_ST + SH_POLY, SH_RX, 4 + pkt_len);
+        cr_poly_end(SH_ST + SH_POLY, SH_ST + SH_MAC);
+        if cr_eq_n(SH_ST + SH_MAC, SH_RX + 4 + pkt_len, 16) == 0 {
+            con_puts("ssh2: MAC verification failed\n");
+            return -1;
+        }
+        cr_chacha_xor(SH_ST + SH_RX_MAIN, 1, SH_ST + SH_NONCE, SH_RX + 4, pkt_len);
+    }
+    p_mem_write64(SH_ST + SH_RXSEQ, seq + 1);
+    var pad: i64 = p_mem_read8(SH_RX + 4);
+    if pad + 1 > pkt_len { return -1; }
+    return pkt_len - 1 - pad;
+}
+
+// The channel's window: how much the side there may still send before it
+// waits for us to say more is welcome (RFC 4254, 5.2). A megabyte was asked
+// for at the opening; after each 256 KB taken as much is said to be welcome
+// again
+var sh_win_used: i64 = 0;
+
+fn sh_window_take() -> void {
+    var mt: i64 = p_mem_read8(SH_RX + 5);
+    var n: i64 = 0;
+    if mt == 94 { n = sh_be32(SH_RX + 10); }
+    if mt == 95 { n = sh_be32(SH_RX + 14); }
+    sh_win_used = sh_win_used + n;
+    if sh_win_used >= 262144 {
+        var o: i64 = 0;
+        p_mem_write8(SH_TMP + o, 93); o = o + 1;
+        sh_put32(SH_TMP + o, p_mem_read64(SH_ST + SH_PCHAN)); o = o + 4;
+        sh_put32(SH_TMP + o, sh_win_used); o = o + 4;
+        sh_send_pkt(SH_TMP, o);
+        sh_win_used = 0;
+    }
+}
+
+// Is a whole packet held now? Its payload's length then, the payload at
+// SH_RX + 5 (until the next call here); 0 when none is whole yet; -1 on a
+// fault, and when the stream has ended with nothing whole held
+fn sh_poll_pkt() -> i64 {
+    var enc: i64 = p_mem_read64(SH_ST + SH_ENC);
+    var seq: i64 = p_mem_read64(SH_ST + SH_RXSEQ);
+    // (the start of the packet after the one taken goes to the front)
+    var rest: i64 = sh_rx_have - sh_rx_at;
+    var i: i64 = 0;
+    while i < rest {
+        p_mem_write8(SH_RX + i, p_mem_read8(SH_RX + sh_rx_at + i));
+        i = i + 1;
+    }
+    sh_rx_have = rest;
+    sh_rx_at = 0;
+    var fill: i64 = sh_fill();
+    if sh_rx_have < 4 {
+        if fill < 0 { return -1; }
+        return 0;
+    }
+    var pkt_len: i64 = 0;
+    if enc == 0 {
+        pkt_len = sh_be32(SH_RX);
+    } else {
+        sh_nonce(seq);
+        cr_copy(SH_RX, SH_HDR, 4);
+        cr_chacha_xor(SH_ST + SH_RX_HDR, 0, SH_ST + SH_NONCE, SH_HDR, 4);
+        pkt_len = sh_be32(SH_HDR);
+    }
+    if pkt_len < 2 || pkt_len > 7500 { return -1; }
+    var total: i64 = 4 + pkt_len;
+    if enc != 0 { total = total + 16; }
+    if sh_rx_have < total {
+        if fill < 0 { return -1; }
+        return 0;
+    }
+    var plen: i64 = sh_open_pkt(pkt_len);
+    if plen < 0 { return -1; }
+    sh_rx_at = total;
+    sh_window_take();
+    return plen;
+}
+
+// Receive an SSH binary packet into SH_RX + 5 (returns payload length, or -1:
+// a fault, the end of the stream, or 20 seconds without a packet).
+fn sh_recv_pkt() -> i64 {
+    var deadline: i64 = wait_begin(20000);
+    while 1 == 1 {
+        var r: i64 = sh_poll_pkt();
+        if r != 0 { return r; }
+        // (nothing whole yet: the processor rests until something comes)
+        wait_event(10);
+        if wait_past(deadline) == 1 {
+            con_puts("ssh2: nothing came for 20 seconds\n");
+            return -1;
+        }
+    }
+    return -1;
+}
+
+// Derive 64-byte key for letter ('C' or 'D') into `out`
+fn sh_derive_key(letter: i64, out: i64) -> void {
+    var kmplen: i64 = p_mem_read64(SH_ST + SH_KMP_LEN);
+    cr_sha_begin(SH_ST + SH_SHA);
+    cr_sha_update(SH_ST + SH_SHA, SH_ST + SH_KMP, kmplen);
+    cr_sha_update(SH_ST + SH_SHA, SH_ST + SH_H, 32);
+    p_mem_write8(SH_TMP, letter);
+    cr_sha_update(SH_ST + SH_SHA, SH_TMP, 1);
+    cr_sha_update(SH_ST + SH_SHA, SH_ST + SH_H, 32);
+    cr_sha_end(SH_ST + SH_SHA, out);
+
+    cr_sha_begin(SH_ST + SH_SHA);
+    cr_sha_update(SH_ST + SH_SHA, SH_ST + SH_KMP, kmplen);
+    cr_sha_update(SH_ST + SH_SHA, SH_ST + SH_H, 32);
+    cr_sha_update(SH_ST + SH_SHA, out, 32);
+    cr_sha_end(SH_ST + SH_SHA, out + 32);
+}
+
+fn sh_sha_str(s: i64, slen: i64) -> void {
+    sh_put32(SH_TMP, slen);
+    cr_sha_update(SH_ST + SH_SHA, SH_TMP, 4);
+    cr_sha_update(SH_ST + SH_SHA, s, slen);
+}
+
+// Connect, handshake, authenticate with password. Returns 0 on success, -1 on error.
+fn sh_connect_auth(host: i64, hlen: i64, port: i64, user: i64, ulen: i64, pass: i64, plen: i64) -> i64 {
+    var ip: i64 = ts_parse_ip(host, hlen);
+    if ip < 0 && sp_on() == 0 {
+        ip = np_resolve(host, hlen);
+        if ip < 0 { con_puts("ssh2: cannot resolve host\n"); return -1; }
+    }
+    var sid: i64 = sp_connect(host, hlen, ip, port);
+    if sid < 0 { con_puts("ssh2: connection failed\n"); return -1; }
+
+    p_mem_write64(SH_ST + SH_SID, sid);
+    p_mem_write64(SH_ST + SH_TXSEQ, 0);
+    p_mem_write64(SH_ST + SH_RXSEQ, 0);
+    p_mem_write64(SH_ST + SH_ENC, 0);
+    sh_rx_have = 0;
+    sh_rx_at = 0;
+    sh_win_used = 0;
+
+    // 1. Version exchange
+    var cident: i64 = "SSH-2.0-FidesOS_1.0" as i64;
+    var cilen: i64 = 19;
+    ts_send(sid, "SSH-2.0-FidesOS_1.0\r\n" as i64, 21);
+    var silen: i64 = ts_read_line(sid, SH_ST + SH_SIDENT, 250, 15000);
+    if silen < 8 { con_puts("ssh2: bad server banner\n"); ts_close(sid); return -1; }
+    p_mem_write64(SH_ST + SH_SIDENT_LEN, silen);
+
+    // 2. KEXINIT
+    var o: i64 = 0;
+    p_mem_write8(SH_CKEX, 20); o = 1;
+    cr_random(SH_CKEX + 1, 16); o = 17;
+    o = o + sh_put_str(SH_CKEX + o, "curve25519-sha256" as i64, 17);
+    o = o + sh_put_str(SH_CKEX + o, "rsa-sha2-256" as i64, 12);
+    o = o + sh_put_str(SH_CKEX + o, "chacha20-poly1305@openssh.com" as i64, 29);
+    o = o + sh_put_str(SH_CKEX + o, "chacha20-poly1305@openssh.com" as i64, 29);
+    o = o + sh_put_str(SH_CKEX + o, "none" as i64, 4);
+    o = o + sh_put_str(SH_CKEX + o, "none" as i64, 4);
+    o = o + sh_put_str(SH_CKEX + o, "none" as i64, 4);
+    o = o + sh_put_str(SH_CKEX + o, "none" as i64, 4);
+    o = o + sh_put_str(SH_CKEX + o, "" as i64, 0);
+    o = o + sh_put_str(SH_CKEX + o, "" as i64, 0);
+    p_mem_write8(SH_CKEX + o, 0); o = o + 1;
+    sh_put32(SH_CKEX + o, 0); o = o + 4;
+    var ckex_len: i64 = o;
+
+    if sh_send_pkt(SH_CKEX, ckex_len) != 0 { ts_close(sid); return -1; }
+    var skex_len: i64 = sh_recv_pkt();
+    if skex_len < 17 || p_mem_read8(SH_RX + 5) != 20 {
+        con_puts("ssh2: expected KEXINIT\n"); ts_close(sid); return -1;
+    }
+    cr_copy(SH_RX + 5, SH_SKEX, skex_len);
+
+    // 3. curve25519-sha256
+    cr_random(SH_ST + SH_PRIV, 32);
+    cr_zero(SH_TMP, 32);
+    p_mem_write8(SH_TMP, 9);
+    if x25519(SH_ST + SH_PRIV, SH_TMP, SH_ST + SH_PUB, LM_X25519) != 0 {
+        con_puts("ssh2: x25519 keygen failed\n"); ts_close(sid); return -1;
+    }
+    p_mem_write8(SH_TMP, 30);
+    var init_len: i64 = 1 + sh_put_str(SH_TMP + 1, SH_ST + SH_PUB, 32);
+    if sh_send_pkt(SH_TMP, init_len) != 0 { ts_close(sid); return -1; }
+
+    var rlen: i64 = sh_recv_pkt();
+    if rlen < 40 || p_mem_read8(SH_RX + 5) != 31 {
+        con_puts("ssh2: expected KEX_ECDH_REPLY\n"); ts_close(sid); return -1;
+    }
+    var p: i64 = SH_RX + 6;
+    var hk_len: i64 = sh_be32(p); var hk_ptr: i64 = p + 4; p = p + 4 + hk_len;
+    var spub_len: i64 = sh_be32(p); var spub_ptr: i64 = p + 4; p = p + 4 + spub_len;
+    var sigb_len: i64 = sh_be32(p); var sigb_ptr: i64 = p + 4;
+    if spub_len != 32 { con_puts("ssh2: bad server pubkey\n"); ts_close(sid); return -1; }
+
+    if x25519(SH_ST + SH_PRIV, spub_ptr, SH_ST + SH_SHARED, LM_X25519) != 0 {
+        con_puts("ssh2: x25519 exchange failed\n"); ts_close(sid); return -1;
+    }
+
+    // Encode shared secret as SSH mpint
+    var kskip: i64 = 0;
+    while kskip < 32 && p_mem_read8(SH_ST + SH_SHARED + kskip) == 0 { kskip = kskip + 1; }
+    var kbytes: i64 = 32 - kskip;
+    var kneed0: i64 = 0;
+    if kbytes > 0 && (p_mem_read8(SH_ST + SH_SHARED + kskip) & 0x80) != 0 { kneed0 = 1; }
+    sh_put32(SH_ST + SH_KMP, kbytes + kneed0);
+    var ko: i64 = 4;
+    if kneed0 == 1 { p_mem_write8(SH_ST + SH_KMP + ko, 0); ko = ko + 1; }
+    cr_copy(SH_ST + SH_SHARED + kskip, SH_ST + SH_KMP + ko, kbytes);
+    var kmplen: i64 = 4 + kbytes + kneed0;
+    p_mem_write64(SH_ST + SH_KMP_LEN, kmplen);
+
+    // Exchange hash H = SHA256(V_C || V_S || I_C || I_S || K_S || Q_C || Q_S || K)
+    cr_sha_begin(SH_ST + SH_SHA);
+    sh_sha_str(cident, cilen);
+    sh_sha_str(SH_ST + SH_SIDENT, silen);
+    sh_sha_str(SH_CKEX, ckex_len);
+    sh_sha_str(SH_SKEX, skex_len);
+    sh_sha_str(hk_ptr, hk_len);
+    sh_sha_str(SH_ST + SH_PUB, 32);
+    sh_sha_str(spub_ptr, 32);
+    cr_sha_update(SH_ST + SH_SHA, SH_ST + SH_KMP, kmplen);
+    cr_sha_end(SH_ST + SH_SHA, SH_ST + SH_H);
+
+    // Verify rsa-sha2-256 host key signature over H
+    var hkp: i64 = hk_ptr;
+    var alg_len: i64 = sh_be32(hkp); hkp = hkp + 4 + alg_len;
+    var e_len: i64 = sh_be32(hkp); var e_ptr: i64 = hkp + 4; hkp = hkp + 4 + e_len;
+    var n_len: i64 = sh_be32(hkp); var n_ptr: i64 = hkp + 4;
+    while e_len > 1 && p_mem_read8(e_ptr) == 0 { e_ptr = e_ptr + 1; e_len = e_len - 1; }
+    while n_len > 1 && p_mem_read8(n_ptr) == 0 { n_ptr = n_ptr + 1; n_len = n_len - 1; }
+
+    var sp: i64 = sigb_ptr;
+    var salg_len: i64 = sh_be32(sp); sp = sp + 4 + salg_len;
+    var sraw_len: i64 = sh_be32(sp); var sraw_ptr: i64 = sp + 4;
+
+    // rsa-sha2-256 signs SHA256(H)
+    cr_sha_buf(SH_ST + SH_H, 32, SH_TMP + 3200);
+    if rsa_pkcs1_ok(n_ptr, n_len, e_ptr, e_len, sraw_ptr, sraw_len, SH_TMP + 3200) != 1 {
+        con_puts("ssh2: host key signature INVALID\n");
+        ts_close(sid);
+        return -1;
+    }
+
+    // The host's key against KNOWN_HOSTS (line: "host <64 hex digits of SHA-256(key blob)>")
+    var hh: i64 = SH_TMP + 3300;
+    cr_sha_buf(hk_ptr, hk_len, hh);
+    con_puts("ssh2: host key SHA256:");
+    var hi: i64 = 0;
+    while hi < 32 { print_hex8(p_mem_read8(hh + hi)); hi = hi + 1; }
+    con_putc(10);
+    var kh: i64 = sh_known_hosts(host, hlen, hh);
+    if sh_trust == 1 {
+        // (`ssh2 trust`: nothing more is sent than the closing of the stream)
+        if kh == 0 {
+            if sh_known_hosts_add(host, hlen, hh) == 0 {
+                con_puts("ssh2: the host's key is written down as the one accepted\n");
+            }
+        } else if kh == 1 {
+            con_puts("ssh2: the host's key is in KNOWN_HOSTS already\n");
+        }
+        ts_close(sid);
+        return 0;
+    }
+    if kh != 1 {
+        // An unknown host is refused before authentication: a password must
+        // never go to a key that no KNOWN_HOSTS line has accepted. The
+        // fingerprint is printed so the line can be written by hand.
+        if kh == 0 {
+            con_puts("ssh2: host key is not in KNOWN_HOSTS - refusing (no password sent)\n");
+            con_puts("ssh2: to trust it, look the key over (the line above), then: ssh2 trust ");
+            con_putn(host, hlen);
+            con_putc(32);
+            print_dec(port);
+            con_putc(10);
+            con_puts("ssh2: (the line it writes: ");
+            con_putn(host, hlen);
+            con_putc(32);
+            var fi: i64 = 0;
+            while fi < 32 { print_hex8(p_mem_read8(hh + fi)); fi = fi + 1; }
+            con_puts(")\n");
+        }
+        ts_close(sid);
+        return -1;
+    }
+
+    // 4. NEWKEYS
+    var nklen: i64 = sh_recv_pkt();
+    if nklen < 1 || p_mem_read8(SH_RX + 5) != 21 {
+        con_puts("ssh2: expected NEWKEYS\n"); ts_close(sid); return -1;
+    }
+    p_mem_write8(SH_TMP, 21);
+    if sh_send_pkt(SH_TMP, 1) != 0 { ts_close(sid); return -1; }
+
+    sh_derive_key(67, SH_ST + SH_TX_MAIN);
+    sh_derive_key(68, SH_ST + SH_RX_MAIN);
+    p_mem_write64(SH_ST + SH_ENC, 1);
+
+    // 5. ssh-userauth service request
+    p_mem_write8(SH_TMP, 5);
+    var svclen: i64 = 1 + sh_put_str(SH_TMP + 1, "ssh-userauth" as i64, 12);
+    if sh_send_pkt(SH_TMP, svclen) != 0 { ts_close(sid); return -1; }
+    var slen: i64 = sh_recv_pkt();
+    if slen < 1 || p_mem_read8(SH_RX + 5) != 6 {
+        con_puts("ssh2: ssh-userauth refused\n"); ts_close(sid); return -1;
+    }
+
+    // 6. Password authentication
+    o = 0;
+    p_mem_write8(SH_TMP + o, 50); o = o + 1;
+    o = o + sh_put_str(SH_TMP + o, user, ulen);
+    o = o + sh_put_str(SH_TMP + o, "ssh-connection" as i64, 14);
+    o = o + sh_put_str(SH_TMP + o, "password" as i64, 8);
+    p_mem_write8(SH_TMP + o, 0); o = o + 1;
+    o = o + sh_put_str(SH_TMP + o, pass, plen);
+    if sh_send_pkt(SH_TMP, o) != 0 { ts_close(sid); return -1; }
+    var alen: i64 = sh_recv_pkt();
+    if alen < 1 || p_mem_read8(SH_RX + 5) != 52 {
+        con_puts("ssh2: authentication failed\n"); ts_close(sid); return -1;
+    }
+
+    // 7. Open session channel 0
+    o = 0;
+    p_mem_write8(SH_TMP + o, 90); o = o + 1;
+    o = o + sh_put_str(SH_TMP + o, "session" as i64, 7);
+    sh_put32(SH_TMP + o, 0); o = o + 4;
+    sh_put32(SH_TMP + o, 1048576); o = o + 4;
+    sh_put32(SH_TMP + o, 32768); o = o + 4;
+    if sh_send_pkt(SH_TMP, o) != 0 { ts_close(sid); return -1; }
+    var clen: i64 = sh_recv_pkt();
+    if clen < 17 || p_mem_read8(SH_RX + 5) != 91 {
+        con_puts("ssh2: channel open failed\n"); ts_close(sid); return -1;
+    }
+    p_mem_write64(SH_ST + SH_PCHAN, sh_be32(SH_RX + 10));
+    return 0;
+}
+
+// The host's key against KNOWN_HOSTS: a line "host <64 hex digits of SHA-256(key blob)>".
+// Returns 1 when a line matches, 0 when there is no file or no line, -1 when a
+// line for this host names another key (changed key: refused, as ssh does).
+fn sh_known_hosts(host: i64, hlen: i64, hash: i64) -> i64 {
+    var len: i64 = fs_read("KNOWN_HOSTS" as i64, 11, SH_TMP + 3400, 2000);
+    if len <= 0 { len = fs_read("/KNOWN_HOSTS" as i64, 13, SH_TMP + 3400, 2000); }
+    if len <= 0 { return 0; }
+    var at: i64 = 0;
+    while at < len {
+        var ls: i64 = at;
+        while at < len && p_mem_read8(SH_TMP + 3400 + at) != 10 && p_mem_read8(SH_TMP + 3400 + at) != 13 { at = at + 1; }
+        var le: i64 = at;
+        while at < len && (p_mem_read8(SH_TMP + 3400 + at) == 10 || p_mem_read8(SH_TMP + 3400 + at) == 13) { at = at + 1; }
+        var p: i64 = ls;
+        while p < le && p_mem_read8(SH_TMP + 3400 + p) != 32 { p = p + 1; }
+        if p - ls == hlen && cr_eq_n(SH_TMP + 3400 + ls, host, hlen) == 1 {
+            while p < le && p_mem_read8(SH_TMP + 3400 + p) == 32 { p = p + 1; }
+            var digits: i64 = 0;
+            var ok: i64 = 1;
+            while p < le && digits < 64 {
+                var v: i64 = sh_hex_val(p_mem_read8(SH_TMP + 3400 + p));
+                if v < 0 { break; }
+                var want: i64 = p_mem_read8(hash + (digits >> 1));
+                if (digits & 1) == 0 {
+                    if (want >> 4) != v { ok = 0; }
+                } else {
+                    if (want & 15) != v { ok = 0; }
+                }
+                digits = digits + 1;
+                p = p + 1;
+            }
+            if digits == 64 {
+                if ok == 1 { return 1; }
+                con_puts("ssh2: THE HOST KEY HAS CHANGED - refusing\n");
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+// 1 by `ssh2 trust <user>@<host> <port>`: the connection goes as far as the
+// host's key, which is written down as the one accepted; no password is sent
+var sh_trust: i64 = 0;
+
+// A hex digit of a nibble, as a character
+fn sh_hex_digit(v: i64) -> i64 {
+    if v < 10 { return 48 + v; }
+    return 87 + v;
+}
+
+// The host's key written down as the one accepted: a line "<host> <64 hex
+// digits>" at the end of KNOWN_HOSTS (on the volume mounted; in memory, as
+// /KNOWN_HOSTS, when there is none). 0, or -1 (said why)
+fn sh_known_hosts_add(host: i64, hlen: i64, hash: i64) -> i64 {
+    var name: i64 = "/KNOWN_HOSTS" as i64;
+    var nlen: i64 = 13;
+    if p_mem_read8(FAT_INITIALIZED) == 1 || rofs_mounted() == 1 {
+        name = "KNOWN_HOSTS" as i64;
+        nlen = 11;
+    }
+    var buf: i64 = SH_TMP + 3400;
+    var at: i64 = fs_read(name, nlen, buf, 1900);
+    if at < 0 { at = 0; }
+    if at >= 1900 {
+        con_puts("ssh2: KNOWN_HOSTS is full\n");
+        return -1;
+    }
+    // (the last line there is ended)
+    if at > 0 && p_mem_read8(buf + at - 1) != 10 {
+        p_mem_write8(buf + at, 10);
+        at = at + 1;
+    }
+    cr_copy(host, buf + at, hlen);
+    at = at + hlen;
+    p_mem_write8(buf + at, 32);
+    at = at + 1;
+    var i: i64 = 0;
+    while i < 32 {
+        var b: i64 = p_mem_read8(hash + i);
+        p_mem_write8(buf + at, sh_hex_digit(b >> 4));
+        at = at + 1;
+        p_mem_write8(buf + at, sh_hex_digit(b & 15));
+        at = at + 1;
+        i = i + 1;
+    }
+    p_mem_write8(buf + at, 10);
+    at = at + 1;
+    if perm_write_ok(name, nlen) == 0 {
+        con_puts("ssh2: not allowed for this user to write KNOWN_HOSTS\n");
+        return -1;
+    }
+    if fs_write_file(name, nlen, buf, at) < 0 {
+        con_puts("ssh2: KNOWN_HOSTS could not be written (is the volume writable?)\n");
+        return -1;
+    }
+    if nlen == 11 {
+        con_puts("ssh2: KNOWN_HOSTS written on the volume mounted\n");
+    } else {
+        con_puts("ssh2: /KNOWN_HOSTS written in memory (no volume is mounted: it is gone at power-off)\n");
+    }
+    return 0;
+}
+
+fn sh_hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    return -1;
+}
+fn sh_split_uh(s: i64, len: i64, out_u: i64, out_ul: i64, out_h: i64, out_hl: i64) -> i64 {
+    var at: i64 = -1;
+    var i: i64 = 0;
+    while i < len {
+        if p_mem_read8(s + i) == 64 { at = i; break; }
+        i = i + 1;
+    }
+    if at <= 0 || at >= len - 1 { return -1; }
+    p_mem_write64(out_u, s);
+    p_mem_write64(out_ul, at);
+    p_mem_write64(out_h, s + at + 1);
+    p_mem_write64(out_hl, len - at - 1);
+    return 0;
+}
+
+// ssh2 <user>@<host> <port> <pass> [<cmd...>]
+// ssh2 trust <user>@<host> <port>
+// With a command: it is run once there and what it prints is shown. Without
+// one: a shell there, a line at a time (Esc closes it). `trust` connects as
+// far as the host's key and writes it down as the one accepted (the password
+// is not sent, and nothing else is).
+pub fn cmd_ssh2(input_len: i64) -> void {
+    var s1: i64 = sh_wstart(4, input_len);
+    var l1: i64 = sh_wlen(s1, input_len);
+    var s2: i64 = sh_wstart(s1 + l1, input_len);
+    var l2: i64 = sh_wlen(s2, input_len);
+    var s3: i64 = sh_wstart(s2 + l2, input_len);
+    var l3: i64 = sh_wlen(s3, input_len);
+    var s4: i64 = sh_wstart(s3 + l3, input_len);
+    var l4: i64 = input_len - s4;
+
+    // (after `trust` every word is one further on)
+    var trust: i64 = 0;
+    var w1: i64 = s1; var wl1: i64 = l1;
+    var w2: i64 = s2; var wl2: i64 = l2;
+    var w3: i64 = s3; var wl3: i64 = l3;
+    var w4: i64 = s4; var wl4: i64 = l4;
+    if l1 == 5 && sh_eq(SH_INBUF + s1, l1, "trust" as i64, 5) == 1 {
+        trust = 1;
+        w1 = s2; wl1 = l2;
+        w2 = s3; wl2 = l3;
+        w3 = s4; wl3 = l4;
+        w4 = s4 + l4; wl4 = 0;
+    }
+
+    if wl1 == 0 || wl2 == 0 || (trust == 0 && wl3 == 0) {
+        con_puts("usage: ssh2 <user>@<host> <port> <pass> [<cmd...>]\n");
+        con_puts("       ssh2 trust <user>@<host> <port>\n");
+        return;
+    }
+    if sh_split_uh(SH_INBUF + w1, wl1, SH_TMP + 3000, SH_TMP + 3008, SH_TMP + 3016, SH_TMP + 3024) != 0 {
+        con_puts("ssh2: expected <user>@<host>\n");
+        return;
+    }
+    var port: i64 = sh_parse_dec(SH_INBUF + w2, wl2);
+    if port < 1 || port > 65535 { con_puts("ssh2: bad port\n"); return; }
+
+    var uptr: i64 = p_mem_read64(SH_TMP + 3000);
+    var ulen: i64 = p_mem_read64(SH_TMP + 3008);
+    var hptr: i64 = p_mem_read64(SH_TMP + 3016);
+    var hlen: i64 = p_mem_read64(SH_TMP + 3024);
+
+    if trust == 1 {
+        sh_trust = 1;
+        sh_connect_auth(hptr, hlen, port, uptr, ulen, uptr, 0);
+        sh_trust = 0;
+        return;
+    }
+
+    if sh_connect_auth(hptr, hlen, port, uptr, ulen, SH_INBUF + w3, wl3) != 0 { return; }
+
+    if wl4 > 0 {
+        // The command, run once
+        var o: i64 = 0;
+        p_mem_write8(SH_TMP + o, 98); o = o + 1;
+        sh_put32(SH_TMP + o, p_mem_read64(SH_ST + SH_PCHAN)); o = o + 4;
+        o = o + sh_put_str(SH_TMP + o, "exec" as i64, 4);
+        p_mem_write8(SH_TMP + o, 1); o = o + 1;
+        o = o + sh_put_str(SH_TMP + o, SH_INBUF + w4, wl4);
+        if sh_send_pkt(SH_TMP, o) != 0 {
+            con_puts("ssh2: the command could not be sent\n");
+        } else {
+            while 1 == 1 {
+                var rlen: i64 = sh_recv_pkt();
+                if rlen < 1 { break; }
+                if sh_session_take(rlen) == 1 { break; }
+            }
+        }
+    } else {
+        sh_interactive();
+    }
+    ts_close(p_mem_read64(SH_ST + SH_SID));
+}
+
+// What a packet of the session's channel says: shown when it is what the
+// side there prints, noted when it says how a command ended. 1 when the
+// session is over
+fn sh_session_take(plen: i64) -> i64 {
+    var mt: i64 = p_mem_read8(SH_RX + 5);
+    var pchan: i64 = p_mem_read64(SH_ST + SH_PCHAN);
+    if mt == 94 {
+        // CHANNEL_DATA
+        if plen < 9 { return 0; }
+        var dlen: i64 = sh_be32(SH_RX + 10);
+        if dlen > plen - 9 { dlen = plen - 9; }
+        if sh_be32(SH_RX + 6) == pchan && dlen > 0 {
+            con_putn(SH_RX + 14, dlen);
+            con_flush();
+        }
+    } else if mt == 95 {
+        // CHANNEL_EXTENDED_DATA: what a command says on its error output
+        if plen < 13 { return 0; }
+        var dlen2: i64 = sh_be32(SH_RX + 14);
+        if dlen2 > plen - 13 { dlen2 = plen - 13; }
+        if sh_be32(SH_RX + 6) == pchan && dlen2 > 0 {
+            con_putn(SH_RX + 18, dlen2);
+            con_flush();
+        }
+    } else if mt == 98 {
+        // CHANNEL_REQUEST: how the command ended (the type, the channel, the
+        // name's length and the name, a byte, the status: 9 + the name + 5)
+        var nlen: i64 = 0;
+        if plen >= 9 { nlen = sh_be32(SH_RX + 10); }
+        if nlen == 11 && plen >= 9 + nlen + 5 {
+            if sh_eq(SH_RX + 14, nlen, "exit-status" as i64, 11) == 1 {
+                con_puts("\nssh2: ended with status ");
+                print_dec(sh_be32(SH_RX + 14 + nlen + 1));
+                con_putc(10);
+                con_flush();
+            }
+        }
+    } else if mt == 97 {
+        // CHANNEL_CLOSE
+        return 1;
+    }
+    return 0;
+}
+
+// A request of the session's channel (98): its name, and whether a reply is
+// wanted. Nothing follows the name
+fn sh_channel_req(name: i64, nlen: i64, want_reply: i64) -> i64 {
+    var o: i64 = 0;
+    p_mem_write8(SH_TMP + o, 98); o = o + 1;
+    sh_put32(SH_TMP + o, p_mem_read64(SH_ST + SH_PCHAN)); o = o + 4;
+    o = o + sh_put_str(SH_TMP + o, name, nlen);
+    p_mem_write8(SH_TMP + o, want_reply); o = o + 1;
+    return sh_send_pkt(SH_TMP, o);
+}
+
+// `len` bytes on the session's channel
+fn sh_channel_data(data: i64, len: i64) -> i64 {
+    var o: i64 = 0;
+    p_mem_write8(SH_TMP + o, 94); o = o + 1;
+    sh_put32(SH_TMP + o, p_mem_read64(SH_ST + SH_PCHAN)); o = o + 4;
+    sh_put32(SH_TMP + o, len); o = o + 4;
+    cr_copy(data, SH_TMP + o, len); o = o + len;
+    return sh_send_pkt(SH_TMP, o);
+}
+
+// Whether the side there gave a terminal: it echoes what is typed then, and
+// here does not
+var sh_pty: i64 = 0;
+
+// The shell there, a line at a time: what it prints is shown as it comes,
+// and a line typed here is sent when Enter is. A terminal of 80 columns and
+// 24 rows is asked for first (what is typed is echoed there when there is
+// one, here when there is none). Esc, or the end of the session there,
+// closes it
+fn sh_interactive() -> void {
+    var o: i64 = 0;
+    p_mem_write8(SH_TMP + o, 98); o = o + 1;
+    sh_put32(SH_TMP + o, p_mem_read64(SH_ST + SH_PCHAN)); o = o + 4;
+    o = o + sh_put_str(SH_TMP + o, "pty-req" as i64, 7);
+    p_mem_write8(SH_TMP + o, 1); o = o + 1;
+    o = o + sh_put_str(SH_TMP + o, "xterm" as i64, 5);
+    sh_put32(SH_TMP + o, 80); o = o + 4;
+    sh_put32(SH_TMP + o, 24); o = o + 4;
+    sh_put32(SH_TMP + o, 0); o = o + 4;
+    sh_put32(SH_TMP + o, 0); o = o + 4;
+    sh_put32(SH_TMP + o, 0); o = o + 4;
+    sh_send_pkt(SH_TMP, o);
+    sh_channel_req("shell" as i64, 5, 1);
+    sh_pty = 0;
+    con_puts("ssh2: shell asked for (a line typed here runs there; Esc closes it)\n");
+    con_flush();
+    var tlen: i64 = 0;
+    var done: i64 = 0;
+    var answered: i64 = 0;       // the first answer is to the terminal asked for
+    while done == 0 {
+        var quiet: i64 = 1;        // nothing came and nothing was typed in this turn
+        // What came: every packet that is whole
+        var guard: i64 = 0;
+        while guard < 256 {
+            var plen: i64 = sh_poll_pkt();
+            if plen < 0 { done = 1; }
+            if plen <= 0 { break; }
+            quiet = 0;
+            var mt: i64 = p_mem_read8(SH_RX + 5);
+            if mt == 99 || mt == 100 {
+                if answered == 0 {
+                    answered = 1;
+                    if mt == 99 { sh_pty = 1; }
+                }
+            } else if sh_session_take(plen) == 1 {
+                done = 1;
+            }
+            if done == 1 { break; }
+            guard = guard + 1;
+        }
+        if done == 1 { break; }
+        // The keyboard
+        var raw: i64 = kbd_poll_scancode();
+        while raw >= 0 {
+            quiet = 0;
+            var sc: i64 = kbd_process_modifiers(raw);
+            if sc == 1 {
+                done = 1;
+            } else if sc == 28 {
+                p_mem_write8(SH_LINE + tlen, 13);
+                if sh_channel_data(SH_LINE, tlen + 1) != 0 { done = 1; }
+                con_putc(10);
+                con_flush();
+                tlen = 0;
+            } else if sc == 14 {
+                if tlen > 0 {
+                    tlen = tlen - 1;
+                    if sh_pty == 0 {
+                        con_putc(8); con_putc(32); con_putc(8); con_flush();
+                    }
+                }
+            } else if sc >= 0 && sc < 128 {
+                var ch: i64 = scancode_to_ascii(sc);
+                if ch >= 32 && ch < 127 && tlen < 240 {
+                    p_mem_write8(SH_LINE + tlen, ch);
+                    tlen = tlen + 1;
+                    if sh_pty == 0 { con_putc(ch); con_flush(); }
+                }
+            }
+            if done == 1 { break; }
+            raw = kbd_poll_scancode();
+        }
+        // (nothing came and nothing was typed: the processor rests a moment)
+        if done == 0 && quiet == 1 { wait_event(5); }
+    }
+    con_puts("\nssh2: session closed\n");
+    con_flush();
+}
+
+// ─── SFTP ────────────────────────────────────────────────────────────────
+// An SFTP message is four bytes of length (counting from the type on), the
+// type, then what belongs to the type (SSH File Transfer Protocol, version
+// 3). One sent is built from SH_SFTP + 4, and sh_sftp_done puts its length
+// in front. One taken is at SH_SFTP: its type at + 4, the number of the
+// request it answers at + 5.
+
+// An SFTP message built from SH_SFTP + 4 (`used` bytes of SH_SFTP in all)
+fn sh_sftp_done(used: i64) -> i64 {
+    sh_put32(SH_SFTP, used - 4);
+    return sh_channel_data(SH_SFTP, used);
+}
+
+// What of the SFTP stream is held at SH_SFTP: the first sh_sftp_rest bytes;
+// the first sh_sftp_off of them are the message taken last (left there for
+// its reader until the next one is asked for). Several messages may come in
+// one packet of the channel, and one may be cut by the end of a packet.
+var sh_sftp_rest: i64 = 0;
+var sh_sftp_off: i64 = 0;
+
+// The next SFTP message, at SH_SFTP (no more than 4000 bytes of the stream
+// are held: a larger one is given up): its length, or -1
+fn sh_sftp_recv() -> i64 {
+    // (what follows the message taken last goes to the front)
+    var keep: i64 = sh_sftp_rest - sh_sftp_off;
+    var i: i64 = 0;
+    while i < keep {
+        p_mem_write8(SH_SFTP + i, p_mem_read8(SH_SFTP + sh_sftp_off + i));
+        i = i + 1;
+    }
+    sh_sftp_rest = keep;
+    sh_sftp_off = 0;
+    while 1 == 1 {
+        if sh_sftp_rest >= 4 {
+            var want: i64 = sh_be32(SH_SFTP) + 4;
+            if want >= 9 && want <= sh_sftp_rest {
+                sh_sftp_off = want;
+                return want;
+            }
+            if want < 9 || want > 4000 { return -1; }
+        }
+        var rlen: i64 = sh_recv_pkt();
+        if rlen < 1 { return -1; }
+        var mt: i64 = p_mem_read8(SH_RX + 5);
+        if mt == 96 || mt == 97 { return -1; }
+        if mt == 94 {
+            var clen: i64 = sh_be32(SH_RX + 10);
+            if clen > rlen - 9 { clen = rlen - 9; }
+            if clen > 4000 - sh_sftp_rest { clen = 4000 - sh_sftp_rest; }
+            cr_copy(SH_RX + 14, SH_SFTP + sh_sftp_rest, clen);
+            sh_sftp_rest = sh_sftp_rest + clen;
+        }
+    }
+    return -1;
+}
+
+// The type of the message held, and (a STATUS) its code and what it says
+fn sh_sftp_type() -> i64 {
+    return p_mem_read8(SH_SFTP + 4);
+}
+
+fn sh_sftp_code() -> i64 {
+    return sh_be32(SH_SFTP + 9);
+}
+
+// "sftp: <what the side there says>" of a STATUS held (nothing when it says
+// nothing)
+fn sh_sftp_say_why() -> void {
+    if sh_sftp_off < 17 { return; }
+    var mlen: i64 = sh_be32(SH_SFTP + 13);
+    if mlen <= 0 || 17 + mlen > sh_sftp_off { return; }
+    con_puts("sftp: ");
+    con_putn(SH_SFTP + 17, mlen);
+    con_putc(10);
+}
+
+// ─── The local file a transfer goes to ───────────────────────────────────
+// (outf.fd: made empty for what comes on any of the filesystems, written as
+// the pieces come, given up when the transfer fails)
+
+fn sh_file_begin(name: i64, len: i64) -> i64 {
+    outf_who = "sftp" as i64;
+    return outf_begin(name, len);
+}
+
+fn sh_file_write(data: i64, n: i64) -> i64 {
+    return outf_write(data, n);
+}
+
+fn sh_file_end(name: i64, len: i64) -> i64 {
+    return outf_end();
+}
+
+fn sh_file_abort() -> void {
+    outf_abort();
+}
+
+// A file opened there (SSH_FXP_OPEN, request 1): the name the side knows it
+// by is at SH_HND. Its length, or -1 (a STATUS held then: sh_sftp_say_why)
+fn sh_sftp_open(name: i64, nlen: i64, pflags: i64) -> i64 {
+    p_mem_write8(SH_SFTP + 4, 3);
+    sh_put32(SH_SFTP + 5, 1);
+    var ol: i64 = 9 + sh_put_str(SH_SFTP + 9, name, nlen);
+    sh_put32(SH_SFTP + ol, pflags); ol = ol + 4;
+    sh_put32(SH_SFTP + ol, 0); ol = ol + 4;
+    sh_sftp_done(ol);
+    var n: i64 = sh_sftp_recv();
+    if n >= 13 && p_mem_read8(SH_SFTP + 4) == 102 {
+        var hlen2: i64 = sh_be32(SH_SFTP + 9);
+        if hlen2 > n - 13 { hlen2 = n - 13; }
+        if hlen2 > 250 { hlen2 = 250; }
+        cr_copy(SH_SFTP + 13, SH_HND, hlen2);
+        return hlen2;
+    }
+    return -1;
+}
+
+// The file (or the folder) closed there (request 3)
+fn sh_sftp_close(hlen2: i64) -> void {
+    p_mem_write8(SH_SFTP + 4, 4);
+    sh_put32(SH_SFTP + 5, 3);
+    var ol: i64 = 9 + sh_put_str(SH_SFTP + 9, SH_HND, hlen2);
+    sh_sftp_done(ol);
+    sh_sftp_recv();
+}
+
+// sftp <user>@<host> <port> <pass> <ls|get|put> [remote] [local]
+//   ls [folder]             what is there (the first 4000 bytes of it)
+//   get <remote> <local>    a file from there, in pieces of 3500 bytes: any
+//                           size on the disk, 48 KB in memory (/name); a
+//                           disk file of the local name must not be there
+//   put <local> <remote>    a file to there, in pieces of 1500 bytes
+pub fn cmd_sftp(input_len: i64) -> void {
+    var s1: i64 = sh_wstart(4, input_len);
+    var l1: i64 = sh_wlen(s1, input_len);
+    var s2: i64 = sh_wstart(s1 + l1, input_len);
+    var l2: i64 = sh_wlen(s2, input_len);
+    var s3: i64 = sh_wstart(s2 + l2, input_len);
+    var l3: i64 = sh_wlen(s3, input_len);
+    var s4: i64 = sh_wstart(s3 + l3, input_len);
+    var l4: i64 = sh_wlen(s4, input_len);
+    var s5: i64 = sh_wstart(s4 + l4, input_len);
+    var l5: i64 = sh_wlen(s5, input_len);
+    var s6: i64 = sh_wstart(s5 + l5, input_len);
+    var l6: i64 = sh_wlen(s6, input_len);
+
+    if l1 == 0 || l2 == 0 || l3 == 0 || l4 == 0 {
+        con_puts("usage: sftp <user>@<host> <port> <pass> <ls|get|put> [remote] [local]\n");
+        return;
+    }
+    if sh_split_uh(SH_INBUF + s1, l1, SH_TMP + 3000, SH_TMP + 3008, SH_TMP + 3016, SH_TMP + 3024) != 0 {
+        con_puts("sftp: expected <user>@<host>\n");
+        return;
+    }
+    var port: i64 = sh_parse_dec(SH_INBUF + s2, l2);
+    if port < 1 || port > 65535 { con_puts("sftp: bad port\n"); return; }
+
+    var uptr: i64 = p_mem_read64(SH_TMP + 3000);
+    var ulen: i64 = p_mem_read64(SH_TMP + 3008);
+    var hptr: i64 = p_mem_read64(SH_TMP + 3016);
+    var hlen: i64 = p_mem_read64(SH_TMP + 3024);
+
+    if sh_connect_auth(hptr, hlen, port, uptr, ulen, SH_INBUF + s3, l3) != 0 { return; }
+    sh_sftp_rest = 0;
+    sh_sftp_off = 0;
+
+    // The subsystem "sftp" asked for (98: the channel, the name, a reply
+    // wanted, the subsystem's name)
+    var o: i64 = 0;
+    p_mem_write8(SH_TMP + o, 98); o = o + 1;
+    sh_put32(SH_TMP + o, p_mem_read64(SH_ST + SH_PCHAN)); o = o + 4;
+    o = o + sh_put_str(SH_TMP + o, "subsystem" as i64, 9);
+    p_mem_write8(SH_TMP + o, 1); o = o + 1;
+    o = o + sh_put_str(SH_TMP + o, "sftp" as i64, 4);
+    if sh_send_pkt(SH_TMP, o) != 0 {
+        con_puts("sftp: the subsystem could not be asked for\n");
+        ts_close(p_mem_read64(SH_ST + SH_SID));
+        return;
+    }
+    var sr: i64 = sh_recv_pkt();
+    if sr < 1 || p_mem_read8(SH_RX + 5) != 99 {
+        con_puts("sftp: the side there has no sftp subsystem\n");
+        ts_close(p_mem_read64(SH_ST + SH_SID));
+        return;
+    }
+
+    // INIT: version 3; VERSION must come back
+    p_mem_write8(SH_SFTP + 4, 1);
+    sh_put32(SH_SFTP + 5, 3);
+    sh_sftp_done(9);
+    var vr: i64 = sh_sftp_recv();
+    if vr < 9 || p_mem_read8(SH_SFTP + 4) != 2 {
+        con_puts("sftp: init failed\n");
+        ts_close(p_mem_read64(SH_ST + SH_SID));
+        return;
+    }
+
+    var ol: i64 = 0;
+    if sh_eq(SH_INBUF + s4, l4, "ls" as i64, 2) == 1 {
+        // The folder "." opened there (OPENDIR, request 1)
+        p_mem_write8(SH_SFTP + 4, 11);
+        sh_put32(SH_SFTP + 5, 1);
+        ol = 9 + sh_put_str(SH_SFTP + 9, "." as i64, 1);
+        sh_sftp_done(ol);
+        var nl: i64 = sh_sftp_recv();
+        if nl < 13 || p_mem_read8(SH_SFTP + 4) != 102 {
+            con_puts("sftp: the folder could not be opened there\n");
+            sh_sftp_say_why();
+        } else {
+            var hlen2: i64 = sh_be32(SH_SFTP + 9);
+            if hlen2 > nl - 13 { hlen2 = nl - 13; }
+            cr_copy(SH_SFTP + 13, SH_HND, hlen2);
+            var more: i64 = 1;
+            while more == 1 {
+                // READDIR (request 2) until a STATUS comes instead of names
+                p_mem_write8(SH_SFTP + 4, 12);
+                sh_put32(SH_SFTP + 5, 2);
+                ol = 9 + sh_put_str(SH_SFTP + 9, SH_HND, hlen2);
+                sh_sftp_done(ol);
+                var n2: i64 = sh_sftp_recv();
+                if n2 >= 13 && p_mem_read8(SH_SFTP + 4) == 104 {
+                    // NAME: the count, then for each: the name, the long
+                    // name, the attributes (flags, and what they name)
+                    var cnt: i64 = sh_be32(SH_SFTP + 9);
+                    var p: i64 = SH_SFTP + 13;
+                    var i: i64 = 0;
+                    while i < cnt {
+                        if p + 8 > SH_SFTP + n2 { break; }
+                        var fnl: i64 = sh_be32(p);
+                        if fnl < 0 || p + 8 + fnl > SH_SFTP + n2 { break; }
+                        p = p + 4;
+                        var lnl: i64 = sh_be32(p + fnl);
+                        if lnl < 0 || p + 8 + fnl + lnl > SH_SFTP + n2 { break; }
+                        con_putn(p, fnl);
+                        con_putc(10);
+                        // (p is at the name: past it, the long name, the flags)
+                        p = p + fnl + 4 + lnl;
+                        var fl: i64 = sh_be32(p); p = p + 4;
+                        if (fl & 1) != 0 { p = p + 8; }
+                        i = i + 1;
+                    }
+                } else {
+                    more = 0;
+                }
+            }
+            sh_sftp_close(hlen2);
+        }
+    } else if sh_eq(SH_INBUF + s4, l4, "get" as i64, 3) == 1 {
+        if l5 == 0 || l6 == 0 {
+            con_puts("sftp: get needs <remote> <local>\n");
+        } else {
+            var hlen2: i64 = sh_sftp_open(SH_INBUF + s5, l5, 1);
+            if hlen2 < 0 {
+                con_puts("sftp: remote open failed\n");
+                sh_sftp_say_why();
+            } else if sh_file_begin(SH_INBUF + s6, l6) != 0 {
+                sh_sftp_close(hlen2);
+            } else {
+                var at: i64 = 0;
+                var failed: i64 = 0;
+                var eof: i64 = 0;
+                while eof == 0 && failed == 0 {
+                    // READ (request 2): 3500 bytes from `at`
+                    p_mem_write8(SH_SFTP + 4, 5);
+                    sh_put32(SH_SFTP + 5, 2);
+                    ol = 9 + sh_put_str(SH_SFTP + 9, SH_HND, hlen2);
+                    sh_put64(SH_SFTP + ol, at); ol = ol + 8;
+                    sh_put32(SH_SFTP + ol, 3500); ol = ol + 4;
+                    sh_sftp_done(ol);
+                    var n: i64 = sh_sftp_recv();
+                    if n >= 13 && p_mem_read8(SH_SFTP + 4) == 103 {
+                        var dlen: i64 = sh_be32(SH_SFTP + 9);
+                        if dlen > n - 13 { dlen = n - 13; }
+                        if dlen == 0 {
+                            eof = 1;
+                        } else if sh_file_write(SH_SFTP + 13, dlen) != 0 {
+                            failed = 1;
+                        } else {
+                            at = at + dlen;
+                        }
+                    } else if n >= 13 && p_mem_read8(SH_SFTP + 4) == 101 && sh_be32(SH_SFTP + 9) == 1 {
+                        eof = 1;
+                    } else {
+                        failed = 1;
+                    }
+                }
+                if failed == 1 { sh_sftp_say_why(); }
+                sh_sftp_close(hlen2);
+                if failed == 1 {
+                    sh_file_abort();
+                    con_puts("sftp: the transfer failed; what had come is given up\n");
+                } else if sh_file_end(SH_INBUF + s6, l6) != 0 {
+                    sh_file_abort();
+                } else {
+                    con_puts("sftp: got ");
+                    print_dec(at);
+                    con_puts(" bytes\n");
+                }
+            }
+        }
+    } else if sh_eq(SH_INBUF + s4, l4, "put" as i64, 3) == 1 {
+        if l5 == 0 || l6 == 0 {
+            con_puts("sftp: put needs <local> <remote>\n");
+        } else {
+            var kind: i64 = fs_lookup(SH_INBUF + s5, l5);
+            if kind == FS_NONE {
+                con_puts("sftp: cannot read the local file\n");
+            } else {
+                var size: i64 = p_mem_read64(LM_FS_SIZE);
+                var fref: i64 = p_mem_read64(LM_FS_REF);
+                // Opened there for writing, made if it is not, emptied if it is
+                var hlen2: i64 = sh_sftp_open(SH_INBUF + s6, l6, 2 | 8 | 16);
+                if hlen2 < 0 {
+                    con_puts("sftp: remote open failed\n");
+                    sh_sftp_say_why();
+                } else {
+                    var at: i64 = 0;
+                    var failed: i64 = 0;
+                    while at < size && failed == 0 {
+                        var n: i64 = fs_read_at(kind, fref, size, at, SH_FCHUNK, 1500);
+                        if n <= 0 {
+                            failed = 1;
+                        } else {
+                            // WRITE (request 2): the piece at `at`; a STATUS must say yes
+                            p_mem_write8(SH_SFTP + 4, 6);
+                            sh_put32(SH_SFTP + 5, 2);
+                            ol = 9 + sh_put_str(SH_SFTP + 9, SH_HND, hlen2);
+                            sh_put64(SH_SFTP + ol, at); ol = ol + 8;
+                            ol = ol + sh_put_str(SH_SFTP + ol, SH_FCHUNK, n);
+                            sh_sftp_done(ol);
+                            var r: i64 = sh_sftp_recv();
+                            if r >= 13 && p_mem_read8(SH_SFTP + 4) == 101 && sh_be32(SH_SFTP + 9) == 0 {
+                                at = at + n;
+                            } else {
+                                failed = 1;
+                            }
+                        }
+                    }
+                    if failed == 1 { sh_sftp_say_why(); }
+                    sh_sftp_close(hlen2);
+                    if failed == 1 {
+                        con_puts("sftp: the transfer failed after ");
+                        print_dec(at);
+                        con_puts(" bytes\n");
+                    } else {
+                        con_puts("sftp: put ");
+                        print_dec(at);
+                        con_puts(" bytes\n");
+                    }
+                }
+            }
+        }
+    } else {
+        con_puts("sftp: unknown action (ls|get|put)\n");
+    }
+
+    ts_close(p_mem_read64(SH_ST + SH_SID));
 }

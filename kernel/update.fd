@@ -1,0 +1,529 @@
+// kernel/update.fd — a kernel update, checked against the key this kernel
+// was started with
+//
+//   update                    what it does, and whether this kernel holds a key
+//   update check <file>       whether <file> is a kernel signed with this
+//                             kernel's key: said, and nothing is written
+//   update apply <file>       the same, and then the file is written over
+//                             KERNEL.BIN on the volume the system was started
+//                             from (the administrator alone)
+//
+// A kernel on a signed stick is its bytes, a PKCS#7 signature of them made
+// with the loader's certificate, and eight bytes: "FSG1" and the signature's
+// length (scripts/sign-efi.py). The loader checks that signature before it
+// starts the kernel (boot/efi/verify.c), so what runs is what was signed.
+//
+// This kernel holds the digest of that certificate too, at the mark below:
+// scripts/sign-efi.py puts it there before it signs the kernel, so the digest
+// is under the kernel's own signature, which the loader checked. An update is
+// checked against it, as the loader checks a kernel: the certificate in the
+// signature has that digest; among the signed attributes is the SHA-256 of
+// the kernel's bytes; the signature over those attributes is right for the
+// certificate's key. Nothing in the file is followed without its length
+// being checked against what there is.
+//
+// A kernel started from a stick that is not signed holds no key (the mark
+// stands): nothing can be checked against, and no update is written. Such a
+// system is updated by making its stick again.
+//
+// `apply` writes the new kernel as KERNEL.NEW first and reads it back before
+// it takes KERNEL.BIN's place; the kernel before is kept as KERNEL.OLD. If
+// the power fails while KERNEL.BIN is being renamed, the stick may start no
+// more: then the stick is made again. What was started is not replaced in
+// memory: the new kernel starts at the next boot, where the loader checks it
+// once more.
+//
+// Not done here: a version number (the new kernel may be older), a rollback
+// from the loader, and a check of who carries the file.
+
+module update;
+
+use layout;
+use console;
+use vm;
+use fs;
+use block;
+use vfs;
+use rofs;
+use perm;
+use crypt;
+use rsa;
+use x509;
+
+pub const UP_MAX: i64 = 16777216;     // the most a kernel file may hold
+
+// The SHA-256 digest of the certificate this kernel was signed with, then one
+// byte that says whether a key is in: 'F' while the mark stands, 'K' once
+// scripts/sign-efi.py has put the digest in (as the loader's is: verify.h).
+// (The literal must stand in the kernel's bytes as it is: the 33 bytes, then
+// a mark of where they end, by which the script finds them again when a
+// kernel signed before is signed anew, with another key.)
+const UP_MARK_TEXT: str = "FIDESOS-KEY-SHA256-0000000000000FFIDESOS-KEY-END";
+
+// Of the page up_p: a descriptor of an element (its tag, where its content
+// begins, how long it is), another for what is read within an element, the
+// digests, the key, and what is signed as a SET
+const UP_D1: i64 = 0;
+const UP_D2: i64 = 24;
+const UP_KDIG: i64 = 48;      // 32: of the kernel's bytes
+const UP_CDIG: i64 = 80;      // 32: of the certificate in the signature
+const UP_HASH: i64 = 112;     // 32: of what is signed
+const UP_KEY: i64 = 144;      // 32: the certificate's key (n, how long, e, how long)
+const UP_SET: i64 = 176;      // 336: what is signed, as a SET
+const UP_SET_MAX: i64 = 336;
+
+var up_p: i64 = 0;            // the page above
+var up_x: i64 = 0;            // a page: what x509_parse finds of a certificate
+var up_why: i64 = 0;          // why the last check refused (up_say_why)
+
+fn up_pages() -> i64 {
+    if up_p == 0 {
+        up_p = vm_alloc_page();
+        up_x = vm_alloc_page();
+    }
+    if up_p == 0 || up_x == 0 { return -1; }
+    return 0;
+}
+
+// `count` pages from `first`, a run of the pool, given back
+fn up_pages_free(first: i64, count: i64) -> void {
+    var i: i64 = 0;
+    while i < count {
+        vm_free_page(first + i * 4096);
+        i = i + 1;
+    }
+}
+
+fn up_mark() -> i64 { return UP_MARK_TEXT as i64; }
+
+// Whether this kernel holds the digest of its key
+pub fn up_has_key() -> i64 {
+    if p_mem_read8(up_mark() + 32) == 75 { return 1; }
+    return 0;
+}
+
+fn up_hex(c: i64) -> i64 {
+    if c >= 97 { return c - 87; }
+    return c - 48;
+}
+
+// Whether n bytes at `at` are the bytes the hexadecimal text gives
+fn up_bytes_hex(at: i64, hex: i64, n: i64) -> i64 {
+    var i: i64 = 0;
+    while i < n {
+        if p_mem_read8(at + i) != up_hex(p_mem_read8(hex + i * 2)) * 16 + up_hex(p_mem_read8(hex + i * 2 + 1)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn up_same(a: i64, b: i64, n: i64) -> i64 {
+    var i: i64 = 0;
+    while i < n {
+        if p_mem_read8(a + i) != p_mem_read8(b + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// ─── DER ──────────────────────────────────────────────────────────────────
+
+// The element at `at`, which ends before `end`, if it has the tag `tag`:
+// where its content begins (and the descriptor at up_p + d says the rest), or -1
+fn up_el(at: i64, end: i64, tag: i64, d: i64) -> i64 {
+    if der_at(at, end, up_p + d) != 0 { return -1; }
+    if p_mem_read64(up_p + d) != tag { return -1; }
+    return p_mem_read64(up_p + d + 8);
+}
+
+// Where the content of the element last read into the descriptor `d` ends
+fn up_end(d: i64) -> i64 {
+    return p_mem_read64(up_p + d + 8) + p_mem_read64(up_p + d + 16);
+}
+
+// Whether the object at `at` is the OBJECT IDENTIFIER the hexadecimal text
+// gives (n bytes)
+fn up_oid(at: i64, end: i64, hex: i64, n: i64) -> i64 {
+    var c: i64 = up_el(at, end, 6, UP_D2);
+    if c < 0 || p_mem_read64(up_p + UP_D2 + 16) != n { return 0; }
+    return up_bytes_hex(c, hex, n);
+}
+
+// ─── The signature ────────────────────────────────────────────────────────
+
+// The signature at `sig` (`size` bytes) of the kernel's bytes at `data`
+// (`dsize` of them), as the loader reads it (boot/efi/verify.c): 0, or -1
+// (up_why says where it was refused)
+fn up_signature_ok(sig: i64, size: i64, data: i64, dsize: i64) -> i64 {
+    var at: i64 = sig;
+    var end: i64 = sig + size;
+    // ContentInfo: the kind, then [0] the SignedData
+    var held: i64 = up_el(at, end, 0x30, UP_D1);
+    if held < 0 || up_end(UP_D1) != end { up_why = 10; return -1; }
+    at = held;
+    end = up_end(UP_D1);
+    if up_oid(at, end, "2a864886f70d010702" as i64, 9) == 0 { up_why = 11; return -1; }
+    at = up_end(UP_D2);
+    held = up_el(at, end, 0xA0, UP_D1);
+    if held < 0 || up_end(UP_D1) != end { up_why = 12; return -1; }
+    at = held;
+    end = up_end(UP_D1);
+    held = up_el(at, end, 0x30, UP_D1);
+    if held < 0 || up_end(UP_D1) != end { up_why = 13; return -1; }
+    at = held;
+    end = up_end(UP_D1);
+    // SignedData: the version, the digests' kinds, the content's kind (and no
+    // content: it is beside), the certificates, the signers
+    if up_el(at, end, 2, UP_D1) < 0 { up_why = 14; return -1; }
+    at = up_end(UP_D1);
+    if up_el(at, end, 0x31, UP_D1) < 0 { up_why = 15; return -1; }
+    at = up_end(UP_D1);
+    var kind: i64 = up_el(at, end, 0x30, UP_D1);
+    if kind < 0 { up_why = 16; return -1; }
+    var kind_end: i64 = up_end(UP_D1);
+    at = up_end(UP_D1);
+    if up_oid(kind, kind_end, "2a864886f70d010701" as i64, 9) == 0 || up_end(UP_D2) != kind_end { up_why = 17; return -1; }
+    var certs: i64 = up_el(at, end, 0xA0, UP_D1);
+    if certs < 0 { up_why = 18; return -1; }
+    var certs_end: i64 = up_end(UP_D1);
+    at = up_end(UP_D1);
+    var signers: i64 = up_el(at, end, 0x31, UP_D1);
+    if signers < 0 || up_end(UP_D1) != end { up_why = 19; return -1; }
+    var signers_end: i64 = up_end(UP_D1);
+    // The one certificate, whole (its tag and length with it): its digest is
+    // the one this kernel holds
+    var cert: i64 = certs;
+    if up_el(cert, certs_end, 0x30, UP_D1) < 0 { up_why = 20; return -1; }
+    var cert_size: i64 = up_end(UP_D1) - cert;
+    cr_sha_buf(cert, cert_size, up_p + UP_CDIG);
+    if up_same(up_p + UP_CDIG, up_mark(), 32) == 0 { up_why = 21; return -1; }
+    // The one signer: the version, who, the digest's kind, what is signed,
+    // the signature's kind, the signature
+    at = signers;
+    end = signers_end;
+    held = up_el(at, end, 0x30, UP_D1);
+    if held < 0 || up_end(UP_D1) != end { up_why = 22; return -1; }
+    at = held;
+    end = up_end(UP_D1);
+    if up_el(at, end, 2, UP_D1) < 0 { up_why = 23; return -1; }
+    at = up_end(UP_D1);
+    if up_el(at, end, 0x30, UP_D1) < 0 { up_why = 24; return -1; }
+    at = up_end(UP_D1);
+    if up_el(at, end, 0x30, UP_D1) < 0 { up_why = 25; return -1; }
+    at = up_end(UP_D1);
+    var attrs: i64 = at;
+    if up_el(at, end, 0xA0, UP_D1) < 0 { up_why = 26; return -1; }
+    var attrs_size: i64 = up_end(UP_D1) - at;
+    if attrs_size > UP_SET_MAX { up_why = 33; return -1; }
+    at = at + attrs_size;
+    if up_el(at, end, 0x30, UP_D1) < 0 { up_why = 27; return -1; }
+    at = up_end(UP_D1);
+    var signature: i64 = up_el(at, end, 4, UP_D1);
+    if signature < 0 || up_end(UP_D1) != end { up_why = 28; return -1; }
+    var signature_size: i64 = p_mem_read64(up_p + UP_D1 + 16);
+    // What is signed, one attribute after another: the kind of the content,
+    // and the digest of it, which must be the kernel's
+    cr_sha_buf(data, dsize, up_p + UP_KDIG);
+    at = attrs;
+    held = up_el(at, at + attrs_size, 0xA0, UP_D1);
+    if held < 0 { up_why = 29; return -1; }
+    var one_end: i64 = up_end(UP_D1);
+    at = held;
+    var has_kind: i64 = 0;
+    var has_digest: i64 = 0;
+    while at < one_end {
+        var content: i64 = up_el(at, one_end, 0x30, UP_D1);
+        if content < 0 { up_why = 30; return -1; }
+        var attr_end: i64 = up_end(UP_D1);
+        at = up_end(UP_D1);
+        var kind_at: i64 = up_el(content, attr_end, 6, UP_D2);
+        if kind_at < 0 { up_why = 31; return -1; }
+        var kind_size: i64 = p_mem_read64(up_p + UP_D2 + 16);
+        var values: i64 = up_el(up_end(UP_D2), attr_end, 0x31, UP_D1);
+        if values < 0 || up_end(UP_D1) != attr_end { up_why = 32; return -1; }
+        var values_end: i64 = attr_end;
+        var value: i64 = up_el(values, values_end, 6, UP_D1);
+        if value >= 0 && up_end(UP_D1) == values_end && kind_size == 9 && up_bytes_hex(kind_at, "2a864886f70d010903" as i64, 9) == 1 {
+            if p_mem_read64(up_p + UP_D1 + 16) == 9 && up_bytes_hex(value, "2a864886f70d010701" as i64, 9) == 1 { has_kind = 1; }
+        }
+        value = up_el(values, values_end, 4, UP_D1);
+        if value >= 0 && up_end(UP_D1) == values_end && kind_size == 9 && up_bytes_hex(kind_at, "2a864886f70d010904" as i64, 9) == 1 {
+            if p_mem_read64(up_p + UP_D1 + 16) == 32 && up_same(value, up_p + UP_KDIG, 32) == 1 { has_digest = 1; }
+        }
+    }
+    if has_kind == 0 { up_why = 34; return -1; }
+    if has_digest == 0 { up_why = 35; return -1; }
+    // The signature is over the attributes as a SET: the element's first byte
+    // stands for that here, and all the rest is as it is
+    if x509_parse(cert, cert_size, up_x) != 0 { up_why = 36; return -1; }
+    if x509_rsa_key(up_x, cert, up_p + UP_KEY) != 0 { up_why = 37; return -1; }
+    p_mem_write8(up_p + UP_SET, 0x31);
+    var i: i64 = 1;
+    while i < attrs_size {
+        p_mem_write8(up_p + UP_SET + i, p_mem_read8(attrs + i));
+        i = i + 1;
+    }
+    cr_sha_buf(up_p + UP_SET, attrs_size, up_p + UP_HASH);
+    if rsa_pkcs1_ok(p_mem_read64(up_p + UP_KEY), p_mem_read64(up_p + UP_KEY + 8), p_mem_read64(up_p + UP_KEY + 16), p_mem_read64(up_p + UP_KEY + 24), signature, signature_size, up_p + UP_HASH) != 1 {
+        up_why = 38;
+        return -1;
+    }
+    up_why = 0;
+    return 0;
+}
+
+// The file `name` (`nlen`) as a signed kernel, into the pages at `buf` (room
+// for UP_MAX): how many bytes the kernel itself is (its signature after it is
+// not counted), or -1 (up_why says why, up_size the file's size)
+var up_size: i64 = 0;
+fn up_check(name: i64, nlen: i64, buf: i64) -> i64 {
+    var kind: i64 = fs_lookup(name, nlen);
+    if kind == FS_NONE {
+        up_why = 1;
+        return -1;
+    }
+    if kind == FS_PROC { up_why = 2; return -1; }
+    var size: i64 = p_mem_read64(LM_FS_SIZE);
+    up_size = size;
+    var len: i64 = fs_read(name, nlen, buf, UP_MAX);
+    if len <= 0 || len != size { up_why = 3; return -1; }
+    if len < 8 + 40 { up_why = 4; return -1; }
+    var tail: i64 = buf + len - 8;
+    if p_mem_read8(tail) != 70 || p_mem_read8(tail + 1) != 83 || p_mem_read8(tail + 2) != 71 || p_mem_read8(tail + 3) != 49 {
+        up_why = 5;
+        return -1;
+    }
+    var said: i64 = p_mem_read8(tail + 4) | (p_mem_read8(tail + 5) << 8) | (p_mem_read8(tail + 6) << 16) | (p_mem_read8(tail + 7) << 24);
+    if said == 0 || said > len - 8 { up_why = 6; return -1; }
+    var dsize: i64 = len - 8 - said;
+    if dsize < 4096 { up_why = 7; return -1; }
+    if up_signature_ok(buf + dsize, said, buf, dsize) != 0 { return -1; }
+    return dsize;
+}
+
+// Whether the file `name` (`nlen`) on the volume is, byte for byte, the `len`
+// bytes at `want`: 1, or 0 (it is not there, could not be read whole, or is
+// other). It is read whole, once: read a piece at a time, every piece walked
+// the volume's chain of clusters from its first, and a kernel of 6 MB took
+// minutes.
+fn up_file_same(name: i64, nlen: i64, want: i64, len: i64) -> i64 {
+    var kind: i64 = fs_lookup(name, nlen);
+    if kind != FS_DISK { return 0; }
+    var size: i64 = p_mem_read64(LM_FS_SIZE);
+    if size != len { return 0; }
+    var pages: i64 = (len + 4095) / 4096;
+    var back: i64 = vm_alloc_pages(pages);
+    if back == 0 { return 0; }
+    var got: i64 = fs_read_at(kind, p_mem_read64(LM_FS_REF), size, 0, back, size);
+    var same: i64 = 0;
+    if got == size && up_same(back, want, len) == 1 { same = 1; }
+    up_pages_free(back, pages);
+    return same;
+}
+
+fn up_say_why() -> void {
+    con_puts("update: ");
+    if up_why == 1 { con_puts("no such file\n"); return; }
+    if up_why == 2 { con_puts("that is not a file on the volume\n"); return; }
+    if up_why == 3 { con_puts("the file could not be read whole (more than 16 MB, or the disk failed)\n"); return; }
+    if up_why == 4 { con_puts("the file is too short to be a kernel with a signature\n"); return; }
+    if up_why == 5 { con_puts("no mark of a signature at its end (FSG1): not a kernel signed as this stick's is\n"); return; }
+    if up_why == 6 { con_puts("the length said for its signature is not one the file can hold\n"); return; }
+    if up_why == 7 { con_puts("the kernel in it is too short to be one\n"); return; }
+    if up_why == 10 || up_why == 12 || up_why == 13 || up_why == 22 { con_puts("its signature is not one whole element (it is cut, or has more after it)\n"); return; }
+    if up_why == 11 { con_puts("its signature is not signed data\n"); return; }
+    if up_why == 17 { con_puts("its signature's content is not beside it\n"); return; }
+    if up_why == 18 || up_why == 19 || up_why == 20 { con_puts("its signature has no certificate whole, or no signers\n"); return; }
+    if up_why == 21 { con_puts("it is signed with another key than this kernel's\n"); return; }
+    if up_why == 33 { con_puts("what it signed of itself is too long\n"); return; }
+    if up_why == 34 { con_puts("what is signed does not say the content is data\n"); return; }
+    if up_why == 35 { con_puts("what is signed does not carry the kernel's digest: the kernel's bytes were changed after signing\n"); return; }
+    if up_why == 36 || up_why == 37 { con_puts("the certificate's key is not one this reads (RSA of 512 to 4096 bits)\n"); return; }
+    if up_why == 38 { con_puts("the signature is not the certificate's\n"); return; }
+    con_puts("its signature is not formed as one of ours is (refused at step ");
+    print_dec(up_why);
+    con_puts(")\n");
+}
+
+fn up_word_start(at: i64, input_len: i64) -> i64 {
+    while at < input_len && input_get(at) == 32 { at = at + 1; }
+    return at;
+}
+
+fn up_word_len(at: i64, input_len: i64) -> i64 {
+    var e: i64 = at;
+    while e < input_len && input_get(e) != 32 { e = e + 1; }
+    return e - at;
+}
+
+fn up_word_is(at: i64, len: i64, word: i64) -> i64 {
+    var n: i64 = 0;
+    while p_mem_read8(word + n) != 0 { n = n + 1; }
+    if n != len { return 0; }
+    var i: i64 = 0;
+    while i < n {
+        var c: i64 = input_get(at + i);
+        if c >= 65 && c <= 90 { c = c + 32; }
+        if c != p_mem_read8(word + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// ─── Applying ─────────────────────────────────────────────────────────────
+
+// The kernel at `buf` (`len` bytes, checked) written over KERNEL.BIN on the
+// volume the system was started from: 0, or -1
+fn up_apply(buf: i64, len: i64) -> i64 {
+    if perm_is_admin(1) == 0 { return -1; }
+    if blk_mounted() < 0 {
+        con_puts("update: nothing is mounted\n");
+        return -1;
+    }
+    if blk_kind(blk_mounted()) == BLK_RAM {
+        con_puts("update: the system runs from a copy in memory (toram): what would be written is gone with the power.\n");
+        con_puts("        Start without `toram` in STARTUP.TXT to update the stick.\n");
+        return -1;
+    }
+    if rofs_mounted() == 1 {
+        con_puts("update: the volume mounted is not FAT32, which a stick of this system is\n");
+        return -1;
+    }
+    var was_rw: i64 = blk_mount_writable();
+    if blk_mount_set_rw(1) != 0 {
+        con_puts("update: the volume mounted cannot be made writable\n");
+        return -1;
+    }
+    if fat32_writable() != 1 {
+        con_puts("update: the volume mounted is not one this writes to (FAT32)\n");
+        if was_rw != 1 { blk_mount_set_rw(0); }
+        return -1;
+    }
+    // KERNEL.NEW: written, read back, and compared with what was checked
+    vfs_delete_tree("KERNEL.NEW" as i64, 10);
+    fat_writer_begin();
+    if fat_writer_write(buf, len) != 0 {
+        fat_writer_abort();
+        con_puts("update: the volume is full, or its write failed; nothing was changed\n");
+        if was_rw != 1 { blk_mount_set_rw(0); }
+        return -1;
+    }
+    if fat_writer_end("KERNEL.NEW" as i64, 10) != 0 {
+        fat_writer_abort();
+        con_puts("update: KERNEL.NEW could not be made on the volume; nothing was changed\n");
+        if was_rw != 1 { blk_mount_set_rw(0); }
+        return -1;
+    }
+    vfs_put_away();
+    if up_file_same("KERNEL.NEW" as i64, 10, buf, len) == 0 {
+        con_puts("update: KERNEL.NEW read back other than it was written; nothing was changed (KERNEL.NEW is still on the volume)\n");
+        if was_rw != 1 { blk_mount_set_rw(0); }
+        return -1;
+    }
+    // The kernel before is kept
+    vfs_delete_tree("KERNEL.OLD" as i64, 10);
+    var r: i64 = vfs_rename("KERNEL.BIN" as i64, 10, "KERNEL.OLD" as i64, 10);
+    if r != 0 && r != -1 {
+        con_puts("update: KERNEL.BIN could not be put aside (");
+        print_dec(r);
+        con_puts("); nothing was changed\n");
+        if was_rw != 1 { blk_mount_set_rw(0); }
+        return -1;
+    }
+    if vfs_rename("KERNEL.NEW" as i64, 10, "KERNEL.BIN" as i64, 10) != 0 {
+        con_puts("update: KERNEL.NEW could not take KERNEL.BIN's name; the kernel before is put back\n");
+        vfs_rename("KERNEL.OLD" as i64, 10, "KERNEL.BIN" as i64, 10);
+        vfs_put_away();
+        if was_rw != 1 { blk_mount_set_rw(0); }
+        return -1;
+    }
+    vfs_put_away();
+    if up_file_same("KERNEL.BIN" as i64, 10, buf, len) == 0 {
+        con_puts("update: KERNEL.BIN read back other than it was written: the kernel before is put back\n");
+        vfs_rename("KERNEL.BIN" as i64, 10, "KERNEL.NEW" as i64, 10);
+        vfs_rename("KERNEL.OLD" as i64, 10, "KERNEL.BIN" as i64, 10);
+        vfs_put_away();
+        if was_rw != 1 { blk_mount_set_rw(0); }
+        return -1;
+    }
+    if was_rw != 1 { blk_mount_set_rw(0); }
+    return 0;
+}
+
+// ─── The command ──────────────────────────────────────────────────────────
+
+pub fn cmd_update(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = up_word_start(up_word_len(0, input_len), input_len);
+    var l: i64 = up_word_len(s, input_len);
+    if l == 0 {
+        con_puts("update check <file>: whether the file is a kernel signed with this kernel's key\n");
+        con_puts("update apply <file>: the same, then it is written over KERNEL.BIN on the stick (the administrator alone)\n");
+        con_puts("A kernel on a signed stick is its bytes, a signature of them, and eight bytes (FSG1, its length).\n");
+        if up_has_key() == 1 {
+            con_puts("This kernel holds the digest of its key: an update is checked against it.\n");
+        } else {
+            con_puts("This kernel holds no key (it was not started from a signed stick): no update can be checked.\n");
+        }
+        return;
+    }
+    if up_has_key() == 0 {
+        con_puts("update: this kernel holds no key, so nothing can be checked against: it was not started\n");
+        con_puts("        from a signed stick. Such a system is updated by making its stick again.\n");
+        return;
+    }
+    var apply: i64 = 0;
+    var s2: i64 = s;
+    if up_word_is(s, l, "check" as i64) == 1 {
+        s2 = up_word_start(s + l, input_len);
+    } else {
+        if up_word_is(s, l, "apply" as i64) == 1 {
+            apply = 1;
+            s2 = up_word_start(s + l, input_len);
+        }
+    }
+    var l2: i64 = up_word_len(s2, input_len);
+    if l2 == 0 {
+        con_puts("update: a file (update alone says how)\n");
+        return;
+    }
+    if up_pages() != 0 {
+        con_puts("update: no pages of the pool could be had\n");
+        return;
+    }
+    var buf: i64 = vm_alloc_pages(UP_MAX / 4096);
+    var room: i64 = UP_MAX;
+    if buf == 0 {
+        buf = vm_alloc_pages(2048);
+        room = 2048 * 4096;
+    }
+    if buf == 0 {
+        con_puts("update: no room in memory for a kernel (nothing was changed)\n");
+        return;
+    }
+    var dsize: i64 = up_check(INPUT_BUF_ADDR + s2, l2, buf);
+    if dsize < 0 {
+        up_pages_free(buf, room / 4096);
+        up_say_why();
+        return;
+    }
+    con_puts("update: ");
+    con_putn(INPUT_BUF_ADDR + s2, l2);
+    con_puts(" is a kernel of ");
+    print_dec(dsize);
+    con_puts(" bytes signed with this kernel's key (");
+    print_dec(up_size);
+    con_puts(" bytes with its signature)\n");
+    con_flush();
+    if apply == 0 {
+        up_pages_free(buf, room / 4096);
+        return;
+    }
+    var applied: i64 = up_apply(buf, up_size);
+    up_pages_free(buf, room / 4096);
+    if applied != 0 { return; }
+    con_puts("update: written over KERNEL.BIN (");
+    print_dec(up_size);
+    con_puts(" bytes), read back and found the same; the kernel before is KERNEL.OLD.\n");
+    con_puts("        The new kernel starts at the next boot, where the loader checks it once more.\n");
+}

@@ -23,6 +23,11 @@
 #   qemu:<text>   QEMU's own output holds the text (the monitor's answers)
 # and by an optional `<name>_prep` that runs before the boot (it makes the
 # images the case needs, in WORK).
+# Two more are optional: `<name>_keep` (the disk images the arguments name go
+# back to where they came from, as the guest left them: WRITEBACK=1, as
+# scripts/qemu-try.sh knows it), and `<name>_after <the log>`, run once the
+# boot is over and its log passes: it looks at what the guest left and says
+# why not, in a line, when it returns 1.
 # A command line starting with "@", "!" or "~" is what it is to qemu-try.sh: a
 # monitor command (`@sleep 2`, `@info status`), or a program of the host
 # side to run once the kernel waits (`@run python3 .../guest_clients.py
@@ -1173,6 +1178,7 @@ diff SAMPLE2.TXT SAMPLE2.TXT.ENC.DEC
 pass add site.com alice s3cr3t master1
 pass list wrong
 pass list master1
+pass get site.com master1
 joinkey 1 5053 2 6360 3 7271
 base64 enc Fides
 base64 dec RmlkZXM=
@@ -1233,7 +1239,8 @@ has:SHA256-MAC: dee8392ca61a537b10e0ec2597395ab8814fc219599f23f416f3048ff76cb2ee
 has:decrypt: wrong passphrase or tampered file!
 has:Files are identical.
 has:pass: wrong master phrase
-has:site.com:alice:s3cr3t
+has:site.com  (alice)
+has:Password : s3cr3t
 has:secret (text): AB
 line:RmlkZXM=
 line:Fides
@@ -1276,7 +1283,157 @@ nore:panic:
 EOF
 }
 
-CASES=(core fuzz files smap netclients netservers rtl8139 ipv6 keys socks bigheap bigheapram bigheap5g usb hub ext4 sata slowdisk power reset sleep uefi tools ntfs exfat rescue startup vault jpeg wav users tls apps)
+# ─── A power cut in the middle of a write ─────────────────────────────────
+# Two boots over one volume, cutwrite then cutboot (the suite runs them so;
+# cutboot alone refuses a volume no cut was made on). The volume holds
+# BIG.BIN, 4 MB of fixed bytes, and README.TXT. In the first boot it is
+# mounted for writing and the copy of BIG.BIN to COPY.BIN is begun; while it
+# goes on, the machine is stopped from the monitor and closed paused:
+# nothing of the kernel runs after that, as after a power cut, and no volume
+# is put away. (What the emulator itself held back for the disk it writes
+# when it closes: the cut is the kernel's, not the disk's.) The image goes
+# back as the guest left it, and scripts/tests/fatcut.py looks at it: the
+# copy must have been under way (COPY.BIN not there yet, or shorter than
+# BIG.BIN). The second boot mounts what was left, reads it and writes to it,
+# and the volume is looked at again: BIG.BIN and README.TXT as they were,
+# and no chain of clusters crossing another's.
+CUT_SHA=a2b3fe2aa8e675eca40100b655c7173d75862fa48662db130c30e02f74092645
+
+# What fatcut.py found, for the after-the-boot hooks: nothing when every line
+# of it says ok, its lines when one does not
+cut_volume() {
+  found=$("$PY" -I -B scripts/tests/fatcut.py "$@") || { printf '%s\n' "$found"; return 1; }
+}
+
+cutwrite_prep() {
+  [ -f "$WORK/cutdisk.img" ] && return 0
+  disk_prep || return 1
+  # 4 MB made of the SHA-256 of the numbers 0 to 131071: the same every time
+  "$PY" -I -B -c "import hashlib,sys; open(sys.argv[1], 'wb').write(b''.join(hashlib.sha256(str(k).encode()).digest() for k in range(131072)))" "$WORK/cutbig.bin" || return 1
+  "$PY" -I -B scripts/mkdisk.py "$WORK/cutdisk.img" "$WORK/cutbig.bin=BIG.BIN" > "$WORK/cutdisk.log" 2>&1 || { tail -3 "$WORK/cutdisk.log"; return 1; }
+}
+cutwrite_args() { echo "-drive file=cutdisk.img,format=raw,if=ide"; }
+cutwrite_keep() { :; }
+cutwrite_cmds() { cat <<'EOF'
+mount ata0 0 rw
+ls
+~copy BIG.BIN COPY.BIN
+@sleep 15
+@stop
+@info status
+EOF
+}
+cutwrite_want() { cat <<'EOF'
+has:Mounted: partition 0 of ata0, FAT32, writable
+has:BIG.BIN
+has:4194304 B
+nore:panic
+qemu:VM status: paused
+EOF
+}
+cutwrite_after() {
+  cut_volume "$WORK/cutwrite/cutdisk.img" BIG.BIN "$CUT_SHA" COPY.BIN incomplete
+}
+
+cutboot_prep() {
+  # The volume as the first boot left it: a volume no cut was made on would
+  # pass for the wrong reason
+  if [ ! -s "$WORK/cutwrite/cutdisk.img" ] || [ "$WORK/cutdisk.img" -ot "$WORK/kernel.bin" ]; then
+    echo "cutboot: no volume a cut was made on in this WORK (it follows cutwrite)"; return 1
+  fi
+  cp "$WORK/cutwrite/cutdisk.img" "$WORK/cutdisk.img"
+}
+cutboot_args() { echo "-drive file=cutdisk.img,format=raw,if=ide"; }
+cutboot_cmds() { cat <<'EOF'
+mount ata0 0
+ls
+cat README.TXT
+mount ata0 0 rw
+echo after the cut > NEW.TXT
+cat NEW.TXT
+EOF
+}
+cutboot_want() { cat <<'EOF'
+has:Mounted: partition 0 of ata0, FAT32, read-only
+has:BIG.BIN
+has:4194304 B
+has:Fides OS test disk (FAT32, no partition table)
+has:Made by scripts/mkdisk.py: no partition table, one FAT.
+has:Mounted: partition 0 of ata0, FAT32, writable
+has:wrote 15 bytes to NEW.TXT
+has:after the cut
+nore:panic
+EOF
+}
+cutboot_after() {
+  cut_volume "$WORK/cutboot/cutdisk.img" BIG.BIN "$CUT_SHA" COPY.BIN
+}
+
+# ─── A soak: the same things many times, and the memory as it was ─────────
+# Eight rounds of a folder and a file made and removed on a disk mounted for
+# writing and on the memory filesystem, four programs started at a time and
+# ended, a kernel fault answered, and a program that takes all the memory it
+# can (16, bigheap) and gives it back; then the pages of the page pool free
+# are what they were at the start (`jobs` says them; soak_after compares its
+# first and its last word on them).
+# It is slow, and that is the typer's: while a program beside the shell
+# prints after the prompt, the prompt is not the last thing in the log, and a
+# command typed then waits the typer's whole time out (30 seconds). Eight
+# rounds take about half an hour; the case's own time only starts once its
+# last command was typed.
+soak_prep() { disk_prep; }
+soak_args() { echo "-drive file=progdisk.img,format=raw,if=ide"; }
+soak_cmds() {
+  cat <<'EOF'
+mount ata0 0 rw
+jobs
+EOF
+  rounds=0
+  while [ $rounds -lt 8 ]; do
+    cat <<'EOF'
+mkdir s
+echo soak > s/a.txt
+cat s/a.txt
+rm s/a.txt
+rmdir s
+echo soak > /soak.txt
+rm /soak.txt
+spawn 1
+spawn 3
+spawn 6
+spawn 12
+@sleep 8
+jobs
+fault thread
+spawn 16
+@sleep 15
+jobs
+EOF
+    rounds=$((rounds + 1))
+  done
+}
+soak_want() { cat <<'EOF'
+has:Mounted: partition 0 of ata0, FAT32, writable
+has:pages of the pool free:
+has:bigheap: no more memory 2 MB past
+has:exited with 0
+nore:FAILED
+nore:panic
+EOF
+}
+soak_after() {
+  mapfile -t f < <(tr -d '\r' < "$1" | sed -n 's/^pages of the pool free: //p')
+  if [ "${#f[@]}" -lt 2 ]; then echo "soak: jobs said the pages free ${#f[@]} time(s)"; return 1; fi
+  last=${#f[@]}
+  last=$((last - 1))
+  if [ "${f[0]}" != "${f[$last]}" ]; then
+    echo "soak: pages of the pool free: ${f[0]} at the start, ${f[$last]} at the end"
+    return 1
+  fi
+  return 0
+}
+
+CASES=(core fuzz files smap netclients netservers rtl8139 ipv6 keys socks bigheap bigheapram bigheap5g usb hub ext4 sata slowdisk power reset sleep uefi tools ntfs exfat rescue startup vault jpeg wav users tls apps cutwrite cutboot soak)
 [ "${1:-}" = "-l" ] && { printf '%s\n' "${CASES[@]}"; exit 0; }
 if [ $# -gt 0 ]; then CASES=("$@"); fi
 
@@ -1340,7 +1497,7 @@ for c in "${CASES[@]}"; do
   [ -f "$WORK/ext4disk.img" ] && cp "$WORK/ext4disk.img" "$WORK/$c/"
   [ -f "$WORK/ext4inline.img" ] && cp "$WORK/ext4inline.img" "$WORK/$c/"
   # (the images of the other cases, each made by its own case's prep)
-  for img in ntfs exfat rescue startup vault jpeg wav users usrdst tlsdisk featdisk; do
+  for img in ntfs exfat rescue startup vault jpeg wav users usrdst tlsdisk featdisk cutdisk; do
     [ -f "$WORK/$img.img" ] && cp "$WORK/$img.img" "$WORK/$c/"
   done
   if [ -d "$WORK/usb" ]; then mkdir -p "$WORK/$c/usb"; cp "$WORK/usb/fides-os-usb.img" "$WORK/$c/usb/"; fi
@@ -1354,17 +1511,36 @@ for c in "${CASES[@]}"; do
     netclients) total=170 ;; netservers) total=180 ;; rtl8139) total=170 ;; ipv6) total=220 ;; keys) total=100 ;; socks) total=170 ;; bigheap) total=90 ;; bigheapram) total=200 ;; bigheap5g) total=290 ;; usb|hub) total=140 ;; ext4) total=330 ;; sata) total=100 ;;
     slowdisk) total=200 ;;
     tools) total=200 ;; ntfs) total=220 ;; exfat) total=160 ;; rescue) total=260 ;; startup) total=170 ;; vault) total=340 ;; jpeg) total=260 ;; wav) total=200 ;; users) total=240 ;; tls) total=220 ;; apps) total=360 ;;
-    power|reset) total=70 ;; uefi) total=200 ;; *) total=180 ;;
+    power|reset) total=70 ;; uefi) total=200 ;; cutwrite|cutboot) total=150 ;; soak) total=200 ;; *) total=180 ;;
   esac
   # shellcheck disable=SC2086
-  WORK="$WORK/$c" BOOT="$BOOT" TOTAL=$total UEFI=$uefi NETLAB=$lab ARGS="$args" bash scripts/qemu-try.sh "${cmds[@]}" > "$WORK/$c.run.log" 2>&1
+  # What the guest leaves in its images goes back only where a case keeps it
+  keep=0
+  type "${c}"_keep > /dev/null 2>&1 && keep=1
+  # shellcheck disable=SC2086
+  WORK="$WORK/$c" BOOT="$BOOT" TOTAL=$total UEFI=$uefi NETLAB=$lab WRITEBACK=$keep ARGS="$args" bash scripts/qemu-try.sh "${cmds[@]}" > "$WORK/$c.run.log" 2>&1
   mv "$WORK/$c/try.serial.log" "$log" 2>/dev/null
   mv "$WORK/$c/try.serial.log.qemu" "$log.qemu" 2>/dev/null
-  if serial_ok "$want" "$log"; then
+  # "" when the case passes. A case passes when its log passes and its hook
+  # after the boot (if it has one) says nothing. (The first writing of this
+  # took a log that failed for a pass: the hook was not run, and nothing
+  # complained.)
+  after=""
+  if ! serial_ok "$want" "$log"; then
+    after="the log"
+  elif type "${c}"_after > /dev/null 2>&1; then
+    said=$("${c}"_after "$log" 2>&1) || after="after the boot: ${said:-it returned 1}"
+    [ -z "$after" ] && [ -n "$said" ] && after="after the boot (its hook said): ${said}"
+  fi
+  if [ -z "$after" ]; then
     echo "ok       $c: $(printf '%s\n' "$want" | grep -c .) checks"
   else
-    echo "FAIL     $c: the log does not pass $(printf '%s\n' "$MISS" | grep -c .) of $(printf '%s\n' "$want" | grep -c .) checks:"
-    printf '%s\n' "$MISS" | sed 's/^/           /'
+    if [ "$after" = "the log" ]; then
+      echo "FAIL     $c: the log does not pass $(printf '%s\n' "$MISS" | grep -c .) of $(printf '%s\n' "$want" | grep -c .) checks:"
+      printf '%s\n' "$MISS" | sed 's/^/           /'
+    else
+      echo "FAIL     $c: $after"
+    fi
     echo "    --- COM1 (the last lines) ---"; tail -c 1200 "$log" 2>/dev/null | tr -d '\r' | sed 's/^/    /'
     fail=$((fail + 1))
   fi

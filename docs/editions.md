@@ -21,7 +21,7 @@ One code base, two editions, two ways of running.
 | Way of running | Like | What is left when the machine stops |
 |---|---|---|
 | **Installed** on a disk | Windows | Everything: the system and the user's files |
-| **Live** from a USB stick, on any PC | Tails | Nothing: all in memory, the disks untouched unless the user says otherwise |
+| **Live** from a USB stick, on any PC | Tails | Nothing: all in memory, the disks untouched unless the user says otherwise. Run in QEMU on December 8, 2026: `toram` copies the stick into memory at boot (a line of STARTUP.TXT) or at a command, and leaves it removable; what is written afterwards is in the copy and gone with the power. Not yet: a stick of many gigabytes takes as much memory as it is big, the copy is not encrypted, and the user's files are not put back on a stick of their own |
 
 The names of the two editions and of the Live way of running are not chosen.
 
@@ -32,15 +32,15 @@ of this, on the Lenovo 83JG and not only in the emulator:
 
 | Needed | Today |
 |---|---|
-| Boots from USB, and installs | USB boot runs in QEMU under OVMF, with Secure Boot off; never on a real PC. There is no installer. |
-| The laptop's hardware works | Keyboard and NVMe run in QEMU. The touchpad and Wi-Fi are probes. Sleep is written by the second session. |
-| Reaches the network safely | E1000, DHCP, DNS and TCP run in QEMU; the RTL8168 is not verified. The firewall and kill-switch block no packet. |
-| Reads and writes the files people have | FAT32, and ext4 read, run in QEMU. Writing on exFAT and on ext4 (files and folders made, written, renamed, deleted) is built, by the two sessions. NTFS is read-only. |
-| Can be worked in | A shell with 102 commands that run, completion, history, variables and pipes; programs in ring 3. A basic editor (built). A browser with text, links and images, without JavaScript or forms (built on December 1, late, not run). No package format in use, no compiler on the machine. |
-| Is private by default, and says what it does | Disks read-only unless mounted otherwise (run). The firewall, the kill-switch, the address set in the card and the RAM wipe at power-off are built and not run. Tor is not there. |
-| Can be believed | A threat model and a `SECURITY.md` are written (December 1, evening) and reviewed by nobody. Nothing else: no reproducible builds, no signed release. |
+| Boots from USB, and installs | USB boot runs in QEMU under OVMF: unsigned with Secure Boot off, or signed (`EFISIGN`, loader + `kernel.bin` verified, key enrollment from the loader's menu `E` in Setup Mode). Never tried on a real PC (a PC whose setup cannot clear its Secure Boot keys needs Secure Boot switched off). There is no installer. |
+| The laptop's hardware works | Keyboard, NVMe, USB and the sound controller run in QEMU, and S3 sleep; the display is the firmware's own mode (1920 by 1200 tried on December 7, 2026). The touchpad's driver (`i2chid.fd`) has never run (no emulator has a touchpad), Wi-Fi is a probe, the Realtek Ethernet is written and untested, and there is no driver for the graphics chip. None of it on the laptop. |
+| Reaches the network safely | E1000, DHCP, DNS, TCP, IPv6 and TLS 1.3 run in QEMU (a page over `https` on December 7, 2026); the RTL8168 is not verified. The firewall and the kill-switch are real since December 1 and ran in QEMU on December 6. The clock is set from a time server or the site's Date line before a connection over TLS when it cannot be right, and a clock that says nothing fails a certificate's dates (December 7, 2026; run in QEMU). |
+| Reads and writes the files people have | FAT32, exFAT and ext4 are written and read back, in QEMU, by tools written from their specifications; NTFS is read-only. No volume that a camera, a phone or Windows wrote has been tried. |
+| Can be worked in | A shell with 102 commands that run, completion, history, variables and pipes; programs in ring 3. A basic editor (built). A browser with text, links, images and forms, and a part of style sheets (run in QEMU on December 6 and 7, 2026), without JavaScript. No package format in use, no compiler on the machine. |
+| Is private by default, and says what it does | Disks read-only unless mounted otherwise (run). The firewall, the kill-switch, the address set in the card and the RAM wipe at power-off ran in QEMU on December 6. Tor is not in the kernel: `proxy` carries connections through a SOCKS5 proxy (ran in QEMU on December 6 with one of the test); the gateway itself is not set up. With `only` (also a line of STARTUP.TXT) nothing but TCP to the gateway's port leaves the card: shown by a capture of the emulator's wire on December 7, 2026. |
+| Can be believed | A threat model and a `SECURITY.md` are written (December 1, evening) and reviewed by nobody. A signed stick is verified in QEMU (loader and kernel; December 7). Nothing else: no reproducible builds, no signed release, no fuzzing but of the system-call gate, no outside review. |
 
-Not close on the first two rows and the last two; part of the way on the rest.
+Not close on the first row and the last two; part of the way on the rest.
 
 ## Security and privacy: what is real
 
@@ -125,15 +125,36 @@ A recommendation, not a decision:
 1. Run and repair the batch of December 1 in QEMU (a second session is doing
    this), and remove what does not earn its name.
 2. Make the privacy claims true where the packets and the cards are. Written
-   on December 1, evening, and not run: the firewall and the kill-switch
-   enforced, the address set in the card, memory wiped before the machine
-   stops. Still to do: a lock screen with a passphrase, and running them.
+   on December 1, evening, and run in QEMU on December 6, 2026: the firewall
+   and the kill-switch enforced, the address set in the card, memory wiped
+   before the machine stops (`docs/work-record-2026-12-06.md`). The lock
+   screen asks for a passphrase since December 7 (run on December 8). Still
+   to do: all of it on the machine, and a tool that reclaims what a power
+   cut leaves on a volume.
 3. Boot on the real laptop: Secure Boot, NVMe, touchpad, Wi-Fi, sleep.
 4. An installer, a Live image, and packages with public-key signatures.
 5. Run writing on exFAT and on ext4 in QEMU; write NTFS.
 6. Reproducible builds; an address in `SECURITY.md`; a review from outside;
    and the network stack fuzzed as the system-call gate was.
 7. Then Premium: a simpler desktop, games.
+
+## Using the Tor network: through a gateway
+
+The kernel does not speak to Tor and has no Tor client: it never contacts the network's directories or relays itself. A machine that does (a Tor gateway: a small computer or a virtual machine running Tor on the local network) is used as a service, in one of two ways.
+
+**A gateway that is the network's router.** All of its traffic goes through Tor (the "Tor router" setups). Nothing is set on Fides OS: its route is the gateway. What leaves is the connection, not the name of the site. Limits: Tor carries TCP only, so nothing over UDP works through it (a name lookup by UDP, QUIC): such traffic fails, or, if the gateway passes it on outside Tor, is a leak to look for before trusting the setup.
+
+**A gateway with a SOCKS5 port** (Tor's own, 9050 by default). On Fides OS:
+
+    proxy 192.168.1.20 9050 only
+
+From then on `fetch` and `browse` connect through it and give it the site's *name*: nobody between the machine and the gateway learns it, and `.onion` names are resolved by the gateway, as any other. With `only`, the firewall refuses every other packet (every other command, and IPv6), so nothing goes round the gateway by mistake; the proxy's port is allowed. `proxy` says which is set; `proxy off` connects directly again. The setting is for one session: STARTUP.TXT does not take it yet.
+
+What this does not cover: nothing verifies that the gateway runs Tor: it is trusted as a router is. The browser's fingerprint is one, fixed (the same on every machine), and a page can still tell what the browser is and what it lacks. And a page that is loaded over plain `http://` is readable by the exit relay, as anywhere.
+
+Run in QEMU on December 6 and 7, 2026 against a SOCKS5 proxy of the test
+(a capture of the emulator's wire: nothing leaves the card but to the proxy's
+port); never against Tor itself, and never on the machine.
 
 ## Related documents
 

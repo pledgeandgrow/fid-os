@@ -1,9 +1,14 @@
-// kernel/parted.fd — MBR & GPT partition table inspector and MBR editor
+// kernel/parted.fd — MBR & GPT partition table inspector and editor
 //
-//   parted <disk> list                              show MBR/GPT partitions
-//   parted <disk> mklabel mbr YES                   write fresh empty MBR
-//   parted <disk> mkpart <1-4> <start_mb> <sz_mb> <type_hex> YES
-//   parted <disk> rm <1-4> YES                      clear MBR partition slot
+//   parted <disk> list                               show MBR/GPT/raw layout, types, boot flag
+//   parted <disk> check                              verify table signatures, GPT CRC32s, overlaps
+//   parted <disk> mklabel <mbr|gpt> YES              write fresh empty MBR or primary+backup GPT
+//   parted <disk> mkpart <slot> <start_mb> <sz_mb> [type] YES
+//                                                    create MBR (1-4) or GPT (1-128) partition
+//                                                    types: fat32, efi, linux, swap, ntfs, luks, or hex
+//   parted <disk> rm <slot> YES                      delete MBR or GPT partition slot
+//   parted <disk> boot <1-4> <on|off> YES            toggle MBR active/bootable flag
+//   parted <disk> type <slot> <type> YES             change partition type (MBR byte or GPT GUID)
 
 module parted;
 
@@ -11,8 +16,19 @@ use layout;
 use console;
 use block;
 use mkfs;
+use vm;
+use crypt;
 
-const PT_SEC: i64 = LM_GAME_SCRATCH + 13312; // 512 B sector buffer
+var pt_buf: i64 = 0;    // 5 pages (20 KB): [0..511] LBA 0, [512..1023] LBA 1 GPT hdr,
+                        // [1024..1535] backup GPT hdr, [1536..2047] probe sector,
+                        // [4096..20479] 16 KB GPT partition entry array (128 * 128 B)
+
+fn pt_ready() -> i64 {
+    if pt_buf != 0 { return 0; }
+    pt_buf = vm_alloc_pages(5);
+    if pt_buf == 0 { return -1; }
+    return 0;
+}
 
 fn pt_wstart(at: i64, lim: i64) -> i64 {
     while at < lim && p_mem_read8(INPUT_BUF_ADDR + at) == 32 { at = at + 1; }
@@ -26,13 +42,30 @@ fn pt_wlen(at: i64, lim: i64) -> i64 {
 }
 
 fn pt_num(at: i64, len: i64) -> i64 {
-    if len <= 0 || len > 9 { return -1; }
+    if len <= 0 || len > 10 { return -1; }
     var v: i64 = 0;
     var i: i64 = 0;
     while i < len {
         var c: i64 = p_mem_read8(INPUT_BUF_ADDR + at + i);
         if c < 48 || c > 57 { return -1; }
         v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn pt_hex2(at: i64, len: i64) -> i64 {
+    if len != 2 { return -1; }
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < 2 {
+        var c: i64 = p_mem_read8(INPUT_BUF_ADDR + at + i);
+        var d: i64 = -1;
+        if c >= 48 && c <= 57 { d = c - 48; }
+        if c >= 97 && c <= 102 { d = c - 87; }
+        if c >= 65 && c <= 70 { d = c - 55; }
+        if d < 0 { return -1; }
+        v = (v << 4) | d;
         i = i + 1;
     }
     return v;
@@ -49,6 +82,17 @@ fn pt_eq(at: i64, len: i64, lit: i64) -> i64 {
     return 1;
 }
 
+fn pt_r32(p: i64) -> i64 {
+    return p_mem_read8(p) | (p_mem_read8(p + 1) << 8) |
+           (p_mem_read8(p + 2) << 16) | (p_mem_read8(p + 3) << 24);
+}
+
+fn pt_r64(p: i64) -> i64 {
+    var lo: i64 = pt_r32(p);
+    var hi: i64 = pt_r32(p + 4);
+    return lo | (hi << 32);
+}
+
 fn pt_w32(p: i64, v: i64) -> void {
     p_mem_write8(p, v & 0xFF);
     p_mem_write8(p + 1, (v >> 8) & 0xFF);
@@ -56,88 +100,711 @@ fn pt_w32(p: i64, v: i64) -> void {
     p_mem_write8(p + 3, (v >> 24) & 0xFF);
 }
 
+fn pt_w64(p: i64, v: i64) -> void {
+    pt_w32(p, v & 0xFFFFFFFF);
+    pt_w32(p + 4, (v >> 32) & 0xFFFFFFFF);
+}
+
+// IEEE 802.3 CRC-32 (polynomial 0xEDB88320, bit-by-bit, unsigned 32-bit safe)
+fn pt_crc32(buf: i64, len: i64) -> i64 {
+    var crc: i64 = 0xFFFFFFFF;
+    var i: i64 = 0;
+    while i < len {
+        crc = (crc ^ p_mem_read8(buf + i)) & 0xFFFFFFFF;
+        var b: i64 = 0;
+        while b < 8 {
+            if (crc & 1) != 0 {
+                crc = ((crc >> 1) ^ 0xEDB88320) & 0xFFFFFFFF;
+            } else {
+                crc = (crc >> 1) & 0xFFFFFFFF;
+            }
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+    return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+}
+
+fn pt_is_gpt_sig(p: i64) -> i64 {
+    if p_mem_read8(p) == 0x45 && p_mem_read8(p + 1) == 0x46 &&
+       p_mem_read8(p + 2) == 0x49 && p_mem_read8(p + 3) == 0x20 &&
+       p_mem_read8(p + 4) == 0x50 && p_mem_read8(p + 5) == 0x41 &&
+       p_mem_read8(p + 6) == 0x52 && p_mem_read8(p + 7) == 0x54 {
+        return 1;
+    }
+    return 0;
+}
+
+fn pt_guid_zero(p: i64) -> i64 {
+    var i: i64 = 0;
+    while i < 16 {
+        if p_mem_read8(p + i) != 0 { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Write a standard GPT type GUID (mixed-endian as UEFI specifies)
+// kind: 1=EFI System, 2=Basic Data (FAT32/NTFS/exFAT), 3=Linux FS, 4=Linux Swap, 5=Linux LUKS
+fn pt_put_guid(dst: i64, kind: i64) -> void {
+    if kind == 1 {
+        // C12A7328-F81F-11D2-BA4B-00A0C93EC93B (EFI System)
+        pt_w32(dst, 0xC12A7328); pt_w32(dst + 4, 0x11D2F81F);
+        p_mem_write8(dst + 8, 0xBA); p_mem_write8(dst + 9, 0x4B);
+        p_mem_write8(dst + 10, 0x00); p_mem_write8(dst + 11, 0xA0);
+        p_mem_write8(dst + 12, 0xC9); p_mem_write8(dst + 13, 0x3E);
+        p_mem_write8(dst + 14, 0xC9); p_mem_write8(dst + 15, 0x3B);
+    } else if kind == 3 {
+        // 0FC63DAF-8483-4772-8E79-3D69D8477DE4 (Linux filesystem)
+        pt_w32(dst, 0x0FC63DAF); pt_w32(dst + 4, 0x47728483);
+        p_mem_write8(dst + 8, 0x8E); p_mem_write8(dst + 9, 0x79);
+        p_mem_write8(dst + 10, 0x3D); p_mem_write8(dst + 11, 0x69);
+        p_mem_write8(dst + 12, 0xD8); p_mem_write8(dst + 13, 0x47);
+        p_mem_write8(dst + 14, 0x7D); p_mem_write8(dst + 15, 0xE4);
+    } else if kind == 4 {
+        // 0657FD6D-A4AB-43C4-84E5-0933C84B4F4F (Linux swap)
+        pt_w32(dst, 0x0657FD6D); pt_w32(dst + 4, 0x43C4A4AB);
+        p_mem_write8(dst + 8, 0x84); p_mem_write8(dst + 9, 0xE5);
+        p_mem_write8(dst + 10, 0x09); p_mem_write8(dst + 11, 0x33);
+        p_mem_write8(dst + 12, 0xC8); p_mem_write8(dst + 13, 0x4B);
+        p_mem_write8(dst + 14, 0x4F); p_mem_write8(dst + 15, 0x4F);
+    } else if kind == 5 {
+        // CA7D7CCB-63ED-4C53-861C-1742536059CC (Linux LUKS)
+        pt_w32(dst, 0xCA7D7CCB); pt_w32(dst + 4, 0x4C5363ED);
+        p_mem_write8(dst + 8, 0x86); p_mem_write8(dst + 9, 0x1C);
+        p_mem_write8(dst + 10, 0x17); p_mem_write8(dst + 11, 0x42);
+        p_mem_write8(dst + 12, 0x53); p_mem_write8(dst + 13, 0x60);
+        p_mem_write8(dst + 14, 0x59); p_mem_write8(dst + 15, 0xCC);
+    } else {
+        // EBD0A0A2-B9E5-4433-87C0-68B6B72699C7 (Microsoft Basic Data / FAT32 / exFAT / NTFS)
+        pt_w32(dst, 0xEBD0A0A2); pt_w32(dst + 4, 0x4433B9E5);
+        p_mem_write8(dst + 8, 0x87); p_mem_write8(dst + 9, 0xC0);
+        p_mem_write8(dst + 10, 0x68); p_mem_write8(dst + 11, 0xB6);
+        p_mem_write8(dst + 12, 0xB7); p_mem_write8(dst + 13, 0x26);
+        p_mem_write8(dst + 14, 0x99); p_mem_write8(dst + 15, 0xC7);
+    }
+}
+
+fn pt_put_utf16_name(dst: i64, lit: i64) -> void {
+    cr_zero(dst, 72);
+    var i: i64 = 0;
+    while i < 35 && p_mem_read8(lit + i) != 0 {
+        p_mem_write8(dst + i * 2, p_mem_read8(lit + i));
+        p_mem_write8(dst + i * 2 + 1, 0);
+        i = i + 1;
+    }
+}
+
+fn pt_guid_name(g: i64) -> i64 {
+    var d1: i64 = pt_r32(g);
+    var d2: i64 = pt_r32(g + 4);
+    if d1 == 0xC12A7328 && d2 == 0x11D2F81F { return "EFI System" as i64; }
+    if d1 == 0xEBD0A0A2 && d2 == 0x4433B9E5 { return "Basic Data" as i64; }
+    if d1 == 0x0FC63DAF && d2 == 0x47728483 { return "Linux FS" as i64; }
+    if d1 == 0x0657FD6D && d2 == 0x43C4A4AB { return "Linux Swap" as i64; }
+    if d1 == 0xCA7D7CCB && d2 == 0x4C5363ED { return "Linux LUKS" as i64; }
+    if d1 == 0xE3C9E316 && d2 == 0x4DB80B5C { return "MS Reserved" as i64; }
+    return "Other GPT" as i64;
+}
+
+fn pt_mbr_type_name(t: i64) -> i64 {
+    if t == 0x0B || t == 0x0C { return "FAT32" as i64; }
+    if t == 0x0E || t == 0x06 { return "FAT16" as i64; }
+    if t == 0x07 { return "NTFS/exFAT" as i64; }
+    if t == 0x82 { return "Linux Swap" as i64; }
+    if t == 0x83 { return "Linux" as i64; }
+    if t == 0xEF { return "EFI System" as i64; }
+    if t == 0xEE { return "GPT Protective" as i64; }
+    return "Other" as i64;
+}
+
+// Parse type keyword -> MBR byte (or -1)
+fn pt_parse_mbr_type(s: i64, l: i64) -> i64 {
+    if l == 5 && pt_eq(s, 5, "fat32" as i64) == 1 { return 0x0C; }
+    if l == 3 && pt_eq(s, 3, "efi" as i64) == 1 { return 0xEF; }
+    if l == 5 && pt_eq(s, 5, "linux" as i64) == 1 { return 0x83; }
+    if l == 4 && pt_eq(s, 4, "luks" as i64) == 1 { return 0x83; }
+    if l == 4 && pt_eq(s, 4, "swap" as i64) == 1 { return 0x82; }
+    if l == 4 && pt_eq(s, 4, "ntfs" as i64) == 1 { return 0x07; }
+    if l == 5 && pt_eq(s, 5, "exfat" as i64) == 1 { return 0x07; }
+    return pt_hex2(s, l);
+}
+
+// Parse type keyword -> GPT kind 1..5 (or -1)
+fn pt_parse_gpt_kind(s: i64, l: i64) -> i64 {
+    if l == 3 && pt_eq(s, 3, "efi" as i64) == 1 { return 1; }
+    if l == 5 && pt_eq(s, 5, "fat32" as i64) == 1 { return 2; }
+    if l == 4 && pt_eq(s, 4, "data" as i64) == 1 { return 2; }
+    if l == 4 && pt_eq(s, 4, "ntfs" as i64) == 1 { return 2; }
+    if l == 5 && pt_eq(s, 5, "exfat" as i64) == 1 { return 2; }
+    if l == 5 && pt_eq(s, 5, "linux" as i64) == 1 { return 3; }
+    if l == 4 && pt_eq(s, 4, "swap" as i64) == 1 { return 4; }
+    if l == 4 && pt_eq(s, 4, "luks" as i64) == 1 { return 5; }
+    return -1;
+}
+
+// Inspect first sector of a partition/volume for recognizable signatures
+fn pt_probe_fs(disk: i64, lba: i64) -> i64 {
+    var sec: i64 = pt_buf + 1536;
+    if blk_read(disk, lba, sec) != 0 { return "" as i64; }
+    // LUKS1/2 magic: "LUKS\xba\xbe"
+    if p_mem_read8(sec) == 0x4C && p_mem_read8(sec + 1) == 0x55 &&
+       p_mem_read8(sec + 2) == 0x4B && p_mem_read8(sec + 3) == 0x53 &&
+       p_mem_read8(sec + 4) == 0xBA && p_mem_read8(sec + 5) == 0xBE {
+        return " [LUKS]" as i64;
+    }
+    // BitLocker magic at +3: "-FVE-FS-"
+    if p_mem_read8(sec + 3) == 0x2D && p_mem_read8(sec + 4) == 0x46 &&
+       p_mem_read8(sec + 5) == 0x56 && p_mem_read8(sec + 6) == 0x45 &&
+       p_mem_read8(sec + 7) == 0x2D && p_mem_read8(sec + 8) == 0x46 &&
+       p_mem_read8(sec + 9) == 0x53 && p_mem_read8(sec + 10) == 0x2D {
+        return " [BitLocker]" as i64;
+    }
+    if p_mem_read8(sec + 3) == 0x45 && p_mem_read8(sec + 4) == 0x58 &&
+       p_mem_read8(sec + 5) == 0x46 && p_mem_read8(sec + 6) == 0x41 && p_mem_read8(sec + 7) == 0x54 {
+        return " [exFAT]" as i64;
+    }
+    if p_mem_read8(sec + 3) == 0x4E && p_mem_read8(sec + 4) == 0x54 &&
+       p_mem_read8(sec + 5) == 0x46 && p_mem_read8(sec + 6) == 0x53 {
+        return " [NTFS]" as i64;
+    }
+    if p_mem_read8(sec + 82) == 0x46 && p_mem_read8(sec + 83) == 0x41 &&
+       p_mem_read8(sec + 84) == 0x54 && p_mem_read8(sec + 85) == 0x33 && p_mem_read8(sec + 86) == 0x32 {
+        return " [FAT32]" as i64;
+    }
+    if blk_read(disk, lba + 2, sec) == 0 {
+        if p_mem_read8(sec + 56) == 0x53 && p_mem_read8(sec + 57) == 0xEF {
+            return " [ext2/3/4]" as i64;
+        }
+    }
+    return "" as i64;
+}
+
+// Write both primary (LBA 1..33) and backup (last 33 LBAs) GPT headers & entry table
+fn pt_gpt_flush(disk: i64, blocks: i64) -> i64 {
+    var hdr: i64 = pt_buf + 512;
+    var bhdr: i64 = pt_buf + 1024;
+    var ents: i64 = pt_buf + 4096;
+    var ent_crc: i64 = pt_crc32(ents, 128 * 128);
+
+    // Primary header at LBA 1
+    pt_w32(hdr + 88, ent_crc);
+    pt_w32(hdr + 16, 0);
+    var hcrc: i64 = pt_crc32(hdr, 92);
+    pt_w32(hdr + 16, hcrc);
+
+    // Backup header at LBA blocks-1, entries at LBA blocks-33..blocks-2
+    cr_copy(hdr, bhdr, 512);
+    pt_w64(bhdr + 24, blocks - 1);   // MyLBA
+    pt_w64(bhdr + 32, 1);            // AlternateLBA
+    pt_w64(bhdr + 72, blocks - 33);  // PartitionEntryLBA
+    pt_w32(bhdr + 16, 0);
+    var bcrc: i64 = pt_crc32(bhdr, 92);
+    pt_w32(bhdr + 16, bcrc);
+
+    if blk_write(disk, 1, hdr) != 0 { return -1; }
+    var s: i64 = 0;
+    while s < 32 {
+        if blk_write(disk, 2 + s, ents + s * 512) != 0 { return -1; }
+        if blk_write(disk, blocks - 33 + s, ents + s * 512) != 0 { return -1; }
+        s = s + 1;
+    }
+    if blk_write(disk, blocks - 1, bhdr) != 0 { return -1; }
+    return 0;
+}
+
+// Load GPT header (LBA 1) + 128 entries (LBA 2..33). Returns 0 on valid GPT, -1 otherwise.
+fn pt_gpt_load(disk: i64) -> i64 {
+    var hdr: i64 = pt_buf + 512;
+    var ents: i64 = pt_buf + 4096;
+    if blk_read(disk, 1, hdr) != 0 { return -1; }
+    if pt_is_gpt_sig(hdr) == 0 { return -1; }
+    var ent_lba: i64 = pt_r64(hdr + 72);
+    var num: i64 = pt_r32(hdr + 80);
+    var esz: i64 = pt_r32(hdr + 84);
+    if ent_lba < 2 || num != 128 || esz != 128 { return -1; }
+    var s: i64 = 0;
+    while s < 32 {
+        if blk_read(disk, ent_lba + s, ents + s * 512) != 0 { return -1; }
+        s = s + 1;
+    }
+    return 0;
+}
+
+fn pt_header_crc_ok(hdr: i64) -> i64 {
+    var saved: i64 = pt_r32(hdr + 16);
+    var hsz: i64 = pt_r32(hdr + 12);
+    if hsz < 92 || hsz > 512 { return 0; }
+    pt_w32(hdr + 16, 0);
+    var calc: i64 = pt_crc32(hdr, hsz);
+    pt_w32(hdr + 16, saved);
+    if calc == saved { return 1; }
+    return 0;
+}
+
+fn pt_disk_is_gpt(disk: i64) -> i64 {
+    if blk_read(disk, 1, pt_buf + 512) != 0 { return 0; }
+    return pt_is_gpt_sig(pt_buf + 512);
+}
+
+fn pt_list(disk: i64) -> void {
+    var blocks: i64 = blk_blocks(disk);
+    con_puts("Disk "); print_dec(disk); con_puts(" (");
+    con_putz(blk_name(disk)); con_puts("): ");
+    mk_bytes(blocks * 512); con_puts(" ("); print_dec(blocks); con_puts(" sectors)\n");
+    if blk_read(disk, 0, pt_buf) != 0 { con_puts("  (read error)\n"); return; }
+    if pt_gpt_load(disk) == 0 {
+        var hdr: i64 = pt_buf + 512;
+        var ents: i64 = pt_buf + 4096;
+        con_puts("Table: GPT (CRC32 ");
+        if pt_header_crc_ok(hdr) == 1 && pt_crc32(ents, 128 * 128) == pt_r32(hdr + 88) {
+            con_puts("OK");
+        } else {
+            con_puts("MISMATCH");
+        }
+        con_puts(", usable LBA "); print_dec(pt_r64(hdr + 40));
+        con_puts(".."); print_dec(pt_r64(hdr + 48)); con_puts(")\n");
+        var i: i64 = 0;
+        var shown: i64 = 0;
+        while i < 128 {
+            var e: i64 = ents + i * 128;
+            if pt_guid_zero(e) == 0 {
+                var st: i64 = pt_r64(e + 32);
+                var en: i64 = pt_r64(e + 40);
+                var sz: i64 = 0;
+                if en >= st { sz = en - st + 1; }
+                con_puts("  slot "); print_dec(i + 1);
+                con_puts(": LBA "); print_dec(st); con_puts(".."); print_dec(en);
+                con_puts(" ("); mk_bytes(sz * 512); con_puts(")  ");
+                con_putz(pt_guid_name(e));
+                // Print UTF-16LE name (ASCII chars)
+                var has_name: i64 = 0;
+                var k: i64 = 0;
+                while k < 36 {
+                    var lo: i64 = p_mem_read8(e + 56 + k * 2);
+                    var hi: i64 = p_mem_read8(e + 56 + k * 2 + 1);
+                    if lo == 0 && hi == 0 { break; }
+                    if has_name == 0 { con_puts(" \""); has_name = 1; }
+                    if hi == 0 && lo >= 32 && lo < 127 { con_putc(lo); }
+                    k = k + 1;
+                }
+                if has_name == 1 { con_putc(34); }
+                con_putz(pt_probe_fs(disk, st));
+                con_putc(10);
+                shown = shown + 1;
+            }
+            i = i + 1;
+        }
+        if shown == 0 { con_puts("  (no partitions)\n"); }
+        return;
+    }
+    // Check MBR vs raw volume
+    var sig: i64 = 0;
+    if p_mem_read8(pt_buf + 510) == 0x55 && p_mem_read8(pt_buf + 511) == 0xAA { sig = 1; }
+    var any_mbr: i64 = 0;
+    if sig == 1 {
+        var k: i64 = 0;
+        while k < 4 {
+            if p_mem_read8(pt_buf + 446 + k * 16 + 4) != 0 { any_mbr = 1; }
+            k = k + 1;
+        }
+    }
+    if sig == 1 && any_mbr == 1 {
+        con_puts("Table: MBR\n");
+        var k: i64 = 0;
+        while k < 4 {
+            var e: i64 = pt_buf + 446 + k * 16;
+            var t: i64 = p_mem_read8(e + 4);
+            if t != 0 {
+                var boot: i64 = p_mem_read8(e);
+                var st: i64 = pt_r32(e + 8);
+                var sz: i64 = pt_r32(e + 12);
+                con_puts("  slot "); print_dec(k + 1);
+                if boot == 0x80 { con_puts(" *"); } else { con_puts("  "); }
+                con_puts(" LBA "); print_dec(st); con_puts(".."); print_dec(st + sz - 1);
+                con_puts(" ("); mk_bytes(sz * 512); con_puts(")  0x");
+                print_hex8(t); con_puts(" "); con_putz(pt_mbr_type_name(t));
+                con_putz(pt_probe_fs(disk, st));
+                con_putc(10);
+            }
+            k = k + 1;
+        }
+        return;
+    }
+    con_puts("Table: none (raw disk)");
+    con_putz(pt_probe_fs(disk, 0));
+    con_putc(10);
+}
+
+fn pt_check(disk: i64) -> void {
+    var blocks: i64 = blk_blocks(disk);
+    if blk_read(disk, 0, pt_buf) != 0 { con_puts("parted check: read LBA 0 failed\n"); return; }
+    if pt_gpt_load(disk) == 0 {
+        var errs: i64 = 0;
+        var hdr: i64 = pt_buf + 512;
+        var bhdr: i64 = pt_buf + 1024;
+        var ents: i64 = pt_buf + 4096;
+        if p_mem_read8(pt_buf + 510) != 0x55 || p_mem_read8(pt_buf + 511) != 0xAA ||
+           p_mem_read8(pt_buf + 446 + 4) != 0xEE {
+            con_puts("  WARN: protective MBR missing or non-0xEE\n");
+            errs = errs + 1;
+        }
+        if pt_header_crc_ok(hdr) == 1 { con_puts("  primary GPT header CRC32 : OK\n"); }
+        else { con_puts("  primary GPT header CRC32 : FAIL\n"); errs = errs + 1; }
+        var ecrc: i64 = pt_crc32(ents, 128 * 128);
+        if ecrc == pt_r32(hdr + 88) { con_puts("  primary GPT table CRC32  : OK\n"); }
+        else { con_puts("  primary GPT table CRC32  : FAIL\n"); errs = errs + 1; }
+        if blk_read(disk, blocks - 1, bhdr) == 0 && pt_is_gpt_sig(bhdr) == 1 && pt_header_crc_ok(bhdr) == 1 {
+            con_puts("  backup GPT header CRC32  : OK\n");
+        } else {
+            con_puts("  backup GPT header CRC32  : FAIL\n");
+            errs = errs + 1;
+        }
+        // Check overlaps and bounds
+        var first_u: i64 = pt_r64(hdr + 40);
+        var last_u: i64 = pt_r64(hdr + 48);
+        var i: i64 = 0;
+        while i < 128 {
+            var ei: i64 = ents + i * 128;
+            if pt_guid_zero(ei) == 0 {
+                var s1: i64 = pt_r64(ei + 32);
+                var e1: i64 = pt_r64(ei + 40);
+                if s1 < first_u || e1 > last_u || s1 > e1 {
+                    con_puts("  FAIL: slot "); print_dec(i + 1); con_puts(" out of usable bounds\n");
+                    errs = errs + 1;
+                }
+                var j: i64 = i + 1;
+                while j < 128 {
+                    var ej: i64 = ents + j * 128;
+                    if pt_guid_zero(ej) == 0 {
+                        var s2: i64 = pt_r64(ej + 32);
+                        var e2: i64 = pt_r64(ej + 40);
+                        if s1 <= e2 && s2 <= e1 {
+                            con_puts("  FAIL: overlap between slots "); print_dec(i + 1);
+                            con_puts(" and "); print_dec(j + 1); con_putc(10);
+                            errs = errs + 1;
+                        }
+                    }
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+        if errs == 0 { con_puts("parted check: GPT is valid.\n"); }
+        else { con_puts("parted check: "); print_dec(errs); con_puts(" problem(s) found.\n"); }
+        return;
+    }
+    if p_mem_read8(pt_buf + 510) != 0x55 || p_mem_read8(pt_buf + 511) != 0xAA {
+        con_puts("parted check: no MBR/GPT signature\n");
+        return;
+    }
+    var errs: i64 = 0;
+    var i: i64 = 0;
+    while i < 4 {
+        var ei: i64 = pt_buf + 446 + i * 16;
+        if p_mem_read8(ei + 4) != 0 {
+            var s1: i64 = pt_r32(ei + 8);
+            var n1: i64 = pt_r32(ei + 12);
+            var e1: i64 = s1 + n1 - 1;
+            if s1 < 1 || n1 < 1 || s1 + n1 > blocks {
+                con_puts("  FAIL: MBR slot "); print_dec(i + 1); con_puts(" out of disk bounds\n");
+                errs = errs + 1;
+            }
+            var j: i64 = i + 1;
+            while j < 4 {
+                var ej: i64 = pt_buf + 446 + j * 16;
+                if p_mem_read8(ej + 4) != 0 {
+                    var s2: i64 = pt_r32(ej + 8);
+                    var e2: i64 = s2 + pt_r32(ej + 12) - 1;
+                    if s1 <= e2 && s2 <= e1 {
+                        con_puts("  FAIL: MBR overlap between slots "); print_dec(i + 1);
+                        con_puts(" and "); print_dec(j + 1); con_putc(10);
+                        errs = errs + 1;
+                    }
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if errs == 0 { con_puts("parted check: MBR is valid.\n"); }
+    else { con_puts("parted check: "); print_dec(errs); con_puts(" problem(s) found.\n"); }
+}
+
 pub fn cmd_parted(input_len: i64) -> void {
     con_putc(10);
+    if pt_ready() != 0 { con_puts("parted: out of memory\n"); return; }
     var s1: i64 = pt_wstart(6, input_len); var l1: i64 = pt_wlen(s1, input_len);
     var disk: i64 = pt_num(s1, l1);
     if disk < 0 || disk >= blk_count() || blk_kind(disk) == 0 {
-        con_puts("usage: parted <disk> <list | mklabel mbr YES | mkpart <1-4> <start_mb> <size_mb> YES | rm <1-4> YES>\n");
+        con_puts("usage: parted <disk> <list | check | mklabel <mbr|gpt> YES | mkpart <slot> <start_mb> <size_mb> [type] YES | rm <slot> YES | boot <1-4> <on|off> YES | type <slot> <type> YES>\n");
         return;
     }
+    var blocks: i64 = blk_blocks(disk);
     var s2: i64 = pt_wstart(s1 + l1, input_len); var l2: i64 = pt_wlen(s2, input_len);
+
     if l2 == 0 || (l2 == 4 && pt_eq(s2, 4, "list" as i64) == 1) {
-        con_puts("Disk "); print_dec(disk); con_puts(": "); mk_bytes(blk_blocks(disk) * 512); con_putc(10);
-        var n: i64 = blk_parts(disk);
-        var i: i64 = 0;
-        while i < n {
-            con_puts("  part "); print_dec(blk_part_number(disk, i));
-            con_puts(": start LBA "); print_dec(blk_part_start(disk, i));
-            con_puts(", size "); mk_bytes(blk_part_blocks(disk, i) * 512);
-            con_putc(10);
-            i = i + 1;
-        }
+        pt_list(disk);
         return;
     }
+
+    if l2 == 5 && pt_eq(s2, 5, "check" as i64) == 1 {
+        pt_check(disk);
+        return;
+    }
+
     if l2 == 7 && pt_eq(s2, 7, "mklabel" as i64) == 1 {
         var s3: i64 = pt_wstart(s2 + l2, input_len); var l3: i64 = pt_wlen(s3, input_len);
         var s4: i64 = pt_wstart(s3 + l3, input_len); var l4: i64 = pt_wlen(s4, input_len);
-        if pt_eq(s3, l3, "mbr" as i64) == 0 || pt_eq(s4, l4, "YES" as i64) == 0 {
-            con_puts("usage: parted <disk> mklabel mbr YES\n");
+        if pt_eq(s4, l4, "YES" as i64) == 0 {
+            con_puts("usage: parted <disk> mklabel <mbr|gpt> YES\n");
             return;
         }
-        var i: i64 = 0;
-        while i < 512 { p_mem_write8(PT_SEC + i, 0); i = i + 1; }
-        p_mem_write8(PT_SEC + 510, 0x55);
-        p_mem_write8(PT_SEC + 511, 0xAA);
-        if blk_write(disk, 0, PT_SEC) == 0 {
-            blk_rescan(disk);
-            con_puts("parted: wrote fresh MBR on disk "); print_dec(disk); con_putc(10);
-        } else { con_puts("parted: write failed\n"); }
+        if l3 == 3 && pt_eq(s3, 3, "mbr" as i64) == 1 {
+            cr_zero(pt_buf, 1024);
+            p_mem_write8(pt_buf + 510, 0x55);
+            p_mem_write8(pt_buf + 511, 0xAA);
+            // Also wipe LBA 1 so any prior GPT header is cleared
+            if blk_write(disk, 0, pt_buf) == 0 && blk_write(disk, 1, pt_buf + 512) == 0 {
+                blk_rescan(disk);
+                con_puts("parted: wrote fresh MBR on disk "); print_dec(disk); con_putc(10);
+            } else { con_puts("parted: write failed\n"); }
+            return;
+        }
+        if l3 == 3 && pt_eq(s3, 3, "gpt" as i64) == 1 {
+            if blocks < 128 { con_puts("parted: disk too small for GPT\n"); return; }
+            // Protective MBR at LBA 0
+            cr_zero(pt_buf, 1536);
+            cr_zero(pt_buf + 4096, 128 * 128);
+            p_mem_write8(pt_buf + 446 + 1, 0x00);
+            p_mem_write8(pt_buf + 446 + 2, 0x02);
+            p_mem_write8(pt_buf + 446 + 3, 0x00);
+            p_mem_write8(pt_buf + 446 + 4, 0xEE);
+            p_mem_write8(pt_buf + 446 + 5, 0xFF);
+            p_mem_write8(pt_buf + 446 + 6, 0xFF);
+            p_mem_write8(pt_buf + 446 + 7, 0xFF);
+            pt_w32(pt_buf + 446 + 8, 1);
+            var pmbr_sz: i64 = blocks - 1;
+            if pmbr_sz > 0xFFFFFFFF { pmbr_sz = 0xFFFFFFFF; }
+            pt_w32(pt_buf + 446 + 12, pmbr_sz);
+            p_mem_write8(pt_buf + 510, 0x55);
+            p_mem_write8(pt_buf + 511, 0xAA);
+            if blk_write(disk, 0, pt_buf) != 0 { con_puts("parted: write protective MBR failed\n"); return; }
+            // Primary GPT header at pt_buf + 512
+            var hdr: i64 = pt_buf + 512;
+            p_mem_write8(hdr, 0x45); p_mem_write8(hdr + 1, 0x46); p_mem_write8(hdr + 2, 0x49); p_mem_write8(hdr + 3, 0x20);
+            p_mem_write8(hdr + 4, 0x50); p_mem_write8(hdr + 5, 0x41); p_mem_write8(hdr + 6, 0x52); p_mem_write8(hdr + 7, 0x54);
+            pt_w32(hdr + 8, 0x00010000);       // Revision 1.0
+            pt_w32(hdr + 12, 92);              // HeaderSize
+            pt_w64(hdr + 24, 1);               // MyLBA
+            pt_w64(hdr + 32, blocks - 1);      // AlternateLBA
+            pt_w64(hdr + 40, 34);              // FirstUsableLBA
+            pt_w64(hdr + 48, blocks - 34);     // LastUsableLBA
+            cr_random(hdr + 56, 16);           // Random DiskGUID (UUID v4 bits)
+            p_mem_write8(hdr + 56 + 7, (p_mem_read8(hdr + 56 + 7) & 0x0F) | 0x40);
+            p_mem_write8(hdr + 56 + 8, (p_mem_read8(hdr + 56 + 8) & 0x3F) | 0x80);
+            pt_w64(hdr + 72, 2);               // PartitionEntryLBA
+            pt_w32(hdr + 80, 128);             // NumberOfPartitionEntries
+            pt_w32(hdr + 84, 128);             // SizeOfPartitionEntry
+            if pt_gpt_flush(disk, blocks) == 0 {
+                blk_rescan(disk);
+                con_puts("parted: wrote fresh GPT (primary + backup) on disk "); print_dec(disk); con_putc(10);
+            } else { con_puts("parted: write GPT failed\n"); }
+            return;
+        }
+        con_puts("usage: parted <disk> mklabel <mbr|gpt> YES\n");
         return;
     }
+
     if l2 == 6 && pt_eq(s2, 6, "mkpart" as i64) == 1 {
         var s3: i64 = pt_wstart(s2 + l2, input_len); var l3: i64 = pt_wlen(s3, input_len);
         var s4: i64 = pt_wstart(s3 + l3, input_len); var l4: i64 = pt_wlen(s4, input_len);
         var s5: i64 = pt_wstart(s4 + l4, input_len); var l5: i64 = pt_wlen(s5, input_len);
         var s6: i64 = pt_wstart(s5 + l5, input_len); var l6: i64 = pt_wlen(s6, input_len);
+        var s7: i64 = pt_wstart(s6 + l6, input_len); var l7: i64 = pt_wlen(s7, input_len);
         var slot: i64 = pt_num(s3, l3);
         var start_mb: i64 = pt_num(s4, l4);
         var size_mb: i64 = pt_num(s5, l5);
-        if slot < 1 || slot > 4 || start_mb < 1 || size_mb < 1 || pt_eq(s6, l6, "YES" as i64) == 0 {
-            con_puts("usage: parted <disk> mkpart <1-4> <start_mb> <size_mb> YES\n");
+        var has_type: i64 = 0;
+        var yes_ok: i64 = 0;
+        if l7 > 0 && pt_eq(s7, l7, "YES" as i64) == 1 { has_type = 1; yes_ok = 1; }
+        else if l7 == 0 && l6 > 0 && pt_eq(s6, l6, "YES" as i64) == 1 { yes_ok = 1; }
+        if start_mb < 1 || size_mb < 1 || yes_ok == 0 {
+            con_puts("usage: parted <disk> mkpart <slot> <start_mb> <size_mb> [fat32|efi|linux|swap|ntfs|luks|hex] YES\n");
             return;
         }
-        if blk_read(disk, 0, PT_SEC) != 0 { con_puts("parted: read MBR failed\n"); return; }
+        var st_lba: i64 = start_mb * 2048;
+        var sz_lba: i64 = size_mb * 2048;
+        var en_lba: i64 = st_lba + sz_lba - 1;
+
+        if pt_gpt_load(disk) == 0 {
+            var hdr: i64 = pt_buf + 512;
+            var ents: i64 = pt_buf + 4096;
+            if slot < 1 || slot > 128 { con_puts("parted: GPT slot must be 1..128\n"); return; }
+            var first_u: i64 = pt_r64(hdr + 40);
+            var last_u: i64 = pt_r64(hdr + 48);
+            if st_lba < first_u || en_lba > last_u {
+                con_puts("parted: partition exceeds GPT usable LBA range\n");
+                return;
+            }
+            var gkind: i64 = 2; // Basic Data (FAT32) default
+            if has_type == 1 {
+                gkind = pt_parse_gpt_kind(s6, l6);
+                if gkind < 0 { con_puts("parted: unknown GPT type (use efi, fat32, linux, swap, ntfs, luks)\n"); return; }
+            }
+            // Check overlap with other slots
+            var i: i64 = 0;
+            while i < 128 {
+                if i != slot - 1 {
+                    var ei: i64 = ents + i * 128;
+                    if pt_guid_zero(ei) == 0 {
+                        var os: i64 = pt_r64(ei + 32);
+                        var oe: i64 = pt_r64(ei + 40);
+                        if st_lba <= oe && os <= en_lba {
+                            con_puts("parted: overlaps existing GPT slot "); print_dec(i + 1); con_putc(10);
+                            return;
+                        }
+                    }
+                }
+                i = i + 1;
+            }
+            var e: i64 = ents + (slot - 1) * 128;
+            cr_zero(e, 128);
+            pt_put_guid(e, gkind);
+            cr_random(e + 16, 16);
+            p_mem_write8(e + 16 + 7, (p_mem_read8(e + 16 + 7) & 0x0F) | 0x40);
+            p_mem_write8(e + 16 + 8, (p_mem_read8(e + 16 + 8) & 0x3F) | 0x80);
+            pt_w64(e + 32, st_lba);
+            pt_w64(e + 40, en_lba);
+            pt_w64(e + 48, 0);
+            if gkind == 1 { pt_put_utf16_name(e + 56, "EFI System" as i64); }
+            else if gkind == 3 { pt_put_utf16_name(e + 56, "Linux FS" as i64); }
+            else if gkind == 4 { pt_put_utf16_name(e + 56, "Linux Swap" as i64); }
+            else if gkind == 5 { pt_put_utf16_name(e + 56, "LUKS" as i64); }
+            else { pt_put_utf16_name(e + 56, "Fides Data" as i64); }
+            if pt_gpt_flush(disk, blocks) == 0 {
+                blk_rescan(disk);
+                con_puts("parted: created GPT partition "); print_dec(slot); con_putc(10);
+            } else { con_puts("parted: write GPT failed\n"); }
+            return;
+        }
+
+        // MBR
+        if slot < 1 || slot > 4 { con_puts("parted: MBR slot must be 1..4\n"); return; }
+        if st_lba + sz_lba > blocks { con_puts("parted: partition exceeds disk size\n"); return; }
+        var ptype: i64 = 0x0C;
+        if has_type == 1 {
+            ptype = pt_parse_mbr_type(s6, l6);
+            if ptype <= 0 || ptype > 255 { con_puts("parted: unknown MBR type (fat32, efi, linux, swap, ntfs, luks, or 2-hex)\n"); return; }
+        }
+        if blk_read(disk, 0, pt_buf) != 0 { con_puts("parted: read MBR failed\n"); return; }
+        var i: i64 = 0;
+        while i < 4 {
+            if i != slot - 1 {
+                var ei: i64 = pt_buf + 446 + i * 16;
+                if p_mem_read8(ei + 4) != 0 {
+                    var os: i64 = pt_r32(ei + 8);
+                    var oe: i64 = os + pt_r32(ei + 12) - 1;
+                    if st_lba <= oe && os <= en_lba {
+                        con_puts("parted: overlaps existing MBR slot "); print_dec(i + 1); con_putc(10);
+                        return;
+                    }
+                }
+            }
+            i = i + 1;
+        }
         var off: i64 = 446 + (slot - 1) * 16;
-        p_mem_write8(PT_SEC + off, 0x00);
-        p_mem_write8(PT_SEC + off + 4, 0x0C); // FAT32 LBA
-        pt_w32(PT_SEC + off + 8, start_mb * 2048);
-        pt_w32(PT_SEC + off + 12, size_mb * 2048);
-        p_mem_write8(PT_SEC + 510, 0x55);
-        p_mem_write8(PT_SEC + 511, 0xAA);
-        if blk_write(disk, 0, PT_SEC) == 0 {
+        cr_zero(pt_buf + off, 16);
+        p_mem_write8(pt_buf + off + 4, ptype);
+        pt_w32(pt_buf + off + 8, st_lba);
+        pt_w32(pt_buf + off + 12, sz_lba);
+        p_mem_write8(pt_buf + 510, 0x55);
+        p_mem_write8(pt_buf + 511, 0xAA);
+        if blk_write(disk, 0, pt_buf) == 0 {
             blk_rescan(disk);
-            con_puts("parted: created partition "); print_dec(slot); con_putc(10);
+            con_puts("parted: created MBR partition "); print_dec(slot); con_putc(10);
         } else { con_puts("parted: write failed\n"); }
         return;
     }
+
     if l2 == 2 && pt_eq(s2, 2, "rm" as i64) == 1 {
         var s3: i64 = pt_wstart(s2 + l2, input_len); var l3: i64 = pt_wlen(s3, input_len);
         var s4: i64 = pt_wstart(s3 + l3, input_len); var l4: i64 = pt_wlen(s4, input_len);
         var slot: i64 = pt_num(s3, l3);
-        if slot < 1 || slot > 4 || pt_eq(s4, l4, "YES" as i64) == 0 {
-            con_puts("usage: parted <disk> rm <1-4> YES\n");
+        if pt_eq(s4, l4, "YES" as i64) == 0 { con_puts("usage: parted <disk> rm <slot> YES\n"); return; }
+        if pt_gpt_load(disk) == 0 {
+            if slot < 1 || slot > 128 { con_puts("parted: GPT slot must be 1..128\n"); return; }
+            cr_zero(pt_buf + 4096 + (slot - 1) * 128, 128);
+            if pt_gpt_flush(disk, blocks) == 0 {
+                blk_rescan(disk);
+                con_puts("parted: removed GPT partition "); print_dec(slot); con_putc(10);
+            } else { con_puts("parted: write GPT failed\n"); }
             return;
         }
-        if blk_read(disk, 0, PT_SEC) != 0 { con_puts("parted: read MBR failed\n"); return; }
-        var off: i64 = 446 + (slot - 1) * 16;
-        var i: i64 = 0;
-        while i < 16 { p_mem_write8(PT_SEC + off + i, 0); i = i + 1; }
-        if blk_write(disk, 0, PT_SEC) == 0 {
+        if slot < 1 || slot > 4 { con_puts("parted: MBR slot must be 1..4\n"); return; }
+        if blk_read(disk, 0, pt_buf) != 0 { con_puts("parted: read MBR failed\n"); return; }
+        cr_zero(pt_buf + 446 + (slot - 1) * 16, 16);
+        if blk_write(disk, 0, pt_buf) == 0 {
             blk_rescan(disk);
-            con_puts("parted: removed partition "); print_dec(slot); con_putc(10);
+            con_puts("parted: removed MBR partition "); print_dec(slot); con_putc(10);
         } else { con_puts("parted: write failed\n"); }
         return;
     }
+
+    if l2 == 4 && pt_eq(s2, 4, "boot" as i64) == 1 {
+        var s3: i64 = pt_wstart(s2 + l2, input_len); var l3: i64 = pt_wlen(s3, input_len);
+        var s4: i64 = pt_wstart(s3 + l3, input_len); var l4: i64 = pt_wlen(s4, input_len);
+        var s5: i64 = pt_wstart(s4 + l4, input_len); var l5: i64 = pt_wlen(s5, input_len);
+        var slot: i64 = pt_num(s3, l3);
+        var val: i64 = -1;
+        if l4 == 2 && pt_eq(s4, 2, "on" as i64) == 1 { val = 0x80; }
+        if l4 == 3 && pt_eq(s4, 3, "off" as i64) == 1 { val = 0x00; }
+        if slot < 1 || slot > 4 || val < 0 || pt_eq(s5, l5, "YES" as i64) == 0 {
+            con_puts("usage: parted <disk> boot <1-4> <on|off> YES\n");
+            return;
+        }
+        if pt_disk_is_gpt(disk) == 1 { con_puts("parted: boot flag is for MBR; GPT uses an EFI System partition\n"); return; }
+        if blk_read(disk, 0, pt_buf) != 0 { con_puts("parted: read MBR failed\n"); return; }
+        p_mem_write8(pt_buf + 446 + (slot - 1) * 16, val);
+        if blk_write(disk, 0, pt_buf) == 0 {
+            con_puts("parted: boot flag updated on slot "); print_dec(slot); con_putc(10);
+        } else { con_puts("parted: write failed\n"); }
+        return;
+    }
+
+    if l2 == 4 && pt_eq(s2, 4, "type" as i64) == 1 {
+        var s3: i64 = pt_wstart(s2 + l2, input_len); var l3: i64 = pt_wlen(s3, input_len);
+        var s4: i64 = pt_wstart(s3 + l3, input_len); var l4: i64 = pt_wlen(s4, input_len);
+        var s5: i64 = pt_wstart(s4 + l4, input_len); var l5: i64 = pt_wlen(s5, input_len);
+        var slot: i64 = pt_num(s3, l3);
+        if slot < 1 || l4 == 0 || pt_eq(s5, l5, "YES" as i64) == 0 {
+            con_puts("usage: parted <disk> type <slot> <fat32|efi|linux|swap|ntfs|luks|hex> YES\n");
+            return;
+        }
+        if pt_gpt_load(disk) == 0 {
+            if slot > 128 { con_puts("parted: GPT slot must be 1..128\n"); return; }
+            var gkind: i64 = pt_parse_gpt_kind(s4, l4);
+            if gkind < 0 { con_puts("parted: unknown GPT type\n"); return; }
+            var e: i64 = pt_buf + 4096 + (slot - 1) * 128;
+            if pt_guid_zero(e) == 1 { con_puts("parted: slot is empty\n"); return; }
+            pt_put_guid(e, gkind);
+            if pt_gpt_flush(disk, blocks) == 0 {
+                blk_rescan(disk);
+                con_puts("parted: updated GPT partition type on slot "); print_dec(slot); con_putc(10);
+            } else { con_puts("parted: write failed\n"); }
+            return;
+        }
+        if slot > 4 { con_puts("parted: MBR slot must be 1..4\n"); return; }
+        var ptype: i64 = pt_parse_mbr_type(s4, l4);
+        if ptype <= 0 || ptype > 255 { con_puts("parted: unknown MBR type\n"); return; }
+        if blk_read(disk, 0, pt_buf) != 0 { con_puts("parted: read MBR failed\n"); return; }
+        p_mem_write8(pt_buf + 446 + (slot - 1) * 16 + 4, ptype);
+        if blk_write(disk, 0, pt_buf) == 0 {
+            blk_rescan(disk);
+            con_puts("parted: updated MBR type on slot "); print_dec(slot); con_putc(10);
+        } else { con_puts("parted: write failed\n"); }
+        return;
+    }
+
     con_puts("parted: unknown subcommand\n");
 }

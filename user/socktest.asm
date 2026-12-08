@@ -57,14 +57,17 @@ start:
 	mov rdi, 1
 	jmp sys_exit
 .fetched:
+	call line_begin
 	mov rdi, tcp_msg
-	call print_str
+	call line_str
 	call first_line
+	call line_end
+	call line_begin
 	mov rdi, bytes_msg
-	call print_str
+	call line_str
 	mov rdi, r12
-	call print_dec
-	call newline
+	call line_dec
+	call line_end
 
 	; ─── 2. a datagram, and its answer ───────────────────────────────
 	mov rdi, dgram
@@ -80,34 +83,39 @@ start:
 	cmp rax, 6
 	jl .fail2
 	mov r13, rax			; what came, the six bytes in front included
+	call line_begin
 	mov rdi, udp_msg
-	call print_str
+	call line_str
 	lea rdi, [rel buf + 6]
 	lea rsi, [r13 - 6]
-	call print
+	cmp rsi, 200			; (at most 200 characters of it, as the first line)
+	jbe .shown
+	mov rsi, 200
+.shown:
+	call line_mem
 	mov rdi, from_msg
-	call print_str
-	; (r14 counts: the print helpers use rsi, rdi and rax)
+	call line_str
+	; (r14 counts: the line helpers use rax, rcx, rdx, rsi and rdi)
 	xor r14, r14
 .ips:
 	movzx edi, byte [buf + r14]		; (flat, at 0x10000: an absolute address is right)
-	call print_dec
+	call line_dec
 	cmp r14, 3
 	je .ipd
 	mov rdi, dot
-	call print_str
+	call line_str
 .ipd:
 	inc r14
 	cmp r14, 4
 	jb .ips
 	mov rdi, colon
-	call print_str
+	call line_str
 	movzx edi, byte [buf + 4]
 	shl rdi, 8
 	movzx eax, byte [buf + 5]
 	add rdi, rax
-	call print_dec
-	call newline
+	call line_dec
+	call line_end
 
 	; ─── 3. a connection served ──────────────────────────────────────
 	mov rdi, 8098
@@ -160,9 +168,11 @@ start:
 .got3:
 	test r12, r12
 	jz .fail3
+	call line_begin
 	mov rdi, asked_msg
-	call print_str
+	call line_str
 	call first_line
+	call line_end
 	mov rdi, page
 	mov rsi, page_end - page
 	call sys_send
@@ -188,7 +198,7 @@ start:
 	jmp sys_exit
 
 ; first_line: the first line of what is in buf (at most 200 characters),
-; then a newline
+; added to the line being gathered (line_begin)
 first_line:
 	lea rbx, [rel buf]
 	xor rsi, rsi
@@ -206,8 +216,78 @@ first_line:
 	jmp .fl
 .fle:
 	mov rdi, rbx
-	call print
-	jmp newline
+	; (as many as were found, without the line's end: rsi)
+	call line_mem
+	ret
+
+; ─── a line said in one write ────────────────────────────────────────
+; The shell beside which this runs prints its prompt whenever the scheduler
+; gives it the processor. A line said in two writes had the prompt land
+; between them ("bytes received: > 146"), and the check of the line failed.
+; A line is gathered in `line` (r15: where its next character goes; 512
+; bytes, so that the program stays within the kernel's 8192) and written
+; whole at its end. The helpers use rax, rcx, rdx, rsi and rdi.
+
+; line_begin: a line starts
+line_begin:
+	mov r15, line
+	ret
+
+; line_str(rdi = a NUL-ended string)
+line_str:
+	mov al, [rdi]
+	test al, al
+	jz .done
+	mov [r15], al
+	inc r15
+	inc rdi
+	jmp line_str
+.done:
+	ret
+
+; line_mem(rdi = where, rsi = how many)
+line_mem:
+	test rsi, rsi
+	jz .done
+	mov al, [rdi]
+	mov [r15], al
+	inc r15
+	inc rdi
+	dec rsi
+	jmp line_mem
+.done:
+	ret
+
+; line_dec(rdi): unsigned, in decimal
+line_dec:
+	lea rsi, [rel decbuf + 31]
+	mov byte [rsi], 0
+	mov rax, rdi
+	mov rcx, 10
+.digit:
+	xor rdx, rdx
+	div rcx
+	dec rsi
+	add dl, '0'
+	mov [rsi], dl
+	test rax, rax
+	jnz .digit
+	mov rdx, decbuf + 31
+	sub rdx, rsi
+	mov rdi, rsi
+	mov rsi, rdx
+	jmp line_mem
+
+; line_end: the line's end, and the line out whole
+line_end:
+	mov byte [r15], 10
+	inc r15
+	mov rdx, r15
+	sub rdx, line
+	mov rsi, rdx
+	mov rdi, line
+	mov r15, line
+	jmp print
 
 %include "user/lib.inc"
 
@@ -238,3 +318,6 @@ dgram:		db 10, 0, 2, 2			; 10.0.2.2
 dgram_end:
 align 8
 buf:		times 4096 db 0
+align 8
+line:		times 512 db 0
+decbuf:		times 32 db 0

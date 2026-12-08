@@ -1,0 +1,3633 @@
+// kernel/jq.fd — jq (Roadmap 134): a query language for JSON files, and
+// for YAML and TOML ones read as JSON (yamlval.fd, tomlval.fd). The answers
+// are JSON, one to a line.
+//
+// Commands:
+//   jq [-r] [-p] [-y|-t] '<query>' [file]     -r: strings as they are;
+//                                             -p: on several lines, indented;
+//                                             -y: the file is YAML, -t: TOML
+//   jq -f <query file> [-r] [-p] [-y|-t] [file]
+//   jq test [cases file]                      the cases of JQCASES.TXT
+// The kernel's shell takes | and ; for its own: in a query typed on the
+// command line write @ for | and :: for ;, or keep the query in a file (-f).
+//
+// What is in it of jq: '.', '.foo', '.["foo"]', '.[2]', '.[]', '.[a:b]',
+// '?', '|', ',', '//', 'and', 'or', comparisons, '+ - * / %', '-', literals,
+// strings with "\(expression)" in them, '[...]', '{...}', '(', ')',
+// 'if ... then ... elif ... else ... end', '# comments', and the functions:
+// length keys keys_unsorted has type values nulls booleans numbers strings
+// arrays objects iterables scalars not empty error select map map_values add
+// any all range first last limit to_entries from_entries with_entries
+// tonumber tostring tojson fromjson ascii_downcase ascii_upcase join split
+// reverse sort sort_by group_by unique unique_by min max min_by max_by
+// flatten floor ceil round fabs abs sqrt pow startswith endswith ltrimstr
+// rtrimstr trim ltrim rtrim explode implode recurse getpath paths del walk
+// toarray.
+// Not in it: variables, def, reduce, foreach, as, assignment, try/catch (only
+// the '?'), label, regular expressions, dates, env, input, format strings,
+// paths assigned, setpath, infinite or not-a-number.
+//
+// Numbers: an integer is kept whole (64 bits); the rest is kept to four
+// decimals at every step, rounded toward zero. A number beyond 64 bits, and
+// a product or power that would be, is an error, never a panic. So 1/3 is
+// 0.3333 here, and not what jq, which counts in doubles, says.
+module jq;
+
+use console;
+use fs;
+use layout;
+use user;
+use vm;
+use jsonval with { PhysMem };
+use yamlval;
+use tomlval;
+
+// The work area, pages of the pool
+const JQ_QUERY: i64 = 0;        // 8 KB: the query's text
+const JQ_TOKENS: i64 = 0x2000;   // 1024 tokens of 20 bytes
+const JQ_AST: i64 = 0x8000;      // 2048 nodes of 40 bytes
+const JQ_OUT: i64 = 0x1C000;     // 8 KB: the text of one answer
+const JQ_STACK: i64 = 0x24000;   // 8192 places for the walks
+const JQ_PAGES: i64 = 56;
+const JQ_QMAX: i64 = 8191;
+const JQ_FMAX: i64 = 262144;     // the input file, the cases file
+const JQ_DEPTH: i64 = 120;       // how deep the walks go
+
+var jq_wk: i64 = 0;
+
+// ─── Reading the query ───────────────────────────────────────────────────
+
+// A token: +0 its kind (1 a number, 2 a string, 3 a field ".name", 4 a name,
+// 5 an operator, 6 the start of "\( )"), +8 where it is in the query, +12
+// how long, +16 a number's value node, a string's node, an operator's code
+var jqx_q: i64 = 0;
+var jqx_p: i64 = 0;
+var jqx_nt: i64 = 0;
+var jqx_ti: i64 = 0;
+var jqx_syn: i64 = 0;      // what is wrong with the query (said)
+var jqx_na: i64 = 0;       // nodes of the tree so far
+
+const JQO_DOTDOT: i64 = 1001;
+const JQO_EQ: i64 = 1002;
+const JQO_NE: i64 = 1003;
+const JQO_LE: i64 = 1004;
+const JQO_GE: i64 = 1005;
+const JQO_ALT: i64 = 1006;
+
+// The tree of the query: a node is 40 bytes, +0 what it is, +8, +16, +24,
+// +32 its parts (numbers of other nodes, or 0)
+const JQA_IDENTITY: i64 = 1;
+const JQA_LIT: i64 = 2;
+const JQA_INDEX: i64 = 3;
+const JQA_ITERATE: i64 = 4;
+const JQA_SLICE: i64 = 5;
+const JQA_PIPE: i64 = 6;
+const JQA_COMMA: i64 = 7;
+const JQA_ALT: i64 = 8;
+const JQA_OR: i64 = 9;
+const JQA_AND: i64 = 10;
+const JQA_CMP: i64 = 11;
+const JQA_ARITH: i64 = 12;
+const JQA_NEG: i64 = 13;
+const JQA_TRY: i64 = 14;
+const JQA_ARRAY: i64 = 15;
+const JQA_OBJECT: i64 = 16;
+const JQA_PAIR: i64 = 17;
+const JQA_FUNC: i64 = 18;
+const JQA_IF: i64 = 19;
+const JQA_BRANCH: i64 = 20;
+const JQA_INTERP: i64 = 21;
+
+fn jqx_c(at: i64) -> i64 {
+    return p_mem_read8(jqx_q + at);
+}
+
+fn jqx_digit(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return 1; }
+    return 0;
+}
+
+fn jqx_alpha(c: i64) -> i64 {
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 { return 1; }
+    return 0;
+}
+
+fn jqx_tok(kind: i64, start: i64, len: i64, extra: i64) -> i64 {
+    if jqx_nt >= 1024 {
+        jqx_syn = "the query has too many parts" as i64;
+        return -1;
+    }
+    var at: i64 = jq_wk + JQ_TOKENS + jqx_nt * 20;
+    p_mem_write64(at, kind);
+    p_mem_write32(at + 8, start);
+    p_mem_write32(at + 12, len);
+    p_mem_write64(at + 16, extra);
+    jqx_nt = jqx_nt + 1;
+    return 0;
+}
+
+fn jqx_hex4() -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < 4 {
+        var h: i64 = jqx_c(jqx_p);
+        if h >= 48 && h <= 57 { h = h - 48; }
+        else if h >= 97 && h <= 102 { h = h - 87; }
+        else if h >= 65 && h <= 70 { h = h - 55; }
+        else { return -1; }
+        v = v * 16 + h;
+        jqx_p = jqx_p + 1;
+        i = i + 1;
+    }
+    return v;
+}
+
+// A string of the query (the reading is at its opening quote). It ends as a
+// token; one with "\( )" in it ends before that as a token (of what came
+// before), then a token that says the expression starts here. 0, or -1
+fn jqx_lex_string() -> i64 {
+    jqx_p = jqx_p + 1;
+    var sb: i64 = jv_here();
+    var r: i64 = 0;
+    var done: i64 = 0;
+    while done == 0 {
+        var c: i64 = jqx_c(jqx_p);
+        if c == 0 {
+            jqx_syn = "a string of the query is not ended" as i64;
+            return -1;
+        }
+        if c == 34 {
+            jqx_p = jqx_p + 1;
+            r = jqx_tok(2, 0, 0, jv_mkstr_at(sb, jv_here() - sb));
+            done = 1;
+        } else if c == 92 {
+            var e: i64 = jqx_c(jqx_p + 1);
+            if e == 40 {
+                jqx_p = jqx_p + 2;
+                r = jqx_tok(2, 0, 0, jv_mkstr_at(sb, jv_here() - sb));
+                if r == 0 { r = jqx_tok(6, 0, 0, 0); }
+                done = 1;
+            } else {
+                jqx_p = jqx_p + 2;
+                if e == 34 || e == 92 || e == 47 { r = jv_app(e); }
+                else if e == 98 { r = jv_app(8); }
+                else if e == 102 { r = jv_app(12); }
+                else if e == 110 { r = jv_app(10); }
+                else if e == 114 { r = jv_app(13); }
+                else if e == 116 { r = jv_app(9); }
+                else if e == 117 {
+                    var cp: i64 = jqx_hex4();
+                    if cp < 0 {
+                        jqx_syn = "a string of the query has a \\u that is not four hex digits" as i64;
+                        return -1;
+                    }
+                    if cp >= 0xD800 && cp <= 0xDBFF && jqx_c(jqx_p) == 92 && jqx_c(jqx_p + 1) == 117 {
+                        var save: i64 = jqx_p;
+                        jqx_p = jqx_p + 2;
+                        var lo: i64 = jqx_hex4();
+                        if lo < 0 {
+                            jqx_syn = "a string of the query has a \\u that is not four hex digits" as i64;
+                            return -1;
+                        }
+                        if lo >= 0xDC00 && lo <= 0xDFFF {
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        } else {
+                            jqx_p = save;
+                        }
+                    }
+                    r = jv_app_utf8(cp);
+                } else {
+                    jqx_syn = "a string of the query has an escape that is not one" as i64;
+                    return -1;
+                }
+                if r != 0 { return -1; }
+            }
+        } else {
+            r = jv_app(c);
+            if r != 0 { return -1; }
+            jqx_p = jqx_p + 1;
+        }
+    }
+    return r;
+}
+
+fn jqx_opcode(c: i64) -> i64 {
+    // Two characters first
+    var n: i64 = jqx_c(jqx_p + 1);
+    if c == 46 && n == 46 { return JQO_DOTDOT; }
+    if c == 61 && n == 61 { return JQO_EQ; }
+    if c == 33 && n == 61 { return JQO_NE; }
+    if c == 60 && n == 61 { return JQO_LE; }
+    if c == 62 && n == 61 { return JQO_GE; }
+    if c == 47 && n == 47 { return JQO_ALT; }
+    return c;
+}
+
+fn jqx_oplen(code: i64) -> i64 {
+    if code >= 1000 { return 2; }
+    return 1;
+}
+
+// The query into tokens. 0, or -1 (jqx_syn says)
+fn jqx_lex() -> i64 {
+    jqx_p = 0;
+    jqx_nt = 0;
+    var r: i64 = 0;
+    while jqx_c(jqx_p) != 0 {
+        var c: i64 = jqx_c(jqx_p);
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            jqx_p = jqx_p + 1;
+        } else if c == 35 {
+            // A comment, to the end of its line
+            while jqx_c(jqx_p) != 0 && jqx_c(jqx_p) != 10 { jqx_p = jqx_p + 1; }
+        } else if jqx_digit(c) == 1 || (c == 46 && jqx_digit(jqx_c(jqx_p + 1)) == 1) {
+            var s: i64 = jqx_p;
+            while jqx_digit(jqx_c(jqx_p)) == 1 { jqx_p = jqx_p + 1; }
+            if jqx_c(jqx_p) == 46 && jqx_digit(jqx_c(jqx_p + 1)) == 1 {
+                jqx_p = jqx_p + 1;
+                while jqx_digit(jqx_c(jqx_p)) == 1 { jqx_p = jqx_p + 1; }
+            }
+            if jqx_c(jqx_p) == 101 || jqx_c(jqx_p) == 69 {
+                var save: i64 = jqx_p;
+                jqx_p = jqx_p + 1;
+                if jqx_c(jqx_p) == 43 || jqx_c(jqx_p) == 45 { jqx_p = jqx_p + 1; }
+                if jqx_digit(jqx_c(jqx_p)) == 0 {
+                    jqx_p = save;
+                } else {
+                    while jqx_digit(jqx_c(jqx_p)) == 1 { jqx_p = jqx_p + 1; }
+                }
+            }
+            var node: i64 = jv_parse(jqx_q + s, jqx_p - s);
+            if node < 0 {
+                jv_clear();
+                jqx_syn = "a number of the query is not one" as i64;
+                return -1;
+            }
+            r = jqx_tok(1, s, jqx_p - s, node);
+        } else if c == 46 && jqx_alpha(jqx_c(jqx_p + 1)) == 1 {
+            var s: i64 = jqx_p;
+            jqx_p = jqx_p + 1;
+            while jqx_alpha(jqx_c(jqx_p)) == 1 || jqx_digit(jqx_c(jqx_p)) == 1 { jqx_p = jqx_p + 1; }
+            r = jqx_tok(3, s, jqx_p - s, 0);
+        } else if jqx_alpha(c) == 1 {
+            var s: i64 = jqx_p;
+            while jqx_alpha(jqx_c(jqx_p)) == 1 || jqx_digit(jqx_c(jqx_p)) == 1 { jqx_p = jqx_p + 1; }
+            r = jqx_tok(4, s, jqx_p - s, 0);
+        } else if c == 34 {
+            r = jqx_lex_string();
+        } else if c == 64 {
+            // The kernel's shell has the | for its pipes: @ stands for it
+            jqx_p = jqx_p + 1;
+            r = jqx_tok(5, jqx_p - 1, 1, 124);
+        } else if c == 58 && jqx_c(jqx_p + 1) == 58 {
+            // And the ; for its chains of commands: :: stands for it
+            jqx_p = jqx_p + 2;
+            r = jqx_tok(5, jqx_p - 2, 2, 59);
+        } else if c == 46 || c == 91 || c == 93 || c == 123 || c == 125 || c == 40 || c == 59 ||
+                  c == 41 || c == 124 || c == 44 || c == 58 || c == 63 || c == 60 || c == 62 ||
+                  c == 43 || c == 45 || c == 42 || c == 47 || c == 37 || c == 61 || c == 33 {
+            var code: i64 = jqx_opcode(c);
+            r = jqx_tok(5, jqx_p, jqx_oplen(code), code);
+            jqx_p = jqx_p + jqx_oplen(code);
+        } else {
+            jqx_syn = "the query has a character that is not read here (try @ for | and :: for ;)" as i64;
+            return -1;
+        }
+        if r != 0 { return -1; }
+    }
+    return 0;
+}
+
+// ─── The tree of the query ───────────────────────────────────────────────
+
+fn jqx_A(n: i64) -> i64 {
+    return jq_wk + JQ_AST + (n - 1) * 40;
+}
+
+fn jqx_op(n: i64) -> i64 {
+    return p_mem_read64(jqx_A(n));
+}
+
+fn jqx_a(n: i64) -> i64 {
+    return p_mem_read64(jqx_A(n) + 8);
+}
+
+fn jqx_b(n: i64) -> i64 {
+    return p_mem_read64(jqx_A(n) + 16);
+}
+
+fn jqx_c3(n: i64) -> i64 {
+    return p_mem_read64(jqx_A(n) + 24);
+}
+
+fn jqx_d(n: i64) -> i64 {
+    return p_mem_read64(jqx_A(n) + 32);
+}
+
+fn jqx_node(op: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
+    if jqx_na >= 2048 {
+        jqx_syn = "the query is too long" as i64;
+        return 0;
+    }
+    jqx_na = jqx_na + 1;
+    var at: i64 = jqx_A(jqx_na);
+    p_mem_write64(at, op);
+    p_mem_write64(at + 8, a);
+    p_mem_write64(at + 16, b);
+    p_mem_write64(at + 24, c);
+    p_mem_write64(at + 32, d);
+    return jqx_na;
+}
+
+fn jqx_need(what: i64) -> i64 {
+    if jqx_syn == 0 { jqx_syn = what; }
+    return 0;
+}
+
+// The token the reading is at
+fn jqx_tk() -> i64 {
+    if jqx_ti >= jqx_nt { return 0; }
+    return p_mem_read64(jq_wk + JQ_TOKENS + jqx_ti * 20);
+}
+
+fn jqx_tx() -> i64 {
+    return p_mem_read64(jq_wk + JQ_TOKENS + jqx_ti * 20 + 16);
+}
+
+fn jqx_ts() -> i64 {
+    return p_mem_read32(jq_wk + JQ_TOKENS + jqx_ti * 20 + 8);
+}
+
+fn jqx_tl() -> i64 {
+    return p_mem_read32(jq_wk + JQ_TOKENS + jqx_ti * 20 + 12);
+}
+
+fn jqx_is_op(code: i64) -> i64 {
+    if jqx_tk() == 5 && jqx_tx() == code { return 1; }
+    return 0;
+}
+
+// The token is the name `lit`
+fn jqx_is_word(lit: i64) -> i64 {
+    if jqx_tk() != 4 { return 0; }
+    var i: i64 = 0;
+    var s: i64 = jqx_ts();
+    var n: i64 = jqx_tl();
+    while i < n {
+        if p_mem_read8(lit + i) == 0 { return 0; }
+        if jqx_c(s + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    if p_mem_read8(lit + i) == 0 { return 1; }
+    return 0;
+}
+
+// A node of the tree for the string the token holds
+fn jqx_lit(node: i64) -> i64 {
+    return jqx_node(JQA_LIT, node, 0, 0, 0);
+}
+
+// The operator `code` taken (0), or the query lacks it (-1)
+fn jqx_take(code: i64) -> i64 {
+    if jqx_is_op(code) == 1 {
+        jqx_ti = jqx_ti + 1;
+        return 0;
+    }
+    jqx_need("the query lacks a bracket, a colon or a parenthesis somewhere" as i64);
+    return -1;
+}
+
+fn jqx_pipe() -> i64 {
+    var left: i64 = jqx_comma();
+    if left == 0 { return 0; }
+    while jqx_is_op(124) == 1 {
+        jqx_ti = jqx_ti + 1;
+        var right: i64 = jqx_comma();
+        if right == 0 { return 0; }
+        left = jqx_node(JQA_PIPE, left, right, 0, 0);
+        if left == 0 { return 0; }
+    }
+    return left;
+}
+
+fn jqx_comma() -> i64 {
+    var left: i64 = jqx_alt();
+    if left == 0 { return 0; }
+    while jqx_is_op(44) == 1 {
+        jqx_ti = jqx_ti + 1;
+        var right: i64 = jqx_alt();
+        if right == 0 { return 0; }
+        left = jqx_node(JQA_COMMA, left, right, 0, 0);
+        if left == 0 { return 0; }
+    }
+    return left;
+}
+
+fn jqx_alt() -> i64 {
+    var left: i64 = jqx_or();
+    if left == 0 { return 0; }
+    while jqx_is_op(JQO_ALT) == 1 {
+        jqx_ti = jqx_ti + 1;
+        var right: i64 = jqx_or();
+        if right == 0 { return 0; }
+        left = jqx_node(JQA_ALT, left, right, 0, 0);
+        if left == 0 { return 0; }
+    }
+    return left;
+}
+
+fn jqx_or() -> i64 {
+    var left: i64 = jqx_and();
+    if left == 0 { return 0; }
+    while jqx_is_word("or" as i64) == 1 {
+        jqx_ti = jqx_ti + 1;
+        var right: i64 = jqx_and();
+        if right == 0 { return 0; }
+        left = jqx_node(JQA_OR, left, right, 0, 0);
+        if left == 0 { return 0; }
+    }
+    return left;
+}
+
+fn jqx_and() -> i64 {
+    var left: i64 = jqx_cmp();
+    if left == 0 { return 0; }
+    while jqx_is_word("and" as i64) == 1 {
+        jqx_ti = jqx_ti + 1;
+        var right: i64 = jqx_cmp();
+        if right == 0 { return 0; }
+        left = jqx_node(JQA_AND, left, right, 0, 0);
+        if left == 0 { return 0; }
+    }
+    return left;
+}
+
+fn jqx_cmp() -> i64 {
+    var left: i64 = jqx_add();
+    if left == 0 { return 0; }
+    var code: i64 = 0;
+    if jqx_is_op(JQO_EQ) == 1 { code = JQO_EQ; }
+    else if jqx_is_op(JQO_NE) == 1 { code = JQO_NE; }
+    else if jqx_is_op(60) == 1 { code = 60; }
+    else if jqx_is_op(JQO_LE) == 1 { code = JQO_LE; }
+    else if jqx_is_op(62) == 1 { code = 62; }
+    else if jqx_is_op(JQO_GE) == 1 { code = JQO_GE; }
+    if code != 0 {
+        jqx_ti = jqx_ti + 1;
+        var right: i64 = jqx_add();
+        if right == 0 { return 0; }
+        return jqx_node(JQA_CMP, code, left, right, 0);
+    }
+    return left;
+}
+
+fn jqx_add() -> i64 {
+    var left: i64 = jqx_mul();
+    if left == 0 { return 0; }
+    var go: i64 = 1;
+    while go == 1 {
+        go = 0;
+        if jqx_is_op(43) == 1 || jqx_is_op(45) == 1 {
+            var code: i64 = jqx_tx();
+            jqx_ti = jqx_ti + 1;
+            var right: i64 = jqx_mul();
+            if right == 0 { return 0; }
+            left = jqx_node(JQA_ARITH, code, left, right, 0);
+            if left == 0 { return 0; }
+            go = 1;
+        }
+    }
+    return left;
+}
+
+fn jqx_mul() -> i64 {
+    var left: i64 = jqx_unary();
+    if left == 0 { return 0; }
+    var go: i64 = 1;
+    while go == 1 {
+        go = 0;
+        if jqx_is_op(42) == 1 || jqx_is_op(47) == 1 || jqx_is_op(37) == 1 {
+            var code: i64 = jqx_tx();
+            jqx_ti = jqx_ti + 1;
+            var right: i64 = jqx_unary();
+            if right == 0 { return 0; }
+            left = jqx_node(JQA_ARITH, code, left, right, 0);
+            if left == 0 { return 0; }
+            go = 1;
+        }
+    }
+    return left;
+}
+
+fn jqx_unary() -> i64 {
+    if jqx_is_op(45) == 1 {
+        jqx_ti = jqx_ti + 1;
+        var e: i64 = jqx_postfix();
+        if e == 0 { return 0; }
+        return jqx_node(JQA_NEG, e, 0, 0, 0);
+    }
+    return jqx_postfix();
+}
+
+// A name for `.name`: the token is the field, its name a string node
+fn jqx_field_lit() -> i64 {
+    var nm: i64 = jv_mkstr(jqx_q + jqx_ts() + 1, jqx_tl() - 1);
+    if nm == 0 { return 0; }
+    return jqx_lit(nm);
+}
+
+fn jqx_index(src: i64, key: i64) -> i64 {
+    return jqx_node(JQA_INDEX, src, key, 0, 0);
+}
+
+fn jqx_postfix() -> i64 {
+    var e: i64 = jqx_primary();
+    if e == 0 { return 0; }
+    var go: i64 = 1;
+    while go == 1 {
+        go = 0;
+        if jqx_tk() == 3 {
+            var k: i64 = jqx_field_lit();
+            jqx_ti = jqx_ti + 1;
+            if k == 0 { return 0; }
+            e = jqx_index(e, k);
+        } else if jqx_is_op(91) == 1 {
+            jqx_ti = jqx_ti + 1;
+            if jqx_is_op(93) == 1 {
+                jqx_ti = jqx_ti + 1;
+                e = jqx_node(JQA_ITERATE, e, 0, 0, 0);
+            } else if jqx_is_op(58) == 1 {
+                jqx_ti = jqx_ti + 1;
+                var hi: i64 = jqx_pipe();
+                if hi == 0 { return 0; }
+                if jqx_take(93) != 0 { return 0; }
+                e = jqx_node(JQA_SLICE, e, 0, hi, 0);
+            } else {
+                var first: i64 = jqx_pipe();
+                if first == 0 { return 0; }
+                var hi: i64 = 0;
+                if jqx_is_op(58) == 1 {
+                    jqx_ti = jqx_ti + 1;
+                    if jqx_is_op(93) == 0 {
+                        hi = jqx_pipe();
+                        if hi == 0 { return 0; }
+                    }
+                    if jqx_take(93) != 0 { return 0; }
+                    e = jqx_node(JQA_SLICE, e, first, hi, 0);
+                } else {
+                    if jqx_take(93) != 0 { return 0; }
+                    e = jqx_index(e, first);
+                }
+            }
+        } else if jqx_is_op(63) == 1 {
+            jqx_ti = jqx_ti + 1;
+            e = jqx_node(JQA_TRY, e, 0, 0, 0);
+        } else {
+            go = 0;
+        }
+        if e == 0 { return 0; }
+    }
+    return e;
+}
+
+// A string with "\( )" in it: its parts, literal and not, in a row (the
+// first is a literal; each one's number is in the one before's +32)
+fn jqx_string_expr() -> i64 {
+    var first: i64 = 0;
+    var last: i64 = 0;
+    var count: i64 = 0;
+    var go: i64 = 1;
+    while go == 1 {
+        var part: i64 = jqx_lit(jqx_tx());
+        jqx_ti = jqx_ti + 1;
+        if part == 0 { return 0; }
+        if last == 0 { first = part; } else { p_mem_write64(jqx_A(last) + 32, part); }
+        last = part;
+        count = count + 1;
+        go = 0;
+        if jqx_tk() == 6 {
+            jqx_ti = jqx_ti + 1;
+            var e: i64 = jqx_pipe();
+            if e == 0 { return 0; }
+            if jqx_take(41) != 0 { return 0; }
+            p_mem_write64(jqx_A(last) + 32, e);
+            last = e;
+            count = count + 1;
+            if jqx_tk() == 2 { go = 1; }
+        }
+    }
+    if count == 1 { return first; }
+    return jqx_node(JQA_INTERP, first, 0, 0, 0);
+}
+
+// {key: value, ...}: a row of pairs (a node for each, the next in +32)
+fn jqx_object() -> i64 {
+    jqx_ti = jqx_ti + 1;
+    var first: i64 = 0;
+    var last: i64 = 0;
+    if jqx_is_op(125) == 1 {
+        jqx_ti = jqx_ti + 1;
+        return jqx_node(JQA_OBJECT, 0, 0, 0, 0);
+    }
+    var go: i64 = 1;
+    while go == 1 {
+        go = 0;
+        var key: i64 = 0;
+        var shorthand: i64 = 0;
+        var k: i64 = jqx_tk();
+        if k == 4 {
+            var nm: i64 = jv_mkstr(jqx_q + jqx_ts(), jqx_tl());
+            if nm == 0 { return 0; }
+            key = jqx_lit(nm);
+            var nm2: i64 = jv_copy(nm);
+            if nm2 == 0 { return 0; }
+            shorthand = jqx_index(jqx_node(JQA_IDENTITY, 0, 0, 0, 0), jqx_lit(nm2));
+            jqx_ti = jqx_ti + 1;
+        } else if k == 2 {
+            key = jqx_string_expr();
+        } else if k == 1 {
+            key = jqx_lit(jqx_tx());
+            jqx_ti = jqx_ti + 1;
+        } else if jqx_is_op(40) == 1 {
+            jqx_ti = jqx_ti + 1;
+            key = jqx_pipe();
+            if key == 0 { return 0; }
+            if jqx_take(41) != 0 { return 0; }
+        } else {
+            return jqx_need("a key of an object is not read" as i64);
+        }
+        if key == 0 { return 0; }
+        var val: i64 = 0;
+        if jqx_is_op(58) == 1 {
+            jqx_ti = jqx_ti + 1;
+            val = jqx_alt();
+            if val == 0 { return 0; }
+        } else {
+            if shorthand == 0 { return jqx_need("a key of an object has no value" as i64); }
+            val = shorthand;
+        }
+        var pair: i64 = jqx_node(JQA_PAIR, key, val, 0, 0);
+        if pair == 0 { return 0; }
+        if last == 0 { first = pair; } else { p_mem_write64(jqx_A(last) + 32, pair); }
+        last = pair;
+        if jqx_is_op(44) == 1 {
+            jqx_ti = jqx_ti + 1;
+            go = 1;
+        }
+    }
+    if jqx_take(125) != 0 { return 0; }
+    return jqx_node(JQA_OBJECT, first, 0, 0, 0);
+}
+
+// The names jq keeps for itself that are not in the subset
+fn jqx_is_keyword() -> i64 {
+    if jqx_is_word("if" as i64) == 1 || jqx_is_word("then" as i64) == 1 || jqx_is_word("elif" as i64) == 1 ||
+       jqx_is_word("else" as i64) == 1 || jqx_is_word("end" as i64) == 1 || jqx_is_word("as" as i64) == 1 ||
+       jqx_is_word("def" as i64) == 1 || jqx_is_word("reduce" as i64) == 1 || jqx_is_word("foreach" as i64) == 1 ||
+       jqx_is_word("try" as i64) == 1 || jqx_is_word("catch" as i64) == 1 || jqx_is_word("label" as i64) == 1 ||
+       jqx_is_word("import" as i64) == 1 || jqx_is_word("include" as i64) == 1 || jqx_is_word("and" as i64) == 1 ||
+       jqx_is_word("or" as i64) == 1 {
+        return 1;
+    }
+    return 0;
+}
+
+// if ... then ... elif ... else ... end
+fn jqx_if() -> i64 {
+    jqx_ti = jqx_ti + 1;
+    var first: i64 = 0;
+    var last: i64 = 0;
+    var els: i64 = 0;
+    var go: i64 = 1;
+    while go == 1 {
+        go = 0;
+        var cond: i64 = jqx_pipe();
+        if cond == 0 { return 0; }
+        if jqx_is_word("then" as i64) == 0 { return jqx_need("if has no then" as i64); }
+        jqx_ti = jqx_ti + 1;
+        var then: i64 = jqx_pipe();
+        if then == 0 { return 0; }
+        var br: i64 = jqx_node(JQA_BRANCH, cond, then, 0, 0);
+        if br == 0 { return 0; }
+        if last == 0 { first = br; } else { p_mem_write64(jqx_A(last) + 32, br); }
+        last = br;
+        if jqx_is_word("elif" as i64) == 1 {
+            jqx_ti = jqx_ti + 1;
+            go = 1;
+        } else if jqx_is_word("else" as i64) == 1 {
+            jqx_ti = jqx_ti + 1;
+            els = jqx_pipe();
+            if els == 0 { return 0; }
+        }
+    }
+    if jqx_is_word("end" as i64) == 0 { return jqx_need("if has no end" as i64); }
+    jqx_ti = jqx_ti + 1;
+    return jqx_node(JQA_IF, first, els, 0, 0);
+}
+
+fn jqx_primary() -> i64 {
+    var k: i64 = jqx_tk();
+    if k == 0 { return jqx_need("the query ends early" as i64); }
+    if k == 3 {
+        var e: i64 = jqx_index(jqx_node(JQA_IDENTITY, 0, 0, 0, 0), jqx_field_lit());
+        jqx_ti = jqx_ti + 1;
+        return e;
+    }
+    if k == 1 {
+        var n: i64 = jqx_tx();
+        jqx_ti = jqx_ti + 1;
+        return jqx_lit(n);
+    }
+    if k == 2 { return jqx_string_expr(); }
+    if k == 4 {
+        if jqx_is_word("true" as i64) == 1 || jqx_is_word("false" as i64) == 1 || jqx_is_word("null" as i64) == 1 {
+            var t: i64 = JV_TRUE;
+            if jqx_is_word("false" as i64) == 1 { t = JV_FALSE; }
+            if jqx_is_word("null" as i64) == 1 { t = JV_NULL; }
+            jqx_ti = jqx_ti + 1;
+            return jqx_lit(jv_new(t));
+        }
+        if jqx_is_word("if" as i64) == 1 { return jqx_if(); }
+        if jqx_is_keyword() == 1 {
+            // Said with the name
+            je_m0();
+            je_ml("not in the subset: " as i64);
+            je_mtext(jqx_q + jqx_ts(), jqx_tl());
+            jqx_syn = jv_msg();
+            return 0;
+        }
+        var nm: i64 = jv_mkstr(jqx_q + jqx_ts(), jqx_tl());
+        if nm == 0 { return 0; }
+        jqx_ti = jqx_ti + 1;
+        var first: i64 = 0;
+        var last: i64 = 0;
+        var arity: i64 = 0;
+        if jqx_is_op(40) == 1 {
+            jqx_ti = jqx_ti + 1;
+            var a1: i64 = jqx_pipe();
+            if a1 == 0 { return 0; }
+            first = a1;
+            last = a1;
+            arity = 1;
+            var go: i64 = 1;
+            while go == 1 {
+                go = 0;
+                if jqx_is_op(59) == 1 {
+                    jqx_ti = jqx_ti + 1;
+                    var ax: i64 = jqx_pipe();
+                    if ax == 0 { return 0; }
+                    p_mem_write64(jqx_A(last) + 32, ax);
+                    last = ax;
+                    arity = arity + 1;
+                    go = 1;
+                }
+            }
+            if jqx_take(41) != 0 { return 0; }
+        }
+        return jqx_node(JQA_FUNC, nm, first, arity, 0);
+    }
+    if k == 5 {
+        var code: i64 = jqx_tx();
+        if code == 46 {
+            jqx_ti = jqx_ti + 1;
+            if jqx_tk() == 2 {
+                // ."a b": the dot was taken as the identity, the string is the key
+                var key: i64 = jqx_string_expr();
+                if key == 0 { return 0; }
+                return jqx_index(jqx_node(JQA_IDENTITY, 0, 0, 0, 0), key);
+            }
+            return jqx_node(JQA_IDENTITY, 0, 0, 0, 0);
+        }
+        if code == 40 {
+            jqx_ti = jqx_ti + 1;
+            var e: i64 = jqx_pipe();
+            if e == 0 { return 0; }
+            if jqx_take(41) != 0 { return 0; }
+            return e;
+        }
+        if code == 91 {
+            jqx_ti = jqx_ti + 1;
+            if jqx_is_op(93) == 1 {
+                jqx_ti = jqx_ti + 1;
+                return jqx_node(JQA_ARRAY, 0, 0, 0, 0);
+            }
+            var e: i64 = jqx_pipe();
+            if e == 0 { return 0; }
+            if jqx_take(93) != 0 { return 0; }
+            return jqx_node(JQA_ARRAY, e, 0, 0, 0);
+        }
+        if code == 123 { return jqx_object(); }
+        if code == JQO_DOTDOT { return jqx_need("not in the subset: .. (recurse is)" as i64); }
+    }
+    return jqx_need("the query has a part that is not read here" as i64);
+}
+
+// The query read. Its tree, or 0 (jqx_syn says)
+fn jqx_parse() -> i64 {
+    jqx_syn = 0;
+    jqx_na = 0;
+    if jqx_lex() != 0 { return 0; }
+    jqx_ti = 0;
+    var e: i64 = jqx_pipe();
+    if e == 0 { return 0; }
+    if jqx_ti != jqx_nt {
+        je_m0();
+        je_ml("the query is not read after: " as i64);
+        je_mtext(jqx_q + jqx_ts(), jqx_tl());
+        jqx_syn = jv_msg();
+        return 0;
+    }
+    return e;
+}
+
+// ─── Saying what went wrong ──────────────────────────────────────────────
+// (a message is put together in the scratch page of jsonval.fd, 500 bytes
+// kept of it)
+
+var jq_mo: i64 = 0;
+
+fn je_m0() -> void {
+    jq_mo = 0;
+}
+
+fn je_mc(c: i64) -> void {
+    if jq_mo < 500 { p_mem_write8(jv_msg() + jq_mo, c); }
+    jq_mo = jq_mo + 1;
+}
+
+fn je_ml(lit: i64) -> void {
+    if lit == 0 { return; }
+    var i: i64 = 0;
+    while p_mem_read8(lit + i) != 0 {
+        je_mc(p_mem_read8(lit + i));
+        i = i + 1;
+    }
+}
+
+fn je_mtext(addr: i64, len: i64) -> void {
+    var i: i64 = 0;
+    while i < len {
+        je_mc(p_mem_read8(addr + i));
+        i = i + 1;
+    }
+}
+
+// A value as JSON
+fn je_mj(n: i64) -> void {
+    var room: i64 = 500 - jq_mo;
+    if room > 1 {
+        var len: i64 = jv_format(n, 0, 0, jv_msg() + jq_mo, room - 1);
+        if len > room - 1 { len = room - 1; }
+        jq_mo = jq_mo + len;
+    }
+}
+
+// The message put together is the failure (-1)
+fn je_mfail() -> i64 {
+    var at: i64 = jq_mo;
+    if at > 500 { at = 500; }
+    p_mem_write8(jv_msg() + at, 0);
+    return jv_fail_text(jv_msg());
+}
+
+// "<what comes first> <type> (<value>)[ <what>]"
+fn je_cannot(prep: i64, n: i64, what: i64) -> i64 {
+    je_m0();
+    if prep != 0 {
+        je_ml(prep);
+        je_mc(32);
+    }
+    je_ml(jv_tname(n));
+    je_ml(" (" as i64);
+    je_mj(n);
+    je_ml(")" as i64);
+    if what != 0 {
+        je_mc(32);
+        je_ml(what);
+    }
+    return je_mfail();
+}
+
+// "<type> (<value>) and <type> (<value>) <what>"
+fn je_two(a: i64, what: i64, b: i64) -> i64 {
+    je_m0();
+    je_ml(jv_tname(a));
+    je_ml(" (" as i64);
+    je_mj(a);
+    je_ml(") and " as i64);
+    je_ml(jv_tname(b));
+    je_ml(" (" as i64);
+    je_mj(b);
+    je_ml(") " as i64);
+    je_ml(what);
+    return je_mfail();
+}
+
+fn je_index_msg(x: i64, k: i64) -> i64 {
+    je_m0();
+    je_ml("Cannot index " as i64);
+    je_ml(jv_tname(x));
+    je_ml(" with " as i64);
+    var t: i64 = jv_type(k);
+    if t == JV_STR {
+        je_mc(34);
+        je_mtext(jv_sptr(k), jv_slen(k));
+        je_mc(34);
+    } else if t == JV_INT || t == JV_REAL {
+        je_ml("number" as i64);
+    } else {
+        je_ml(jv_tname(k));
+    }
+    return je_mfail();
+}
+
+// ─── Values ──────────────────────────────────────────────────────────────
+
+fn je_null() -> i64 {
+    return jv_new(JV_NULL);
+}
+
+fn je_bool(b: i64) -> i64 {
+    if b != 0 { return jv_new(JV_TRUE); }
+    return jv_new(JV_FALSE);
+}
+
+fn je_not(v: i64) -> i64 {
+    if jv_truthy(v) == 1 { return jv_new(JV_FALSE); }
+    return jv_new(JV_TRUE);
+}
+
+// A node made here goes into the stream
+fn je_attach(out: i64, fresh: i64) -> i64 {
+    if fresh == 0 { return -1; }
+    jv_add(out, fresh);
+    return 0;
+}
+
+// A copy of a value that is someone else's goes into the stream
+fn je_emit(out: i64, val: i64) -> i64 {
+    if val == 0 { return -1; }
+    var c: i64 = jv_copy(val);
+    if c == 0 { return -1; }
+    jv_add(out, c);
+    return 0;
+}
+
+// The `i`-th argument of a function (from 0), 0 when there is none
+fn je_argn(arg: i64, i: i64) -> i64 {
+    var a: i64 = arg;
+    while i > 0 && a != 0 {
+        a = jqx_d(a);
+        i = i - 1;
+    }
+    return a;
+}
+
+// ─── Numbers ─────────────────────────────────────────────────────────────
+// An integer is whole; the rest is in ten-thousandths (jsonval.fd)
+
+// Said when 64 bits would not hold a number
+fn je_toobig() -> i64 {
+    return jv_fail("the number is too large for this jq, which keeps 64 bits" as i64);
+}
+
+// A number in ten-thousandths (an integer beyond what a real holds is the
+// largest there is)
+fn je_q(n: i64) -> i64 {
+    if jv_type(n) == JV_REAL { return jv_num(n); }
+    var v: i64 = jv_num(n);
+    if v > JV_REALMAX / 10000 { return JV_REALMAX; }
+    if v < 0 - JV_REALMAX / 10000 { return 0 - JV_REALMAX; }
+    return v * 10000;
+}
+
+// An integer's node; -1 when 64 bits would not hold it (said)
+fn je_int(v: i64) -> i64 {
+    if v > JV_MAX || v < 0 - JV_MAX { return je_toobig(); }
+    return jv_mknum(JV_INT, v);
+}
+
+// A real's node; -1 the same way
+fn je_real(q: i64) -> i64 {
+    if q > JV_REALMAX || q < 0 - JV_REALMAX { return je_toobig(); }
+    return jv_mknum(JV_REAL, q);
+}
+
+// The whole part of a number, toward zero
+fn je_whole(n: i64) -> i64 {
+    if jv_type(n) == JV_INT { return jv_num(n); }
+    var q: i64 = jv_num(n);
+    if q >= 0 { return q / 10000; }
+    return 0 - ((0 - q) / 10000);
+}
+
+fn je_abs(v: i64) -> i64 {
+    if v < 0 { return 0 - v; }
+    return v;
+}
+
+// Two integers: their sum, difference or product as a node; -1 when 64
+// bits would not hold it (said)
+fn je_intadd(a: i64, b: i64) -> i64 {
+    if b > 0 && a > JV_MAX - b { return je_toobig(); }
+    if b < 0 && a < (0 - JV_MAX) - b { return je_toobig(); }
+    return jv_mknum(JV_INT, a + b);
+}
+
+fn je_intsub(a: i64, b: i64) -> i64 {
+    if b < 0 && a > JV_MAX + b { return je_toobig(); }
+    if b > 0 && a < (0 - JV_MAX) + b { return je_toobig(); }
+    return jv_mknum(JV_INT, a - b);
+}
+
+fn je_intmul(a: i64, b: i64) -> i64 {
+    if a == 0 || b == 0 { return jv_mknum(JV_INT, 0); }
+    var sa: i64 = je_abs(a);
+    var sb: i64 = je_abs(b);
+    if sa > JV_MAX / sb { return je_toobig(); }
+    var m: i64 = sa * sb;
+    if (a < 0 && b > 0) || (a > 0 && b < 0) { m = 0 - m; }
+    return jv_mknum(JV_INT, m);
+}
+
+// Two reals (in ten-thousandths): their product toward zero; -1 when the
+// two are too large for it to be worked out in 64 bits (said)
+fn je_qmul(a: i64, b: i64) -> i64 {
+    var sa: i64 = je_abs(a);
+    var sb: i64 = je_abs(b);
+    if sa != 0 && sb != 0 && sa > JV_MAX / sb {
+        return jv_fail("the numbers are too large to be multiplied here (more than 303700000 each)" as i64);
+    }
+    var m: i64 = (sa * sb) / 10000;
+    if (a < 0 && b > 0) || (a > 0 && b < 0) { m = 0 - m; }
+    return m;
+}
+
+// The text of a value as JSON at the end of the arena of bytes
+fn je_app_json(n: i64) -> i64 {
+    return jv_app_json(n);
+}
+
+// The bytes of a string at the end of the arena
+fn je_app_str(n: i64) -> i64 {
+    return jv_app_text(jv_sptr(n), jv_slen(n));
+}
+
+// A string node of the bytes from `sb` to the end of the arena
+fn je_str_from(sb: i64) -> i64 {
+    return jv_mkstr_at(sb, jv_here() - sb);
+}
+
+// Two values added: a node made here, or -1
+fn je_add(a: i64, b: i64) -> i64 {
+    var ta: i64 = jv_type(a);
+    var tb: i64 = jv_type(b);
+    if ta == JV_NULL { return jv_copy(b); }
+    if tb == JV_NULL { return jv_copy(a); }
+    var r: i64 = 0;
+    if (ta == JV_INT || ta == JV_REAL) && (tb == JV_INT || tb == JV_REAL) {
+        if ta == JV_INT && tb == JV_INT { return je_intadd(jv_num(a), jv_num(b)); }
+        return je_real(je_q(a) + je_q(b));
+    }
+    if ta == JV_STR && tb == JV_STR {
+        var sb: i64 = jv_here();
+        if je_app_str(a) != 0 { return -1; }
+        if je_app_str(b) != 0 { return -1; }
+        return je_str_from(sb);
+    }
+    if ta == JV_ARR && tb == JV_ARR {
+        var arr: i64 = jv_array();
+        if arr == 0 { return -1; }
+        var c: i64 = jv_child(a);
+        while c != 0 {
+            var x: i64 = jv_copy(c);
+            if x == 0 { return -1; }
+            jv_add(arr, x);
+            c = jv_next(c);
+        }
+        c = jv_child(b);
+        while c != 0 {
+            var x: i64 = jv_copy(c);
+            if x == 0 { return -1; }
+            jv_add(arr, x);
+            c = jv_next(c);
+        }
+        return arr;
+    }
+    if ta == JV_OBJ && tb == JV_OBJ {
+        var m: i64 = jv_copy(a);
+        if m == 0 { return -1; }
+        var p: i64 = jv_child(b);
+        while p != 0 {
+            if jv_put(m, jv_copy(jv_child(p)), jv_copy(jv_pair_value(p))) == 0 { return -1; }
+            p = jv_next(p);
+        }
+        return m;
+    }
+    return je_two(a, "cannot be added" as i64, b);
+}
+
+// Two values: the first without what the second names (arrays), or their
+// difference
+fn je_sub(a: i64, b: i64) -> i64 {
+    var ta: i64 = jv_type(a);
+    var tb: i64 = jv_type(b);
+    if (ta == JV_INT || ta == JV_REAL) && (tb == JV_INT || tb == JV_REAL) {
+        if ta == JV_INT && tb == JV_INT { return je_intsub(jv_num(a), jv_num(b)); }
+        return je_real(je_q(a) - je_q(b));
+    }
+    if ta == JV_ARR && tb == JV_ARR {
+        var arr: i64 = jv_array();
+        if arr == 0 { return -1; }
+        var c: i64 = jv_child(a);
+        while c != 0 {
+            var there: i64 = 0;
+            var d: i64 = jv_child(b);
+            while d != 0 && there == 0 {
+                if jv_same(c, d) == 1 { there = 1; }
+                d = jv_next(d);
+            }
+            if there == 0 {
+                var x: i64 = jv_copy(c);
+                if x == 0 { return -1; }
+                jv_add(arr, x);
+            }
+            c = jv_next(c);
+        }
+        return arr;
+    }
+    return je_two(a, "cannot be subtracted" as i64, b);
+}
+
+// How many times a string is said: a number's whole part, a real's rounded
+// up when it is positive; none when it is not positive
+fn je_repeat_count(n: i64) -> i64 {
+    var w: i64 = je_whole(n);
+    if jv_type(n) == JV_REAL && je_q(n) > 0 && (je_q(n) % 10000) != 0 { w = w + 1; }
+    if w <= 0 { return 0; }
+    if w > 524288 { return -1; }
+    return w;
+}
+
+// An object with the other's keys put in, a key that holds an object in
+// both getting that object of the other's put in the same way (jq's *)
+fn je_deep_merge(a: i64, b: i64) -> i64 {
+    var m: i64 = jv_copy(a);
+    if m == 0 { return -1; }
+    var p: i64 = jv_child(b);
+    while p != 0 {
+        var k: i64 = jv_child(p);
+        var vb: i64 = jv_pair_value(p);
+        var mine: i64 = 0;
+        var q: i64 = jv_find(m, k);
+        if q != 0 { mine = jv_pair_value(q); }
+        if mine != 0 && jv_type(mine) == JV_OBJ && jv_type(vb) == JV_OBJ {
+            var merged: i64 = je_deep_merge(mine, vb);
+            if merged == -1 { return -1; }
+            if jv_put(m, jv_copy(k), merged) == 0 { return -1; }
+        } else {
+            if jv_put(m, jv_copy(k), jv_copy(vb)) == 0 { return -1; }
+        }
+        p = jv_next(p);
+    }
+    return m;
+}
+
+// Two values multiplied
+fn je_mul(a: i64, b: i64) -> i64 {
+    var ta: i64 = jv_type(a);
+    var tb: i64 = jv_type(b);
+    if (ta == JV_INT || ta == JV_REAL) && (tb == JV_INT || tb == JV_REAL) {
+        if ta == JV_INT && tb == JV_INT { return je_intmul(jv_num(a), jv_num(b)); }
+        var m: i64 = je_qmul(je_q(a), je_q(b));
+        if m == -1 { return -1; }
+        return je_real(m);
+    }
+    if ta == JV_STR && (tb == JV_INT || tb == JV_REAL) {
+        var n: i64 = je_repeat_count(b);
+        if n == -1 { return jv_fail("the string would be said too many times" as i64); }
+        if n == 0 { return je_null(); }
+        var sb: i64 = jv_here();
+        var i: i64 = 0;
+        while i < n {
+            if je_app_str(a) != 0 { return -1; }
+            i = i + 1;
+        }
+        return je_str_from(sb);
+    }
+    if ta == JV_OBJ && tb == JV_OBJ { return je_deep_merge(a, b); }
+    return je_two(a, "cannot be multiplied" as i64, b);
+}
+
+// Two values divided: a string by a string is cut in parts
+fn je_div(a: i64, b: i64) -> i64 {
+    var ta: i64 = jv_type(a);
+    var tb: i64 = jv_type(b);
+    if ta == JV_STR && tb == JV_STR {
+        if jv_slen(b) == 0 {
+            return jv_fail("split input and separator must not be empty" as i64);
+        }
+        return je_split_text(jv_sptr(a), jv_slen(a), jv_sptr(b), jv_slen(b));
+    }
+    if (ta == JV_INT || ta == JV_REAL) && (tb == JV_INT || tb == JV_REAL) {
+        var qb: i64 = je_q(b);
+        if qb == 0 { return je_two(a, "cannot be divided because the divisor is zero" as i64, b); }
+        var m: i64 = (je_abs(je_q(a)) * 10000) / je_abs(qb);
+        if (je_q(a) < 0 && qb > 0) || (je_q(a) > 0 && qb < 0) { m = 0 - m; }
+        return je_real(m);
+    }
+    return je_two(a, "cannot be divided" as i64, b);
+}
+
+// The remainder, of the whole parts
+fn je_rem(a: i64, b: i64) -> i64 {
+    var ta: i64 = jv_type(a);
+    var tb: i64 = jv_type(b);
+    if (ta == JV_INT || ta == JV_REAL) && (tb == JV_INT || tb == JV_REAL) {
+        var ib: i64 = je_whole(b);
+        if ib == 0 { return je_two(a, "cannot be divided because the divisor is zero" as i64, b); }
+        var ia: i64 = je_whole(a);
+        var m: i64 = je_abs(ia) % je_abs(ib);
+        if ia < 0 && m != 0 { m = 0 - m; }
+        return jv_mknum(JV_INT, m);
+    }
+    return je_two(a, "cannot be divided" as i64, b);
+}
+
+// Two values compared as jq's operators do: a node made here, or -1
+fn je_compare(code: i64, a: i64, b: i64) -> i64 {
+    var c: i64 = jv_cmp(a, b);
+    var r: i64 = 0;
+    if code == JQO_EQ { if c == 0 { r = 1; } }
+    else if code == JQO_NE { if c != 0 { r = 1; } }
+    else if code == 60 { if c < 0 { r = 1; } }
+    else if code == JQO_LE { if c <= 0 { r = 1; } }
+    else if code == 62 { if c > 0 { r = 1; } }
+    else { if c >= 0 { r = 1; } }
+    return je_bool(r);
+}
+
+fn je_arith(code: i64, a: i64, b: i64) -> i64 {
+    if code == 43 { return je_add(a, b); }
+    if code == 45 { return je_sub(a, b); }
+    if code == 42 { return je_mul(a, b); }
+    if code == 47 { return je_div(a, b); }
+    return je_rem(a, b);
+}
+
+// The square root of `n` (not negative), its whole part
+fn je_isqrt(n: i64) -> i64 {
+    var num: i64 = n;
+    var res: i64 = 0;
+    var bit: i64 = 1;
+    bit = bit << 62;
+    while bit > n { bit = bit >> 2; }
+    while bit != 0 {
+        if num >= res + bit {
+            num = num - (res + bit);
+            res = (res >> 1) + bit;
+        } else {
+            res = res >> 1;
+        }
+        bit = bit >> 2;
+    }
+    return res;
+}
+
+// A number by one of the functions that keep its kind: floor, ceil, round
+fn je_rounded(kind: i64, n: i64) -> i64 {
+    var t: i64 = jv_type(n);
+    if t != JV_INT && t != JV_REAL { return je_cannot(0, n, "is not a number: floor, ceil and round want one" as i64); }
+    if t == JV_INT { return jv_copy(n); }
+    var q: i64 = jv_num(n);
+    var w: i64 = je_whole(n);
+    var frac: i64 = je_abs(q) % 10000;
+    if kind == 1 {
+        // floor
+        if q < 0 && frac != 0 { w = w - 1; }
+    } else if kind == 2 {
+        // ceil
+        if q > 0 && frac != 0 { w = w + 1; }
+    } else {
+        // round: half away from zero
+        if frac * 2 >= 10000 {
+            if q < 0 { w = w - 1; } else { w = w + 1; }
+        }
+    }
+    return je_int(w);
+}
+
+// ─── Strings ─────────────────────────────────────────────────────────────
+
+// A text cut at every `sep` (not empty): an array of strings
+fn je_split_text(tp: i64, tl: i64, sp: i64, sl: i64) -> i64 {
+    var arr: i64 = jv_array();
+    if arr == 0 { return -1; }
+    var at: i64 = 0;
+    var go: i64 = 1;
+    while go == 1 {
+        var hit: i64 = -1;
+        var i: i64 = at;
+        while i + sl <= tl {
+            if je_eq_bytes(tp + i, sp, sl) == 1 {
+                hit = i;
+                break;
+            }
+            i = i + 1;
+        }
+        var piece: i64 = jv_mkstr(tp + at, (hit - at));
+        if hit < 0 {
+            piece = jv_mkstr(tp + at, tl - at);
+            go = 0;
+        }
+        if piece == 0 { return -1; }
+        jv_add(arr, piece);
+        if go == 1 { at = hit + sl; }
+    }
+    return arr;
+}
+
+// Are `n` bytes at `a` the same as at `b`?
+fn je_eq_bytes(a: i64, b: i64, n: i64) -> i64 {
+    var i: i64 = 0;
+    while i < n {
+        if p_mem_read8(a + i) != p_mem_read8(b + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Does the string begin with, or end with, the other?
+fn je_has_prefix(n: i64, p: i64) -> i64 {
+    if jv_slen(p) > jv_slen(n) { return 0; }
+    return je_eq_bytes(jv_sptr(n), jv_sptr(p), jv_slen(p));
+}
+
+fn je_has_suffix(n: i64, p: i64) -> i64 {
+    if jv_slen(p) > jv_slen(n) { return 0; }
+    return je_eq_bytes(jv_sptr(n) + jv_slen(n) - jv_slen(p), jv_sptr(p), jv_slen(p));
+}
+
+// A part of a string as a node
+fn je_substr(n: i64, from: i64, len: i64) -> i64 {
+    return jv_mkstr(jv_sptr(n) + from, len);
+}
+
+// How many characters (not bytes) a string of UTF-8 has
+fn je_chars(n: i64) -> i64 {
+    var c: i64 = 0;
+    var i: i64 = 0;
+    var len: i64 = jv_slen(n);
+    var sp: i64 = jv_sptr(n);
+    while i < len {
+        if (p_mem_read8(sp + i) & 0xC0) != 0x80 { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+fn je_is_space(c: i64) -> i64 {
+    if c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12 { return 1; }
+    return 0;
+}
+
+// The string node of the text at `addr` (`len` bytes)
+fn je_str_copy(addr: i64, len: i64) -> i64 {
+    return jv_mkstr(addr, len);
+}
+
+// ─── Indexing ────────────────────────────────────────────────────────────
+
+// `x` at `k`: a node (made here, or one of x's: it must be copied before
+// it goes into a stream), or -1 (said)
+fn je_index(x: i64, k: i64) -> i64 {
+    var tk: i64 = jv_type(k);
+    var tx: i64 = jv_type(x);
+    if tk == JV_STR {
+        if tx == JV_NULL { return je_null(); }
+        if tx == JV_OBJ {
+            var p: i64 = jv_find(x, k);
+            if p == 0 { return je_null(); }
+            return jv_pair_value(p);
+        }
+        return je_index_msg(x, k);
+    }
+    if tk == JV_INT || tk == JV_REAL {
+        if tx == JV_NULL { return je_null(); }
+        if tx == JV_ARR {
+            var i: i64 = je_whole(k);
+            var cnt: i64 = jv_count(x);
+            if i < -1000000000 || i > 1000000000 { return je_null(); }
+            if i < 0 { i = i + cnt; }
+            if i < 0 || i >= cnt { return je_null(); }
+            return jv_pick(x, i);
+        }
+        return je_index_msg(x, k);
+    }
+    return je_index_msg(x, k);
+}
+
+// `x` from `lo` to `hi` (nodes: null, or numbers): a node made here, or -1
+fn je_slice(x: i64, lo: i64, hi: i64) -> i64 {
+    var tx: i64 = jv_type(x);
+    var tl: i64 = jv_type(lo);
+    var th: i64 = jv_type(hi);
+    var oktypes: i64 = 1;
+    if tl != JV_NULL && tl != JV_INT && tl != JV_REAL { oktypes = 0; }
+    if th != JV_NULL && th != JV_INT && th != JV_REAL { oktypes = 0; }
+    if tx == JV_NULL && oktypes == 1 { return je_null(); }
+    if (tx != JV_STR && tx != JV_ARR) || oktypes == 0 {
+        return je_cannot("Cannot index" as i64, x, "with an object" as i64);
+    }
+    var n: i64 = jv_count(x);
+    if tx == JV_STR { n = jv_slen(x); }
+    var a: i64 = 0;
+    var b: i64 = n;
+    if tl != JV_NULL { a = je_whole(lo); }
+    if th != JV_NULL { b = je_whole(hi); }
+    if a < 0 { a = a + n; }
+    if b < 0 { b = b + n; }
+    if a < 0 { a = 0; }
+    if b < 0 { b = 0; }
+    if a > n { a = n; }
+    if b > n { b = n; }
+    if b < a { b = a; }
+    if tx == JV_STR { return je_substr(x, a, b - a); }
+    var arr: i64 = jv_array();
+    if arr == 0 { return -1; }
+    var c: i64 = jv_child(x);
+    var i: i64 = 0;
+    while c != 0 && i < b {
+        if i >= a {
+            var cp: i64 = jv_copy(c);
+            if cp == 0 { return -1; }
+            jv_add(arr, cp);
+        }
+        c = jv_next(c);
+        i = i + 1;
+    }
+    return arr;
+}
+
+// ─── Order ───────────────────────────────────────────────────────────────
+
+// The list of `n` nodes from `h`, sorted (a pair by what its first child
+// holds, when `bychild` is 1): its new first. The nodes are relinked, so
+// they must be nobody else's
+fn je_msort(h: i64, n: i64, bychild: i64) -> i64 {
+    if n <= 1 {
+        jv_set_next(h, 0);
+        return h;
+    }
+    var half: i64 = n / 2;
+    var m: i64 = h;
+    var k: i64 = 1;
+    while k < half {
+        m = jv_next(m);
+        k = k + 1;
+    }
+    var b: i64 = jv_next(m);
+    jv_set_next(m, 0);
+    var a: i64 = je_msort(h, half, bychild);
+    var bb: i64 = je_msort(b, n - half, bychild);
+    var head: i64 = 0;
+    var tail: i64 = 0;
+    while a != 0 && bb != 0 {
+        var ka: i64 = a;
+        var kb: i64 = bb;
+        if bychild == 1 {
+            ka = jv_child(a);
+            kb = jv_child(bb);
+        }
+        var take: i64 = a;
+        var nx: i64 = jv_next(a);
+        if jv_cmp(ka, kb) > 0 {
+            take = bb;
+            nx = jv_next(bb);
+            bb = nx;
+        } else {
+            a = nx;
+        }
+        jv_set_next(take, 0);
+        if tail == 0 { head = take; } else { jv_set_next(tail, take); }
+        tail = take;
+    }
+    var rest: i64 = a;
+    if rest == 0 { rest = bb; }
+    if tail == 0 {
+        head = rest;
+    } else {
+        if rest != 0 { jv_set_next(tail, rest); }
+    }
+    return head;
+}
+
+// The elements of an array (fresh, nobody else's) sorted; 0, or -1
+fn je_sort_arr(arr: i64, bychild: i64) -> i64 {
+    var n: i64 = jv_count(arr);
+    if n <= 1 { return 0; }
+    var head: i64 = je_msort(jv_child(arr), n, bychild);
+    if head == 0 { return -1; }
+    jv_set_child(arr, head);
+    var last: i64 = head;
+    while jv_next(last) != 0 { last = jv_next(last); }
+    jv_set_last(arr, last);
+    return 0;
+}
+
+// A sorted copy of an array; -1 when it cannot be made (said)
+fn je_sorted_copy(arr: i64) -> i64 {
+    var c: i64 = jv_copy(arr);
+    if c == 0 { return -1; }
+    if je_sort_arr(c, 0) != 0 { return -1; }
+    return c;
+}
+
+// The text of a value as jq says a number or a string where a string is
+// wanted (a key, a part of a join); -1 when it is neither
+fn je_scalar_text(n: i64) -> i64 {
+    var t: i64 = jv_type(n);
+    if t == JV_STR { return je_app_str(n); }
+    if t == JV_INT || t == JV_REAL || t == JV_TRUE || t == JV_FALSE || t == JV_NULL {
+        return je_app_json(n);
+    }
+    return je_cannot("Cannot use" as i64, n, "as a text" as i64);
+}
+
+// An array's `i`-th element (a negative one from the end): the node, or 0
+fn je_at(arr: i64, i: i64) -> i64 {
+    if i < 0 { i = i + jv_count(arr); }
+    if i < 0 { return 0; }
+    return jv_pick(arr, i);
+}
+
+// ─── The query at work ───────────────────────────────────────────────────
+// What a part of the query answers for a value is a stream: an array made
+// for it, holding copies of the answers (so that no answer is another
+// structure's own node, which would be relinked under it)
+
+fn je_val(v: i64, cur: i64) -> i64 {
+    if jv_type(v) == JV_OBJ { return jv_next(jv_child(cur)); }
+    return cur;
+}
+
+fn je_iterable(v: i64) -> i64 {
+    var t: i64 = jv_type(v);
+    if t == JV_ARR || t == JV_OBJ { return 1; }
+    return 0;
+}
+
+// A value for the key of an object: a string node made here, or -1
+fn je_key_node(k: i64) -> i64 {
+    var t: i64 = jv_type(k);
+    if t == JV_STR { return jv_copy(k); }
+    if t == JV_INT || t == JV_REAL || t == JV_TRUE || t == JV_FALSE || t == JV_NULL {
+        var sb: i64 = jv_here();
+        if je_app_json(k) != 0 { return -1; }
+        return je_str_from(sb);
+    }
+    return je_cannot("Cannot use" as i64, k, "as a key of an object" as i64);
+}
+
+// {key: value, ...}: every answer of a key with every answer of its value,
+// and so on down the row of pairs
+fn je_object2(pair: i64, v: i64, acc: i64, out: i64) -> i64 {
+    if pair == 0 { return je_attach(out, acc); }
+    var ks: i64 = jv_array();
+    if ks == 0 { return -1; }
+    if je_eval(jqx_a(pair), v, ks) != 0 { return -1; }
+    var k: i64 = jv_child(ks);
+    while k != 0 {
+        var kn: i64 = je_key_node(k);
+        if kn == -1 { return -1; }
+        var vs: i64 = jv_array();
+        if vs == 0 { return -1; }
+        if je_eval(jqx_b(pair), v, vs) != 0 { return -1; }
+        var o: i64 = jv_child(vs);
+        while o != 0 {
+            var acc2: i64 = jv_copy(acc);
+            if acc2 == 0 { return -1; }
+            var kc: i64 = jv_copy(kn);
+            if kc == 0 { return -1; }
+            if jv_put(acc2, kc, o) == 0 { return -1; }
+            if je_object2(jqx_d(pair), v, acc2, out) != 0 { return -1; }
+            o = jv_next(o);
+        }
+        k = jv_next(k);
+    }
+    return 0;
+}
+
+// if ... then ... elif ... else ... end
+fn je_if(br: i64, els: i64, v: i64, out: i64) -> i64 {
+    var s: i64 = jv_array();
+    if s == 0 { return -1; }
+    if je_eval(jqx_a(br), v, s) != 0 { return -1; }
+    var c: i64 = jv_child(s);
+    while c != 0 {
+        if jv_truthy(c) == 1 {
+            if je_eval(jqx_b(br), v, out) != 0 { return -1; }
+        } else if jqx_d(br) != 0 {
+            if je_if(jqx_d(br), els, v, out) != 0 { return -1; }
+        } else if els != 0 {
+            if je_eval(els, v, out) != 0 { return -1; }
+        } else {
+            if je_emit(out, v) != 0 { return -1; }
+        }
+        c = jv_next(c);
+    }
+    return 0;
+}
+
+// Two strings as one (either may be 0: none)
+fn je_concat(a: i64, b: i64) -> i64 {
+    var sb: i64 = jv_here();
+    if a != 0 {
+        if je_app_str(a) != 0 { return -1; }
+    }
+    if b != 0 {
+        if je_app_str(b) != 0 { return -1; }
+    }
+    return je_str_from(sb);
+}
+
+// A value as text for a string that has it in them: a string as it is, the
+// rest as JSON: a string node made here, or -1
+fn je_text_of(o: i64) -> i64 {
+    if jv_type(o) == JV_STR { return jv_copy(o); }
+    var sb: i64 = jv_here();
+    if je_app_json(o) != 0 { return -1; }
+    return je_str_from(sb);
+}
+
+// "a\(e)b": `part` is the first of the row, `pre` the text before it (0:
+// none)
+fn je_interp(part: i64, pre: i64, v: i64, out: i64) -> i64 {
+    if part == 0 {
+        if pre == 0 { return je_attach(out, jv_mklit("" as i64)); }
+        return je_attach(out, pre);
+    }
+    if jqx_op(part) == JQA_LIT {
+        var np: i64 = je_concat(pre, jqx_a(part));
+        if np == -1 { return -1; }
+        return je_interp(jqx_d(part), np, v, out);
+    }
+    var s: i64 = jv_array();
+    if s == 0 { return -1; }
+    if je_eval(part, v, s) != 0 { return -1; }
+    var o: i64 = jv_child(s);
+    while o != 0 {
+        var tx: i64 = je_text_of(o);
+        if tx == -1 { return -1; }
+        var np: i64 = je_concat(pre, tx);
+        if np == -1 { return -1; }
+        if je_interp(jqx_d(part), np, v, out) != 0 { return -1; }
+        o = jv_next(o);
+    }
+    return 0;
+}
+
+// Every answer of the part of the query `ast` for the value `v` goes into
+// the stream `out`: 0, or -1 (something went wrong: jsonval.fd says what)
+fn je_eval(ast: i64, v: i64, out: i64) -> i64 {
+    if ast == 0 { return -1; }
+    var op: i64 = jqx_op(ast);
+    var a: i64 = jqx_a(ast);
+    var b: i64 = jqx_b(ast);
+    var c: i64 = jqx_c3(ast);
+    if op == JQA_IDENTITY { return je_emit(out, v); }
+    if op == JQA_LIT { return je_emit(out, a); }
+    if op == JQA_FUNC { return je_builtin(a, b, c, v, out); }
+    if op == JQA_OBJECT {
+        var acc: i64 = jv_object();
+        if acc == 0 { return -1; }
+        return je_object2(a, v, acc, out);
+    }
+    if op == JQA_IF { return je_if(a, b, v, out); }
+    if op == JQA_INTERP { return je_interp(a, 0, v, out); }
+    var s: i64 = jv_array();
+    var t: i64 = 0;
+    var x: i64 = 0;
+    var y: i64 = 0;
+    var r: i64 = 0;
+    if s == 0 { return -1; }
+    if op == JQA_ARRAY {
+        if a == 0 { return je_attach(out, s); }
+        if je_eval(a, v, s) != 0 { return -1; }
+        return je_attach(out, s);
+    }
+    if op == JQA_TRY {
+        if je_eval(a, v, s) != 0 {
+            jv_clear();
+            return 0;
+        }
+        x = jv_child(s);
+        while x != 0 {
+            y = jv_next(x);
+            jv_set_next(x, 0);
+            jv_add(out, x);
+            x = y;
+        }
+        return 0;
+    }
+    if op == JQA_PIPE {
+        if je_eval(a, v, s) != 0 { return -1; }
+        x = jv_child(s);
+        while x != 0 {
+            if je_eval(b, x, out) != 0 { return -1; }
+            x = jv_next(x);
+        }
+        return 0;
+    }
+    if op == JQA_COMMA {
+        if je_eval(a, v, out) != 0 { return -1; }
+        return je_eval(b, v, out);
+    }
+    if op == JQA_ALT {
+        var got: i64 = 0;
+        if je_eval(a, v, s) == 0 {
+            x = jv_child(s);
+            while x != 0 {
+                if jv_truthy(x) == 1 {
+                    if je_emit(out, x) != 0 { return -1; }
+                    got = 1;
+                }
+                x = jv_next(x);
+            }
+        } else {
+            jv_clear();
+        }
+        if got == 0 { return je_eval(b, v, out); }
+        return 0;
+    }
+    if op == JQA_OR || op == JQA_AND {
+        if je_eval(a, v, s) != 0 { return -1; }
+        x = jv_child(s);
+        while x != 0 {
+            var short: i64 = 0;
+            if op == JQA_OR && jv_truthy(x) == 1 {
+                if je_attach(out, je_bool(1)) != 0 { return -1; }
+                short = 1;
+            }
+            if op == JQA_AND && jv_truthy(x) == 0 {
+                if je_attach(out, je_bool(0)) != 0 { return -1; }
+                short = 1;
+            }
+            if short == 0 {
+                t = jv_array();
+                if t == 0 { return -1; }
+                if je_eval(b, v, t) != 0 { return -1; }
+                y = jv_child(t);
+                while y != 0 {
+                    if je_attach(out, je_bool(jv_truthy(y))) != 0 { return -1; }
+                    y = jv_next(y);
+                }
+            }
+            x = jv_next(x);
+        }
+        return 0;
+    }
+    if op == JQA_CMP || op == JQA_ARITH {
+        t = jv_array();
+        if t == 0 { return -1; }
+        // (the right side's answers are taken one by one first, as jq does)
+        if je_eval(c, v, t) != 0 { return -1; }
+        if je_eval(b, v, s) != 0 { return -1; }
+        y = jv_child(t);
+        while y != 0 {
+            x = jv_child(s);
+            while x != 0 {
+                if op == JQA_CMP {
+                    r = je_compare(a, x, y);
+                } else {
+                    r = je_arith(a, x, y);
+                }
+                if r == -1 { return -1; }
+                if je_attach(out, r) != 0 { return -1; }
+                x = jv_next(x);
+            }
+            y = jv_next(y);
+        }
+        return 0;
+    }
+    if op == JQA_NEG {
+        if je_eval(a, v, s) != 0 { return -1; }
+        x = jv_child(s);
+        while x != 0 {
+            if jv_is_num(x) == 0 { return je_cannot(0, x, "cannot be negated" as i64); }
+            if jv_type(x) == JV_INT {
+                r = je_int(0 - jv_num(x));
+            } else {
+                r = je_real(0 - je_q(x));
+            }
+            if r == -1 { return -1; }
+            if je_attach(out, r) != 0 { return -1; }
+            x = jv_next(x);
+        }
+        return 0;
+    }
+    if op == JQA_INDEX {
+        t = jv_array();
+        if t == 0 { return -1; }
+        if je_eval(a, v, s) != 0 { return -1; }
+        if je_eval(b, v, t) != 0 { return -1; }
+        x = jv_child(s);
+        while x != 0 {
+            y = jv_child(t);
+            while y != 0 {
+                r = je_index(x, y);
+                if r == -1 { return -1; }
+                if je_emit(out, r) != 0 { return -1; }
+                y = jv_next(y);
+            }
+            x = jv_next(x);
+        }
+        return 0;
+    }
+    if op == JQA_ITERATE {
+        if je_eval(a, v, s) != 0 { return -1; }
+        x = jv_child(s);
+        while x != 0 {
+            if je_iterable(x) == 0 { return je_cannot("Cannot iterate over" as i64, x, 0); }
+            y = jv_child(x);
+            while y != 0 {
+                if je_emit(out, je_val(x, y)) != 0 { return -1; }
+                y = jv_next(y);
+            }
+            x = jv_next(x);
+        }
+        return 0;
+    }
+    if op == JQA_SLICE {
+        t = jv_array();
+        var u: i64 = jv_array();
+        if t == 0 || u == 0 { return -1; }
+        if je_eval(a, v, s) != 0 { return -1; }
+        if b == 0 {
+            if je_attach(t, je_null()) != 0 { return -1; }
+        } else {
+            if je_eval(b, v, t) != 0 { return -1; }
+        }
+        if c == 0 {
+            if je_attach(u, je_null()) != 0 { return -1; }
+        } else {
+            if je_eval(c, v, u) != 0 { return -1; }
+        }
+        x = jv_child(s);
+        while x != 0 {
+            y = jv_child(t);
+            while y != 0 {
+                var z: i64 = jv_child(u);
+                while z != 0 {
+                    r = je_slice(x, y, z);
+                    if r == -1 { return -1; }
+                    if je_emit(out, r) != 0 { return -1; }
+                    z = jv_next(z);
+                }
+                y = jv_next(y);
+            }
+            x = jv_next(x);
+        }
+        return 0;
+    }
+    return -1;
+}
+
+// ─── The functions ───────────────────────────────────────────────────────
+
+fn je_is(name: i64, lit: i64, len: i64) -> i64 {
+    return jv_seq(name, lit, len);
+}
+
+// An array's elements as answers
+fn je_out_array(out: i64, arr: i64) -> i64 {
+    var x: i64 = jv_child(arr);
+    while x != 0 {
+        if je_attach(out, x) != 0 { return -1; }
+        x = jv_next(x);
+    }
+    return 0;
+}
+
+fn je_bi_length(v: i64, out: i64) -> i64 {
+    var t: i64 = jv_type(v);
+    if t == JV_NULL { return je_attach(out, je_int(0)); }
+    if t == JV_FALSE || t == JV_TRUE { return je_cannot(0, v, "has no length" as i64); }
+    if t == JV_INT || t == JV_REAL { return je_attach(out, jv_mknum(t, je_abs(jv_num(v)))); }
+    if t == JV_STR { return je_attach(out, je_int(je_chars(v))); }
+    return je_attach(out, je_int(jv_count(v)));
+}
+
+fn je_bi_keys(v: i64, out: i64, sorted: i64) -> i64 {
+    var t: i64 = jv_type(v);
+    var arr: i64 = jv_array();
+    if arr == 0 { return -1; }
+    if t == JV_OBJ {
+        var p: i64 = jv_child(v);
+        while p != 0 {
+            var k: i64 = jv_copy(jv_child(p));
+            if k == 0 { return -1; }
+            jv_add(arr, k);
+            p = jv_next(p);
+        }
+        if sorted == 1 {
+            if je_sort_arr(arr, 0) != 0 { return -1; }
+        }
+        return je_attach(out, arr);
+    }
+    if t == JV_ARR {
+        var i: i64 = 0;
+        while i < jv_count(v) {
+            var n: i64 = je_int(i);
+            if n == -1 { return -1; }
+            jv_add(arr, n);
+            i = i + 1;
+        }
+        return je_attach(out, arr);
+    }
+    return je_cannot(0, v, "has no keys" as i64);
+}
+
+// The values of an array or an object, one after another, given to `f`
+fn je_bi_anyall(v: i64, f: i64, out: i64, isall: i64) -> i64 {
+    if je_iterable(v) == 0 { return je_cannot("Cannot iterate over" as i64, v, 0); }
+    var found: i64 = 0;
+    var cur: i64 = jv_child(v);
+    while cur != 0 {
+        var s: i64 = 0;
+        var truth: i64 = 0;
+        if f == 0 {
+            s = jv_array();
+            if s == 0 { return -1; }
+            if je_attach(s, je_val(v, cur)) != 0 { return -1; }
+        } else {
+            s = jv_array();
+            if s == 0 { return -1; }
+            if je_eval(f, je_val(v, cur), s) != 0 { return -1; }
+        }
+        var o: i64 = jv_child(s);
+        while o != 0 {
+            truth = jv_truthy(o);
+            if isall == 0 {
+                if truth == 1 { found = 1; }
+            } else {
+                if truth == 0 { found = 1; }
+            }
+            o = jv_next(o);
+        }
+        cur = jv_next(cur);
+    }
+    // (any: found says "one is true"; all: found says "one is false")
+    if isall == 0 { return je_attach(out, je_bool(found)); }
+    if found == 0 { return je_attach(out, je_bool(1)); }
+    return je_attach(out, je_bool(0));
+}
+
+fn je_bi_add(v: i64, out: i64) -> i64 {
+    if je_iterable(v) == 0 { return je_cannot("Cannot iterate over" as i64, v, 0); }
+    var cur: i64 = jv_child(v);
+    if cur == 0 { return je_attach(out, je_null()); }
+    var acc: i64 = jv_copy(je_val(v, cur));
+    if acc == 0 { return -1; }
+    cur = jv_next(cur);
+    while cur != 0 {
+        acc = je_add(acc, je_val(v, cur));
+        if acc == -1 { return -1; }
+        cur = jv_next(cur);
+    }
+    return je_attach(out, acc);
+}
+
+fn je_bi_to_entries(v: i64, out: i64) -> i64 {
+    if jv_type(v) != JV_OBJ { return je_cannot("Cannot iterate over" as i64, v, 0); }
+    var arr: i64 = jv_array();
+    if arr == 0 { return -1; }
+    var p: i64 = jv_child(v);
+    while p != 0 {
+        var e: i64 = jv_object();
+        var k1: i64 = jv_mklit("key" as i64);
+        var k2: i64 = jv_mklit("value" as i64);
+        if e == 0 || k1 == 0 || k2 == 0 { return -1; }
+        if jv_put(e, k1, jv_copy(jv_child(p))) == 0 { return -1; }
+        if jv_put(e, k2, jv_copy(jv_pair_value(p))) == 0 { return -1; }
+        jv_add(arr, e);
+        p = jv_next(p);
+    }
+    return je_attach(out, arr);
+}
+
+
+// An array of entries as an object: the node, or -1. An entry is an object
+// (the key under "key", "k", "name", "Name", "K" or "Key", the value under
+// "value", "v", "Value" or "V"), a pair, or else the key itself
+fn je_from_entries(arr: i64) -> i64 {
+    var r: i64 = jv_object();
+    if r == 0 { return -1; }
+    var e: i64 = jv_child(arr);
+    while e != 0 {
+        var k: i64 = 0;
+        var val: i64 = 0;
+        var t: i64 = jv_type(e);
+        if t == JV_OBJ {
+            k = jv_get(e, "key" as i64, 3);
+            if k == 0 { k = jv_get(e, "k" as i64, 1); }
+            if k == 0 { k = jv_get(e, "name" as i64, 4); }
+            if k == 0 { k = jv_get(e, "Name" as i64, 4); }
+            if k == 0 { k = jv_get(e, "K" as i64, 1); }
+            if k == 0 { k = jv_get(e, "Key" as i64, 3); }
+            val = jv_get(e, "value" as i64, 5);
+            if val == 0 { val = jv_get(e, "v" as i64, 1); }
+            if val == 0 { val = jv_get(e, "Value" as i64, 5); }
+            if val == 0 { val = jv_get(e, "V" as i64, 1); }
+        } else if t == JV_ARR && jv_count(e) == 2 {
+            k = je_at(e, 0);
+            val = je_at(e, 1);
+        } else {
+            k = e;
+        }
+        if k == 0 { k = je_null(); }
+        if val == 0 { val = je_null(); }
+        var kn: i64 = je_key_node(k);
+        if kn == -1 { return -1; }
+        var vc: i64 = jv_copy(val);
+        if vc == 0 { return -1; }
+        if jv_put(r, kn, vc) == 0 { return -1; }
+        e = jv_next(e);
+    }
+    return r;
+}
+
+// A string node of a value's JSON
+fn je_json_str(n: i64) -> i64 {
+    var sb: i64 = jv_here();
+    if je_app_json(n) != 0 { return -1; }
+    return je_str_from(sb);
+}
+
+fn je_bi_tostring(v: i64, out: i64) -> i64 {
+    if jv_type(v) == JV_STR { return je_emit(out, v); }
+    var s: i64 = je_json_str(v);
+    if s == -1 { return -1; }
+    return je_attach(out, s);
+}
+
+fn je_bi_tonumber(v: i64, out: i64) -> i64 {
+    if jv_is_num(v) == 1 { return je_emit(out, v); }
+    if jv_type(v) != JV_STR {
+        return je_cannot(0, v, "is not a string or a number: tonumber wants one" as i64);
+    }
+    var node: i64 = jv_parse(jv_sptr(v), jv_slen(v));
+    if node < 0 || jv_is_num(node) == 0 {
+        jv_clear();
+        je_m0();
+        je_ml("Cannot parse '" as i64);
+        je_mtext(jv_sptr(v), jv_slen(v));
+        je_ml("' as a number" as i64);
+        return je_mfail();
+    }
+    return je_attach(out, node);
+}
+
+// A text (NUL-ended) copied to the work area's spare room (4 KB): where
+fn je_keep(lit: i64) -> i64 {
+    var dst: i64 = jq_wk + 0x35000;
+    var i: i64 = 0;
+    if lit == 0 { p_mem_write8(dst, 0); return dst; }
+    while p_mem_read8(lit + i) != 0 && i < 4095 {
+        p_mem_write8(dst + i, p_mem_read8(lit + i));
+        i = i + 1;
+    }
+    p_mem_write8(dst + i, 0);
+    return dst;
+}
+
+fn je_bi_fromjson(v: i64, out: i64) -> i64 {
+    if jv_type(v) != JV_STR { return je_cannot(0, v, "is not a string: fromjson wants one" as i64); }
+    var node: i64 = jv_parse(jv_sptr(v), jv_slen(v));
+    if node < 0 {
+        var kept: i64 = je_keep(jv_why_not());
+        jv_clear();
+        je_m0();
+        je_ml(kept);
+        je_ml(" (while parsing '" as i64);
+        je_mtext(jv_sptr(v), jv_slen(v));
+        je_ml("')" as i64);
+        return je_mfail();
+    }
+    return je_attach(out, node);
+}
+
+fn je_bi_case(v: i64, out: i64, down: i64) -> i64 {
+    if jv_type(v) != JV_STR {
+        return je_cannot(0, v, "is not a string: ascii_downcase and ascii_upcase want one" as i64);
+    }
+    var sb: i64 = jv_here();
+    var i: i64 = 0;
+    var len: i64 = jv_slen(v);
+    var sp: i64 = jv_sptr(v);
+    while i < len {
+        var c: i64 = p_mem_read8(sp + i);
+        if down == 1 {
+            if c >= 65 && c <= 90 { c = c + 32; }
+        } else {
+            if c >= 97 && c <= 122 { c = c - 32; }
+        }
+        if jv_app(c) != 0 { return -1; }
+        i = i + 1;
+    }
+    return je_attach(out, je_str_from(sb));
+}
+
+fn je_bi_reverse(v: i64, out: i64) -> i64 {
+    var t: i64 = jv_type(v);
+    if t == JV_STR {
+        // (by characters: a character's bytes stay together)
+        var sb: i64 = jv_here();
+        var i: i64 = jv_slen(v);
+        var sp: i64 = jv_sptr(v);
+        while i > 0 {
+            var j: i64 = i - 1;
+            while j > 0 && (p_mem_read8(sp + j) & 0xC0) == 0x80 { j = j - 1; }
+            var k: i64 = j;
+            while k < i {
+                if jv_app(p_mem_read8(sp + k)) != 0 { return -1; }
+                k = k + 1;
+            }
+            i = j;
+        }
+        return je_attach(out, je_str_from(sb));
+    }
+    if t == JV_NULL { return je_attach(out, jv_array()); }
+    if t != JV_ARR { return je_cannot("Cannot reverse" as i64, v, 0); }
+    var r: i64 = jv_copy(v);
+    if r == 0 { return -1; }
+    var prev: i64 = 0;
+    var cur: i64 = jv_child(r);
+    var first: i64 = cur;
+    while cur != 0 {
+        var nx: i64 = jv_next(cur);
+        jv_set_next(cur, prev);
+        prev = cur;
+        cur = nx;
+    }
+    jv_set_child(r, prev);
+    jv_set_last(r, first);
+    return je_attach(out, r);
+}
+
+fn je_bi_sort(v: i64, out: i64) -> i64 {
+    if jv_type(v) != JV_ARR { return je_cannot(0, v, "cannot be sorted, as it is not an array" as i64); }
+    var c: i64 = je_sorted_copy(v);
+    if c == -1 { return -1; }
+    return je_attach(out, c);
+}
+
+fn je_bi_unique(v: i64, out: i64) -> i64 {
+    if jv_type(v) != JV_ARR { return je_cannot(0, v, "cannot be sorted, as it is not an array" as i64); }
+    var c: i64 = je_sorted_copy(v);
+    var r: i64 = jv_array();
+    if c == -1 || r == 0 { return -1; }
+    var x: i64 = jv_child(c);
+    var prev: i64 = 0;
+    while x != 0 {
+        var nx: i64 = jv_next(x);
+        if prev == 0 || jv_same(prev, x) == 0 {
+            jv_add(r, x);
+            prev = x;
+        }
+        x = nx;
+    }
+    return je_attach(out, r);
+}
+
+fn je_bi_minmax(v: i64, out: i64, ismax: i64) -> i64 {
+    if je_iterable(v) == 0 { return je_cannot("Cannot iterate over" as i64, v, 0); }
+    if jv_count(v) == 0 { return je_attach(out, je_null()); }
+    var best: i64 = je_val(v, jv_child(v));
+    var cur: i64 = jv_next(jv_child(v));
+    while cur != 0 {
+        var e: i64 = je_val(v, cur);
+        var c: i64 = jv_cmp(e, best);
+        if (ismax == 0 && c < 0) || (ismax == 1 && c > 0) { best = e; }
+        cur = jv_next(cur);
+    }
+    return je_emit(out, best);
+}
+
+// The elements of the array with what `f` answers for each, side by side:
+// an array of pairs (their first child the answers, their number a copy of
+// the element); -1 when it cannot be made
+fn je_keyed(v: i64, f: i64) -> i64 {
+    var pairs: i64 = jv_array();
+    if pairs == 0 { return -1; }
+    var e: i64 = jv_child(v);
+    while e != 0 {
+        var key: i64 = jv_array();
+        var ec: i64 = jv_copy(e);
+        var pair: i64 = jv_new(JV_PAIR);
+        if key == 0 || ec == 0 || pair == 0 { return -1; }
+        if je_eval(f, e, key) != 0 { return -1; }
+        jv_set_child(pair, key);
+        jv_set_num(pair, ec);
+        jv_add(pairs, pair);
+        e = jv_next(e);
+    }
+    return pairs;
+}
+
+// What the elements are by what `f` answers for them: 0 sorted so, 1 in
+// groups of the same answers, 2 one of each, 3 the least, 4 the most
+fn je_bi_by(kind: i64, v: i64, f: i64, out: i64) -> i64 {
+    if jv_type(v) != JV_ARR { return je_cannot(0, v, "cannot be sorted, as it is not an array" as i64); }
+    var pairs: i64 = je_keyed(v, f);
+    if pairs == -1 { return -1; }
+    var r: i64 = jv_array();
+    if r == 0 { return -1; }
+    var p: i64 = jv_child(pairs);
+    if kind == 3 || kind == 4 {
+        var best: i64 = 0;
+        while p != 0 {
+            if best == 0 {
+                best = p;
+            } else {
+                var c: i64 = jv_cmp(jv_child(p), jv_child(best));
+                if (kind == 3 && c < 0) || (kind == 4 && c > 0) { best = p; }
+            }
+            p = jv_next(p);
+        }
+        if best == 0 { return je_attach(out, je_null()); }
+        return je_attach(out, jv_num(best));
+    }
+    if je_sort_arr(pairs, 1) != 0 { return -1; }
+    p = jv_child(pairs);
+    var prevk: i64 = 0;
+    var group: i64 = 0;
+    while p != 0 {
+        var newone: i64 = 0;
+        if prevk == 0 || jv_same(prevk, jv_child(p)) == 0 { newone = 1; }
+        if kind == 0 {
+            jv_add(r, jv_num(p));
+        } else if kind == 2 {
+            if newone == 1 { jv_add(r, jv_num(p)); }
+        } else {
+            if newone == 1 {
+                group = jv_array();
+                if group == 0 { return -1; }
+                jv_add(r, group);
+            }
+            jv_add(group, jv_num(p));
+        }
+        prevk = jv_child(p);
+        p = jv_next(p);
+    }
+    return je_attach(out, r);
+}
+
+fn je_flat(src: i64, depth: i64, out: i64) -> i64 {
+    var e: i64 = jv_child(src);
+    while e != 0 {
+        if jv_type(e) == JV_ARR && depth > 0 {
+            if je_flat(e, depth - 1, out) != 0 { return -1; }
+        } else {
+            if je_emit(out, e) != 0 { return -1; }
+        }
+        e = jv_next(e);
+    }
+    return 0;
+}
+
+fn je_bi_flatten(v: i64, depth: i64, out: i64) -> i64 {
+    if jv_type(v) != JV_ARR { return je_cannot("Cannot iterate over" as i64, v, 0); }
+    var arr: i64 = jv_array();
+    if arr == 0 { return -1; }
+    if je_flat(v, depth, arr) != 0 { return -1; }
+    return je_attach(out, arr);
+}
+
+fn je_bi_abs(v: i64, out: i64) -> i64 {
+    if jv_is_num(v) == 0 { return je_cannot(0, v, "has no absolute value: fabs and abs want a number" as i64); }
+    return je_attach(out, jv_mknum(jv_type(v), je_abs(jv_num(v))));
+}
+
+fn je_bi_sqrt(v: i64, out: i64) -> i64 {
+    if jv_is_num(v) == 0 { return je_cannot(0, v, "has no square root: sqrt wants a number" as i64); }
+    var q: i64 = je_q(v);
+    if q < 0 { return je_cannot(0, v, "has no square root" as i64); }
+    return je_attach(out, je_real(je_isqrt(q * 10000)));
+}
+
+// A number raised to a whole power (by squaring): -1 when 64 bits would not
+// hold it, or the power is not a whole one (said)
+fn je_pow(x: i64, e: i64) -> i64 {
+    var neg: i64 = 0;
+    if e < 0 {
+        neg = 1;
+        e = 0 - e;
+    }
+    if jv_type(x) == JV_INT && neg == 0 {
+        var result: i64 = 1;
+        var base: i64 = jv_num(x);
+        while e > 0 {
+            if (e & 1) == 1 {
+                result = je_intmul(result, base);
+                if result == -1 { return -1; }
+                result = jv_num(result);
+            }
+            e = e >> 1;
+            if e > 0 {
+                base = je_intmul(base, base);
+                if base == -1 { return -1; }
+                base = jv_num(base);
+            }
+        }
+        return je_int(result);
+    }
+    var q: i64 = je_q(x);
+    if neg == 1 {
+        if q == 0 { return jv_fail("pow: zero has no negative power" as i64); }
+        var nq: i64 = 100000000 / je_abs(q);
+        if q < 0 { nq = 0 - nq; }
+        q = nq;
+    }
+    var r: i64 = 10000;
+    while e > 0 {
+        if (e & 1) == 1 {
+            r = je_qmul(r, q);
+            if jv_failed() == 1 { return -1; }
+        }
+        e = e >> 1;
+        if e > 0 {
+            q = je_qmul(q, q);
+            if jv_failed() == 1 { return -1; }
+        }
+    }
+    return je_real(r);
+}
+
+// The stack of the walks (in the work area)
+var jq_sp: i64 = 0;
+
+fn je_push(n: i64) -> i64 {
+    if jq_sp >= 8192 { return jv_fail("a walk has too much before it at once (8192 values)" as i64); }
+    p_mem_write64(jq_wk + JQ_STACK + jq_sp * 8, n);
+    jq_sp = jq_sp + 1;
+    return 0;
+}
+
+fn je_pop() -> i64 {
+    jq_sp = jq_sp - 1;
+    return p_mem_read64(jq_wk + JQ_STACK + jq_sp * 8);
+}
+
+// The values of `lst` (an array, or an object's pairs), pushed so that the
+// first is taken out first
+fn je_push_values(lst: i64) -> i64 {
+    var base: i64 = jq_sp;
+    var cur: i64 = jv_child(lst);
+    while cur != 0 {
+        if je_push(je_val(lst, cur)) != 0 { return -1; }
+        cur = jv_next(cur);
+    }
+    // (the other way round: the first pushed last)
+    var i: i64 = base;
+    var j: i64 = jq_sp - 1;
+    while i < j {
+        var t: i64 = p_mem_read64(jq_wk + JQ_STACK + i * 8);
+        p_mem_write64(jq_wk + JQ_STACK + i * 8, p_mem_read64(jq_wk + JQ_STACK + j * 8));
+        p_mem_write64(jq_wk + JQ_STACK + j * 8, t);
+        i = i + 1;
+        j = j - 1;
+    }
+    return 0;
+}
+
+// recurse, and recurse(f): every value, then what is in it (or what `f`
+// answers for it), depth first
+fn je_bi_recurse(v: i64, f: i64, out: i64) -> i64 {
+    jq_sp = 0;
+    if je_push(v) != 0 { return -1; }
+    while jq_sp > 0 {
+        var x: i64 = je_pop();
+        if je_emit(out, x) != 0 { return -1; }
+        if f == 0 {
+            if je_iterable(x) == 1 {
+                if je_push_values(x) != 0 { return -1; }
+            }
+        } else {
+            var s: i64 = jv_array();
+            if s == 0 { return -1; }
+            if je_eval(f, x, s) == 0 {
+                if je_push_values(s) != 0 { return -1; }
+            } else {
+                jv_clear();
+            }
+        }
+    }
+    return 0;
+}
+
+// paths, and paths(f): the path (an array) of every value in the one given
+// (of each where `f` answers true), depth first
+fn je_paths(x: i64, path: i64, f: i64, out: i64, depth: i64) -> i64 {
+    if depth > JQ_DEPTH { return jv_fail("paths: the value is nested too deep" as i64); }
+    if je_iterable(x) == 0 { return 0; }
+    var cur: i64 = jv_child(x);
+    var i: i64 = 0;
+    while cur != 0 {
+        var kn: i64 = je_int(i);
+        if jv_type(x) == JV_OBJ { kn = jv_copy(jv_child(cur)); }
+        var np: i64 = jv_array();
+        if kn == 0 || np == 0 { return -1; }
+        if path != 0 {
+            var pc: i64 = jv_child(path);
+            while pc != 0 {
+                var cp: i64 = jv_copy(pc);
+                if cp == 0 { return -1; }
+                jv_add(np, cp);
+                pc = jv_next(pc);
+            }
+        }
+        jv_add(np, kn);
+        var val: i64 = je_val(x, cur);
+        if f == 0 {
+            if je_attach(out, np) != 0 { return -1; }
+        } else {
+            var s: i64 = jv_array();
+            if s == 0 { return -1; }
+            if je_eval(f, val, s) != 0 { return -1; }
+            var o: i64 = jv_child(s);
+            while o != 0 {
+                if jv_truthy(o) == 1 {
+                    var cp: i64 = jv_copy(np);
+                    if cp == 0 { return -1; }
+                    jv_add(out, cp);
+                }
+                o = jv_next(o);
+            }
+        }
+        if je_paths(val, np, f, out, depth + 1) != 0 { return -1; }
+        cur = jv_next(cur);
+        i = i + 1;
+    }
+    return 0;
+}
+
+// walk(f): what is in a value walked first, then f asked of it. An array
+// takes every answer for what is in it; an object asks f of each value's
+// walk, and every combination is an answer
+fn je_walk(f: i64, v: i64, out: i64, depth: i64) -> i64 {
+    if depth > JQ_DEPTH { return jv_fail("walk: the value is nested too deep" as i64); }
+    var t: i64 = jv_type(v);
+    if t == JV_ARR {
+        var r: i64 = jv_array();
+        if r == 0 { return -1; }
+        var e: i64 = jv_child(v);
+        while e != 0 {
+            if je_walk(f, e, r, depth + 1) != 0 { return -1; }
+            e = jv_next(e);
+        }
+        return je_eval(f, r, out);
+    }
+    if t == JV_OBJ { return je_walk_obj(f, v, jv_child(v), jv_object(), out, depth); }
+    return je_eval(f, v, out);
+}
+
+fn je_walk_obj(f: i64, v: i64, p: i64, r: i64, out: i64, depth: i64) -> i64 {
+    if r == 0 { return -1; }
+    if p == 0 { return je_eval(f, r, out); }
+    var s: i64 = jv_array();
+    if s == 0 { return -1; }
+    if je_walk(f, jv_pair_value(p), s, depth + 1) != 0 { return -1; }
+    var o: i64 = jv_child(s);
+    while o != 0 {
+        var r2: i64 = jv_copy(r);
+        var kc: i64 = jv_copy(jv_child(p));
+        if r2 == 0 || kc == 0 { return -1; }
+        if jv_put(r2, kc, o) == 0 { return -1; }
+        if je_walk_obj(f, v, jv_next(p), r2, out, depth) != 0 { return -1; }
+        o = jv_next(o);
+    }
+    return 0;
+}
+
+// One character of UTF-8 at `sp` (`len` bytes left): its number in `cp_at`,
+// how many bytes it took; -1 when it is not UTF-8
+fn je_utf8_at(sp: i64, len: i64, cp_at: i64) -> i64 {
+    var c: i64 = p_mem_read8(sp);
+    var n: i64 = 0;
+    var cp: i64 = 0;
+    var lo: i64 = 0;
+    var hi: i64 = 0;
+    if c < 0x80 { return 1; }
+    if c >= 0xC2 && c <= 0xDF { n = 2; lo = 0x80; hi = 0x7FF; cp = c & 0x1F; }
+    else if c >= 0xE0 && c <= 0xEF { n = 3; lo = 0x800; hi = 0xFFFF; cp = c & 0x0F; }
+    else if c >= 0xF0 && c <= 0xF4 { n = 4; lo = 0x10000; hi = 0x10FFFF; cp = c & 0x07; }
+    else { return -1; }
+    if n > len { return -1; }
+    var i: i64 = 1;
+    while i < n {
+        var b: i64 = p_mem_read8(sp + i);
+        if (b & 0xC0) != 0x80 { return -1; }
+        cp = (cp << 6) | (b & 63);
+        i = i + 1;
+    }
+    if cp < lo || cp > hi { return -1; }
+    if (c == 0xE0 && p_mem_read8(sp + 1) < 0xA0) { return -1; }
+    if (c == 0xED && p_mem_read8(sp + 1) > 0x9F) { return -1; }
+    if (c == 0xF0 && p_mem_read8(sp + 1) < 0x90) { return -1; }
+    if (c == 0xF4 && p_mem_read8(sp + 1) > 0x8F) { return -1; }
+    p_mem_write64(cp_at, cp);
+    return n;
+}
+
+fn je_bi_explode(v: i64, out: i64) -> i64 {
+    if jv_type(v) != JV_STR { return je_cannot(0, v, "is not a string: explode wants one" as i64); }
+    var arr: i64 = jv_array();
+    if arr == 0 { return -1; }
+    var i: i64 = 0;
+    var len: i64 = jv_slen(v);
+    var sp: i64 = jv_sptr(v);
+    var cp_at: i64 = jq_wk + 0x34F00;
+    while i < len {
+        var n: i64 = je_utf8_at(sp + i, len - i, cp_at);
+        if n == -1 { return je_cannot(0, v, "is not UTF-8: explode wants it so" as i64); }
+        var node: i64 = je_int(p_mem_read64(cp_at));
+        if node == -1 { return -1; }
+        jv_add(arr, node);
+        i = i + n;
+    }
+    return je_attach(out, arr);
+}
+
+fn je_bi_implode(v: i64, out: i64) -> i64 {
+    if jv_type(v) != JV_ARR { return je_cannot(0, v, "is not an array: implode wants one of numbers" as i64); }
+    var sb: i64 = jv_here();
+    var e: i64 = jv_child(v);
+    while e != 0 {
+        if jv_type(e) != JV_INT { return jv_fail("implode: the input must be an array of numbers" as i64); }
+        var cp: i64 = jv_num(e);
+        if cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+            return jv_fail("implode: a number is not a character (0 to 1114111, none of the surrogates)" as i64);
+        }
+        if jv_app_utf8(cp) != 0 { return -1; }
+        e = jv_next(e);
+    }
+    return je_attach(out, je_str_from(sb));
+}
+
+fn je_bi_trim(v: i64, out: i64, how: i64) -> i64 {
+    if jv_type(v) != JV_STR { return je_cannot(0, v, "is not a string: trim, ltrim and rtrim want one" as i64); }
+    var sp: i64 = jv_sptr(v);
+    var a: i64 = 0;
+    var b: i64 = jv_slen(v);
+    if how != 2 {
+        while a < b && je_is_space(p_mem_read8(sp + a)) == 1 { a = a + 1; }
+    }
+    if how != 1 {
+        while b > a && je_is_space(p_mem_read8(sp + b - 1)) == 1 { b = b - 1; }
+    }
+    return je_attach(out, je_substr(v, a, b - a));
+}
+
+// The list of a node (a copy of it) the other way round is in je_bi_reverse;
+// here the first answer of a stream
+fn je_first_of(s: i64) -> i64 {
+    var x: i64 = jv_child(s);
+    if x != 0 { jv_set_next(x, 0); }
+    return x;
+}
+
+// The stream `s`'s answers go into `out`, `many` at most
+fn je_take(s: i64, out: i64, many: i64) -> i64 {
+    var x: i64 = jv_child(s);
+    var n: i64 = 0;
+    while x != 0 && n < many {
+        var nx: i64 = jv_next(x);
+        jv_set_next(x, 0);
+        jv_add(out, x);
+        n = n + 1;
+        x = nx;
+    }
+    return 0;
+}
+
+// ─── What a name answers ─────────────────────────────────────────────────
+
+fn je_unknown(name: i64, arity: i64) -> i64 {
+    je_m0();
+    je_mtext(jv_sptr(name), jv_slen(name));
+    je_mc(47);
+    je_mc(48 + arity);
+    je_ml(" is not in the subset of jq here" as i64);
+    return je_mfail();
+}
+
+// The type filters: values, nulls, booleans, ...
+fn je_bi_filter(v: i64, out: i64, which: i64) -> i64 {
+    var t: i64 = jv_type(v);
+    var yes: i64 = 0;
+    if which == 0 {
+        if t != JV_NULL { yes = 1; }
+    } else if which == 1 {
+        if t == JV_NULL { yes = 1; }
+    } else if which == 2 {
+        if t == JV_TRUE || t == JV_FALSE { yes = 1; }
+    } else if which == 3 {
+        if t == JV_INT || t == JV_REAL { yes = 1; }
+    } else if which == 4 {
+        if t == JV_STR { yes = 1; }
+    } else if which == 5 {
+        if t == JV_ARR { yes = 1; }
+    } else if which == 6 {
+        if t == JV_OBJ { yes = 1; }
+    } else if which == 7 {
+        if t == JV_ARR || t == JV_OBJ { yes = 1; }
+    } else {
+        if t != JV_ARR && t != JV_OBJ { yes = 1; }
+    }
+    if yes == 1 { return je_emit(out, v); }
+    return 0;
+}
+
+// range(n), range(a; b), range(a; b; step)
+fn je_bi_range(v: i64, arg: i64, arity: i64, out: i64) -> i64 {
+    var s0: i64 = jv_array();
+    var s1: i64 = jv_array();
+    var s2: i64 = jv_array();
+    if s0 == 0 || s1 == 0 || s2 == 0 { return -1; }
+    if arity == 1 {
+        if je_attach(s0, je_int(0)) != 0 { return -1; }
+        if je_eval(arg, v, s1) != 0 { return -1; }
+        if je_attach(s2, je_int(1)) != 0 { return -1; }
+    } else {
+        if je_eval(arg, v, s0) != 0 { return -1; }
+        if je_eval(je_argn(arg, 1), v, s1) != 0 { return -1; }
+        if arity == 2 {
+            if je_attach(s2, je_int(1)) != 0 { return -1; }
+        } else {
+            if je_eval(je_argn(arg, 2), v, s2) != 0 { return -1; }
+        }
+    }
+    var h: i64 = jv_child(s1);
+    while h != 0 {
+        var l: i64 = jv_child(s0);
+        while l != 0 {
+            var st: i64 = jv_child(s2);
+            var stop: i64 = 0;
+            while st != 0 && stop == 0 {
+                if jv_is_num(h) == 0 { return je_cannot(0, h, "is not a number: the bounds of a range must be numeric" as i64); }
+                if jv_is_num(l) == 0 { return je_cannot(0, l, "is not a number: the bounds of a range must be numeric" as i64); }
+                if jv_is_num(st) == 0 { return je_cannot(0, st, "is not a number: the bounds of a range must be numeric" as i64); }
+                if je_q(st) == 0 { return jv_fail("range: the step is zero" as i64); }
+                var allint: i64 = 1;
+                if jv_type(h) != JV_INT || jv_type(l) != JV_INT || jv_type(st) != JV_INT { allint = 0; }
+                if allint == 1 {
+                    var x: i64 = jv_num(l);
+                    var sq: i64 = jv_num(st);
+                    var go: i64 = 1;
+                    while go == 1 {
+                        go = 0;
+                        var inside: i64 = 0;
+                        if sq > 0 && x < jv_num(h) { inside = 1; }
+                        if sq < 0 && x > jv_num(h) { inside = 1; }
+                        if inside == 1 {
+                            var node: i64 = je_int(x);
+                            if node == -1 { return -1; }
+                            if je_attach(out, node) != 0 { return -1; }
+                            // (the next one, if 64 bits hold it)
+                            if (sq > 0 && x > JV_MAX - sq) || (sq < 0 && x < (0 - JV_MAX) - sq) { return je_toobig(); }
+                            x = x + sq;
+                            go = 1;
+                        }
+                    }
+                } else {
+                    var xq: i64 = je_q(l);
+                    var hq: i64 = je_q(h);
+                    var sq: i64 = je_q(st);
+                    var go: i64 = 1;
+                    while go == 1 {
+                        go = 0;
+                        var inside: i64 = 0;
+                        if sq > 0 && xq < hq { inside = 1; }
+                        if sq < 0 && xq > hq { inside = 1; }
+                        if inside == 1 {
+                            var node: i64 = je_real(xq);
+                            if node == -1 { return -1; }
+                            if je_attach(out, node) != 0 { return -1; }
+                            if xq > JV_REALMAX * 2 || xq < 0 - JV_REALMAX * 2 { return je_toobig(); }
+                            xq = xq + sq;
+                            go = 1;
+                        }
+                    }
+                }
+                st = jv_next(st);
+            }
+            l = jv_next(l);
+        }
+        h = jv_next(h);
+    }
+    return 0;
+}
+
+// A function by its name: its answers for `v` go into `out`. 0, or -1
+fn je_builtin(name: i64, arg: i64, arity: i64, v: i64, out: i64) -> i64 {
+    var s: i64 = 0;
+    var t: i64 = 0;
+    var x: i64 = 0;
+    var y: i64 = 0;
+    var r: i64 = 0;
+    if arity == 0 {
+        if je_is(name, "empty" as i64, 5) == 1 { return 0; }
+        if je_is(name, "length" as i64, 6) == 1 { return je_bi_length(v, out); }
+        if je_is(name, "keys" as i64, 4) == 1 { return je_bi_keys(v, out, 1); }
+        if je_is(name, "keys_unsorted" as i64, 13) == 1 { return je_bi_keys(v, out, 0); }
+        if je_is(name, "type" as i64, 4) == 1 { return je_attach(out, jv_mklit(jv_tname(v))); }
+        if je_is(name, "not" as i64, 3) == 1 { return je_attach(out, je_not(v)); }
+        if je_is(name, "add" as i64, 3) == 1 { return je_bi_add(v, out); }
+        if je_is(name, "any" as i64, 3) == 1 { return je_bi_anyall(v, 0, out, 0); }
+        if je_is(name, "all" as i64, 3) == 1 { return je_bi_anyall(v, 0, out, 1); }
+        if je_is(name, "first" as i64, 5) == 1 {
+            r = je_index(v, je_int(0));
+            if r == -1 { return -1; }
+            return je_emit(out, r);
+        }
+        if je_is(name, "last" as i64, 4) == 1 {
+            r = je_index(v, je_int(-1));
+            if r == -1 { return -1; }
+            return je_emit(out, r);
+        }
+        if je_is(name, "to_entries" as i64, 9) == 1 { return je_bi_to_entries(v, out); }
+        if je_is(name, "tostring" as i64, 8) == 1 { return je_bi_tostring(v, out); }
+        if je_is(name, "tojson" as i64, 6) == 1 { return je_attach(out, je_json_str(v)); }
+        if je_is(name, "tonumber" as i64, 8) == 1 { return je_bi_tonumber(v, out); }
+        if je_is(name, "fromjson" as i64, 8) == 1 { return je_bi_fromjson(v, out); }
+        if je_is(name, "ascii_downcase" as i64, 14) == 1 { return je_bi_case(v, out, 1); }
+        if je_is(name, "ascii_upcase" as i64, 12) == 1 { return je_bi_case(v, out, 0); }
+        if je_is(name, "reverse" as i64, 7) == 1 { return je_bi_reverse(v, out); }
+        if je_is(name, "sort" as i64, 4) == 1 { return je_bi_sort(v, out); }
+        if je_is(name, "unique" as i64, 6) == 1 { return je_bi_unique(v, out); }
+        if je_is(name, "min" as i64, 3) == 1 { return je_bi_minmax(v, out, 0); }
+        if je_is(name, "max" as i64, 3) == 1 { return je_bi_minmax(v, out, 1); }
+        if je_is(name, "flatten" as i64, 7) == 1 { return je_bi_flatten(v, 2000000000, out); }
+        if je_is(name, "floor" as i64, 5) == 1 { return je_attach(out, je_rounded(1, v)); }
+        if je_is(name, "ceil" as i64, 4) == 1 { return je_attach(out, je_rounded(2, v)); }
+        if je_is(name, "round" as i64, 5) == 1 { return je_attach(out, je_rounded(0, v)); }
+        if je_is(name, "fabs" as i64, 4) == 1 { return je_bi_abs(v, out); }
+        if je_is(name, "abs" as i64, 3) == 1 { return je_bi_abs(v, out); }
+        if je_is(name, "sqrt" as i64, 4) == 1 { return je_bi_sqrt(v, out); }
+        if je_is(name, "recurse" as i64, 7) == 1 { return je_bi_recurse(v, 0, out); }
+        if je_is(name, "paths" as i64, 5) == 1 { return je_paths(v, 0, 0, out, 0); }
+        if je_is(name, "explode" as i64, 7) == 1 { return je_bi_explode(v, out); }
+        if je_is(name, "implode" as i64, 7) == 1 { return je_bi_implode(v, out); }
+        if je_is(name, "trim" as i64, 4) == 1 { return je_bi_trim(v, out, 3); }
+        if je_is(name, "ltrim" as i64, 5) == 1 { return je_bi_trim(v, out, 1); }
+        if je_is(name, "rtrim" as i64, 5) == 1 { return je_bi_trim(v, out, 2); }
+        if je_is(name, "toarray" as i64, 7) == 1 {
+            if jv_type(v) == JV_ARR { return je_emit(out, v); }
+            var arr: i64 = jv_array();
+            if arr == 0 { return -1; }
+            if je_emit(arr, v) != 0 { return -1; }
+            return je_attach(out, arr);
+        }
+        if je_is(name, "values" as i64, 6) == 1 { return je_bi_filter(v, out, 0); }
+        if je_is(name, "nulls" as i64, 5) == 1 { return je_bi_filter(v, out, 1); }
+        if je_is(name, "booleans" as i64, 8) == 1 { return je_bi_filter(v, out, 2); }
+        if je_is(name, "numbers" as i64, 7) == 1 { return je_bi_filter(v, out, 3); }
+        if je_is(name, "strings" as i64, 7) == 1 { return je_bi_filter(v, out, 4); }
+        if je_is(name, "arrays" as i64, 6) == 1 { return je_bi_filter(v, out, 5); }
+        if je_is(name, "objects" as i64, 7) == 1 { return je_bi_filter(v, out, 6); }
+        if je_is(name, "iterables" as i64, 9) == 1 { return je_bi_filter(v, out, 7); }
+        if je_is(name, "scalars" as i64, 7) == 1 { return je_bi_filter(v, out, 8); }
+        if je_is(name, "error" as i64, 5) == 1 {
+            je_m0();
+            je_mj(v);
+            return je_mfail();
+        }
+        return je_unknown(name, arity);
+    }
+    // The rest take what their arguments answer, one by one
+    if je_is(name, "select" as i64, 6) == 1 {
+        s = jv_array();
+        if s == 0 { return -1; }
+        if je_eval(arg, v, s) != 0 { return -1; }
+        x = jv_child(s);
+        while x != 0 {
+            if jv_truthy(x) == 1 {
+                if je_emit(out, v) != 0 { return -1; }
+            }
+            x = jv_next(x);
+        }
+        return 0;
+    }
+    if je_is(name, "map" as i64, 3) == 1 {
+        if jv_type(v) != JV_ARR { return je_cannot("Cannot iterate over" as i64, v, 0); }
+        var arr: i64 = jv_array();
+        if arr == 0 { return -1; }
+        x = jv_child(v);
+        while x != 0 {
+            if je_eval(arg, x, arr) != 0 { return -1; }
+            x = jv_next(x);
+        }
+        return je_attach(out, arr);
+    }
+    if je_is(name, "map_values" as i64, 11) == 1 {
+        t = jv_type(v);
+        if t == JV_ARR {
+            var arr: i64 = jv_array();
+            if arr == 0 { return -1; }
+            x = jv_child(v);
+            while x != 0 {
+                s = jv_array();
+                if s == 0 { return -1; }
+                if je_eval(arg, x, s) != 0 { return -1; }
+                if jv_count(s) > 0 {
+                    if je_attach(arr, je_first_of(s)) != 0 { return -1; }
+                }
+                x = jv_next(x);
+            }
+            return je_attach(out, arr);
+        }
+        if t != JV_OBJ { return je_cannot("Cannot iterate over" as i64, v, 0); }
+        var obj: i64 = jv_object();
+        if obj == 0 { return -1; }
+        x = jv_child(v);
+        while x != 0 {
+            s = jv_array();
+            if s == 0 { return -1; }
+            if je_eval(arg, jv_pair_value(x), s) != 0 { return -1; }
+            if jv_count(s) > 0 {
+                var kc: i64 = jv_copy(jv_child(x));
+                if kc == 0 { return -1; }
+                if jv_put(obj, kc, je_first_of(s)) == 0 { return -1; }
+            }
+            x = jv_next(x);
+        }
+        return je_attach(out, obj);
+    }
+    if je_is(name, "any" as i64, 3) == 1 { return je_bi_anyall(v, arg, out, 0); }
+    if je_is(name, "all" as i64, 3) == 1 { return je_bi_anyall(v, arg, out, 1); }
+    if je_is(name, "range" as i64, 5) == 1 { return je_bi_range(v, arg, arity, out); }
+    if je_is(name, "with_entries" as i64, 12) == 1 {
+        if jv_type(v) != JV_OBJ { return je_cannot("Cannot iterate over" as i64, v, 0); }
+        var entries: i64 = jv_array();
+        var mapped: i64 = jv_array();
+        if entries == 0 || mapped == 0 { return -1; }
+        if je_bi_to_entries(v, entries) != 0 { return -1; }
+        x = jv_child(entries);
+        x = jv_child(x);
+        while x != 0 {
+            if je_eval(arg, x, mapped) != 0 { return -1; }
+            x = jv_next(x);
+        }
+        var obj: i64 = je_from_entries(mapped);
+        if obj == -1 { return -1; }
+        return je_attach(out, obj);
+    }
+    if je_is(name, "sort_by" as i64, 7) == 1 { return je_bi_by(0, v, arg, out); }
+    if je_is(name, "group_by" as i64, 8) == 1 { return je_bi_by(1, v, arg, out); }
+    if je_is(name, "unique_by" as i64, 9) == 1 { return je_bi_by(2, v, arg, out); }
+    if je_is(name, "min_by" as i64, 6) == 1 { return je_bi_by(3, v, arg, out); }
+    if je_is(name, "max_by" as i64, 6) == 1 { return je_bi_by(4, v, arg, out); }
+    if je_is(name, "recurse" as i64, 7) == 1 { return je_bi_recurse(v, arg, out); }
+    if je_is(name, "paths" as i64, 5) == 1 { return je_paths(v, 0, arg, out, 0); }
+    if je_is(name, "walk" as i64, 4) == 1 { return je_walk(arg, v, out, 0); }
+    if je_is(name, "del" as i64, 3) == 1 { return je_bi_del(arg, v, out); }
+    if arity == 2 && je_is(name, "pow" as i64, 3) == 1 { return je_bi_pow(v, arg, out); }
+    if arity == 2 && je_is(name, "limit" as i64, 5) == 1 { return je_bi_limit(v, arg, out); }
+    // One argument, each of its answers dealt with the same way
+    s = jv_array();
+    if s == 0 { return -1; }
+    if je_eval(arg, v, s) != 0 { return -1; }
+    x = jv_child(s);
+    if je_is(name, "has" as i64, 3) == 1 {
+        while x != 0 {
+            t = jv_type(v);
+            if t == JV_OBJ && jv_type(x) == JV_STR {
+                if jv_find(v, x) != 0 { r = je_bool(1); } else { r = je_bool(0); }
+            } else if t == JV_ARR && jv_is_num(x) == 1 {
+                var i: i64 = je_whole(x);
+                if i < -1000000000 || i > 1000000000 { i = -1; }
+                if i < 0 { i = i + jv_count(v); }
+                r = je_bool(0);
+                if i >= 0 && i < jv_count(v) { r = je_bool(1); }
+            } else {
+                return je_key_mismatch(v, x);
+            }
+            if je_attach(out, r) != 0 { return -1; }
+            x = jv_next(x);
+        }
+        return 0;
+    }
+    if je_is(name, "first" as i64, 5) == 1 {
+        var f: i64 = je_first_of(s);
+        if f == 0 { return 0; }
+        return je_attach(out, f);
+    }
+    if je_is(name, "last" as i64, 4) == 1 {
+        var l: i64 = jv_last(s);
+        if l == 0 { return 0; }
+        jv_set_next(l, 0);
+        return je_attach(out, l);
+    }
+    if je_is(name, "error" as i64, 5) == 1 {
+        je_m0();
+        if jv_type(x) == JV_STR { je_mtext(jv_sptr(x), jv_slen(x)); } else { je_mj(x); }
+        return je_mfail();
+    }
+    if je_is(name, "startswith" as i64, 10) == 1 || je_is(name, "endswith" as i64, 8) == 1 {
+        if jv_type(v) != JV_STR { return je_cannot(0, v, "is not a string: startswith() and endswith() require string inputs" as i64); }
+        var isend: i64 = 0;
+        if je_is(name, "endswith" as i64, 8) == 1 { isend = 1; }
+        while x != 0 {
+            if jv_type(x) != JV_STR { return je_cannot(0, x, "is not a string: startswith() and endswith() require string inputs" as i64); }
+            if isend == 0 { r = je_bool(je_has_prefix(v, x)); } else { r = je_bool(je_has_suffix(v, x)); }
+            if je_attach(out, r) != 0 { return -1; }
+            x = jv_next(x);
+        }
+        return 0;
+    }
+    if je_is(name, "ltrimstr" as i64, 8) == 1 || je_is(name, "rtrimstr" as i64, 8) == 1 {
+        var isright: i64 = 0;
+        if je_is(name, "rtrimstr" as i64, 8) == 1 { isright = 1; }
+        while x != 0 {
+            if jv_type(v) != JV_STR || jv_type(x) != JV_STR || jv_slen(x) == 0 {
+                if je_emit(out, v) != 0 { return -1; }
+            } else {
+                if isright == 0 {
+                    if je_has_prefix(v, x) == 1 {
+                        r = je_substr(v, jv_slen(x), jv_slen(v) - jv_slen(x));
+                    } else {
+                        r = jv_copy(v);
+                    }
+                } else {
+                    if je_has_suffix(v, x) == 1 {
+                        r = je_substr(v, 0, jv_slen(v) - jv_slen(x));
+                    } else {
+                        r = jv_copy(v);
+                    }
+                }
+                if r == 0 { return -1; }
+                jv_add(out, r);
+            }
+            x = jv_next(x);
+        }
+        return 0;
+    }
+    if je_is(name, "join" as i64, 4) == 1 {
+        while x != 0 {
+            if jv_type(x) != JV_STR { return je_cannot(0, x, "is not a string: join wants one as its separator" as i64); }
+            if jv_type(v) != JV_ARR { return je_cannot("Cannot iterate over" as i64, v, 0); }
+            var sb: i64 = jv_here();
+            var e: i64 = jv_child(v);
+            var first: i64 = 1;
+            while e != 0 {
+                if first == 0 {
+                    if je_app_str(x) != 0 { return -1; }
+                }
+                first = 0;
+                t = jv_type(e);
+                if t == JV_STR || t == JV_INT || t == JV_REAL {
+                    if je_scalar_text(e) != 0 { return -1; }
+                } else if t != JV_NULL {
+                    return je_cannot("Cannot join with" as i64, e, 0);
+                }
+                e = jv_next(e);
+            }
+            r = je_str_from(sb);
+            if je_attach(out, r) != 0 { return -1; }
+            x = jv_next(x);
+        }
+        return 0;
+    }
+    if je_is(name, "split" as i64, 5) == 1 {
+        while x != 0 {
+            if jv_type(v) != JV_STR { return je_cannot(0, v, "is not a string: split input must be a string" as i64); }
+            if jv_type(x) != JV_STR { return je_cannot(0, x, "is not a string: split input and separator must be strings" as i64); }
+            if jv_slen(x) == 0 { return jv_fail("split input and separator must not be empty" as i64); }
+            r = je_split_text(jv_sptr(v), jv_slen(v), jv_sptr(x), jv_slen(x));
+            if r == -1 { return -1; }
+            if je_attach(out, r) != 0 { return -1; }
+            x = jv_next(x);
+        }
+        return 0;
+    }
+    if je_is(name, "flatten" as i64, 7) == 1 {
+        while x != 0 {
+            if jv_is_num(x) == 0 { return je_cannot(0, x, "is not a number: flatten wants a depth" as i64); }
+            if je_bi_flatten(v, je_whole(x), out) != 0 { return -1; }
+            x = jv_next(x);
+        }
+        return 0;
+    }
+    if je_is(name, "getpath" as i64, 7) == 1 {
+        while x != 0 {
+            if jv_type(x) != JV_ARR { return jv_fail("Path must be specified as an array" as i64); }
+            var cur: i64 = v;
+            var k: i64 = jv_child(x);
+            var lost: i64 = 0;
+            while k != 0 && lost == 0 {
+                var tk: i64 = jv_type(k);
+                var tc: i64 = jv_type(cur);
+                var fits: i64 = 0;
+                if tk == JV_STR && (tc == JV_OBJ || tc == JV_NULL) { fits = 1; }
+                if jv_is_num(k) == 1 && (tc == JV_ARR || tc == JV_NULL) { fits = 1; }
+                if fits == 1 {
+                    cur = je_index(cur, k);
+                    if cur == -1 { return -1; }
+                } else {
+                    lost = 1;
+                }
+                k = jv_next(k);
+            }
+            if lost == 1 { cur = je_null(); }
+            if je_emit(out, cur) != 0 { return -1; }
+            x = jv_next(x);
+        }
+        return 0;
+    }
+    return je_unknown(name, arity);
+}
+
+// has(): the key is of a kind the value cannot have
+fn je_key_mismatch(v: i64, k: i64) -> i64 {
+    je_m0();
+    je_ml("Cannot check whether " as i64);
+    je_ml(jv_tname(v));
+    je_ml(" has a " as i64);
+    je_ml(jv_tname(k));
+    je_ml(" key" as i64);
+    return je_mfail();
+}
+
+// del(.name), del(.[n]): the value without it
+fn je_bi_del(arg: i64, v: i64, out: i64) -> i64 {
+    if jqx_op(arg) != JQA_INDEX || jqx_a(arg) == 0 || jqx_op(jqx_a(arg)) != JQA_IDENTITY ||
+       jqx_op(jqx_b(arg)) != JQA_LIT {
+        return jv_fail("del: only .name or .[n] is in the subset" as i64);
+    }
+    var k: i64 = jqx_a(jqx_b(arg));
+    var t: i64 = jv_type(v);
+    var r: i64 = 0;
+    if t == JV_OBJ && jv_type(k) == JV_STR {
+        r = jv_object();
+        if r == 0 { return -1; }
+        var p: i64 = jv_child(v);
+        while p != 0 {
+            if jv_same(jv_child(p), k) == 0 {
+                var kc: i64 = jv_copy(jv_child(p));
+                var vc: i64 = jv_copy(jv_pair_value(p));
+                if kc == 0 || vc == 0 { return -1; }
+                if jv_put(r, kc, vc) == 0 { return -1; }
+            }
+            p = jv_next(p);
+        }
+        return je_attach(out, r);
+    }
+    if t == JV_ARR && jv_is_num(k) == 1 {
+        var i: i64 = je_whole(k);
+        if i < -1000000000 || i > 1000000000 { i = -1; }
+        if i < 0 { i = i + jv_count(v); }
+        r = jv_array();
+        if r == 0 { return -1; }
+        var e: i64 = jv_child(v);
+        var n: i64 = 0;
+        while e != 0 {
+            if n != i {
+                if je_emit(r, e) != 0 { return -1; }
+            }
+            n = n + 1;
+            e = jv_next(e);
+        }
+        return je_attach(out, r);
+    }
+    return je_emit(out, v);
+}
+
+// pow(a; b)
+fn je_bi_pow(v: i64, arg: i64, out: i64) -> i64 {
+    var sa: i64 = jv_array();
+    var sb: i64 = jv_array();
+    if sa == 0 || sb == 0 { return -1; }
+    if je_eval(je_argn(arg, 1), v, sb) != 0 { return -1; }
+    if je_eval(arg, v, sa) != 0 { return -1; }
+    var y: i64 = jv_child(sb);
+    while y != 0 {
+        var x: i64 = jv_child(sa);
+        while x != 0 {
+            if jv_is_num(x) == 0 { return je_cannot(0, x, "is not a number: pow wants numbers" as i64); }
+            if jv_type(y) != JV_INT {
+                return je_cannot(0, y, "is not an integer: pow wants a whole exponent here, as four decimals are kept" as i64);
+            }
+            var e: i64 = jv_num(y);
+            if e > 100000 || e < -100000 { return jv_fail("pow: the exponent is more than 100000 from zero" as i64); }
+            var g: i64 = je_pow(x, e);
+            if g == -1 { return -1; }
+            if je_attach(out, g) != 0 { return -1; }
+            x = jv_next(x);
+        }
+        y = jv_next(y);
+    }
+    return 0;
+}
+
+// limit(n; f)
+fn je_bi_limit(v: i64, arg: i64, out: i64) -> i64 {
+    var sn: i64 = jv_array();
+    if sn == 0 { return -1; }
+    if je_eval(arg, v, sn) != 0 { return -1; }
+    var n: i64 = jv_child(sn);
+    while n != 0 {
+        if jv_is_num(n) == 0 { return je_cannot(0, n, "is not a number: limit wants a count" as i64); }
+        var many: i64 = je_whole(n);
+        if many > 0 {
+            var s: i64 = jv_array();
+            if s == 0 { return -1; }
+            if je_eval(je_argn(arg, 1), v, s) != 0 { return -1; }
+            if je_take(s, out, many) != 0 { return -1; }
+        }
+        n = jv_next(n);
+    }
+    return 0;
+}
+
+// ─── The command ─────────────────────────────────────────────────────────
+
+fn jq_pages_for(bytes: i64) -> i64 {
+    return (bytes + 4095) / 4096;
+}
+
+fn jq_release(buf: i64, pages: i64) -> void {
+    var k: i64 = 0;
+    while k < pages {
+        vm_free_page(buf + k * 4096);
+        k = k + 1;
+    }
+}
+
+// A file into pages of the pool: where, and its size at `out_size`; 0 when
+// it is not there, is empty, or more than a command here reads
+fn jq_load(name: i64, len: i64, out_size: i64) -> i64 {
+    user_lock = 1;
+    var k: i64 = fs_lookup(name, len);
+    user_lock = 0;
+    if k == FS_NONE { return 0; }
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    var sz: i64 = p_mem_read64(LM_FS_SIZE);
+    if sz <= 0 || sz > JQ_FMAX { return 0; }
+    var pages: i64 = jq_pages_for(sz);
+    var buf: i64 = vm_alloc_pages(pages);
+    if buf == 0 { return 0; }
+    user_lock = 1;
+    var got: i64 = fs_read_at(k, ref, sz, 0, buf, sz);
+    user_lock = 0;
+    if got <= 0 {
+        jq_release(buf, pages);
+        return 0;
+    }
+    p_mem_write64(out_size, got);
+    return buf;
+}
+
+// The text read as a value by what kind it is ('j', 'y' or 't'): its node,
+// or -1 (said)
+fn jq_parse_input(kind: i64, text: i64, len: i64) -> i64 {
+    if kind == 121 { return yv_parse(text, len); }
+    if kind == 116 { return tv_parse(text, len); }
+    return jv_parse(text, len);
+}
+
+// An answer said: the value as JSON (on several lines, indented, when
+// `pretty`; a string as it is when `raw`)
+fn je_print(v: i64, raw: i64, pretty: i64) -> void {
+    if raw == 1 && jv_type(v) == JV_STR {
+        con_putn(jv_sptr(v), jv_slen(v));
+        con_putc(10);
+        return;
+    }
+    var len: i64 = jv_format(v, pretty, 0, jq_wk + JQ_OUT, 0);
+    var buf: i64 = jq_wk + JQ_OUT;
+    var pages: i64 = 0;
+    if len >= 8192 {
+        pages = jq_pages_for(len + 1);
+        buf = vm_alloc_pages(pages);
+        if buf == 0 {
+            con_puts("jq: out of memory for one answer\n");
+            return;
+        }
+    }
+    jv_format(v, pretty, 0, buf, len);
+    con_putn(buf, len);
+    con_putc(10);
+    if pages > 0 { jq_release(buf, pages); }
+}
+
+// "jq: error: " and what went wrong
+fn je_say_error() -> void {
+    con_puts("jq: error: ");
+    con_putz(jv_why_not());
+    con_putc(10);
+}
+
+fn jq_copy(src: i64, dst: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(dst + i, p_mem_read8(src + i));
+        i = i + 1;
+    }
+}
+
+// The next word of the command line from `at` (one in quotes is one, the
+// quotes left out): where it starts and how long it is are written at
+// `outs`; the place after it is answered
+fn jq_word(at: i64, lim: i64, outs: i64) -> i64 {
+    while at < lim && p_mem_read8(INPUT_BUF_ADDR + at) == 32 { at = at + 1; }
+    p_mem_write64(outs, at);
+    p_mem_write64(outs + 8, 0);
+    if at >= lim { return at; }
+    var c: i64 = p_mem_read8(INPUT_BUF_ADDR + at);
+    var e: i64 = 0;
+    if c == 39 || c == 34 {
+        e = at + 1;
+        while e < lim && p_mem_read8(INPUT_BUF_ADDR + e) != c { e = e + 1; }
+        p_mem_write64(outs, at + 1);
+        p_mem_write64(outs + 8, e - at - 1);
+        if e < lim { e = e + 1; }
+        return e;
+    }
+    e = at;
+    while e < lim && p_mem_read8(INPUT_BUF_ADDR + e) != 32 { e = e + 1; }
+    p_mem_write64(outs + 8, e - at);
+    return e;
+}
+
+fn jq_word_is(s: i64, l: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while i < l {
+        if p_mem_read8(lit + i) == 0 { return 0; }
+        if p_mem_read8(INPUT_BUF_ADDR + s + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    if p_mem_read8(lit + i) == 0 { return 1; }
+    return 0;
+}
+
+fn jq_usage() -> void {
+    con_puts("usage: jq [-r] [-p] [-y|-t] '<query>' [file]      (-r: strings as they are; -p: indented; -y: YAML, -t: TOML)\n");
+    con_puts("       jq -f <query file> [-r] [-p] [-y|-t] [file]\n");
+    con_puts("       jq test [cases file]\n");
+    con_puts("       (the shell takes | and ; for its own: write @ and :: in a query typed here, or keep it in a file)\n");
+}
+
+// What the choices of a case are (letters at `addr`): raw, pretty and kind
+fn jq_options(addr: i64, len: i64, out: i64) -> void {
+    var i: i64 = 0;
+    p_mem_write64(out, 0);
+    p_mem_write64(out + 8, 0);
+    p_mem_write64(out + 16, 106);
+    while i < len {
+        var c: i64 = p_mem_read8(addr + i);
+        if c == 114 { p_mem_write64(out, 1); }
+        if c == 112 { p_mem_write64(out + 8, 1); }
+        if c == 121 { p_mem_write64(out + 16, 121); }
+        if c == 116 { p_mem_write64(out + 16, 116); }
+        i = i + 1;
+    }
+}
+
+// One case: what must come out (`want`, `wlen` bytes) is compared with what
+// comes out. 1 when it is the same; 0 when not (said)
+fn jq_compare(gbuf: i64, gp: i64, want: i64, wlen: i64) -> i64 {
+    if gp != wlen { return 0; }
+    var i: i64 = 0;
+    while i < gp {
+        if p_mem_read8(gbuf + i) != p_mem_read8(want + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn je_fail_text_out(gbuf: i64, gp_at: i64) -> void {
+    // (what went wrong, after a !)
+    var at: i64 = p_mem_read64(gp_at);
+    var why: i64 = jv_why_not();
+    var i: i64 = 0;
+    while at < 130000 && p_mem_read8(why + i) != 0 {
+        p_mem_write8(gbuf + at, p_mem_read8(why + i));
+        at = at + 1;
+        i = i + 1;
+    }
+    p_mem_write64(gp_at, at);
+}
+
+// A case of the file (`f`: its four fields' places and lengths, in the file
+// at `buf`): what comes out is put together at `gbuf` (room: `gmax`) and
+// compared with what must come out. 1 when it is the same; 0 when not (said)
+fn jq_case(f: i64, buf: i64, gbuf: i64, gmax: i64) -> i64 {
+    var ql: i64 = p_mem_read64(f + 24);
+    var ins: i64 = p_mem_read64(f + 32);
+    var inl: i64 = p_mem_read64(f + 40);
+    var ws: i64 = p_mem_read64(f + 48);
+    var wl: i64 = p_mem_read64(f + 56);
+    var tmp: i64 = jq_wk + 0x34000;
+    if ql == 0 || ql > JQ_QMAX || inl >= JQ_FMAX || wl >= gmax { return 0; }
+    jq_options(buf + p_mem_read64(f), p_mem_read64(f + 8), tmp + 64);
+    var raw: i64 = p_mem_read64(tmp + 64);
+    var pretty: i64 = p_mem_read64(tmp + 72);
+    var kind: i64 = p_mem_read64(tmp + 80);
+    if jv_init() != 0 {
+        con_puts("jq test: out of memory\n");
+        return 0;
+    }
+    jq_copy(buf + p_mem_read64(f + 16), jq_wk + JQ_QUERY, ql);
+    p_mem_write8(jq_wk + JQ_QUERY + ql, 0);
+    jqx_q = jq_wk + JQ_QUERY;
+    var gp: i64 = 0;
+    p_mem_write64(tmp + 96, 0);
+    var ast: i64 = jqx_parse();
+    if ast == 0 {
+        p_mem_write8(gbuf, 33);
+        p_mem_write64(tmp + 96, 1);
+        je_fail_text_out(gbuf, tmp + 96);
+    } else {
+        var text: i64 = 0;
+        var tlen: i64 = 0;
+        var ipages: i64 = 0;
+        var lsz_at: i64 = jq_wk + 0x34F80;
+        if inl > 1 && p_mem_read8(buf + ins) == 64 {
+            text = jq_load(buf + ins + 1, inl - 1, lsz_at);
+            if text != 0 { tlen = p_mem_read64(lsz_at); }
+        } else if inl > 0 {
+            ipages = jq_pages_for(inl + 1);
+            text = vm_alloc_pages(ipages);
+            if text != 0 {
+                var i: i64 = 0;
+                while i < inl {
+                    var c: i64 = p_mem_read8(buf + ins + i);
+                    if c == 0x1C { c = 10; }
+                    p_mem_write8(text + i, c);
+                    i = i + 1;
+                }
+                tlen = inl;
+            }
+        }
+        var root: i64 = -1;
+        if text == 0 && inl > 0 {
+            con_puts("   the input of the case is not there\n");
+        } else {
+            root = jq_parse_input(kind, text, tlen);
+            if ipages > 0 { jq_release(text, ipages); }
+            if ipages == 0 && text != 0 { jq_release(text, jq_pages_for(tlen)); }
+        }
+        if root == -1 {
+            p_mem_write8(gbuf, 33);
+            p_mem_write64(tmp + 96, 1);
+            if jv_failed() == 1 { je_fail_text_out(gbuf, tmp + 96); }
+        } else {
+            var outs: i64 = jv_array();
+            var bad: i64 = -1;
+            if outs != 0 { bad = je_eval(ast, root, outs); }
+            if bad != 0 {
+                p_mem_write8(gbuf, 33);
+                p_mem_write64(tmp + 96, 1);
+                if jv_failed() == 1 { je_fail_text_out(gbuf, tmp + 96); }
+            } else {
+                var o: i64 = jv_child(outs);
+                while o != 0 && p_mem_read64(tmp + 96) < gmax {
+                    var at: i64 = p_mem_read64(tmp + 96);
+                    if at > 0 {
+                        p_mem_write8(gbuf + at, 0x1E);
+                        at = at + 1;
+                    }
+                    var n: i64 = jv_format(o, pretty, raw, gbuf + at, gmax - at);
+                    at = at + n;
+                    p_mem_write64(tmp + 96, at);
+                    o = jv_next(o);
+                }
+            }
+        }
+    }
+    gp = p_mem_read64(tmp + 96);
+    // (what must come out has its line's ends as 0x1C: the walks' stack is
+    // free here, and holds it a moment)
+    var wbuf: i64 = jq_wk + JQ_STACK;
+    var wp: i64 = 0;
+    var wi: i64 = 0;
+    while wi < wl && wp < 65000 {
+        var c: i64 = p_mem_read8(buf + ws + wi);
+        if c == 0x1C { c = 10; }
+        p_mem_write8(wbuf + wp, c);
+        wp = wp + 1;
+        wi = wi + 1;
+    }
+    if wl == 2 && p_mem_read8(buf + ws) == 33 && p_mem_read8(buf + ws + 1) == 42 && gp > 0 {
+        // ("!*": an error, any error: said by a reader that is not this one's twin)
+        if p_mem_read8(gbuf) == 33 { return 1; }
+    }
+    if jq_compare(gbuf, gp, wbuf, wp) == 1 { return 1; }
+    con_puts("   got:  ");
+    con_putn(gbuf, gp);
+    con_putc(10);
+    con_puts("   want: ");
+    con_putn(wbuf, wp);
+    con_putc(10);
+    return 0;
+}
+
+// jq test [cases]: every case of the file (one to a line: its choices, the
+// query, the input, or @ and a file's name, and what must come out, apart
+// by 0x1F; several answers apart by 0x1E; a line's end inside a field by
+// 0x1C; what must be an error starts with !; a line that starts with # is
+// not a case). scripts/tests/jqcases.py writes the file
+fn jq_test(name: i64, len: i64) -> void {
+    var tmp: i64 = jq_wk + 0x34000;
+    var buf: i64 = jq_load(name, len, tmp + 112);
+    if buf == 0 {
+        con_puts("jq test: cannot read the cases file (");
+        con_putn(name, len);
+        con_puts(")\n");
+        return;
+    }
+    var size: i64 = p_mem_read64(tmp + 112);
+    var gpages: i64 = 32;
+    var gbuf: i64 = vm_alloc_pages(gpages);
+    if gbuf == 0 {
+        con_puts("jq test: out of memory\n");
+        jq_release(buf, jq_pages_for(size));
+        return;
+    }
+    var pos: i64 = 0;
+    var no: i64 = 0;
+    var good: i64 = 0;
+    while pos < size {
+        var e: i64 = pos;
+        while e < size && p_mem_read8(buf + e) != 10 { e = e + 1; }
+        if e > pos + 3 && p_mem_read8(buf + pos) != 35 {
+            no = no + 1;
+            var nf: i64 = 0;
+            var fs: i64 = pos;
+            var i: i64 = pos;
+            while i <= e {
+                if i == e || p_mem_read8(buf + i) == 0x1F {
+                    if nf < 4 {
+                        p_mem_write64(tmp + nf * 16, fs);
+                        p_mem_write64(tmp + nf * 16 + 8, i - fs);
+                    }
+                    nf = nf + 1;
+                    fs = i + 1;
+                }
+                i = i + 1;
+            }
+            var ok: i64 = 0;
+            if nf == 4 { ok = jq_case(tmp, buf, gbuf, gpages * 4096 - 16); }
+            if ok == 1 {
+                good = good + 1;
+            } else {
+                con_puts("FAIL ");
+                print_dec(no);
+                con_puts(": ");
+                con_putn(buf + p_mem_read64(tmp + 16), p_mem_read64(tmp + 24));
+                con_putc(10);
+                if nf != 4 { con_puts("   the case has not four fields\n"); }
+            }
+        }
+        pos = e + 1;
+    }
+    con_puts("jq test: ");
+    print_dec(good);
+    con_puts(" of ");
+    print_dec(no);
+    con_puts(" cases pass\n");
+    jq_release(gbuf, gpages);
+    jq_release(buf, jq_pages_for(size));
+}
+
+// jq [-r] [-p] [-y|-t] '<query>' [file]; jq -f <query file> ...; jq test
+pub fn cmd_jq(input_len: i64) -> void {
+    con_putc(10);
+    if jq_wk == 0 {
+        jq_wk = vm_alloc_pages(JQ_PAGES);
+        if jq_wk == 0 { con_puts("jq: out of memory\n"); return; }
+    }
+    var tmp: i64 = jq_wk + 0x34000;
+    var p: i64 = 2;
+    var raw: i64 = 0;
+    var pretty: i64 = 0;
+    var kind: i64 = 106;
+    var test: i64 = 0;
+    var qfile: i64 = 0;
+    var qs: i64 = 0;
+    var ql: i64 = 0;
+    var fpos: i64 = 0;
+    var flen: i64 = 0;
+    var cpos: i64 = 0;
+    var clen: i64 = 0;
+    var bad: i64 = 0;
+    var go: i64 = 1;
+    while go == 1 {
+        p = jq_word(p, input_len, tmp);
+        var s: i64 = p_mem_read64(tmp);
+        var l: i64 = p_mem_read64(tmp + 8);
+        if l == 0 {
+            go = 0;
+        } else if qfile == 2 {
+            qs = s;
+            ql = l;
+            qfile = 1;
+        } else if p_mem_read8(INPUT_BUF_ADDR + s) == 45 && l > 1 && ql == 0 && test == 0 {
+            var i: i64 = 1;
+            while i < l {
+                var c: i64 = p_mem_read8(INPUT_BUF_ADDR + s + i);
+                if c == 114 { raw = 1; }
+                else if c == 112 { pretty = 1; }
+                else if c == 121 { kind = 121; }
+                else if c == 116 { kind = 116; }
+                else if c == 102 { qfile = 2; }
+                else { bad = 1; }
+                i = i + 1;
+            }
+        } else if test == 1 && clen == 0 {
+            cpos = s;
+            clen = l;
+        } else if ql == 0 && l == 4 && jq_word_is(s, l, "test" as i64) == 1 {
+            test = 1;
+        } else if ql == 0 {
+            qs = s;
+            ql = l;
+        } else if flen == 0 {
+            fpos = s;
+            flen = l;
+        } else {
+            bad = 1;
+        }
+        if bad == 1 { go = 0; }
+    }
+    if bad == 1 {
+        jq_usage();
+        return;
+    }
+    if test == 1 {
+        if clen == 0 {
+            cpos = 0;
+            clen = 0;
+        }
+        jq_test(cpos, clen);
+        return;
+    }
+    if ql == 0 || flen == 0 {
+        jq_usage();
+        return;
+    }
+    if jv_init() != 0 {
+        con_puts("jq: out of memory\n");
+        return;
+    }
+    // The query: said on the line, or in a file
+    var qtext: i64 = INPUT_BUF_ADDR + qs;
+    var qn: i64 = ql;
+    if qfile == 1 {
+        qtext = jq_load(qs, ql, tmp);
+        if qtext == 0 {
+            con_puts("jq: cannot read the query file\n");
+            return;
+        }
+        qn = p_mem_read64(tmp);
+    }
+    if qn > JQ_QMAX { qn = JQ_QMAX; }
+    jq_copy(qtext, jq_wk + JQ_QUERY, qn);
+    p_mem_write8(jq_wk + JQ_QUERY + qn, 0);
+    if qfile == 1 { jq_release(qtext, jq_pages_for(p_mem_read64(tmp))); }
+    jqx_q = jq_wk + JQ_QUERY;
+    var ast: i64 = jqx_parse();
+    if ast == 0 {
+        je_say_error();
+        return;
+    }
+    // The input
+    var text: i64 = jq_load(fpos, flen, tmp);
+    if text == 0 {
+        con_puts("jq: cannot read the file (");
+        con_putn(INPUT_BUF_ADDR + fpos, flen);
+        con_puts(")\n");
+        return;
+    }
+    var root: i64 = jq_parse_input(kind, text, p_mem_read64(tmp));
+    jq_release(text, jq_pages_for(p_mem_read64(tmp)));
+    if root == -1 {
+        je_say_error();
+        return;
+    }
+    var outs: i64 = jv_array();
+    if outs == 0 {
+        con_puts("jq: out of memory\n");
+        return;
+    }
+    if je_eval(ast, root, outs) != 0 {
+        je_say_error();
+        return;
+    }
+    var o: i64 = jv_child(outs);
+    while o != 0 {
+        je_print(o, raw, pretty);
+        o = jv_next(o);
+    }
+}

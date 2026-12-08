@@ -1,0 +1,467 @@
+// mailclient.fd — SMTP over TLS (implicit TLS & STARTTLS) and IMAP over TLS
+// Commands:
+//   smtps <host> <port> <from> <to> <file> [user] [pass]
+//   imap  <host> <port> <user> <pass> <list|select|fetch|save> [arg1] [arg2]
+
+use console;
+use layout;
+use memory;
+use fs;
+use tcpstream;
+use netproto;
+use tlsclient;
+use socksproxy;
+
+const MC_INBUF: i64 = 0x80000;
+const MC_SCRATCH: i64 = LM_MC_SCRATCH; // the 32 KB region layout.fd gives it (LM_MC_SCRATCH)
+const MC_LINE: i64 = LM_MC_SCRATCH;    // 1024 B line buffer
+const MC_TX: i64 = LM_MC_SCRATCH + 0x400;      // 1024 B command buffer
+const MC_B64: i64 = LM_MC_SCRATCH + 0x800;     // 512 B base64 buffer
+const MC_RAW: i64 = LM_MC_SCRATCH + 0xA00;     // 512 B raw auth buffer
+const MC_DATA: i64 = LM_MC_SCRATCH + 0xC00;    // 16384 B message data buffer
+const MC_DATA_MAX: i64 = 16384;
+
+fn mc_wstart(pos: i64, len: i64) -> i64 {
+    var i: i64 = pos;
+    while i < len && p_mem_read8(MC_INBUF + i) == 32 { i = i + 1; }
+    return i;
+}
+
+fn mc_wlen(pos: i64, len: i64) -> i64 {
+    var i: i64 = pos;
+    while i < len && p_mem_read8(MC_INBUF + i) != 32 { i = i + 1; }
+    return i - pos;
+}
+
+fn mc_parse_dec(addr: i64, len: i64) -> i64 {
+    if len <= 0 { return -1; }
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(addr + i);
+        if c < 48 || c > 57 { return -1; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn mc_eq(a: i64, alen: i64, s: i64, slen: i64) -> i64 {
+    if alen != slen { return 0; }
+    var i: i64 = 0;
+    while i < alen {
+        if p_mem_read8(a + i) != p_mem_read8(s + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn mc_starts(a: i64, alen: i64, s: i64, slen: i64) -> i64 {
+    if alen < slen { return 0; }
+    var i: i64 = 0;
+    while i < slen {
+        if p_mem_read8(a + i) != p_mem_read8(s + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn mc_copy(src: i64, dst: i64, n: i64) -> i64 {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(dst + i, p_mem_read8(src + i));
+        i = i + 1;
+    }
+    return n;
+}
+
+fn mc_b64_char(v: i64) -> i64 {
+    if v < 26 { return 65 + v; }
+    if v < 52 { return 97 + (v - 26); }
+    if v < 62 { return 48 + (v - 52); }
+    if v == 62 { return 43; }
+    return 47;
+}
+
+fn mc_b64_encode(src: i64, slen: i64, dst: i64) -> i64 {
+    var i: i64 = 0;
+    var o: i64 = 0;
+    while i < slen {
+        var b0: i64 = p_mem_read8(src + i);
+        var b1: i64 = 0;
+        var b2: i64 = 0;
+        if i + 1 < slen { b1 = p_mem_read8(src + i + 1); }
+        if i + 2 < slen { b2 = p_mem_read8(src + i + 2); }
+        var t: i64 = (b0 << 16) | (b1 << 8) | b2;
+        p_mem_write8(dst + o, mc_b64_char((t >> 18) & 63));
+        p_mem_write8(dst + o + 1, mc_b64_char((t >> 12) & 63));
+        if i + 1 < slen {
+            p_mem_write8(dst + o + 2, mc_b64_char((t >> 6) & 63));
+        } else {
+            p_mem_write8(dst + o + 2, 61);
+        }
+        if i + 2 < slen {
+            p_mem_write8(dst + o + 3, mc_b64_char(t & 63));
+        } else {
+            p_mem_write8(dst + o + 3, 61);
+        }
+        i = i + 3;
+        o = o + 4;
+    }
+    return o;
+}
+
+// Read an SMTP response (may be multi-line "250-..." ending with "250 ...").
+// If use_tls == 1 reads from TLS; else from plain TCP socket sid.
+// Returns the 3-digit code, or -1 on error.
+fn mc_smtp_resp(use_tls: i64, sid: i64) -> i64 {
+    while 1 == 1 {
+        var n: i64 = 0;
+        if use_tls == 1 {
+            n = tls_read_line(MC_LINE, 1000);
+        } else {
+            n = ts_read_line(sid, MC_LINE, 1000, 15000);
+        }
+        if n < 3 { return -1; }
+        var d0: i64 = p_mem_read8(MC_LINE);
+        var d1: i64 = p_mem_read8(MC_LINE + 1);
+        var d2: i64 = p_mem_read8(MC_LINE + 2);
+        if d0 < 48 || d0 > 57 || d1 < 48 || d1 > 57 || d2 < 48 || d2 > 57 { return -1; }
+        var code: i64 = (d0 - 48) * 100 + (d1 - 48) * 10 + (d2 - 48);
+        if n == 3 || p_mem_read8(MC_LINE + 3) != 45 {
+            return code;
+        }
+    }
+    return -1;
+}
+
+fn mc_smtp_send(use_tls: i64, sid: i64, buf: i64, len: i64) -> i64 {
+    if use_tls == 1 {
+        return tls_send(buf, len);
+    }
+    var r: i64 = ts_send(sid, buf, len);
+    if r < 0 { return -1; }
+    return 0;
+}
+
+// smtps <host> <port> <from> <to> <file> [user] [pass]
+pub fn cmd_smtps(input_len: i64) -> void {
+    var s1: i64 = mc_wstart(5, input_len);
+    var l1: i64 = mc_wlen(s1, input_len);
+    var s2: i64 = mc_wstart(s1 + l1, input_len);
+    var l2: i64 = mc_wlen(s2, input_len);
+    var s3: i64 = mc_wstart(s2 + l2, input_len);
+    var l3: i64 = mc_wlen(s3, input_len);
+    var s4: i64 = mc_wstart(s3 + l3, input_len);
+    var l4: i64 = mc_wlen(s4, input_len);
+    var s5: i64 = mc_wstart(s4 + l4, input_len);
+    var l5: i64 = mc_wlen(s5, input_len);
+    var s6: i64 = mc_wstart(s5 + l5, input_len);
+    var l6: i64 = mc_wlen(s6, input_len);
+    var s7: i64 = mc_wstart(s6 + l6, input_len);
+    var l7: i64 = mc_wlen(s7, input_len);
+
+    if l1 == 0 || l2 == 0 || l3 == 0 || l4 == 0 || l5 == 0 {
+        con_puts("usage: smtps <host> <port> <from> <to> <file> [user] [pass]\n");
+        return;
+    }
+    var port: i64 = mc_parse_dec(MC_INBUF + s2, l2);
+    if port < 1 || port > 65535 {
+        con_puts("smtps: bad port\n");
+        return;
+    }
+
+    var flen: i64 = fs_read(MC_INBUF + s5, l5, MC_DATA, MC_DATA_MAX);
+    if flen < 0 {
+        con_puts("smtps: cannot read file\n");
+        return;
+    }
+
+    var use_tls: i64 = 1;
+    var sid: i64 = -1;
+    if port == 587 || port == 4651 {
+        // STARTTLS on port 587 (or test port 4651)
+        use_tls = 0;
+        var ip: i64 = ts_parse_ip(MC_INBUF + s1, l1);
+        if ip < 0 && sp_on() == 0 {
+            ip = np_resolve(MC_INBUF + s1, l1);
+            if ip < 0 {
+                con_puts("smtps: cannot resolve host\n");
+                return;
+            }
+        }
+        sid = sp_connect(MC_INBUF + s1, l1, ip, port);
+        if sid < 0 {
+            con_puts("smtps: connection failed\n");
+            return;
+        }
+        if mc_smtp_resp(0, sid) != 220 {
+            con_puts("smtps: bad greeting\n");
+            ts_close(sid);
+            return;
+        }
+        var eh: i64 = "EHLO fides.local\r\n" as i64;
+        mc_smtp_send(0, sid, eh, 18);
+        if mc_smtp_resp(0, sid) != 250 {
+            con_puts("smtps: EHLO failed\n");
+            ts_close(sid);
+            return;
+        }
+        var stcmd: i64 = "STARTTLS\r\n" as i64;
+        mc_smtp_send(0, sid, stcmd, 10);
+        if mc_smtp_resp(0, sid) != 220 {
+            con_puts("smtps: STARTTLS refused\n");
+            ts_close(sid);
+            return;
+        }
+        if tls_starttls(sid, MC_INBUF + s1, l1, ip, port) != 0 {
+            con_puts("smtps: TLS upgrade failed: ");
+            tls_say_err();
+            ts_close(sid);
+            return;
+        }
+        use_tls = 1;
+    } else {
+        // Implicit TLS (465 or custom TLS port)
+        if tls_open(MC_INBUF + s1, l1, 0, port) != 0 {
+            con_puts("smtps: TLS connect failed: ");
+            tls_say_err();
+            return;
+        }
+        if mc_smtp_resp(1, -1) != 220 {
+            con_puts("smtps: bad TLS greeting\n");
+            tls_close_session();
+            return;
+        }
+    }
+
+    // EHLO over TLS
+    var eh2: i64 = "EHLO fides.local\r\n" as i64;
+    if mc_smtp_send(1, -1, eh2, 18) != 0 || mc_smtp_resp(1, -1) != 250 {
+        con_puts("smtps: EHLO over TLS failed\n");
+        tls_close_session();
+        return;
+    }
+
+    // Optional AUTH PLAIN
+    if l6 > 0 && l7 > 0 {
+        var rlen: i64 = 0;
+        p_mem_write8(MC_RAW + rlen, 0); rlen = rlen + 1;
+        rlen = rlen + mc_copy(MC_INBUF + s6, MC_RAW + rlen, l6);
+        p_mem_write8(MC_RAW + rlen, 0); rlen = rlen + 1;
+        rlen = rlen + mc_copy(MC_INBUF + s7, MC_RAW + rlen, l7);
+        var blen: i64 = mc_b64_encode(MC_RAW, rlen, MC_B64);
+        var o: i64 = 0;
+        o = o + mc_copy("AUTH PLAIN " as i64, MC_TX + o, 11);
+        o = o + mc_copy(MC_B64, MC_TX + o, blen);
+        p_mem_write8(MC_TX + o, 13); o = o + 1;
+        p_mem_write8(MC_TX + o, 10); o = o + 1;
+        if mc_smtp_send(1, -1, MC_TX, o) != 0 || mc_smtp_resp(1, -1) != 235 {
+            con_puts("smtps: AUTH PLAIN failed\n");
+            tls_close_session();
+            return;
+        }
+    }
+
+    // MAIL FROM
+    var o: i64 = 0;
+    o = o + mc_copy("MAIL FROM:<" as i64, MC_TX + o, 11);
+    o = o + mc_copy(MC_INBUF + s3, MC_TX + o, l3);
+    o = o + mc_copy(">\r\n" as i64, MC_TX + o, 3);
+    if mc_smtp_send(1, -1, MC_TX, o) != 0 || mc_smtp_resp(1, -1) != 250 {
+        con_puts("smtps: MAIL FROM rejected\n");
+        tls_close_session();
+        return;
+    }
+
+    // RCPT TO
+    o = 0;
+    o = o + mc_copy("RCPT TO:<" as i64, MC_TX + o, 9);
+    o = o + mc_copy(MC_INBUF + s4, MC_TX + o, l4);
+    o = o + mc_copy(">\r\n" as i64, MC_TX + o, 3);
+    if mc_smtp_send(1, -1, MC_TX, o) != 0 || mc_smtp_resp(1, -1) != 250 {
+        con_puts("smtps: RCPT TO rejected\n");
+        tls_close_session();
+        return;
+    }
+
+    // DATA
+    if mc_smtp_send(1, -1, "DATA\r\n" as i64, 6) != 0 || mc_smtp_resp(1, -1) != 354 {
+        con_puts("smtps: DATA rejected\n");
+        tls_close_session();
+        return;
+    }
+    if flen > 0 {
+        if mc_smtp_send(1, -1, MC_DATA, flen) != 0 {
+            con_puts("smtps: send body failed\n");
+            tls_close_session();
+            return;
+        }
+    }
+    if mc_smtp_send(1, -1, "\r\n.\r\n" as i64, 5) != 0 || mc_smtp_resp(1, -1) != 250 {
+        con_puts("smtps: message rejected\n");
+        tls_close_session();
+        return;
+    }
+
+    mc_smtp_send(1, -1, "QUIT\r\n" as i64, 6);
+    mc_smtp_resp(1, -1);
+    tls_close_session();
+    con_puts("smtps: sent ");
+    print_dec(flen);
+    con_puts(" bytes over TLS\n");
+}
+
+// Read IMAP lines until tagged response `tag` ("A1 ", "A2 ", etc.).
+// Prints untagged lines if `show == 1`. Returns 0 if OK, -1 if NO/BAD/error.
+fn mc_imap_wait(tag: i64, tlen: i64, show: i64) -> i64 {
+    while 1 == 1 {
+        var n: i64 = tls_read_line(MC_LINE, 1000);
+        if n < 0 { return -1; }
+        if mc_starts(MC_LINE, n, tag, tlen) == 1 {
+            if mc_starts(MC_LINE + tlen, n - tlen, "OK" as i64, 2) == 1 { return 0; }
+            con_puts("imap: ");
+            con_putn(MC_LINE, n);
+            con_putc(10);
+            return -1;
+        }
+        if show == 1 {
+            con_putn(MC_LINE, n);
+            con_putc(10);
+        }
+    }
+    return -1;
+}
+
+// imap <host> <port> <user> <pass> <list|select|fetch|save> [arg1] [arg2] [arg3]
+pub fn cmd_imap(input_len: i64) -> void {
+    var s1: i64 = mc_wstart(4, input_len);
+    var l1: i64 = mc_wlen(s1, input_len);
+    var s2: i64 = mc_wstart(s1 + l1, input_len);
+    var l2: i64 = mc_wlen(s2, input_len);
+    var s3: i64 = mc_wstart(s2 + l2, input_len);
+    var l3: i64 = mc_wlen(s3, input_len);
+    var s4: i64 = mc_wstart(s3 + l3, input_len);
+    var l4: i64 = mc_wlen(s4, input_len);
+    var s5: i64 = mc_wstart(s4 + l4, input_len);
+    var l5: i64 = mc_wlen(s5, input_len);
+    var s6: i64 = mc_wstart(s5 + l5, input_len);
+    var l6: i64 = mc_wlen(s6, input_len);
+    var s7: i64 = mc_wstart(s6 + l6, input_len);
+    var l7: i64 = mc_wlen(s7, input_len);
+    var s8: i64 = mc_wstart(s7 + l7, input_len);
+    var l8: i64 = mc_wlen(s8, input_len);
+
+    if l1 == 0 || l2 == 0 || l3 == 0 || l4 == 0 || l5 == 0 {
+        con_puts("usage: imap <host> <port> <user> <pass> <list|select|fetch|save> [box] [num] [file]\n");
+        return;
+    }
+    var port: i64 = mc_parse_dec(MC_INBUF + s2, l2);
+    if port < 1 || port > 65535 {
+        con_puts("imap: bad port\n");
+        return;
+    }
+
+    if tls_open(MC_INBUF + s1, l1, 0, port) != 0 {
+        con_puts("imap: TLS connect failed: ");
+        tls_say_err();
+        return;
+    }
+    // Greeting: * OK ...
+    var gn: i64 = tls_read_line(MC_LINE, 1000);
+    if gn < 4 || mc_starts(MC_LINE, gn, "* OK" as i64, 4) == 0 {
+        con_puts("imap: bad greeting\n");
+        tls_close_session();
+        return;
+    }
+
+    // A1 LOGIN user pass
+    var o: i64 = 0;
+    o = o + mc_copy("A1 LOGIN " as i64, MC_TX + o, 9);
+    o = o + mc_copy(MC_INBUF + s3, MC_TX + o, l3);
+    p_mem_write8(MC_TX + o, 32); o = o + 1;
+    o = o + mc_copy(MC_INBUF + s4, MC_TX + o, l4);
+    p_mem_write8(MC_TX + o, 13); o = o + 1;
+    p_mem_write8(MC_TX + o, 10); o = o + 1;
+    if tls_send(MC_TX, o) != 0 || mc_imap_wait("A1 " as i64, 3, 0) != 0 {
+        con_puts("imap: login failed\n");
+        tls_close_session();
+        return;
+    }
+
+    if mc_eq(MC_INBUF + s5, l5, "list" as i64, 4) == 1 {
+        tls_send("A2 LIST \"\" \"*\"\r\n" as i64, 16);
+        mc_imap_wait("A2 " as i64, 3, 1);
+    } else if mc_eq(MC_INBUF + s5, l5, "select" as i64, 6) == 1 {
+        if l6 == 0 {
+            con_puts("imap: select needs <mailbox>\n");
+        } else {
+            o = 0;
+            o = o + mc_copy("A2 SELECT " as i64, MC_TX + o, 10);
+            o = o + mc_copy(MC_INBUF + s6, MC_TX + o, l6);
+            p_mem_write8(MC_TX + o, 13); o = o + 1;
+            p_mem_write8(MC_TX + o, 10); o = o + 1;
+            tls_send(MC_TX, o);
+            mc_imap_wait("A2 " as i64, 3, 1);
+        }
+    } else if mc_eq(MC_INBUF + s5, l5, "fetch" as i64, 5) == 1 || mc_eq(MC_INBUF + s5, l5, "save" as i64, 4) == 1 {
+        var do_save: i64 = mc_eq(MC_INBUF + s5, l5, "save" as i64, 4);
+        if l6 == 0 || l7 == 0 || (do_save == 1 && l8 == 0) {
+            con_puts("imap: fetch/save needs <box> <num> [file]\n");
+        } else {
+            o = 0;
+            o = o + mc_copy("A2 SELECT " as i64, MC_TX + o, 10);
+            o = o + mc_copy(MC_INBUF + s6, MC_TX + o, l6);
+            p_mem_write8(MC_TX + o, 13); o = o + 1;
+            p_mem_write8(MC_TX + o, 10); o = o + 1;
+            if tls_send(MC_TX, o) == 0 && mc_imap_wait("A2 " as i64, 3, 0) == 0 {
+                o = 0;
+                o = o + mc_copy("A3 FETCH " as i64, MC_TX + o, 9);
+                o = o + mc_copy(MC_INBUF + s7, MC_TX + o, l7);
+                o = o + mc_copy(" (BODY[])\r\n" as i64, MC_TX + o, 11);
+                tls_send(MC_TX, o);
+                // Collect body lines until A3 OK
+                var dlen: i64 = 0;
+                var in_body: i64 = 0;
+                while 1 == 1 {
+                    var ln: i64 = tls_read_line(MC_LINE, 1000);
+                    if ln < 0 { break; }
+                    if mc_starts(MC_LINE, ln, "A3 " as i64, 3) == 1 { break; }
+                    if in_body == 0 && mc_starts(MC_LINE, ln, "* " as i64, 2) == 1 {
+                        in_body = 1;
+                        continue;
+                    }
+                    if in_body == 1 {
+                        if ln == 1 && p_mem_read8(MC_LINE) == 41 {
+                            in_body = 0;
+                            continue;
+                        }
+                        if dlen + ln + 1 <= MC_DATA_MAX {
+                            dlen = dlen + mc_copy(MC_LINE, MC_DATA + dlen, ln);
+                            p_mem_write8(MC_DATA + dlen, 10);
+                            dlen = dlen + 1;
+                        }
+                    }
+                }
+                if do_save == 1 {
+                    var wr: i64 = fs_write_file(MC_INBUF + s8, l8, MC_DATA, dlen);
+                    if wr >= 0 {
+                        con_puts("imap: saved ");
+                        print_dec(dlen);
+                        con_puts(" bytes\n");
+                    } else {
+                        con_puts("imap: save failed\n");
+                    }
+                } else {
+                    con_putn(MC_DATA, dlen);
+                }
+            }
+        }
+    } else {
+        con_puts("imap: unknown action (list|select|fetch|save)\n");
+    }
+
+    tls_send("A9 LOGOUT\r\n" as i64, 11);
+    mc_imap_wait("A9 " as i64, 3, 0);
+    tls_close_session();
+}

@@ -1,0 +1,651 @@
+// kernel/torrent.fd — BitTorrent client (Roadmap 96)
+//
+// Command:
+//   torrent <file.torrent> [out_file]
+//
+// What it does with a .torrent of one file: parses the bencoded metadata
+// (announce, info), takes the SHA-1 of the info dictionary as the info_hash,
+// asks the HTTP tracker for peers (in its compact form), speaks the peer wire
+// protocol with the first peer that answers (handshake, interested, unchoke,
+// requests of 16 KB blocks), verifies the SHA-1 of each piece as it is
+// complete and writes it at once to the file: any size the volume holds, a
+// piece of 2 MB at the most held in memory.
+//
+// What it does not: several files in one torrent, a UDP tracker, magnet
+// links, seeding (nothing is uploaded, nothing is listened for), encryption,
+// DHT or PEX, a download resumed half way, or a bad piece asked of another
+// peer (the download is given up).
+
+module torrent;
+
+use console;
+use layout;
+use crypt;
+use secops;
+use tcpstream;
+use netproto;
+use socksproxy;
+use fs;
+use vm;
+use outf;
+
+const BT_INBUF: i64 = 0x80000;
+// The buffers of the 32 KB region layout.fd gives BitTorrent
+const BT_TX: i64 = LM_BT_SCRATCH;               // 2048 B: a message sent, a header read
+const BT_RX: i64 = LM_BT_SCRATCH + 0x800;       // 2048 B: the tracker's answer; then requests on their way and what is skipped
+const BT_INFOH: i64 = LM_BT_SCRATCH + 0x1000;   // 20 B: the info_hash
+const BT_HASH: i64 = LM_BT_SCRATCH + 0x1020;    // 20 B: the SHA-1 of a piece
+const BT_HS: i64 = LM_BT_SCRATCH + 0x1040;      // 68 B: the handshake
+const BT_GOT: i64 = LM_BT_SCRATCH + 0x1080;     // 128 B: a mark for each block of the piece coming
+const BT_BLOCK: i64 = 16384;                    // what one request asks for (every peer takes it)
+const BT_PIECE_MAX: i64 = 2097152;              // 128 blocks
+const BT_META_MAX: i64 = 262144;                // the .torrent file
+const BT_BATCH: i64 = 60;                       // requests sent in one write (1020 bytes of BT_RX)
+
+// Pages of the pool, given back when the command ends: the .torrent file,
+// and the piece coming
+var bt_meta: i64 = 0;
+var bt_meta_pages: i64 = 0;
+var bt_piece: i64 = 0;
+var bt_piece_pages: i64 = 0;
+var bt_choked: i64 = 1;         // the peer lets us ask (0) or not (1)
+var bt_batch: i64 = 0;          // requests waiting in BT_RX to go together
+
+fn bt_be32(p: i64) -> i64 {
+    return (p_mem_read8(p) << 24) | (p_mem_read8(p + 1) << 16) | (p_mem_read8(p + 2) << 8) | p_mem_read8(p + 3);
+}
+
+fn bt_put32(p: i64, v: i64) -> void {
+    p_mem_write8(p, (v >> 24) & 0xFF);
+    p_mem_write8(p + 1, (v >> 16) & 0xFF);
+    p_mem_write8(p + 2, (v >> 8) & 0xFF);
+    p_mem_write8(p + 3, v & 0xFF);
+}
+
+fn bt_wstart(pos: i64, len: i64) -> i64 {
+    var i: i64 = pos;
+    while i < len && p_mem_read8(BT_INBUF + i) == 32 { i = i + 1; }
+    return i;
+}
+
+fn bt_wlen(pos: i64, len: i64) -> i64 {
+    var i: i64 = pos;
+    while i < len && p_mem_read8(BT_INBUF + i) != 32 { i = i + 1; }
+    return i - pos;
+}
+
+fn bt_hex_char(v: i64) -> i64 {
+    if v < 10 { return 48 + v; }
+    return 65 + (v - 10);
+}
+
+// Find a bencoded key (e.g. "8:announce" or "4:info") in [buf, buf+len).
+// Returns the offset just after the key, or -1.
+fn bt_find_key(buf: i64, len: i64, key: i64, klen: i64) -> i64 {
+    var i: i64 = 0;
+    while i + klen <= len {
+        if cr_eq_n(buf + i, key, klen) == 1 { return i + klen; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// A bencoded byte string at buf+pos: where its bytes start (after the
+// colon), their number at out_len; -1 when it is not one
+fn bt_bstr(buf: i64, len: i64, pos: i64, out_len: i64) -> i64 {
+    var n: i64 = 0;
+    var i: i64 = pos;
+    while i < len {
+        var c: i64 = p_mem_read8(buf + i);
+        if c == 58 {
+            if i == pos { return -1; }
+            p_mem_write64(out_len, n);
+            return i + 1;
+        }
+        if c < 48 || c > 57 { return -1; }
+        n = n * 10 + (c - 48);
+        i = i + 1;
+    }
+    return -1;
+}
+
+// A bencoded integer "i<num>e" at buf+pos, or -1
+fn bt_bint(buf: i64, len: i64, pos: i64) -> i64 {
+    if pos < 0 || pos >= len || p_mem_read8(buf + pos) != 105 { return -1; }
+    var i: i64 = pos + 1;
+    var v: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(buf + i);
+        if c == 101 { return v; }
+        if c < 48 || c > 57 { return -1; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return -1;
+}
+
+// The end of a bencoded value starting at buf+pos (the offset after it), or -1
+fn bt_bend(buf: i64, len: i64, pos: i64) -> i64 {
+    if pos < 0 || pos >= len { return -1; }
+    var c: i64 = p_mem_read8(buf + pos);
+    if c == 105 {
+        var i: i64 = pos + 1;
+        while i < len && p_mem_read8(buf + i) != 101 { i = i + 1; }
+        if i >= len { return -1; }
+        return i + 1;
+    }
+    if c == 108 || c == 100 {
+        var i: i64 = pos + 1;
+        while i < len && p_mem_read8(buf + i) != 101 {
+            i = bt_bend(buf, len, i);
+            if i < 0 { return -1; }
+        }
+        if i >= len { return -1; }
+        return i + 1;
+    }
+    if c >= 48 && c <= 57 {
+        var sl: i64 = 0;
+        var i: i64 = pos;
+        while i < len && p_mem_read8(buf + i) != 58 {
+            sl = sl * 10 + (p_mem_read8(buf + i) - 48);
+            i = i + 1;
+        }
+        if i >= len { return -1; }
+        if i + 1 + sl > len { return -1; }
+        return i + 1 + sl;
+    }
+    return -1;
+}
+
+// `n` bytes off the stream, into BT_RX + 1024 in pieces: 0, or -1
+fn bt_skip(sid: i64, n: i64) -> i64 {
+    var at: i64 = 0;
+    while at < n {
+        var take: i64 = n - at;
+        if take > 1024 { take = 1024; }
+        if ts_read_exact(sid, BT_RX + 1024, take, 30000) != take { return -1; }
+        at = at + take;
+    }
+    return 0;
+}
+
+// The pages of a buffer of the pool given back
+fn bt_release(buf: i64, pages: i64) -> void {
+    var k: i64 = 0;
+    while k < pages {
+        vm_free_page(buf + k * 4096);
+        k = k + 1;
+    }
+}
+
+fn bt_release_all() -> void {
+    if bt_meta != 0 {
+        bt_release(bt_meta, bt_meta_pages);
+        bt_meta = 0;
+    }
+    if bt_piece != 0 {
+        bt_release(bt_piece, bt_piece_pages);
+        bt_piece = 0;
+    }
+}
+
+// A request for a block, to go with others (a write waits for its
+// acknowledgment, and a peer acknowledges late). 0, or -1
+fn bt_req_add(sid: i64, idx: i64, bstart: i64, blen: i64) -> i64 {
+    var o: i64 = bt_batch * 17;
+    bt_put32(BT_RX + o, 13);
+    p_mem_write8(BT_RX + o + 4, 6);
+    bt_put32(BT_RX + o + 5, idx);
+    bt_put32(BT_RX + o + 9, bstart);
+    bt_put32(BT_RX + o + 13, blen);
+    bt_batch = bt_batch + 1;
+    if bt_batch >= BT_BATCH { return bt_req_flush(sid); }
+    return 0;
+}
+
+fn bt_req_flush(sid: i64) -> i64 {
+    if bt_batch == 0 { return 0; }
+    var n: i64 = bt_batch * 17;
+    bt_batch = 0;
+    if ts_send(sid, BT_RX, n) < 0 { return -1; }
+    return 0;
+}
+
+// The handshake with a peer: the protocol's 68 bytes each way, and the
+// info_hash must be the same. 0, or -1
+fn bt_handshake(psid: i64) -> i64 {
+    p_mem_write8(BT_HS, 19);
+    cr_copy("BitTorrent protocol" as i64, BT_HS + 1, 19);
+    cr_zero(BT_HS + 20, 8);
+    cr_copy(BT_INFOH, BT_HS + 28, 20);
+    cr_copy("-FD0001-123456789012" as i64, BT_HS + 48, 20);
+    if ts_send(psid, BT_HS, 68) < 0 { return -1; }
+    if ts_read_exact(psid, BT_HS, 68, 10000) != 68 { return -1; }
+    if p_mem_read8(BT_HS) != 19 { return -1; }
+    if cr_eq_n(BT_HS + 28, BT_INFOH, 20) == 0 { return -1; }
+    return 0;
+}
+
+// A decimal number at `p`: how many characters it took
+fn bt_put_dec(p: i64, v: i64) -> i64 {
+    var w: i64 = v;
+    var digits: i64 = 1;
+    var t: i64 = v;
+    while t >= 10 {
+        t = t / 10;
+        digits = digits + 1;
+    }
+    var i: i64 = digits;
+    while i > 0 {
+        i = i - 1;
+        p_mem_write8(p + i, 48 + (w % 10));
+        w = w / 10;
+    }
+    return digits;
+}
+
+// An address as text
+fn bt_say_ip(ip: i64) -> void {
+    var shift: i64 = 24;
+    while shift >= 0 {
+        print_dec((ip >> shift) & 255);
+        if shift > 0 { con_putc(46); }
+        shift = shift - 8;
+    }
+}
+
+// The download: the .torrent file named (`tnlen` bytes at `tname`), the file
+// it goes to (`out_len` bytes at `out`, or none there: the torrent's own
+// name). 0 when all of it is written; -1, with the reason said
+fn bt_download(tname: i64, tnlen: i64, out0: i64, out_len0: i64) -> i64 {
+    var out: i64 = out0;
+    var out_len: i64 = out_len0;
+    var kind: i64 = fs_lookup(tname, tnlen);
+    if kind == FS_NONE { con_puts("torrent: cannot read the .torrent file\n"); return -1; }
+    var mlen: i64 = p_mem_read64(LM_FS_SIZE);
+    if mlen <= 0 || mlen > BT_META_MAX {
+        con_puts("torrent: the .torrent file is empty, or more than 256 KB\n");
+        return -1;
+    }
+    bt_meta_pages = (mlen + 4095) / 4096;
+    bt_meta = vm_alloc_pages(bt_meta_pages);
+    if bt_meta == 0 { con_puts("torrent: out of memory\n"); return -1; }
+    fs_read_at(kind, p_mem_read64(LM_FS_REF), mlen, 0, bt_meta, mlen);
+
+    // 1. The announce URL
+    var apos: i64 = bt_find_key(bt_meta, mlen, "8:announce" as i64, 10);
+    if apos < 0 { con_puts("torrent: no announce URL\n"); return -1; }
+    var aptr: i64 = bt_bstr(bt_meta, mlen, apos, BT_TX + 900);
+    var alen: i64 = p_mem_read64(BT_TX + 900);
+    if aptr < 0 || alen < 10 || aptr + alen > mlen {
+        con_puts("torrent: bad announce URL\n");
+        return -1;
+    }
+
+    // 2. The info dictionary: its SHA-1 is the info_hash
+    var ipos: i64 = bt_find_key(bt_meta, mlen, "4:info" as i64, 6);
+    if ipos < 0 { con_puts("torrent: no info dictionary\n"); return -1; }
+    var iend: i64 = bt_bend(bt_meta, mlen, ipos);
+    if iend <= ipos || iend > mlen { con_puts("torrent: malformed info dictionary\n"); return -1; }
+    so_sha1(bt_meta + ipos, iend - ipos, BT_INFOH);
+    var ibase: i64 = bt_meta + ipos;
+    var ilen: i64 = iend - ipos;
+    if bt_find_key(ibase, ilen, "5:files" as i64, 7) >= 0 {
+        con_puts("torrent: a torrent of several files: not taken (one file only)\n");
+        return -1;
+    }
+    var flen: i64 = bt_bint(ibase, ilen, bt_find_key(ibase, ilen, "6:length" as i64, 8));
+    var plen: i64 = bt_bint(ibase, ilen, bt_find_key(ibase, ilen, "12:piece length" as i64, 15));
+    var pc_pos: i64 = bt_find_key(ibase, ilen, "6:pieces" as i64, 8);
+    var pc_off: i64 = bt_bstr(ibase, ilen, pc_pos, BT_TX + 908);
+    var pc_len: i64 = p_mem_read64(BT_TX + 908);
+    if flen <= 0 || plen < 64 || plen > BT_PIECE_MAX || pc_off < 0 || pc_len < 20 || pc_off + pc_len > ilen {
+        con_puts("torrent: unsupported metadata (one file, pieces of 64 bytes to 2 MB)\n");
+        return -1;
+    }
+    var pieces_ptr: i64 = ibase + pc_off;
+    var npieces: i64 = (flen + plen - 1) / plen;
+    if pc_len < npieces * 20 {
+        con_puts("torrent: the .torrent file has too few piece hashes\n");
+        return -1;
+    }
+
+    // The piece coming, in pages of the pool
+    bt_piece_pages = (plen + 4095) / 4096;
+    bt_piece = vm_alloc_pages(bt_piece_pages);
+    if bt_piece == 0 {
+        con_puts("torrent: out of memory (a piece of ");
+        print_dec(plen);
+        con_puts(" bytes)\n");
+        return -1;
+    }
+
+    // Where it goes: as said, or the torrent's own name (on the disk when one
+    // is mounted, in memory otherwise). BT_TX + 1000 keeps it meanwhile
+    if out_len == 0 {
+        var nm_off: i64 = bt_bstr(ibase, ilen, bt_find_key(ibase, ilen, "4:name" as i64, 6), BT_TX + 916);
+        var nm_len: i64 = p_mem_read64(BT_TX + 916);
+        if nm_off > 0 && nm_len > 0 && nm_len <= 200 && nm_off + nm_len <= ilen {
+            if p_mem_read8(FAT_INITIALIZED) == 1 || rofs_mounted() == 1 {
+                cr_copy(ibase + nm_off, BT_TX + 1000, nm_len);
+                out = BT_TX + 1000;
+                out_len = nm_len;
+            } else {
+                p_mem_write8(BT_TX + 1000, 47);
+                cr_copy(ibase + nm_off, BT_TX + 1001, nm_len);
+                out = BT_TX + 1000;
+                out_len = nm_len + 1;
+            }
+        } else {
+            out = "/TORRENT.OUT" as i64;
+            out_len = 12;
+        }
+    }
+
+    // 3. http://host:port/path of the tracker
+    var u: i64 = bt_meta + aptr;
+    if alen <= 7 || cr_eq_n(u, "http://" as i64, 7) == 0 {
+        con_puts("torrent: the announce URL is not http://\n");
+        return -1;
+    }
+    var uo: i64 = 7;
+    var hstart: i64 = 7;
+    while uo < alen && p_mem_read8(u + uo) != 58 && p_mem_read8(u + uo) != 47 { uo = uo + 1; }
+    var hlen: i64 = uo - hstart;
+    var tport: i64 = 80;
+    if uo < alen && p_mem_read8(u + uo) == 58 {
+        uo = uo + 1;
+        tport = 0;
+        while uo < alen && p_mem_read8(u + uo) >= 48 && p_mem_read8(u + uo) <= 57 {
+            tport = tport * 10 + (p_mem_read8(u + uo) - 48);
+            uo = uo + 1;
+        }
+    }
+    var pstart: i64 = uo;
+    var pathlen: i64 = alen - pstart;
+    if hlen <= 0 || tport < 1 || tport > 65535 || pathlen + hlen > 600 {
+        con_puts("torrent: bad announce URL\n");
+        return -1;
+    }
+
+    con_puts("torrent: ");
+    print_dec(flen);
+    con_puts(" bytes in ");
+    print_dec(npieces);
+    con_puts(" pieces; tracker ");
+    con_putn(u + hstart, hlen);
+    con_putc(10);
+
+    var tip: i64 = ts_parse_ip(u + hstart, hlen);
+    if tip < 0 && sp_on() == 0 { tip = np_resolve(u + hstart, hlen); }
+    if tip < 0 { con_puts("torrent: cannot resolve the tracker\n"); return -1; }
+
+    var tsid: i64 = sp_connect(u + hstart, hlen, tip, tport);
+    if tsid < 0 { con_puts("torrent: the tracker did not answer\n"); return -1; }
+
+    // GET <path>?info_hash=<%XX each>&peer_id=...&port=6881&uploaded=0&
+    // downloaded=0&left=<the file's size>&compact=1
+    var o: i64 = 0;
+    cr_copy("GET " as i64, BT_TX + o, 4); o = o + 4;
+    if pathlen > 0 {
+        cr_copy(u + pstart, BT_TX + o, pathlen); o = o + pathlen;
+    } else {
+        p_mem_write8(BT_TX + o, 47); o = o + 1;
+    }
+    cr_copy("?info_hash=" as i64, BT_TX + o, 11); o = o + 11;
+    var hi: i64 = 0;
+    while hi < 20 {
+        var b: i64 = p_mem_read8(BT_INFOH + hi);
+        p_mem_write8(BT_TX + o, 37);
+        p_mem_write8(BT_TX + o + 1, bt_hex_char((b >> 4) & 15));
+        p_mem_write8(BT_TX + o + 2, bt_hex_char(b & 15));
+        o = o + 3;
+        hi = hi + 1;
+    }
+    cr_copy("&peer_id=-FD0001-123456789012&port=6881&uploaded=0&downloaded=0&left=" as i64, BT_TX + o, 69);
+    o = o + 69;
+    o = o + bt_put_dec(BT_TX + o, flen);
+    cr_copy("&compact=1 HTTP/1.0\r\nHost: " as i64, BT_TX + o, 27);
+    o = o + 27;
+    cr_copy(u + hstart, BT_TX + o, hlen); o = o + hlen;
+    cr_copy("\r\n\r\n" as i64, BT_TX + o, 4); o = o + 4;
+    if ts_send(tsid, BT_TX, o) < 0 {
+        con_puts("torrent: the tracker did not take the request\n");
+        ts_close(tsid);
+        return -1;
+    }
+
+    // Its answer, whole (the connection closes at the end of it)
+    var rlen: i64 = 0;
+    while rlen < 1024 {
+        var got: i64 = ts_read(tsid, BT_RX + rlen, 1024 - rlen, 4000);
+        if got <= 0 { break; }
+        rlen = rlen + got;
+    }
+    ts_close(tsid);
+
+    var fpos: i64 = bt_find_key(BT_RX, rlen, "14:failure reason" as i64, 17);
+    if fpos >= 0 {
+        var fl: i64 = 0;
+        var fp: i64 = bt_bstr(BT_RX, rlen, fpos, BT_TX + 924);
+        fl = p_mem_read64(BT_TX + 924);
+        con_puts("torrent: the tracker refuses: ");
+        if fp > 0 && fl > 0 && fp + fl <= rlen { con_putn(BT_RX + fp, fl); }
+        con_putc(10);
+        return -1;
+    }
+    var ppos: i64 = bt_find_key(BT_RX, rlen, "5:peers" as i64, 7);
+    if ppos < 0 { con_puts("torrent: no peers from the tracker\n"); return -1; }
+    var poff: i64 = bt_bstr(BT_RX, rlen, ppos, BT_TX + 932);
+    var peers_len: i64 = p_mem_read64(BT_TX + 932);
+    if poff <= 0 || peers_len < 6 || poff + peers_len > rlen {
+        con_puts("torrent: the tracker named no peer\n");
+        return -1;
+    }
+
+    // 4. A peer: the first of them that answers the handshake
+    var psid: i64 = -1;
+    var peerno: i64 = 0;
+    while peerno + 6 <= peers_len {
+        var cand_ip: i64 = bt_be32(BT_RX + poff + peerno);
+        var cand_port: i64 = (p_mem_read8(BT_RX + poff + peerno + 4) << 8) | p_mem_read8(BT_RX + poff + peerno + 5);
+        if cand_ip != 0 && cand_port > 0 {
+            con_puts("torrent: peer ");
+            bt_say_ip(cand_ip);
+            con_putc(58);
+            print_dec(cand_port);
+            con_putc(10);
+        }
+        psid = ts_connect(cand_ip, cand_port);
+        if psid >= 0 {
+            if bt_handshake(psid) == 0 { break; }
+            ts_close(psid);
+            psid = -1;
+        }
+        peerno = peerno + 6;
+    }
+    if psid < 0 { con_puts("torrent: no peer answered the handshake\n"); return -1; }
+    bt_choked = 1;
+    bt_batch = 0;
+
+    // Interested in what it has
+    bt_put32(BT_TX, 1);
+    p_mem_write8(BT_TX + 4, 2);
+    if ts_send(psid, BT_TX, 5) < 0 {
+        con_puts("torrent: the peer went away\n");
+        ts_close(psid);
+        return -1;
+    }
+
+    // The file, made empty for what comes
+    outf_who = "torrent" as i64;
+    if out_len == 0 {
+        con_puts("torrent: nowhere to put the file\n");
+        ts_close(psid);
+        return -1;
+    }
+    if outf_begin(out, out_len) != 0 {
+        ts_close(psid);
+        return -1;
+    }
+
+    // 5. Piece by piece: every block not come yet is asked for (again after
+    // an unchoke: a choke cancels what was asked), what comes is checked
+    // for its place, and a piece whole is hashed and written
+    var pi: i64 = 0;
+    var failed: i64 = 0;
+    while pi < npieces && failed == 0 {
+        var off: i64 = pi * plen;
+        var this_len: i64 = plen;
+        if off + this_len > flen { this_len = flen - off; }
+        var nblocks: i64 = (this_len + BT_BLOCK - 1) / BT_BLOCK;
+        var gotn: i64 = 0;
+        var resent: i64 = 0;       // the requests of this piece are out (1), or want sending (0)
+        cr_zero(BT_GOT, 128);
+        while gotn < nblocks && failed == 0 {
+            if bt_choked == 0 && resent == 0 {
+                var b: i64 = 0;
+                while b < nblocks && failed == 0 {
+                    if p_mem_read8(BT_GOT + b) == 0 {
+                        var bstart: i64 = b * BT_BLOCK;
+                        var blen: i64 = this_len - bstart;
+                        if blen > BT_BLOCK { blen = BT_BLOCK; }
+                        if bt_req_add(psid, pi, bstart, blen) != 0 { failed = 1; }
+                    }
+                    b = b + 1;
+                }
+                if failed == 0 && bt_req_flush(psid) != 0 { failed = 1; }
+                resent = 1;
+            }
+            if failed == 1 { break; }
+            // One message
+            if ts_read_exact(psid, BT_TX, 4, 60000) != 4 {
+                con_puts("torrent: the peer stopped answering\n");
+                failed = 1;
+            } else {
+                var ml: i64 = bt_be32(BT_TX);
+                if ml > BT_PIECE_MAX + 16 {
+                    con_puts("torrent: a message too large came (");
+                    print_dec(ml);
+                    con_puts(" bytes)\n");
+                    failed = 1;
+                } else if ml > 0 {
+                    if ts_read_exact(psid, BT_TX + 4, 1, 30000) != 1 {
+                        con_puts("torrent: the peer stopped answering\n");
+                        failed = 1;
+                    } else {
+                        var id: i64 = p_mem_read8(BT_TX + 4);
+                        var body: i64 = ml - 1;
+                        if id == 7 {
+                            // A block: of this piece, a whole block's place, one not come yet
+                            if ts_read_exact(psid, BT_TX + 5, 8, 30000) != 8 {
+                                con_puts("torrent: the peer stopped answering\n");
+                                failed = 1;
+                            } else {
+                                body = body - 8;
+                                var idx: i64 = bt_be32(BT_TX + 5);
+                                var bstart: i64 = bt_be32(BT_TX + 9);
+                                var which: i64 = bstart / BT_BLOCK;
+                                if idx == pi && (bstart % BT_BLOCK) == 0 && body > 0 && bstart + body <= this_len &&
+                                   which < 128 && p_mem_read8(BT_GOT + which) == 0 {
+                                    if ts_read_exact(psid, bt_piece + bstart, body, 120000) != body {
+                                        con_puts("torrent: the peer stopped answering\n");
+                                        failed = 1;
+                                    } else {
+                                        p_mem_write8(BT_GOT + which, 1);
+                                        gotn = gotn + 1;
+                                    }
+                                } else {
+                                    // (not asked for now: one that was, of another piece, or a place taken)
+                                    if bt_skip(psid, body) != 0 {
+                                        con_puts("torrent: the peer stopped answering\n");
+                                        failed = 1;
+                                    }
+                                }
+                            }
+                        } else if id == 0 {
+                            // Choked: what was asked is cancelled
+                            bt_choked = 1;
+                            resent = 0;
+                            bt_batch = 0;
+                            if bt_skip(psid, body) != 0 { failed = 1; }
+                        } else if id == 1 {
+                            // Unchoked
+                            bt_choked = 0;
+                            resent = 0;
+                            if bt_skip(psid, body) != 0 { failed = 1; }
+                        } else {
+                            // (a bitfield, a have, a cancel, a DHT port: of no use here)
+                            if bt_skip(psid, body) != 0 {
+                                con_puts("torrent: the peer stopped answering\n");
+                                failed = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if failed == 1 { break; }
+        so_sha1(bt_piece, this_len, BT_HASH);
+        if cr_eq_n(BT_HASH, pieces_ptr + pi * 20, 20) == 0 {
+            con_puts("torrent: piece ");
+            print_dec(pi);
+            con_puts(" does not hash to what the .torrent file says (the download is given up)\n");
+            failed = 1;
+        } else if outf_write(bt_piece, this_len) != 0 {
+            failed = 1;
+        } else {
+            pi = pi + 1;
+            if npieces <= 32 || (pi % 16) == 0 || pi == npieces {
+                con_puts("torrent: ");
+                print_dec(pi);
+                con_puts(" of ");
+                print_dec(npieces);
+                con_puts(" pieces\n");
+            }
+        }
+    }
+    bt_batch = 0;
+    ts_close(psid);
+    if failed == 1 {
+        outf_abort();
+        con_puts("torrent: stopped at piece ");
+        print_dec(pi);
+        con_puts(" of ");
+        print_dec(npieces);
+        con_puts("; what had come is given up\n");
+        return -1;
+    }
+    if outf_end() != 0 {
+        outf_abort();
+        return -1;
+    }
+    con_puts("torrent: ");
+    print_dec(flen);
+    con_puts(" bytes in ");
+    print_dec(npieces);
+    con_puts(" pieces verified and written to ");
+    con_putn(out, out_len);
+    con_putc(10);
+    return 0;
+}
+
+// torrent <file.torrent> [out_file]
+pub fn cmd_torrent_real(input_len: i64) -> void {
+    var s1: i64 = bt_wstart(7, input_len);
+    var l1: i64 = bt_wlen(s1, input_len);
+    var s2: i64 = bt_wstart(s1 + l1, input_len);
+    var l2: i64 = bt_wlen(s2, input_len);
+    if l1 == 0 {
+        con_puts("usage: torrent <file.torrent> [out_file]\n");
+        return;
+    }
+    var out: i64 = 0;
+    var out_len: i64 = 0;
+    if l2 > 0 {
+        out = BT_INBUF + s2;
+        out_len = l2;
+    }
+    bt_download(BT_INBUF + s1, l1, out, out_len);
+    bt_release_all();
+}

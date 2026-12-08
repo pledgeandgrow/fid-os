@@ -27,6 +27,7 @@ use wait;
 use intr;
 use netfilter;
 use pcapture;
+use wireguard;
 
 // ─── 16-bit memory access helpers (bare-metal has no p_mem_write16) ─────
 fn mem_write16(addr: i64, val: i64) {
@@ -536,6 +537,9 @@ pub fn arp_cache_add(ip: i64, mac_addr: i64) {
 
 // Send ARP request for an IP address
 pub fn arp_request(ip: i64) -> i64 {
+    // With a proxy set to carry everything, no other address is asked for on
+    // the wire (netfilter.fd): the frame is not made
+    if nf_arp_ok(ip, net_next_hop(nf_only_ip)) == 0 { return -1; }
     // Build ARP packet (28 bytes):
     // [hw_type:2=1][proto_type:2=0x0800][hw_len:1=6][proto_len:1=4]
     // [opcode:2=1(request)][sender_mac:6][sender_ip:4][target_mac:6=0][target_ip:4]
@@ -679,6 +683,9 @@ pub fn ipv4_send_from(src_ip: i64, dst_ip: i64, proto: i64, data: i64, data_len:
     // The firewall and the kill-switch (netfilter.fd): asked before anything
     // goes on the wire for this packet, an ARP request included
     if nf_ipv4_ok(proto, data, dst_ip) == 0 { return -1; }
+    // A tunnel carries the packets for some addresses (wireguard.fd): they
+    // never go on the wire as they are, and no MAC is asked for them
+    var tunneled: i64 = wgq_captures(dst_ip);
     // The destination MAC: broadcast for a broadcast address; else the ARP
     // cache's entry for the address that gets the packet next — the
     // destination itself when it is on our network, the gateway when it
@@ -689,7 +696,9 @@ pub fn ipv4_send_from(src_ip: i64, dst_ip: i64, proto: i64, data: i64, data_len:
     var dst_mac_entry: i64 = arp_cache_find(next_hop);
     var dst_mac: i64 = DST_MAC;
     var i: i64 = 0;
-    if dst_ip == BCAST_IP {
+    if tunneled == 1 {
+        // nothing is asked of the wire: the packet goes to the tunnel below
+    } else if dst_ip == BCAST_IP {
         while i < 6 {
             p_mem_write8(dst_mac + i, 0xFF);
             i = i + 1;
@@ -740,6 +749,7 @@ pub fn ipv4_send_from(src_ip: i64, dst_ip: i64, proto: i64, data: i64, data_len:
         i = i + 1;
     }
 
+    if tunneled == 1 { return wgq_output(hdr, total_len); }
     return e1000_send_frame(dst_mac, 0x0800, hdr, total_len);
 }
 
@@ -1091,6 +1101,10 @@ pub fn eth_handle_frame(buf: i64, len: i64) -> i64 {
             if ip_total > ihl {
                 if ip_total - ihl < udp_len { udp_len = ip_total - ihl; }
             }
+            // The tunnel's port: its datagrams are dealt with at once (wireguard.fd)
+            if wgq_ours((p_mem_read8(udp + 2) << 8) | p_mem_read8(udp + 3)) == 1 && udp_len >= 8 {
+                return wgq_input(udp + 8, udp_len - 8);
+            }
             udp_keep(udp, udp_len, src_ip);
             var dst_port: i64 = (p_mem_read8(udp + 2) << 8) | p_mem_read8(udp + 3);
             if dst_port == 68 {
@@ -1147,6 +1161,8 @@ pub fn net_idle_poll() -> void {
     // IPv6's own clock work: the watch for a duplicate address, a router
     // asked again, an echo reply that waits (ipv6.fd)
     ip6_idle_poll();
+    // And the tunnel's, when its keys are two minutes old (wireguard.fd)
+    wgq_idle();
 }
 
 // ─── Ping: send ICMP echo and wait for reply ─────────────────────────────
@@ -1236,6 +1252,8 @@ pub fn parse_ip_arg(start: i64, input_len: i64, fallback: i64) -> i64 {
 // reply. Returns 1 once the ARP cache has the address, 0 if there was no
 // answer in time (or the frame could not be sent).
 pub fn net_resolve(ip: i64) -> i64 {
+    // An address the tunnel carries (wireguard.fd) has no MAC of the wire
+    if wgq_captures(ip) == 1 { return 1; }
     if arp_cache_find(ip) != 0 { return 1; }
     if arp_request(ip) < 0 { return 0; }
     // Up to two and a half seconds, the request sent again every tenth of
@@ -1610,6 +1628,8 @@ pub fn tcp_send_checked(dst_ip: i64, src_port: i64, dst_port: i64, seq: i64, ack
 // on our network, the gateway's when it is not (ipv4_send's rule, for a
 // caller that has to resolve it first)
 pub fn net_next_hop(ip: i64) -> i64 {
+    // (an address the tunnel carries is its own next hop: wireguard.fd)
+    if wgq_captures(ip) == 1 { return ip; }
     if (ip & NETMASK) != (OUR_IP & NETMASK) { return GATEWAY_IP; }
     return ip;
 }
@@ -1765,11 +1785,15 @@ pub fn tcp_handle(buf: i64, len: i64, src_ip: i64) -> i64 {
                         if (flags & TCP_SYN) != 0 && (flags & TCP_ACK) == 0 {
                             tcp_send_checked(remote_ip, local_port, remote_port, p_mem_read32(base + 20) - 1, seq + 1, TCP_SYN | TCP_ACK, 0, 0);
                             p_mem_write32(base + 24, seq + 1);
-                        } else if (flags & TCP_ACK) != 0 {
-                            p_mem_write32(base + 36, ack_num);
-                            p_mem_write32(base + 16, TCP_ESTABLISHED);
+                            return 0;
                         }
-                        return 0;
+                        if (flags & TCP_ACK) == 0 { return 0; }
+                        p_mem_write32(base + 36, ack_num);
+                        p_mem_write32(base + 16, TCP_ESTABLISHED);
+                        // The other side's first words often come in this
+                        // very segment (a forwarding of a port sends them at
+                        // once): taken below, like any other
+                        state = TCP_ESTABLISHED;
                     }
                     // Handle based on state and flags
                     if state == TCP_SYN_SENT {
@@ -1808,12 +1832,23 @@ pub fn tcp_handle(buf: i64, len: i64, src_ip: i64) -> i64 {
                             }
                             p_mem_write32(base + 32, copy_len);
                             p_mem_write8(TCP_RECV_FLAG, 1);
-                            // Send ACK, of a FIN that rides along too; then
-                            // the connection is over (the data is taken)
-                            p_mem_write32(base + 24, seq + data_len);
-                            if (flags & TCP_FIN) != 0 { p_mem_write32(base + 24, seq + data_len + 1); }
-                            tcp_send_checked(remote_ip, local_port, remote_port, p_mem_read32(base + 20), p_mem_read32(base + 24), TCP_ACK, 0, 0);
-                            if (flags & TCP_FIN) != 0 {
+                            // Send ACK, and our FIN with it when theirs rides
+                            // along: the connection is over on both sides
+                            // then (the data is taken first). Only what the
+                            // buffer took is said taken: the rest of a long
+                            // segment (more than the buffer holds) comes
+                            // again, as it was not acknowledged (a 16 KB
+                            // message of a BitTorrent peer lost 174 bytes here)
+                            var whole: i64 = 0;
+                            if copy_len == data_len { whole = 1; }
+                            p_mem_write32(base + 24, seq + copy_len);
+                            var close_flags: i64 = TCP_ACK;
+                            if (flags & TCP_FIN) != 0 && whole == 1 {
+                                p_mem_write32(base + 24, seq + data_len + 1);
+                                close_flags = TCP_ACK | TCP_FIN;
+                            }
+                            tcp_send_checked(remote_ip, local_port, remote_port, p_mem_read32(base + 20), p_mem_read32(base + 24), close_flags, 0, 0);
+                            if (flags & TCP_FIN) != 0 && whole == 1 {
                                 p_mem_write32(base + 16, TCP_CLOSED);
                                 p_mem_write32(base, 0);  // mark as free
                             }
@@ -1827,6 +1862,26 @@ pub fn tcp_handle(buf: i64, len: i64, src_ip: i64) -> i64 {
                             p_mem_write32(base, 0);  // mark as free
                             return 0;
                         }
+                    }
+                    // Our FIN was sent (tcp_socket_close) and this socket is
+                    // in no state to take data: what ends the close is the
+                    // other side's ACK of it, or its own FIN (the two closing
+                    // at once), which is answered. Either way the socket is
+                    // free again, and not only when the caller's wait is up
+                    if state == TCP_FIN_WAIT {
+                        var ours: i64 = p_mem_read32(base + 20);
+                        if (flags & TCP_FIN) != 0 {
+                            tcp_send_checked(remote_ip, local_port, remote_port, ours, seq + 1, TCP_ACK, 0, 0);
+                            p_mem_write32(base + 16, TCP_CLOSED);
+                            p_mem_write32(base, 0);  // mark as free
+                            return 0;
+                        }
+                        if (flags & TCP_ACK) != 0 && ((ack_num - (ours + 1)) & 0xFFFFFFFF) == 0 {
+                            p_mem_write32(base + 16, TCP_CLOSED);
+                            p_mem_write32(base, 0);  // mark as free
+                            return 0;
+                        }
+                        return 0;
                     }
                 }
             }

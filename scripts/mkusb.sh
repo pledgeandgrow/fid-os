@@ -1,10 +1,26 @@
 #!/bin/bash
 # mkusb.sh — a USB stick image of Fides OS that boots through UEFI:
 # build/fides-os-usb.img. Written to a stick as it is (balenaEtcher, Rufus
-# in DD mode, dd), it starts on a UEFI PC with Secure Boot off.
+# in DD mode, dd), it starts on a UEFI PC.
 #
 #   bash scripts/mkusb.sh                 # builds the kernel first
 #   KERNEL=... OUT=... bash scripts/mkusb.sh
+#   FIRSTBOOT=1 bash scripts/mkusb.sh     # a stick for a machine that is new:
+#                                         # at its start the machine's report
+#                                         # is written to the stick (sysreport,
+#                                         # acpidump)
+#   EFISIGN="<key.pem> <cert.pem>" bash scripts/mkusb.sh
+#                                         # the loader signed, for a PC that
+#                                         # keeps Secure Boot on. The key is
+#                                         # made by scripts/sign-efi.py keygen;
+#                                         # it is secret, and stays out of the
+#                                         # tree and of the stick
+#
+# Without a signature the stick starts only with Secure Boot switched off in
+# the firmware's setup. With one, it starts where the firmware knows the key
+# of Fides OS; where the firmware's lists of keys are open (no key of the
+# platform is set: Setup Mode), the loader's menu puts that key in (E). Both
+# were run in the emulator only.
 #
 # Needs the self-hosted compiler fid (to build the kernel), the x86-64 gcc on
 # the PATH (the loader), and Python. No downloads.
@@ -30,5 +46,6 @@ fi
 mkdir -p "$OUT"
 OUT="$OUT" bash scripts/build-efi.sh
 
+# (-B: no bytecode cache written into the tree)
 PY="$(command -v python3 || command -v python)"
-"$PY" scripts/mkusb.py "$OUT/fides-os-usb.img" "$OUT/BOOTX64.EFI" "$KERNEL" "$@"
+"$PY" -B scripts/mkusb.py "$OUT/fides-os-usb.img" "$OUT/BOOTX64.EFI" "$KERNEL" "$@"

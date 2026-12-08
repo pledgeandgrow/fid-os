@@ -37,7 +37,7 @@ Three levels, and every line below says which:
 | Area | Where | Level | Notes |
 |------|-------|-------|-------|
 | Boot to a shell prompt | `shell.fd` | run | no disk needed |
-| Boot from a USB stick | `boot/efi/loader.c`, `scripts/mkusb.sh` | run (OVMF) | display, memory map and ACPI root handed over; Secure Boot must be off; not tried on a real PC |
+| Boot from a USB stick | `boot/efi/loader.c`, `scripts/mkusb.sh` | run (OVMF) | display, memory map and ACPI root handed over; a stick signed with Fides OS's own key starts with Secure Boot on where the firmware knows that key (put in from the loader's menu; verified under OVMF on December 7, 2026), an unsigned one only with it off; not tried on a real PC |
 | VGA text, serial console, the loader's display | `vga.fd`, `serial.fd`, `console.fd`, `framebuffer.fd` | run | 80×25, COM1, text mirrored onto the display |
 | Keyboard (PS/2 and USB), mouse (PS/2 and USB) | `keyboard.fd`, `mouse.fd`, `xhci.fd` | run | scancode ring; USB reports become scancodes |
 | Timer at 1000 Hz, preemptive kernel threads | `isr.fd`, `sched.fd` | run | context switch on irq0's epilogue |
@@ -88,7 +88,7 @@ Three levels, and every line below says which:
 | RAM disk | `initrd.fd` | run | one sector from sector 10 |
 | Soft off and reset | `acpi.fd` | run | from the FADT's registers and the DSDT's S5; `pc` and `q35` |
 | S3 sleep | `acpi.fd`, `power.fd`, `s3_wake.asm` | run | entered through PM1a_CNT with a real-mode waking vector; woken by QEMU's monitor in the `sleep` case. Not on hardware |
-| The regression | `scripts/qemu-regress.sh` | — | thirty-three cases, one boot each: 28 of 29 on November 29, 2026, at night, 308 of 309 checks; `core`, `ext4`, `exfat`, `ntfs`, `tools`, `power`, `reset`, `sleep`, `users` and `tls` on December 1, 2026, on the rebuilt tree |
+| The regression | `scripts/qemu-regress.sh` | — | thirty-six cases, one boot each (the power cut is two): 33 of 33 on December 8, 2026, from 03:26 to 04:07 (392 of 392 checks) on one tree, the first whole passing run; the three cases added that day (a power cut in two boots, and a soak) ran on the same kernel after it and pass; 28 of 29 on November 29, 2026, at night, 308 of 309 checks; `core`, `ext4`, `exfat`, `ntfs`, `tools`, `power`, `reset`, `sleep`, `users` and `tls` on December 1, 2026, on the rebuilt tree |
 
 ## Modelled only
 
@@ -126,9 +126,12 @@ The goal the author set on November 28, 2026: a **1.0 release in a few
 months**, then a stick that boots on the Lenovo 83JG "like Tails" — from
 the stick, into memory, leaving no trace. In that order:
 
-1. **A first boot on the Lenovo**, Secure Boot off, with the serial port
-   or the screen showing `boot`, `pci`, `nvme`, `usb`, `hda`, `rtl`,
-   `disks`, `dhcp`: the report of each says where to look. The network
+1. **A first boot on the Lenovo**, with Secure Boot off or, where its
+   setup leaves the lists of keys open, on after the loader's menu has put
+   the key of Fides OS in (E); with the serial port or the screen showing
+   `boot`, `pci`, `nvme`, `usb`, `hda`, `rtl`, `disks`, `dhcp`, and
+   `sysreport REPORT.TXT` with `acpidump ACPI.BIN` for what the stick can
+   bring back: the report of each says where to look. The network
    now asks for an address as a real one does (`dhcp`), but the Realtek
    chip's driver is untested: the first thing to read there is `rtl`.
 2. **Interrupts for the drivers.** Done for NVMe, xHCI, HDA and the E1000
@@ -139,7 +142,7 @@ the stick, into memory, leaving no trace. In that order:
    (`compiler-patch/`); the kernel's real paths must go through the
    tables instead of around them.
 4. **Keep the regression honest.** `scripts/qemu-regress.sh` (written on
-   November 29) types thirty-three cases, one boot each. Still verified by
+   November 29) types thirty-six cases, one boot each. Still verified by
    hand: the sound recording, and each driver on the second boot path.
    A case for each new feature, and all of them before a release. The six
    added in the evening of the 29th: all eight pass, and in the one whole run of the final tree 28 of 29 cases do (the other is another session's `socks`, in progress)

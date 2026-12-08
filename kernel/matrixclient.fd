@@ -1,0 +1,261 @@
+// kernel/matrixclient.fd — Matrix Client-Server v3 over TLS 1.3 (Roadmap 93)
+//
+// Commands:
+//   mchat login <host> <port> <user> <pass>
+//   mchat send <room> <message...>
+//   mchat read <room>
+
+module matrixclient;
+
+use console;
+use layout;
+use crypt;
+use tlsclient;
+
+const MX_INBUF: i64 = 0x80000;
+const MX_TX: i64 = LM_MX_SCRATCH;    // 2048 B: HTTP request
+const MX_BODY: i64 = LM_MX_SCRATCH + 0x800;  // 1024 B: JSON body
+const MX_RX: i64 = LM_MX_SCRATCH + 0xC00;    // 4096 B: HTTP response
+
+// Persistent session state (kept in module vars + small scratch outside volatile areas?
+// Use module-level fixed buffers? Fid doesn't have fixed arrays, so allocate 1 page on first login!)
+use vm;
+var mx_state: i64 = 0;
+// Layout in mx_state (4096 B):
+//   0: host (128 B), 128: host_len (8 B), 136: port (8 B)
+//   144: token (256 B), 400: token_len (8 B), 408: txn_id (8 B)
+
+fn mx_init() -> i64 {
+    if mx_state == 0 {
+        mx_state = vm_alloc_page();
+        if mx_state != 0 { cr_zero(mx_state, 4096); }
+    }
+    return mx_state;
+}
+
+fn mx_wstart(pos: i64, len: i64) -> i64 {
+    var i: i64 = pos;
+    while i < len && p_mem_read8(MX_INBUF + i) == 32 { i = i + 1; }
+    return i;
+}
+
+fn mx_wlen(pos: i64, len: i64) -> i64 {
+    var i: i64 = pos;
+    while i < len && p_mem_read8(MX_INBUF + i) != 32 { i = i + 1; }
+    return i - pos;
+}
+
+fn mx_parse_dec(addr: i64, len: i64) -> i64 {
+    if len <= 0 { return -1; }
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(addr + i);
+        if c < 48 || c > 57 { return -1; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn mx_put_dec(dst: i64, v: i64) -> i64 {
+    if v == 0 { p_mem_write8(dst, 48); return 1; }
+    var n: i64 = 0;
+    var x: i64 = v;
+    while x > 0 {
+        p_mem_write8(dst + 32 + n, 48 + (x % 10));
+        x = x / 10;
+        n = n + 1;
+    }
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(dst + i, p_mem_read8(dst + 32 + n - 1 - i));
+        i = i + 1;
+    }
+    return n;
+}
+
+// Perform HTTP/1.0 request over TLS 1.3. Returns response length in MX_RX, or -1.
+fn mx_http(method: i64, mlen: i64, path: i64, plen: i64, body: i64, blen: i64, use_auth: i64) -> i64 {
+    var st: i64 = mx_init();
+    if st == 0 { return -1; }
+    var hlen: i64 = p_mem_read64(st + 128);
+    var port: i64 = p_mem_read64(st + 136);
+    if hlen <= 0 || port <= 0 { con_puts("mchat: login first\n"); return -1; }
+
+    if tls_open(st, hlen, 0, port) != 0 {
+        con_puts("mchat: TLS connect failed: ");
+        tls_say_err();
+        return -1;
+    }
+
+    var o: i64 = 0;
+    cr_copy(method, MX_TX + o, mlen); o = o + mlen;
+    p_mem_write8(MX_TX + o, 32); o = o + 1;
+    cr_copy(path, MX_TX + o, plen); o = o + plen;
+    cr_copy(" HTTP/1.0\r\nHost: " as i64, MX_TX + o, 17); o = o + 17;
+    cr_copy(st, MX_TX + o, hlen); o = o + hlen;
+    cr_copy("\r\n" as i64, MX_TX + o, 2); o = o + 2;
+    if use_auth == 1 {
+        var tlen: i64 = p_mem_read64(st + 400);
+        if tlen > 0 {
+            cr_copy("Authorization: Bearer " as i64, MX_TX + o, 22); o = o + 22;
+            cr_copy(st + 144, MX_TX + o, tlen); o = o + tlen;
+            cr_copy("\r\n" as i64, MX_TX + o, 2); o = o + 2;
+        }
+    }
+    if blen > 0 {
+        cr_copy("Content-Type: application/json\r\nContent-Length: " as i64, MX_TX + o, 48); o = o + 48;
+        o = o + mx_put_dec(MX_TX + o, blen);
+        cr_copy("\r\n" as i64, MX_TX + o, 2); o = o + 2;
+    }
+    cr_copy("\r\n" as i64, MX_TX + o, 2); o = o + 2;
+    if blen > 0 {
+        cr_copy(body, MX_TX + o, blen); o = o + blen;
+    }
+
+    if tls_send(MX_TX, o) != 0 {
+        tls_close_session();
+        return -1;
+    }
+    var rlen: i64 = 0;
+    while rlen < 4000 {
+        var got: i64 = tls_read(MX_RX + rlen, 4000 - rlen);
+        if got <= 0 { break; }
+        rlen = rlen + got;
+    }
+    tls_close_session();
+    return rlen;
+}
+
+// Find JSON string value for key `"key":"value"` in MX_RX[0..rlen).
+// Copies value into `out` (up to max) and returns its length, or -1.
+fn mx_json_str(rlen: i64, key: i64, klen: i64, out: i64, max: i64) -> i64 {
+    var i: i64 = 0;
+    while i + klen + 3 < rlen {
+        if cr_eq_n(MX_RX + i, key, klen) == 1 {
+            var p: i64 = i + klen;
+            while p < rlen && (p_mem_read8(MX_RX + p) == 58 || p_mem_read8(MX_RX + p) == 32 || p_mem_read8(MX_RX + p) == 34) { p = p + 1; }
+            var n: i64 = 0;
+            while p + n < rlen && n < max && p_mem_read8(MX_RX + p + n) != 34 {
+                p_mem_write8(out + n, p_mem_read8(MX_RX + p + n));
+                n = n + 1;
+            }
+            return n;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// Find start of HTTP body after \r\n\r\n
+fn mx_body_off(rlen: i64) -> i64 {
+    var i: i64 = 0;
+    while i + 3 < rlen {
+        if p_mem_read8(MX_RX + i) == 13 && p_mem_read8(MX_RX + i + 1) == 10 &&
+           p_mem_read8(MX_RX + i + 2) == 13 && p_mem_read8(MX_RX + i + 3) == 10 {
+            return i + 4;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+pub fn cmd_mchat(input_len: i64) -> void {
+    var st: i64 = mx_init();
+    if st == 0 { con_puts("mchat: out of memory\n"); return; }
+
+    var s1: i64 = mx_wstart(5, input_len);
+    var l1: i64 = mx_wlen(s1, input_len);
+    var s2: i64 = mx_wstart(s1 + l1, input_len);
+    var l2: i64 = mx_wlen(s2, input_len);
+    var s3: i64 = mx_wstart(s2 + l2, input_len);
+    var l3: i64 = mx_wlen(s3, input_len);
+    var s4: i64 = mx_wstart(s3 + l3, input_len);
+    var l4: i64 = mx_wlen(s4, input_len);
+    var s5: i64 = mx_wstart(s4 + l4, input_len);
+    var l5: i64 = mx_wlen(s5, input_len);
+
+    if l1 == 5 && cr_eq_n(MX_INBUF + s1, "login" as i64, 5) == 1 {
+        if l2 == 0 || l3 == 0 || l4 == 0 || l5 == 0 {
+            con_puts("usage: mchat login <host> <port> <user> <pass>\n");
+            return;
+        }
+        var port: i64 = mx_parse_dec(MX_INBUF + s3, l3);
+        if port < 1 || port > 65535 { con_puts("mchat: bad port\n"); return; }
+        var hl: i64 = l2;
+        if hl > 120 { hl = 120; }
+        cr_copy(MX_INBUF + s2, st, hl);
+        p_mem_write64(st + 128, hl);
+        p_mem_write64(st + 136, port);
+
+        // JSON: {"type":"m.login.password","user":"...","password":"..."}
+        var o: i64 = 0;
+        cr_copy("{\"type\":\"m.login.password\",\"user\":\"" as i64, MX_BODY + o, 35); o = o + 35;
+        cr_copy(MX_INBUF + s4, MX_BODY + o, l4); o = o + l4;
+        cr_copy("\",\"password\":\"" as i64, MX_BODY + o, 14); o = o + 14;
+        cr_copy(MX_INBUF + s5, MX_BODY + o, l5); o = o + l5;
+        cr_copy("\"}" as i64, MX_BODY + o, 2); o = o + 2;
+
+        var rlen: i64 = mx_http("POST" as i64, 4, "/_matrix/client/v3/login" as i64, 24, MX_BODY, o, 0);
+        if rlen <= 0 { return; }
+        var tlen: i64 = mx_json_str(rlen, "\"access_token\"" as i64, 14, st + 144, 240);
+        if tlen > 0 {
+            p_mem_write64(st + 400, tlen);
+            con_puts("mchat: logged in (token ");
+            print_dec(tlen);
+            con_puts(" B)\n");
+        } else {
+            con_puts("mchat: login failed\n");
+        }
+    } else if l1 == 4 && cr_eq_n(MX_INBUF + s1, "send" as i64, 4) == 1 {
+        var msg_len: i64 = input_len - s3;
+        if l2 == 0 || msg_len <= 0 {
+            con_puts("usage: mchat send <room> <message...>\n");
+            return;
+        }
+        var txn: i64 = p_mem_read64(st + 408) + 1;
+        p_mem_write64(st + 408, txn);
+        // Path: /_matrix/client/v3/rooms/<room>/send/m.room.message/<txn>
+        var po: i64 = 0;
+        var pbuf: i64 = MX_BODY + 512;
+        cr_copy("/_matrix/client/v3/rooms/" as i64, pbuf + po, 25); po = po + 25;
+        cr_copy(MX_INBUF + s2, pbuf + po, l2); po = po + l2;
+        cr_copy("/send/m.room.message/" as i64, pbuf + po, 21); po = po + 21;
+        po = po + mx_put_dec(pbuf + po, txn);
+
+        // JSON: {"msgtype":"m.text","body":"..."}
+        var bo: i64 = 0;
+        cr_copy("{\"msgtype\":\"m.text\",\"body\":\"" as i64, MX_BODY + bo, 28); bo = bo + 28;
+        cr_copy(MX_INBUF + s3, MX_BODY + bo, msg_len); bo = bo + msg_len;
+        cr_copy("\"}" as i64, MX_BODY + bo, 2); bo = bo + 2;
+
+        var rlen: i64 = mx_http("PUT" as i64, 3, pbuf, po, MX_BODY, bo, 1);
+        if rlen > 0 {
+            var eid: i64 = mx_json_str(rlen, "\"event_id\"" as i64, 10, MX_BODY + 768, 128);
+            if eid > 0 {
+                con_puts("mchat: sent event ");
+                con_putn(MX_BODY + 768, eid);
+                con_putc(10);
+            } else {
+                con_puts("mchat: send failed\n");
+            }
+        }
+    } else if l1 == 4 && cr_eq_n(MX_INBUF + s1, "read" as i64, 4) == 1 {
+        if l2 == 0 { con_puts("usage: mchat read <room>\n"); return; }
+        var po: i64 = 0;
+        var pbuf: i64 = MX_BODY + 512;
+        cr_copy("/_matrix/client/v3/rooms/" as i64, pbuf + po, 25); po = po + 25;
+        cr_copy(MX_INBUF + s2, pbuf + po, l2); po = po + l2;
+        cr_copy("/messages?dir=b&limit=10" as i64, pbuf + po, 24); po = po + 24;
+
+        var rlen: i64 = mx_http("GET" as i64, 3, pbuf, po, 0, 0, 1);
+        if rlen > 0 {
+            var boff: i64 = mx_body_off(rlen);
+            con_putn(MX_RX + boff, rlen - boff);
+            con_putc(10);
+        }
+    } else {
+        con_puts("usage: mchat login|send|read ...\n");
+    }
+}

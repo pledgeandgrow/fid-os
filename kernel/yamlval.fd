@@ -1,0 +1,982 @@
+// kernel/yamlval.fd — YAML read as the JSON value it stands for (jq.fd's
+// -y): what PyYAML's safe_load makes of a file, for the part of YAML that
+// maps to JSON.
+//
+// In it: block mappings and sequences by indentation (a sequence's items as
+// wide as their key or under it; compact ones, "- key: value" and "- - x"),
+// flow sequences and mappings over several lines, anchors, aliases and the
+// merge key "<<", comments, literal (|) and folded (>) block scalars with -
+// and +, plain scalars over several lines, single- and double-quoted
+// scalars, and the types null, boolean (true, yes, on, each three ways of
+// being written), integer (decimal, 0x, 0o, 0b, with _ among the digits)
+// and real (four decimals kept, as every number here).
+// Not in it: several documents, tags, the explicit key "? ", the ways of
+// YAML 1.1 that PyYAML still takes (017 as an octal, 1:30 as ninety),
+// keys that are not scalars, .inf and .nan, and dates (kept as their text).
+module yamlval;
+
+use console;
+use vm;
+use jsonval with { PhysMem };
+
+// The work area while a file is read, pages of the pool: the lines (24
+// bytes each: where a line starts, where it ends without its end, how many
+// spaces come first), a number without its _, and the anchors by name
+const YV_LINES: i64 = 0;          // 2048 lines
+const YV_BUF: i64 = 0xC000;       // 64 B
+const YV_ANCHORS: i64 = 0xC100;   // 64 of 48 bytes: a name of 32, a node
+const YV_PAGES: i64 = 13;
+
+var yv_t: i64 = 0;
+var yv_tl: i64 = 0;
+var yv_wk: i64 = 0;
+var yv_nl: i64 = 0;
+var yv_ln: i64 = 0;
+var yv_fp: i64 = 0;
+var yv_na: i64 = 0;
+
+fn yv_c(at: i64) -> i64 {
+    return p_mem_read8(yv_t + at);
+}
+
+fn yv_lstart(ln: i64) -> i64 {
+    return p_mem_read64(yv_wk + YV_LINES + ln * 24);
+}
+
+fn yv_lend(ln: i64) -> i64 {
+    return p_mem_read64(yv_wk + YV_LINES + ln * 24 + 8);
+}
+
+fn yv_lind(ln: i64) -> i64 {
+    return p_mem_read64(yv_wk + YV_LINES + ln * 24 + 16);
+}
+
+// The first character of the line after its spaces
+fn yv_first(ln: i64) -> i64 {
+    return yv_lstart(ln) + yv_lind(ln);
+}
+
+// Is the line empty but for spaces and a comment?
+fn yv_blank(ln: i64) -> i64 {
+    var at: i64 = yv_first(ln);
+    if at >= yv_lend(ln) { return 1; }
+    if yv_c(at) == 35 { return 1; }
+    return 0;
+}
+
+fn yv_line_is_empty(ln: i64) -> i64 {
+    if yv_first(ln) >= yv_lend(ln) { return 1; }
+    return 0;
+}
+
+// The line the reading is at becomes the next one with something in it
+fn yv_peek() -> void {
+    while yv_ln < yv_nl && yv_blank(yv_ln) == 1 {
+        yv_ln = yv_ln + 1;
+    }
+}
+
+// Does the line start a sequence's item?
+fn yv_is_item(ln: i64) -> i64 {
+    var at: i64 = yv_first(ln);
+    if at >= yv_lend(ln) { return 0; }
+    if yv_c(at) != 45 { return 0; }
+    if at + 1 >= yv_lend(ln) { return 1; }
+    if yv_c(at + 1) == 32 || yv_c(at + 1) == 9 { return 1; }
+    return 0;
+}
+
+fn yv_eq(from: i64, to: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while from + i < to {
+        if p_mem_read8(lit + i) == 0 { return 0; }
+        if yv_c(from + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    if p_mem_read8(lit + i) == 0 { return 1; }
+    return 0;
+}
+
+// Where a comment starts in a plain text (a # after a space, or first), or
+// `to`
+fn yv_cut_comment(from: i64, to: i64) -> i64 {
+    var i: i64 = from;
+    while i < to {
+        if yv_c(i) == 35 && (i == from || yv_c(i - 1) == 32) { return i; }
+        i = i + 1;
+    }
+    return to;
+}
+
+fn yv_rtrim(from: i64, to: i64) -> i64 {
+    var t: i64 = to;
+    while t > from && (yv_c(t - 1) == 32 || yv_c(t - 1) == 9) { t = t - 1; }
+    return t;
+}
+
+// Where a quoted text ends (the quote at `from` is not among them; a line's
+// end comes first: -1): the place after its closing quote
+fn yv_quoted_end(from: i64, lim: i64) -> i64 {
+    var q: i64 = yv_c(from);
+    var p: i64 = from + 1;
+    while p < lim {
+        var c: i64 = yv_c(p);
+        if c == 10 { return -1; }
+        if c == 92 && q == 34 {
+            p = p + 2;
+        } else if c == q {
+            if q == 39 && p + 1 < lim && yv_c(p + 1) == 39 {
+                p = p + 2;
+            } else {
+                return p + 1;
+            }
+        } else {
+            p = p + 1;
+        }
+    }
+    return -1;
+}
+
+// The colon that ends a key from `from` to `to` (outside quotes and flow
+// brackets, followed by a space or the end of the line), or -1
+fn yv_find_colon(from: i64, to: i64) -> i64 {
+    var p: i64 = from;
+    var depth: i64 = 0;
+    while p < to {
+        var c: i64 = yv_c(p);
+        if c == 34 || c == 39 {
+            var e: i64 = yv_quoted_end(p, to);
+            if e < 0 { return -1; }
+            p = e;
+        } else if c == 91 || c == 123 {
+            depth = depth + 1;
+            p = p + 1;
+        } else if c == 93 || c == 125 {
+            depth = depth - 1;
+            p = p + 1;
+        } else if c == 58 && depth <= 0 {
+            if p + 1 >= to || yv_c(p + 1) == 32 || yv_c(p + 1) == 9 { return p; }
+            p = p + 1;
+        } else {
+            p = p + 1;
+        }
+    }
+    return -1;
+}
+
+// ─── Anchors ─────────────────────────────────────────────────────────────
+
+// The end of a name (letters, digits, - _ .)
+fn yv_name_end(from: i64, lim: i64) -> i64 {
+    var p: i64 = from;
+    while p < lim {
+        var c: i64 = yv_c(p);
+        var ok: i64 = 0;
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) { ok = 1; }
+        if c == 45 || c == 95 || c == 46 { ok = 1; }
+        if ok == 0 { return p; }
+        p = p + 1;
+    }
+    return p;
+}
+
+fn yv_anchor_set(from: i64, to: i64, node: i64) -> i64 {
+    if yv_na >= 64 { return jv_fail("YAML: more than 64 anchors is not read here" as i64); }
+    var at: i64 = yv_wk + YV_ANCHORS + yv_na * 48;
+    var n: i64 = to - from;
+    if n > 31 { n = 31; }
+    var i: i64 = 0;
+    while i < 32 {
+        var c: i64 = 0;
+        if i < n { c = yv_c(from + i); }
+        p_mem_write8(at + i, c);
+        i = i + 1;
+    }
+    p_mem_write64(at + 32, node);
+    yv_na = yv_na + 1;
+    return 0;
+}
+
+// The node an anchor names (0 when none): a copy of it is to be used
+fn yv_anchor_get(from: i64, to: i64) -> i64 {
+    var k: i64 = 0;
+    while k < yv_na {
+        var at: i64 = yv_wk + YV_ANCHORS + k * 48;
+        var i: i64 = 0;
+        var same: i64 = 1;
+        while i < 32 {
+            var c: i64 = 0;
+            if from + i < to { c = yv_c(from + i); }
+            if c != p_mem_read8(at + i) { same = 0; }
+            i = i + 1;
+        }
+        if same == 1 { return p_mem_read64(at + 32); }
+        k = k + 1;
+    }
+    return 0;
+}
+
+// ─── Plain scalars and their types ───────────────────────────────────────
+
+fn yv_digit(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return 1; }
+    return 0;
+}
+
+// The text read as null, a boolean, a number or a string: its node, or -1
+fn yv_typed(from: i64, to: i64) -> i64 {
+    var len: i64 = to - from;
+    if len <= 0 { return jv_new(JV_NULL); }
+    if yv_eq(from, to, "~" as i64) == 1 || yv_eq(from, to, "null" as i64) == 1 ||
+       yv_eq(from, to, "Null" as i64) == 1 || yv_eq(from, to, "NULL" as i64) == 1 {
+        return jv_new(JV_NULL);
+    }
+    if yv_eq(from, to, "true" as i64) == 1 || yv_eq(from, to, "True" as i64) == 1 ||
+       yv_eq(from, to, "TRUE" as i64) == 1 || yv_eq(from, to, "yes" as i64) == 1 ||
+       yv_eq(from, to, "Yes" as i64) == 1 || yv_eq(from, to, "YES" as i64) == 1 ||
+       yv_eq(from, to, "on" as i64) == 1 || yv_eq(from, to, "On" as i64) == 1 ||
+       yv_eq(from, to, "ON" as i64) == 1 {
+        return jv_new(JV_TRUE);
+    }
+    if yv_eq(from, to, "false" as i64) == 1 || yv_eq(from, to, "False" as i64) == 1 ||
+       yv_eq(from, to, "FALSE" as i64) == 1 || yv_eq(from, to, "no" as i64) == 1 ||
+       yv_eq(from, to, "No" as i64) == 1 || yv_eq(from, to, "NO" as i64) == 1 ||
+       yv_eq(from, to, "off" as i64) == 1 || yv_eq(from, to, "Off" as i64) == 1 ||
+       yv_eq(from, to, "OFF" as i64) == 1 {
+        return jv_new(JV_FALSE);
+    }
+    // 0x, 0o or 0b and their digits (the _ among them left out)
+    var p: i64 = from;
+    var c: i64 = yv_c(p);
+    if c == 43 || c == 45 { p = p + 1; }
+    if p < to && yv_c(p) == 48 && p + 1 < to {
+        var base: i64 = 0;
+        if yv_c(p + 1) == 120 || yv_c(p + 1) == 88 { base = 16; }
+        if yv_c(p + 1) == 111 || yv_c(p + 1) == 79 { base = 8; }
+        if yv_c(p + 1) == 98 || yv_c(p + 1) == 66 { base = 2; }
+        if base != 0 {
+            var v: i64 = 0;
+            var q: i64 = p + 2;
+            var digits: i64 = 0;
+            var ok: i64 = 1;
+            while q < to && ok == 1 {
+                var d: i64 = yv_c(q);
+                if d == 95 {
+                    q = q + 1;
+                } else {
+                    if d >= 48 && d <= 57 { d = d - 48; }
+                    else if d >= 97 && d <= 102 { d = d - 87; }
+                    else if d >= 65 && d <= 70 { d = d - 55; }
+                    else { ok = 0; }
+                    if ok == 1 {
+                        if d >= base { ok = 0; }
+                        else {
+                            if v > (JV_MAX - d) / base { return jv_fail("YAML: a number is too large" as i64); }
+                            v = v * base + d;
+                            digits = digits + 1;
+                            q = q + 1;
+                        }
+                    }
+                }
+            }
+            if ok == 1 && digits > 0 && q >= to {
+                if yv_c(from) == 45 { v = 0 - v; }
+                return jv_mknum(JV_INT, v);
+            }
+            return jv_mkstr(from, len);
+        }
+    }
+    // Decimal: its digits and signs with nothing else but . e _ in it
+    var buf: i64 = yv_wk + YV_BUF;
+    var n: i64 = 0;
+    var q: i64 = from;
+    var oknum: i64 = 1;
+    var lastdigit: i64 = 0;
+    while q < to {
+        var d: i64 = yv_c(q);
+        if yv_digit(d) == 1 {
+            if n < 60 { p_mem_write8(buf + n, d); }
+            n = n + 1;
+            lastdigit = 1;
+        } else if d == 95 && lastdigit == 1 {
+            lastdigit = 0;
+        } else if d == 46 || d == 101 || d == 69 || d == 43 || d == 45 {
+            if n < 60 { p_mem_write8(buf + n, d); }
+            n = n + 1;
+            lastdigit = 0;
+        } else {
+            oknum = 0;
+        }
+        q = q + 1;
+    }
+    if lastdigit == 0 && n > 0 && p_mem_read8(buf + n - 1) == 46 {
+        // ("1." is 1.0 to PyYAML)
+        if n < 60 { p_mem_write8(buf + n, 48); }
+        n = n + 1;
+        lastdigit = 1;
+    }
+    if oknum == 1 && lastdigit == 1 && n <= 60 {
+        p_mem_write8(buf + n, 0);
+        var node: i64 = jv_parse(buf, n);
+        if node < 0 {
+            jv_clear();
+            return jv_fail("YAML: a number is not one this jq keeps" as i64);
+        }
+        return node;
+    }
+    return jv_mkstr(from, len);
+}
+
+// ─── Quoted scalars ──────────────────────────────────────────────────────
+
+fn yv_hexv(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    return -1;
+}
+
+// A quoted scalar from `from` (at its quote) to `end` (after its closing
+// quote), as a string node; -1 when it cannot be read
+fn yv_unquote(from: i64, end: i64) -> i64 {
+    var q: i64 = yv_c(from);
+    var sb: i64 = jv_here();
+    var p: i64 = from + 1;
+    var lim: i64 = end - 1;
+    while p < lim {
+        var c: i64 = yv_c(p);
+        if q == 39 {
+            if c == 39 && p + 1 < lim && yv_c(p + 1) == 39 {
+                if jv_app(39) != 0 { return -1; }
+                p = p + 2;
+            } else {
+                if jv_app(c) != 0 { return -1; }
+                p = p + 1;
+            }
+        } else if c == 92 {
+            var e: i64 = yv_c(p + 1);
+            p = p + 2;
+            var r: i64 = 0;
+            if e == 110 { r = jv_app(10); }
+            else if e == 116 { r = jv_app(9); }
+            else if e == 114 { r = jv_app(13); }
+            else if e == 48 { r = jv_app(0); }
+            else if e == 98 { r = jv_app(8); }
+            else if e == 102 { r = jv_app(12); }
+            else if e == 34 || e == 92 || e == 47 { r = jv_app(e); }
+            else if e == 120 {
+                var hi: i64 = yv_hexv(yv_c(p));
+                var lo: i64 = yv_hexv(yv_c(p + 1));
+                if hi < 0 || lo < 0 { return jv_fail("YAML: a string's \\x is not two hex digits" as i64); }
+                r = jv_app(hi * 16 + lo);
+                p = p + 2;
+            } else if e == 117 {
+                var cp: i64 = 0;
+                var k: i64 = 0;
+                while k < 4 {
+                    var h: i64 = yv_hexv(yv_c(p + k));
+                    if h < 0 { return jv_fail("YAML: a string's \\u is not four hex digits" as i64); }
+                    cp = cp * 16 + h;
+                    k = k + 1;
+                }
+                r = jv_app_utf8(cp);
+                p = p + 4;
+            } else {
+                return jv_fail("YAML: a string's escape is not read here" as i64);
+            }
+            if r != 0 { return -1; }
+        } else {
+            if jv_app(c) != 0 { return -1; }
+            p = p + 1;
+        }
+    }
+    return jv_mkstr_at(sb, jv_here() - sb);
+}
+
+// ─── Block scalars ───────────────────────────────────────────────────────
+
+// A line's text from the block's indentation to its end (empty when the
+// line is shorter), said in the arena
+fn yv_app_line(ln: i64, bindent: i64) -> i64 {
+    var from: i64 = yv_lstart(ln) + bindent;
+    var to: i64 = yv_lend(ln);
+    if from > to { return 0; }
+    var i: i64 = from;
+    while i < to {
+        if jv_app(yv_c(i)) != 0 { return -1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The last line that has something (the ones before it are the block's);
+// -1 when all are empty
+fn yv_last_full(first: i64, last: i64) -> i64 {
+    var k: i64 = last;
+    while k >= first {
+        if yv_line_is_empty(k) == 0 { return k; }
+        k = k - 1;
+    }
+    return -1;
+}
+
+// A literal or folded block: its string node, or -1. `ind` is the
+// indentation of the node's own line
+fn yv_block_scalar(ln: i64, from: i64, to: i64, ind: i64) -> i64 {
+    var literal: i64 = 1;
+    if yv_c(from) == 62 { literal = 0; }
+    var p: i64 = from + 1;
+    var chomp: i64 = 0;
+    var explicit: i64 = 0;
+    var go: i64 = 1;
+    while p < to && go == 1 {
+        var c: i64 = yv_c(p);
+        if c == 45 { chomp = -1; }
+        else if c == 43 { chomp = 1; }
+        else if c >= 49 && c <= 57 { explicit = c - 48; }
+        else if c == 32 || c == 9 || c == 35 { go = 0; }
+        else { return jv_fail("YAML: a block scalar's header is not read" as i64); }
+        p = p + 1;
+    }
+    // The lines of the block: the empty ones and those indented at least as
+    // the block, which the first line with something tells (or the header)
+    var first: i64 = ln + 1;
+    var k: i64 = first;
+    var bindent: i64 = 0;
+    if explicit != 0 { bindent = ind + explicit; }
+    while k < yv_nl {
+        if yv_line_is_empty(k) == 0 {
+            if bindent == 0 {
+                bindent = yv_lind(k);
+                if bindent <= ind { bindent = ind + 1; }
+            }
+            if yv_lind(k) < bindent { break; }
+        }
+        k = k + 1;
+    }
+    var last: i64 = k - 1;
+    yv_ln = k;
+    if bindent == 0 { bindent = ind + 1; }
+    var full: i64 = yv_last_full(first, last);
+    var sb: i64 = jv_here();
+    var tail: i64 = 1;
+    if chomp == -1 { tail = 0; }
+    if full >= 0 {
+        var i: i64 = first;
+        var state: i64 = 0;     // 1 after a line, 2 after one indented more, 3 after an empty one
+        while i <= full {
+            if yv_line_is_empty(i) == 1 {
+                if jv_app(10) != 0 { return -1; }
+                state = 3;
+            } else {
+                var more: i64 = 0;
+                if yv_c(yv_first(i)) == 32 || yv_c(yv_first(i)) == 9 { more = 1; }
+                if literal == 1 {
+                    if i > first {
+                        if jv_app(10) != 0 { return -1; }
+                    }
+                } else {
+                    if state == 1 && more == 0 {
+                        if jv_app(32) != 0 { return -1; }
+                    } else if state == 2 || (state == 1 && more == 1) {
+                        if jv_app(10) != 0 { return -1; }
+                    }
+                }
+                if yv_app_line(i, bindent) != 0 { return -1; }
+                if more == 1 { state = 2; } else { state = 1; }
+            }
+            i = i + 1;
+        }
+        // (the end kept: one line's end, none with -, all with +)
+        if chomp == 1 { tail = last - full + 1; }
+    } else {
+        // Nothing in it: with + its empty lines are its ends
+        if chomp == 1 { tail = last - first + 1; } else { tail = 0; }
+    }
+    var t: i64 = 0;
+    while t < tail {
+        if jv_app(10) != 0 { return -1; }
+        t = t + 1;
+    }
+    return jv_mkstr_at(sb, jv_here() - sb);
+}
+
+// ─── Flow collections ────────────────────────────────────────────────────
+
+fn yv_flow_skip() -> void {
+    while yv_fp < yv_tl {
+        var c: i64 = yv_c(yv_fp);
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            yv_fp = yv_fp + 1;
+        } else if c == 35 && (yv_fp == 0 || yv_c(yv_fp - 1) == 32 || yv_c(yv_fp - 1) == 10) {
+            while yv_fp < yv_tl && yv_c(yv_fp) != 10 { yv_fp = yv_fp + 1; }
+        } else {
+            return;
+        }
+    }
+}
+
+fn yv_flow_end(c: i64) -> i64 {
+    if c == 44 || c == 93 || c == 125 || c == 10 { return 1; }
+    return 0;
+}
+
+// A key of a mapping: a string node made here (a number's or a boolean's
+// text, as the key of a JSON object), or -1
+fn yv_flow_key(a: i64) -> i64 {
+    var t: i64 = jv_type(a);
+    if t == JV_STR { return a; }
+    if t == JV_INT || t == JV_REAL || t == JV_TRUE || t == JV_FALSE || t == JV_NULL {
+        var sb: i64 = jv_here();
+        if jv_app_json(a) != 0 { return -1; }
+        return jv_mkstr_at(sb, jv_here() - sb);
+    }
+    return jv_fail("YAML: a key of a mapping is not a scalar here" as i64);
+}
+
+// A value in a flow collection (the reading is at its first character)
+fn yv_flow_node(depth: i64) -> i64 {
+    if depth > 64 { return jv_fail("YAML: the file is nested too deep" as i64); }
+    yv_flow_skip();
+    if yv_fp >= yv_tl { return jv_fail("YAML: a flow collection is not ended" as i64); }
+    var c: i64 = yv_c(yv_fp);
+    if c == 38 {
+        // An anchor: what follows is its node
+        yv_fp = yv_fp + 1;
+        var ns: i64 = yv_fp;
+        yv_fp = yv_name_end(yv_fp, yv_tl);
+        var an: i64 = yv_flow_node(depth + 1);
+        if an <= 0 { return -1; }
+        if yv_anchor_set(ns, yv_fp, an) != 0 { return -1; }
+        return an;
+    }
+    if c == 42 {
+        yv_fp = yv_fp + 1;
+        var as: i64 = yv_fp;
+        yv_fp = yv_name_end(yv_fp, yv_tl);
+        var target: i64 = yv_anchor_get(as, yv_fp);
+        if target == 0 { return jv_fail("YAML: an alias names no anchor there is" as i64); }
+        return jv_copy(target);
+    }
+    if c == 34 || c == 39 {
+        var e: i64 = yv_quoted_end(yv_fp, yv_tl);
+        if e < 0 { return jv_fail("YAML: a quoted string is not ended on its line" as i64); }
+        var qs: i64 = yv_unquote(yv_fp, e);
+        yv_fp = e;
+        return qs;
+    }
+    if c == 91 || c == 123 {
+        var close: i64 = 93;
+        var isobj: i64 = 0;
+        if c == 123 {
+            close = 125;
+            isobj = 1;
+        }
+        yv_fp = yv_fp + 1;
+        var arr: i64 = jv_array();
+        var obj: i64 = jv_object();
+        if arr == 0 || obj == 0 { return -1; }
+        var done: i64 = 0;
+        while done == 0 {
+            yv_flow_skip();
+            if yv_fp >= yv_tl { return jv_fail("YAML: a flow collection is not ended" as i64); }
+            if yv_c(yv_fp) == close {
+                yv_fp = yv_fp + 1;
+                done = 1;
+            } else {
+                var a: i64 = yv_flow_node(depth + 1);
+                if a <= 0 { return -1; }
+                yv_flow_skip();
+                if yv_fp < yv_tl && yv_c(yv_fp) == 58 {
+                    // A key, and the value that follows it
+                    yv_fp = yv_fp + 1;
+                    var b: i64 = yv_flow_node(depth + 1);
+                    if b <= 0 { return -1; }
+                    var kn: i64 = yv_flow_key(a);
+                    if kn == -1 { return -1; }
+                    if isobj == 1 {
+                        if jv_put(obj, kn, b) == 0 { return -1; }
+                    } else {
+                        // (a pair alone in a sequence: a mapping of it)
+                        var pair: i64 = jv_object();
+                        if pair == 0 { return -1; }
+                        if jv_put(pair, kn, b) == 0 { return -1; }
+                        jv_add(arr, pair);
+                    }
+                } else {
+                    if isobj == 1 { return jv_fail("YAML: a key of a flow mapping has no colon" as i64); }
+                    jv_add(arr, a);
+                }
+                yv_flow_skip();
+                if yv_fp < yv_tl && yv_c(yv_fp) == 44 {
+                    yv_fp = yv_fp + 1;
+                } else if yv_fp >= yv_tl || yv_c(yv_fp) != close {
+                    return jv_fail("YAML: a flow collection has a comma or its bracket missing" as i64);
+                }
+            }
+        }
+        if isobj == 1 { return obj; }
+        return arr;
+    }
+    if c == 33 { return jv_fail("YAML: tags are not read here" as i64); }
+    // A plain scalar: to a comma, a bracket, a colon with what follows a
+    // key, a comment, or the line's end
+    var from: i64 = yv_fp;
+    var to: i64 = yv_fp;
+    var stop: i64 = 0;
+    while to < yv_tl && stop == 0 {
+        var d: i64 = yv_c(to);
+        var after: i64 = 32;
+        if to + 1 < yv_tl { after = yv_c(to + 1); }
+        if yv_flow_end(d) == 1 { stop = 1; }
+        else if d == 58 && (after == 32 || after == 9 || after == 10 || after == 44 || after == 93 || after == 125) { stop = 1; }
+        else if d == 35 && to > from && yv_c(to - 1) == 32 { stop = 1; }
+        else { to = to + 1; }
+    }
+    yv_fp = to;
+    return yv_typed(from, yv_rtrim(from, to));
+}
+
+// A flow collection on a line of a block (from `from`): where it stops the
+// line must end, but for a comment
+fn yv_flow_on_line(ln: i64, from: i64) -> i64 {
+    yv_fp = from;
+    var node: i64 = yv_flow_node(0);
+    if node <= 0 { return -1; }
+    var k: i64 = ln;
+    while k + 1 < yv_nl && yv_lstart(k + 1) <= yv_fp { k = k + 1; }
+    var rest: i64 = yv_rtrim(yv_fp, yv_lend(k));
+    if rest < yv_lend(k) && yv_c(rest) != 35 {
+        return jv_fail("YAML: something follows a flow collection on its line" as i64);
+    }
+    yv_ln = k + 1;
+    return node;
+}
+
+// ─── The blocks ──────────────────────────────────────────────────────────
+
+// A node on one line (from `from` to `to`), or on the lines under it: an
+// anchor, an alias, a block scalar, a quoted scalar, a flow collection, or
+// a plain scalar (which may run on over more-indented lines). `ind` is the
+// indentation of the line the node is on
+fn yv_inline_node(ln: i64, from: i64, to: i64, ind: i64) -> i64 {
+    var c: i64 = yv_c(from);
+    yv_ln = ln + 1;
+    if c == 38 {
+        var ns: i64 = from + 1;
+        var ne: i64 = yv_name_end(ns, to);
+        var rest: i64 = ne;
+        while rest < to && yv_c(rest) == 32 { rest = rest + 1; }
+        var node: i64 = 0;
+        if rest >= to || yv_c(rest) == 35 {
+            yv_peek();
+            node = jv_new(JV_NULL);
+            if yv_ln < yv_nl && yv_lind(yv_ln) > ind {
+                node = yv_block(yv_ln, yv_first(yv_ln), yv_lind(yv_ln));
+            }
+        } else {
+            node = yv_block(ln, rest, ind + (rest - from));
+        }
+        if node <= 0 { return -1; }
+        if yv_anchor_set(ns, ne, node) != 0 { return -1; }
+        return node;
+    }
+    if c == 42 {
+        var as: i64 = from + 1;
+        var ae: i64 = yv_name_end(as, to);
+        var target: i64 = yv_anchor_get(as, ae);
+        if target == 0 { return jv_fail("YAML: an alias names no anchor there is" as i64); }
+        return jv_copy(target);
+    }
+    if c == 124 || c == 62 { return yv_block_scalar(ln, from, to, ind); }
+    if c == 34 || c == 39 {
+        var e: i64 = yv_quoted_end(from, to);
+        if e < 0 { return jv_fail("YAML: a quoted string is not ended on its line" as i64); }
+        var rest: i64 = yv_rtrim(e, to);
+        if rest < to && yv_c(rest) != 35 {
+            return jv_fail("YAML: something follows a quoted string on its line" as i64);
+        }
+        return yv_unquote(from, e);
+    }
+    if c == 91 || c == 123 { return yv_flow_on_line(ln, from); }
+    if c == 33 { return jv_fail("YAML: tags are not read here" as i64); }
+    // A plain scalar: this line, then the more-indented lines that follow
+    var cut: i64 = yv_cut_comment(from, to);
+    var sb: i64 = jv_here();
+    var i: i64 = from;
+    while i < cut {
+        if jv_app(yv_c(i)) != 0 { return -1; }
+        i = i + 1;
+    }
+    var last: i64 = ln;
+    var blanks: i64 = 0;
+    var stop: i64 = 0;
+    var k: i64 = ln + 1;
+    while k < yv_nl && stop == 0 {
+        if yv_line_is_empty(k) == 1 {
+            blanks = blanks + 1;
+        } else if yv_c(yv_first(k)) == 35 || yv_lind(k) <= ind || yv_is_item(k) == 1 {
+            stop = 1;
+        } else {
+            var f: i64 = yv_first(k);
+            var t: i64 = yv_cut_comment(f, yv_lend(k));
+            var w: i64 = 0;
+            var q: i64 = f;
+            if blanks > 0 {
+                while w < blanks {
+                    if jv_app(10) != 0 { return -1; }
+                    w = w + 1;
+                }
+            } else {
+                if jv_app(32) != 0 { return -1; }
+            }
+            while q < t {
+                if jv_app(yv_c(q)) != 0 { return -1; }
+                q = q + 1;
+            }
+            blanks = 0;
+            last = k;
+        }
+        k = k + 1;
+    }
+    yv_ln = last + 1;
+    // (over several lines it is a string: what is a type on one line is
+    // not one with more after it)
+    if last != ln { return jv_mkstr_at(sb, jv_here() - sb); }
+    return yv_typed(sb, jv_here());
+}
+
+// The block that starts on line `ln` at `from`, indented `ind`: a sequence,
+// a mapping, or a node on its own
+fn yv_block(ln: i64, from: i64, ind: i64) -> i64 {
+    var to: i64 = yv_lend(ln);
+    var c: i64 = yv_c(from);
+    if c == 45 && (from + 1 >= to || yv_c(from + 1) == 32 || yv_c(from + 1) == 9) {
+        return yv_seq(ln, from, ind);
+    }
+    if c == 63 && from + 1 < to && yv_c(from + 1) == 32 {
+        return jv_fail("YAML: the explicit key \"? \" is not read here" as i64);
+    }
+    if yv_find_colon(from, to) >= 0 {
+        return yv_map(ln, from, ind);
+    }
+    return yv_inline_node(ln, from, to, ind);
+}
+
+// A sequence whose items are at `ind` (the first on line `ln` at `from`)
+fn yv_seq(ln: i64, from: i64, ind: i64) -> i64 {
+    var arr: i64 = jv_array();
+    if arr == 0 { return -1; }
+    var go: i64 = 1;
+    while go == 1 {
+        var to: i64 = yv_lend(ln);
+        var rest: i64 = from + 1;
+        while rest < to && yv_c(rest) == 32 { rest = rest + 1; }
+        var elem: i64 = 0;
+        if rest < to && yv_c(rest) != 35 {
+            elem = yv_block(ln, rest, ind + (rest - from));
+        } else {
+            yv_ln = ln + 1;
+            yv_peek();
+            elem = jv_new(JV_NULL);
+            if yv_ln < yv_nl && yv_lind(yv_ln) > ind {
+                elem = yv_block(yv_ln, yv_first(yv_ln), yv_lind(yv_ln));
+            }
+        }
+        if elem <= 0 { return -1; }
+        jv_add(arr, elem);
+        yv_peek();
+        go = 0;
+        if yv_ln < yv_nl && yv_lind(yv_ln) == ind && yv_is_item(yv_ln) == 1 {
+            ln = yv_ln;
+            from = yv_first(yv_ln);
+            go = 1;
+        }
+    }
+    return arr;
+}
+
+// The merge key: what the mapping named has is put in, under the keys the
+// object does not have (the first of a list wins, as in PyYAML)
+fn yv_merge_one(obj: i64, m: i64) -> i64 {
+    var p: i64 = jv_child(m);
+    while p != 0 {
+        if jv_find(obj, jv_child(p)) == 0 {
+            var kc: i64 = jv_copy(jv_child(p));
+            var vc: i64 = jv_copy(jv_pair_value(p));
+            if kc == 0 || vc == 0 { return -1; }
+            if jv_put(obj, kc, vc) == 0 { return -1; }
+        }
+        p = jv_next(p);
+    }
+    return 0;
+}
+
+fn yv_merge(obj: i64, value: i64) -> i64 {
+    var t: i64 = jv_type(value);
+    if t == JV_ARR {
+        var c: i64 = jv_child(value);
+        while c != 0 {
+            if jv_type(c) != JV_OBJ { return jv_fail("YAML: the merge key names no mapping" as i64); }
+            if yv_merge_one(obj, c) != 0 { return -1; }
+            c = jv_next(c);
+        }
+        return 0;
+    }
+    if t != JV_OBJ { return jv_fail("YAML: the merge key names no mapping" as i64); }
+    return yv_merge_one(obj, value);
+}
+
+// The key from `from` to the colon: a string node made here, or -1
+fn yv_key_node(from: i64, colon: i64) -> i64 {
+    var a: i64 = from;
+    var b: i64 = colon;
+    while a < b && yv_c(a) == 32 { a = a + 1; }
+    while b > a && yv_c(b - 1) == 32 { b = b - 1; }
+    if a >= b { return jv_fail("YAML: a mapping has an empty key" as i64); }
+    var c: i64 = yv_c(a);
+    if c == 34 || c == 39 {
+        var e: i64 = yv_quoted_end(a, b);
+        if e < 0 { return jv_fail("YAML: a quoted key is not ended" as i64); }
+        return yv_unquote(a, e);
+    }
+    return jv_mkstr(a, b - a);
+}
+
+// A mapping whose keys are at `ind` (the first on line `ln` from `from`)
+fn yv_map(ln: i64, from: i64, ind: i64) -> i64 {
+    var obj: i64 = jv_object();
+    if obj == 0 { return -1; }
+    var go: i64 = 1;
+    while go == 1 {
+        var to: i64 = yv_lend(ln);
+        var colon: i64 = yv_find_colon(from, to);
+        if colon < 0 { return jv_fail("YAML: a line of a mapping has no key" as i64); }
+        var key: i64 = yv_key_node(from, colon);
+        if key <= 0 { return -1; }
+        var vfrom: i64 = colon + 1;
+        while vfrom < to && yv_c(vfrom) == 32 { vfrom = vfrom + 1; }
+        var value: i64 = 0;
+        if vfrom >= to || yv_c(vfrom) == 35 {
+            // The value is on the lines under the key (nothing: null)
+            yv_ln = ln + 1;
+            yv_peek();
+            value = jv_new(JV_NULL);
+            if yv_ln < yv_nl {
+                var nind: i64 = yv_lind(yv_ln);
+                if nind > ind || (nind == ind && yv_is_item(yv_ln) == 1) {
+                    value = yv_block(yv_ln, yv_first(yv_ln), nind);
+                }
+            }
+        } else {
+            value = yv_inline_node(ln, vfrom, to, ind);
+        }
+        if value <= 0 { return -1; }
+        if jv_seq(key, "<<" as i64, 2) == 1 {
+            if yv_merge(obj, value) != 0 { return -1; }
+        } else {
+            if jv_put(obj, key, value) == 0 { return -1; }
+        }
+        yv_peek();
+        go = 0;
+        if yv_ln < yv_nl && yv_lind(yv_ln) == ind {
+            if yv_find_colon(yv_first(yv_ln), yv_lend(yv_ln)) >= 0 {
+                ln = yv_ln;
+                from = yv_first(yv_ln);
+                go = 1;
+            }
+        }
+    }
+    return obj;
+}
+
+// ─── The file ────────────────────────────────────────────────────────────
+
+fn yv_release() -> void {
+    var k: i64 = 0;
+    while k < YV_PAGES {
+        vm_free_page(yv_wk + k * 4096);
+        k = k + 1;
+    }
+    yv_wk = 0;
+}
+
+// The lines of the text, in the work area: 0, or -1 (the pages are given
+// back)
+fn yv_lines_make() -> i64 {
+    var pages: i64 = vm_alloc_pages(YV_PAGES);
+    if pages == 0 { return jv_fail("YAML: out of memory" as i64); }
+    yv_wk = pages;
+    yv_nl = 0;
+    yv_na = 0;
+    var p: i64 = 0;
+    while p < yv_tl {
+        if yv_nl >= 2048 {
+            yv_release();
+            return jv_fail("YAML: more than 2048 lines is not read here" as i64);
+        }
+        var s: i64 = p;
+        var ind: i64 = 0;
+        while p < yv_tl && yv_c(p) == 32 {
+            p = p + 1;
+            ind = ind + 1;
+        }
+        var e: i64 = p;
+        while e < yv_tl && yv_c(e) != 10 { e = e + 1; }
+        var end: i64 = e;
+        if end > s && yv_c(end - 1) == 13 { end = end - 1; }
+        var at: i64 = yv_wk + YV_LINES + yv_nl * 24;
+        p_mem_write64(at, s);
+        p_mem_write64(at + 8, end);
+        p_mem_write64(at + 16, ind);
+        yv_nl = yv_nl + 1;
+        p = e + 1;
+    }
+    return 0;
+}
+
+// The YAML in the `len` bytes at `text` as a value: its node, or -1 (said)
+pub fn yv_parse(text: i64, len: i64) -> i64 {
+    yv_t = text;
+    yv_tl = len;
+    if yv_lines_make() != 0 { return -1; }
+    yv_ln = 0;
+    // The directives, then the document's start
+    while yv_ln < yv_nl && yv_blank(yv_ln) == 0 && yv_c(yv_first(yv_ln)) == 37 { yv_ln = yv_ln + 1; }
+    yv_peek();
+    if yv_ln < yv_nl && yv_lind(yv_ln) == 0 && yv_eq(yv_first(yv_ln), yv_first(yv_ln) + 3, "---" as i64) == 1 {
+        if yv_first(yv_ln) + 3 < yv_lend(yv_ln) {
+            yv_release();
+            return jv_fail("YAML: something is written after --- on its line: not read here" as i64);
+        }
+        yv_ln = yv_ln + 1;
+        yv_peek();
+    }
+    var root: i64 = jv_new(JV_NULL);
+    if yv_ln < yv_nl {
+        root = yv_block(yv_ln, yv_first(yv_ln), yv_lind(yv_ln));
+    }
+    if root <= 0 {
+        yv_release();
+        return -1;
+    }
+    yv_peek();
+    var bad: i64 = 0;
+    while yv_ln < yv_nl && yv_eq(yv_first(yv_ln), yv_lend(yv_ln), "..." as i64) == 1 {
+        yv_ln = yv_ln + 1;
+        yv_peek();
+    }
+    if yv_ln < yv_nl {
+        bad = 1;
+        if yv_eq(yv_first(yv_ln), yv_lend(yv_ln), "---" as i64) == 1 {
+            yv_release();
+            return jv_fail("YAML: several documents are not read here (the first would do)" as i64);
+        }
+    }
+    if bad == 1 {
+        yv_release();
+        return jv_fail("YAML: a line is indented wrong, or follows the document" as i64);
+    }
+    yv_release();
+    return root;
+}

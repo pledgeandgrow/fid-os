@@ -1,0 +1,1163 @@
+// kernel/jsonval.fd — a JSON value for the commands that read structured
+// files (jq.fd, yamlval.fd, tomlval.fd): a tree of nodes in an arena taken
+// from the page pool when a command begins and given back when it ends.
+//
+// A node is 32 bytes, and is known by its number (from 1; 0 is none):
+//   +0   u8   the type: 0 null, 1 false, 2 true, 3 a number that is an
+//             integer (+8), 4 a number that is a real (+8 holds it in
+//             ten-thousandths), 5 a string (+4 its length, +8 where its
+//             bytes are in the arena of bytes), 6 an array (a list of
+//             children), 7 an object (its children are pairs), 8 a pair
+//             (its first child is the key, the key's brother the value)
+//   +16  u32  the first child (0: none)
+//   +20  u32  the next brother (0: none)
+//   +24  u32  how many children
+//   +28  u32  the last child
+//
+// Numbers that are not integers are kept to four decimals, and none may be
+// beyond what 64 bits hold: one that would be is refused (Fid panics on an
+// overflow, and a query must not take the machine down).
+module jsonval;
+
+use console;
+use crypt;
+use vm;
+
+pub const JV_NULL: i64 = 0;
+pub const JV_FALSE: i64 = 1;
+pub const JV_TRUE: i64 = 2;
+pub const JV_INT: i64 = 3;
+pub const JV_REAL: i64 = 4;
+pub const JV_STR: i64 = 5;
+pub const JV_ARR: i64 = 6;
+pub const JV_OBJ: i64 = 7;
+pub const JV_PAIR: i64 = 8;
+
+const JV_NODE: i64 = 32;
+const JV_NODES: i64 = 32768;        // 1 MB of nodes
+const JV_BYTES: i64 = 524288;       // the bytes of strings
+pub const JV_MAX: i64 = 9223372036854775807;
+pub const JV_REALMAX: i64 = 922337203685477;   // in ten-thousandths: what 64 bits hold
+
+var jv_n: i64 = 0;        // where the nodes are
+var jv_b: i64 = 0;        // where the bytes are
+var jv_nc: i64 = 0;       // nodes made so far (the next is one more)
+var jv_bc: i64 = 0;       // bytes held
+var jv_err: i64 = 0;      // 1 once something went wrong
+var jv_why: i64 = 0;      // what is said of it (a literal, or text at jv_s)
+var jv_s: i64 = 0;        // one page of scratch (the text of a number at +0, a
+                          // message from +64, 512 bytes)
+
+// ─── The arena ───────────────────────────────────────────────────────────
+
+fn jv_pages(bytes: i64) -> i64 {
+    return (bytes + 4095) / 4096;
+}
+
+fn jv_give(base: i64, pages: i64) -> void {
+    var k: i64 = 0;
+    while k < pages {
+        vm_free_page(base + k * 4096);
+        k = k + 1;
+    }
+}
+
+// A new arena (the one there was is given back). 0, or -1 (no room)
+pub fn jv_init() -> i64 {
+    jv_free();
+    var n: i64 = vm_alloc_pages(jv_pages(JV_NODES * JV_NODE));
+    if n == 0 { return -1; }
+    var b: i64 = vm_alloc_pages(jv_pages(JV_BYTES));
+    if b == 0 {
+        jv_give(n, jv_pages(JV_NODES * JV_NODE));
+        return -1;
+    }
+    var sp: i64 = vm_alloc_page();
+    if sp == 0 {
+        jv_give(n, jv_pages(JV_NODES * JV_NODE));
+        jv_give(b, jv_pages(JV_BYTES));
+        return -1;
+    }
+    jv_n = n;
+    jv_b = b;
+    jv_s = sp;
+    jv_nc = 0;
+    jv_bc = 0;
+    jv_err = 0;
+    jv_why = 0;
+    return 0;
+}
+
+pub fn jv_free() -> void {
+    if jv_n != 0 {
+        jv_give(jv_n, jv_pages(JV_NODES * JV_NODE));
+        jv_n = 0;
+    }
+    if jv_b != 0 {
+        jv_give(jv_b, jv_pages(JV_BYTES));
+        jv_b = 0;
+    }
+    if jv_s != 0 {
+        vm_free_page(jv_s);
+        jv_s = 0;
+    }
+    jv_nc = 0;
+    jv_bc = 0;
+}
+
+// Where a message may be written (512 bytes of the scratch page)
+pub fn jv_msg() -> i64 {
+    return jv_s + 64;
+}
+
+// The message that failed, said in advance (a failure already there stays)
+pub fn jv_fail_text(why: i64) -> i64 {
+    if jv_err == 0 {
+        jv_err = 1;
+        jv_why = why;
+    }
+    return -1;
+}
+
+// The value as JSON (compact, strings as JSON) at `out` (a buffer of the
+// caller's, room for `max` bytes): how many bytes were written
+pub fn jv_text(n: i64, out: i64, max: i64) -> i64 {
+    var len: i64 = jv_format(n, 0, 0, out, max - 1);
+    if len > max - 1 { len = max - 1; }
+    p_mem_write8(out + len, 0);
+    return len;
+}
+
+// Something went wrong: said by `why` from now on. -1, to be returned
+pub fn jv_fail(why: i64) -> i64 {
+    if jv_err == 0 {
+        jv_err = 1;
+        jv_why = why;
+    }
+    return -1;
+}
+
+pub fn jv_failed() -> i64 {
+    return jv_err;
+}
+
+// The failure forgotten (what `?`, `//` and the walks do with one)
+pub fn jv_clear() -> void {
+    jv_err = 0;
+    jv_why = 0;
+}
+
+// Where the bytes of the next string begin in the arena of bytes
+pub fn jv_here() -> i64 {
+    return jv_bc;
+}
+
+// A byte at the end of the arena of bytes: 0, or -1 (no room: said)
+pub fn jv_app(c: i64) -> i64 {
+    return jv_put_byte(c);
+}
+
+// A character of Unicode (a number) at the end of the arena as UTF-8
+pub fn jv_app_utf8(cp: i64) -> i64 {
+    return jv_put_utf8(cp);
+}
+
+// `len` bytes at `addr` at the end of the arena of bytes: 0, or -1 (no room)
+pub fn jv_app_text(addr: i64, len: i64) -> i64 {
+    if jv_bc + len > JV_BYTES { return jv_fail("out of room for strings" as i64); }
+    var i: i64 = 0;
+    while i < len {
+        p_mem_write8(jv_b + jv_bc + i, p_mem_read8(addr + i));
+        i = i + 1;
+    }
+    jv_bc = jv_bc + len;
+    return 0;
+}
+
+// A value as JSON (compact, strings as JSON) at the end of the arena
+pub fn jv_app_json(n: i64) -> i64 {
+    var len: i64 = jv_format(n, 0, 0, jv_s + 2048, 0);
+    if jv_bc + len > JV_BYTES { return jv_fail("out of room for strings" as i64); }
+    jv_format(n, 0, 0, jv_b + jv_bc, len);
+    jv_bc = jv_bc + len;
+    return 0;
+}
+
+// The arena of bytes cut back to `mark` (a string begun and not wanted)
+pub fn jv_trim(mark: i64) -> void {
+    if mark >= 0 && mark <= jv_bc { jv_bc = mark; }
+}
+
+pub fn jv_why_not() -> i64 {
+    return jv_why;
+}
+
+// ─── Nodes ───────────────────────────────────────────────────────────────
+
+fn jv_at(n: i64) -> i64 {
+    return jv_n + n * JV_NODE;
+}
+
+// An empty node of a type: its number, or 0 (no room: said)
+pub fn jv_new(t: i64) -> i64 {
+    if jv_nc >= JV_NODES - 1 {
+        jv_fail("out of nodes (the file is too much for one tree)" as i64);
+        return 0;
+    }
+    jv_nc = jv_nc + 1;
+    var at: i64 = jv_at(jv_nc);
+    p_mem_write64(at, 0);
+    p_mem_write64(at + 8, 0);
+    p_mem_write64(at + 16, 0);
+    p_mem_write64(at + 24, 0);
+    p_mem_write8(at, t);
+    return jv_nc;
+}
+
+pub fn jv_type(n: i64) -> i64 {
+    return p_mem_read8(jv_at(n));
+}
+
+pub fn jv_num(n: i64) -> i64 {
+    return p_mem_read64(jv_at(n) + 8);
+}
+
+pub fn jv_set_num(n: i64, v: i64) -> void {
+    p_mem_write64(jv_at(n) + 8, v);
+}
+
+pub fn jv_slen(n: i64) -> i64 {
+    return p_mem_read32(jv_at(n) + 4);
+}
+
+// Where the bytes of a string are
+pub fn jv_sptr(n: i64) -> i64 {
+    return jv_b + p_mem_read64(jv_at(n) + 8);
+}
+
+pub fn jv_child(n: i64) -> i64 {
+    return p_mem_read32(jv_at(n) + 16);
+}
+
+pub fn jv_next(n: i64) -> i64 {
+    return p_mem_read32(jv_at(n) + 20);
+}
+
+pub fn jv_set_next(n: i64, v: i64) -> void {
+    p_mem_write32(jv_at(n) + 20, v);
+}
+
+pub fn jv_count(n: i64) -> i64 {
+    return p_mem_read32(jv_at(n) + 24);
+}
+
+pub fn jv_set_child(n: i64, c: i64) -> void {
+    p_mem_write32(jv_at(n) + 16, c);
+}
+
+pub fn jv_last(n: i64) -> i64 {
+    return p_mem_read32(jv_at(n) + 28);
+}
+
+pub fn jv_set_last(n: i64, c: i64) -> void {
+    p_mem_write32(jv_at(n) + 28, c);
+}
+
+// The number of a node (an integer is one; a real is one in
+// ten-thousandths; 0 for the rest)
+pub fn jv_is_num(n: i64) -> i64 {
+    var t: i64 = jv_type(n);
+    if t == JV_INT || t == JV_REAL { return 1; }
+    return 0;
+}
+
+// A number node: an integer, or a real in ten-thousandths (`t` says)
+pub fn jv_mknum(t: i64, v: i64) -> i64 {
+    var n: i64 = jv_new(t);
+    p_mem_write64(jv_at(n) + 8, v);
+    return n;
+}
+
+// A string node of `len` bytes at `addr`: 0 when there is no room (said)
+pub fn jv_mkstr(addr: i64, len: i64) -> i64 {
+    var n: i64 = jv_new(JV_STR);
+    if n == 0 { return 0; }
+    if len < 0 { len = 0; }
+    if jv_bc + len > JV_BYTES {
+        jv_fail("out of room for strings" as i64);
+        return 0;
+    }
+    cr_copy(addr, jv_b + jv_bc, len);
+    p_mem_write32(jv_at(n) + 4, len);
+    p_mem_write64(jv_at(n) + 8, jv_bc);
+    jv_bc = jv_bc + len;
+    return n;
+}
+
+// A string node of bytes that are in the arena of bytes already (from
+// `off`, `len` bytes): its number, or 0
+pub fn jv_mkstr_at(off: i64, len: i64) -> i64 {
+    var n: i64 = jv_new(JV_STR);
+    if n == 0 { return 0; }
+    p_mem_write32(jv_at(n) + 4, len);
+    p_mem_write64(jv_at(n) + 8, off);
+    return n;
+}
+
+// A string node of a literal (NUL-ended)
+pub fn jv_mklit(s: i64) -> i64 {
+    var len: i64 = 0;
+    while p_mem_read8(s + len) != 0 { len = len + 1; }
+    return jv_mkstr(s, len);
+}
+
+// The string of a node equal to `len` bytes at `addr`? 1, or 0
+pub fn jv_seq(n: i64, addr: i64, len: i64) -> i64 {
+    if jv_type(n) != JV_STR { return 0; }
+    if jv_slen(n) != len { return 0; }
+    return cr_eq_n(jv_sptr(n), addr, len);
+}
+
+// The two strings equal? 1, or 0
+pub fn jv_ssame(a: i64, b: i64) -> i64 {
+    if jv_type(a) != JV_STR || jv_type(b) != JV_STR { return 0; }
+    return jv_seq(a, jv_sptr(b), jv_slen(b));
+}
+
+// ─── Lists: arrays and objects ───────────────────────────────────────────
+// (a list runs by the brothers from the first child; the last is kept to
+// add at the end at once)
+
+pub fn jv_array() -> i64 {
+    return jv_new(JV_ARR);
+}
+
+pub fn jv_object() -> i64 {
+    return jv_new(JV_OBJ);
+}
+
+// `c` at the end of the list of `l`
+pub fn jv_add(l: i64, c: i64) -> void {
+    var la: i64 = jv_at(l);
+    var last: i64 = p_mem_read32(la + 28);
+    if last == 0 {
+        p_mem_write32(la + 16, c);
+    } else {
+        p_mem_write32(jv_at(last) + 20, c);
+    }
+    p_mem_write32(la + 28, c);
+    p_mem_write32(la + 24, p_mem_read32(la + 24) + 1);
+}
+
+// The `i`-th of an array (from 0): 0 when there is none
+pub fn jv_pick(a: i64, i: i64) -> i64 {
+    var c: i64 = jv_child(a);
+    while c != 0 && i > 0 {
+        c = jv_next(c);
+        i = i - 1;
+    }
+    return c;
+}
+
+// The value a pair holds (its key's brother)
+pub fn jv_pair_value(p: i64) -> i64 {
+    return jv_next(jv_child(p));
+}
+
+// In the object, the pair whose key is the string `k` (a string node): 0 when none
+pub fn jv_find(o: i64, k: i64) -> i64 {
+    var p: i64 = jv_child(o);
+    while p != 0 {
+        if jv_ssame(jv_child(p), k) == 1 { return p; }
+        p = jv_next(p);
+    }
+    return 0;
+}
+
+// In the object, the value under the string at `addr` (`len` bytes): 0 when none
+pub fn jv_get(o: i64, addr: i64, len: i64) -> i64 {
+    var p: i64 = jv_child(o);
+    while p != 0 {
+        if jv_seq(jv_child(p), addr, len) == 1 { return jv_next(jv_child(p)); }
+        p = jv_next(p);
+    }
+    return 0;
+}
+
+// `v` in the object under the key `k` (a string node; it becomes the pair's
+// own, so it must not be in another list): a pair there already has its
+// value replaced. The key given, or 0 (no room: said)
+pub fn jv_put(o: i64, k: i64, v: i64) -> i64 {
+    var p: i64 = jv_find(o, k);
+    if p != 0 {
+        jv_set_next(jv_child(p), v);
+        return k;
+    }
+    p = jv_new(JV_PAIR);
+    if p == 0 { return 0; }
+    p_mem_write32(jv_at(p) + 16, k);
+    jv_set_next(k, v);
+    jv_add(o, p);
+    return k;
+}
+
+// `k` in the object, a copy (so that the caller's `k` stays its own)
+pub fn jv_put_copy(o: i64, k: i64, v: i64) -> i64 {
+    var kc: i64 = jv_copy(k);
+    if kc == 0 { return 0; }
+    return jv_put(o, kc, v);
+}
+
+// A copy of the tree at `n` (strings are shared: only the nodes are new):
+// its number, or 0 (no room: said)
+pub fn jv_copy(n: i64) -> i64 {
+    var t: i64 = jv_type(n);
+    var m: i64 = jv_new(t);
+    if m == 0 { return 0; }
+    var na: i64 = jv_at(n);
+    var ma: i64 = jv_at(m);
+    if t == JV_STR {
+        p_mem_write32(ma + 4, p_mem_read32(na + 4));
+    }
+    p_mem_write64(ma + 8, p_mem_read64(na + 8));
+    if t == JV_ARR {
+        var c: i64 = jv_child(n);
+        while c != 0 {
+            var cc: i64 = jv_copy(c);
+            if cc == 0 { return 0; }
+            jv_add(m, cc);
+            c = jv_next(c);
+        }
+    } else if t == JV_OBJ {
+        var p: i64 = jv_child(n);
+        while p != 0 {
+            var kp: i64 = jv_copy(jv_child(p));
+            var vp: i64 = jv_copy(jv_pair_value(p));
+            if kp == 0 || vp == 0 { return 0; }
+            var q: i64 = jv_new(JV_PAIR);
+            if q == 0 { return 0; }
+            p_mem_write32(jv_at(q) + 16, kp);
+            jv_set_next(kp, vp);
+            jv_add(m, q);
+            p = jv_next(p);
+        }
+    }
+    return m;
+}
+
+// ─── Order and arithmetic ────────────────────────────────────────────────
+
+// Where a type comes in the order of all values (null, false, true,
+// numbers, strings, arrays, objects)
+pub fn jv_order(n: i64) -> i64 {
+    var t: i64 = jv_type(n);
+    if t == JV_NULL { return 0; }
+    if t == JV_FALSE { return 1; }
+    if t == JV_TRUE { return 2; }
+    if t == JV_INT || t == JV_REAL { return 3; }
+    if t == JV_STR { return 4; }
+    if t == JV_ARR { return 5; }
+    return 6;
+}
+
+// A number node as a real in ten-thousandths (an integer too large for
+// that is taken as the largest there)
+fn jv_as_real(n: i64) -> i64 {
+    if jv_type(n) == JV_REAL { return jv_num(n); }
+    var v: i64 = jv_num(n);
+    if v > JV_REALMAX / 10000 { return JV_REALMAX; }
+    if v < 0 - JV_REALMAX / 10000 { return 0 - JV_REALMAX; }
+    return v * 10000;
+}
+
+// An integer against a real exactly (-1, 0, 1): an integer beyond what a
+// real can hold is beyond every real
+pub fn jv_int_real(i: i64, r: i64) -> i64 {
+    var t: i64 = jv_type(i);
+    var other: i64 = r;
+    var sign: i64 = 1;
+    if t != JV_INT {
+        var k: i64 = i;
+        i = r;
+        other = k;
+        sign = -1;
+    }
+    var v: i64 = jv_num(i);
+    if v > JV_REALMAX / 10000 { return sign; }
+    if v < 0 - JV_REALMAX / 10000 { return 0 - sign; }
+    var q: i64 = v * 10000;
+    var w: i64 = jv_num(other);
+    if q < w { return 0 - sign; }
+    if q > w { return sign; }
+    return 0;
+}
+
+// Two numbers: -1, 0, 1
+pub fn jv_numcmp(a: i64, b: i64) -> i64 {
+    if jv_type(a) == JV_INT && jv_type(b) == JV_INT {
+        var x: i64 = jv_num(a);
+        var y: i64 = jv_num(b);
+        if x < y { return -1; }
+        if x > y { return 1; }
+        return 0;
+    }
+    return jv_int_real(a, b);
+}
+
+// The number of bytes of text a value takes as JSON
+pub fn jv_size(n: i64) -> i64 {
+    return jv_format(n, 0, 0, jv_s + 2048, 0);
+}
+
+// Two values: -1, 0, 1 (jq's order: by type, then by what they hold; an
+// object by its keys sorted, then by what they hold)
+pub fn jv_cmp(a: i64, b: i64) -> i64 {
+    var oa: i64 = jv_order(a);
+    var ob: i64 = jv_order(b);
+    if oa != ob {
+        if oa < ob { return -1; }
+        return 1;
+    }
+    var t: i64 = jv_type(a);
+    if t == JV_NULL || t == JV_FALSE || t == JV_TRUE { return 0; }
+    if t == JV_INT || t == JV_REAL { return jv_numcmp(a, b); }
+    if t == JV_STR {
+        var la: i64 = jv_slen(a);
+        var lb: i64 = jv_slen(b);
+        var i: i64 = 0;
+        var n: i64 = la;
+        if lb < n { n = lb; }
+        while i < n {
+            var ca: i64 = p_mem_read8(jv_sptr(a) + i);
+            var cb: i64 = p_mem_read8(jv_sptr(b) + i);
+            if ca != cb {
+                if ca < cb { return -1; }
+                return 1;
+            }
+            i = i + 1;
+        }
+        if la != lb {
+            if la < lb { return -1; }
+            return 1;
+        }
+        return 0;
+    }
+    if t == JV_ARR {
+        var ca: i64 = jv_child(a);
+        var cb: i64 = jv_child(b);
+        while ca != 0 && cb != 0 {
+            var c: i64 = jv_cmp(ca, cb);
+            if c != 0 { return c; }
+            ca = jv_next(ca);
+            cb = jv_next(cb);
+        }
+        if ca == 0 && cb == 0 { return 0; }
+        if ca == 0 { return -1; }
+        return 1;
+    }
+    // Objects: jq compares them by their keys (sorted) and then by what the
+    // keys hold. An object made here keeps its keys in the order they came,
+    // so both are gone through sorted: for each key of one, where it is in
+    // the other, by its name.
+    var na: i64 = jv_count(a);
+    var nb: i64 = jv_count(b);
+    if na != nb {
+        if na < nb { return -1; }
+        return 1;
+    }
+    var k: i64 = 0;
+    while k < na {
+        var ka: i64 = jv_kth(a, k);
+        var kb: i64 = jv_kth(b, k);
+        var c: i64 = jv_cmp(ka, kb);
+        if c != 0 { return c; }
+        c = jv_cmp(jv_next(ka), jv_next(kb));
+        if c != 0 { return c; }
+        k = k + 1;
+    }
+    return 0;
+}
+
+// The `i`-th key of an object in the order of their names: the key node
+fn jv_kth(o: i64, i: i64) -> i64 {
+    var best: i64 = 0;
+    var k: i64 = 0;
+    while k <= i {
+        // (the smallest of those greater than the one before)
+        var p: i64 = jv_child(o);
+        var found: i64 = 0;
+        while p != 0 {
+            var key: i64 = jv_child(p);
+            if best == 0 || jv_cmp(key, best) > 0 {
+                if found == 0 || jv_cmp(key, found) < 0 { found = key; }
+            }
+            p = jv_next(p);
+        }
+        best = found;
+        k = k + 1;
+    }
+    return best;
+}
+
+// The two equal? 1, or 0
+pub fn jv_same(a: i64, b: i64) -> i64 {
+    if jv_cmp(a, b) == 0 { return 1; }
+    return 0;
+}
+
+// Whether a value counts as true (null and false do not)
+pub fn jv_truthy(n: i64) -> i64 {
+    var t: i64 = jv_type(n);
+    if t == JV_NULL || t == JV_FALSE { return 0; }
+    return 1;
+}
+
+// A number node's type name: "number" in both cases
+pub fn jv_tname(n: i64) -> i64 {
+    var t: i64 = jv_type(n);
+    if t == JV_NULL { return "null" as i64; }
+    if t == JV_FALSE || t == JV_TRUE { return "boolean" as i64; }
+    if t == JV_INT || t == JV_REAL { return "number" as i64; }
+    if t == JV_STR { return "string" as i64; }
+    if t == JV_ARR { return "array" as i64; }
+    return "object" as i64;
+}
+
+// ─── The text of a number ────────────────────────────────────────────────
+
+// How many digits `v` (not negative) has
+fn jv_digits(v: i64) -> i64 {
+    var d: i64 = 1;
+    while v >= 10 {
+        v = v / 10;
+        d = d + 1;
+    }
+    return d;
+}
+
+// A number's text into `out` (room for 24 bytes): how many bytes
+pub fn jv_numtext(n: i64, out: i64) -> i64 {
+    var t: i64 = jv_type(n);
+    var v: i64 = jv_num(n);
+    var o: i64 = 0;
+    var neg: i64 = 0;
+    if v < 0 {
+        neg = 1;
+        v = 0 - v;
+    }
+    if t == JV_INT {
+        var d: i64 = jv_digits(v);
+        var i: i64 = d;
+        if neg == 1 {
+            p_mem_write8(out, 45);
+            o = 1;
+        }
+        while i > 0 {
+            i = i - 1;
+            p_mem_write8(out + o + i, 48 + (v % 10));
+            v = v / 10;
+        }
+        return o + d;
+    }
+    // A real: the whole, a point, four decimals without their zeroes at the
+    // end (one stays: 3.0)
+    var whole: i64 = v / 10000;
+    var frac: i64 = v % 10000;
+    var fd: i64 = 4;
+    while fd > 1 && (frac % 10) == 0 {
+        frac = frac / 10;
+        fd = fd - 1;
+    }
+    var d: i64 = jv_digits(whole);
+    var i: i64 = d;
+    if neg == 1 {
+        p_mem_write8(out, 45);
+        o = 1;
+    }
+    while i > 0 {
+        i = i - 1;
+        p_mem_write8(out + o + i, 48 + (whole % 10));
+        whole = whole / 10;
+    }
+    o = o + d;
+    p_mem_write8(out + o, 46);
+    o = o + 1;
+    i = fd;
+    while i > 0 {
+        i = i - 1;
+        p_mem_write8(out + o + i, 48 + (frac % 10));
+        frac = frac / 10;
+    }
+    return o + fd;
+}
+
+// ─── Said as JSON ────────────────────────────────────────────────────────
+
+var jv_o: i64 = 0;         // where it goes
+var jv_omax: i64 = 0;
+var jv_op: i64 = 0;        // how much went
+
+fn jv_out(c: i64) -> void {
+    if jv_op < jv_omax {
+        p_mem_write8(jv_o + jv_op, c);
+    }
+    jv_op = jv_op + 1;
+}
+
+fn jv_outn(addr: i64, len: i64) -> void {
+    var i: i64 = 0;
+    while i < len {
+        jv_out(p_mem_read8(addr + i));
+        i = i + 1;
+    }
+}
+
+fn jv_indent(k: i64) -> void {
+    var i: i64 = 0;
+    while i < k {
+        jv_out(32);
+        jv_out(32);
+        i = i + 1;
+    }
+}
+
+fn jv_fmt(n: i64, pretty: i64, raw: i64, depth: i64) -> void {
+    var t: i64 = jv_type(n);
+    if t == JV_NULL {
+        jv_outn("null" as i64, 4);
+        return;
+    }
+    if t == JV_FALSE {
+        jv_outn("false" as i64, 5);
+        return;
+    }
+    if t == JV_TRUE {
+        jv_outn("true" as i64, 4);
+        return;
+    }
+    if t == JV_INT || t == JV_REAL {
+        var text: i64 = jv_s;           // (the scratch page's first bytes)
+        var len: i64 = jv_numtext(n, text);
+        jv_outn(text, len);
+        return;
+    }
+    if t == JV_STR {
+        if raw == 1 {
+            jv_outn(jv_sptr(n), jv_slen(n));
+            return;
+        }
+        jv_out(34);
+        var i: i64 = 0;
+        var len: i64 = jv_slen(n);
+        var sp: i64 = jv_sptr(n);
+        while i < len {
+            var c: i64 = p_mem_read8(sp + i);
+            if c == 34 || c == 92 {
+                jv_out(92);
+                jv_out(c);
+            } else if c == 10 {
+                jv_out(92);
+                jv_out(110);
+            } else if c == 13 {
+                jv_out(92);
+                jv_out(114);
+            } else if c == 9 {
+                jv_out(92);
+                jv_out(116);
+            } else if c < 32 || c == 127 {
+                jv_out(92);
+                jv_out(117);
+                jv_out(48);
+                jv_out(48);
+                jv_hex2(c);
+            } else {
+                jv_out(c);
+            }
+            i = i + 1;
+        }
+        jv_out(34);
+        return;
+    }
+    if t == JV_ARR {
+        if jv_count(n) == 0 {
+            jv_out(91);
+            jv_out(93);
+            return;
+        }
+        jv_out(91);
+        var c: i64 = jv_child(n);
+        var first: i64 = 1;
+        while c != 0 {
+            if first == 0 { jv_out(44); }
+            first = 0;
+            if pretty == 1 {
+                jv_out(10);
+                jv_indent(depth + 1);
+            }
+            jv_fmt(c, pretty, raw, depth + 1);
+            c = jv_next(c);
+        }
+        if pretty == 1 {
+            jv_out(10);
+            jv_indent(depth);
+        }
+        jv_out(93);
+        return;
+    }
+    if t == JV_OBJ {
+        if jv_count(n) == 0 {
+            jv_out(123);
+            jv_out(125);
+            return;
+        }
+        jv_out(123);
+        var p: i64 = jv_child(n);
+        var onep: i64 = 1;
+        while p != 0 {
+            if onep == 0 { jv_out(44); }
+            onep = 0;
+            if pretty == 1 {
+                jv_out(10);
+                jv_indent(depth + 1);
+            }
+            jv_fmt(jv_child(p), 0, 0, depth + 1);
+            jv_out(58);
+            if pretty == 1 { jv_out(32); }
+            jv_fmt(jv_pair_value(p), pretty, raw, depth + 1);
+            p = jv_next(p);
+        }
+        if pretty == 1 {
+            jv_out(10);
+            jv_indent(depth);
+        }
+        jv_out(125);
+    }
+}
+
+fn jv_hex2(c: i64) -> void {
+    var hi: i64 = c >> 4;
+    var lo: i64 = c & 15;
+    if hi < 10 { jv_out(48 + hi); } else { jv_out(87 + hi); }
+    if lo < 10 { jv_out(48 + lo); } else { jv_out(87 + lo); }
+}
+
+// The value as JSON (or, a string with `raw`, as it is) into `out`: how many
+// bytes (at most `max` are written; the count is of all there would be)
+pub fn jv_format(n: i64, pretty: i64, raw: i64, out: i64, max: i64) -> i64 {
+    jv_o = out;
+    jv_omax = max;
+    jv_op = 0;
+    jv_fmt(n, pretty, raw, 0);
+    return jv_op;
+}
+
+// ─── Reading JSON ────────────────────────────────────────────────────────
+
+var jv_t: i64 = 0;         // the text
+var jv_tl: i64 = 0;
+var jv_p: i64 = 0;         // where the reading is
+
+fn jv_digit(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return 1; }
+    return 0;
+}
+
+fn jv_ws() -> void {
+    while jv_p < jv_tl {
+        var c: i64 = p_mem_read8(jv_t + jv_p);
+        if c != 32 && c != 9 && c != 10 && c != 13 { return; }
+        jv_p = jv_p + 1;
+    }
+}
+
+fn jv_put_byte(c: i64) -> i64 {
+    if jv_bc >= JV_BYTES { return jv_fail("out of room for strings" as i64); }
+    p_mem_write8(jv_b + jv_bc, c);
+    jv_bc = jv_bc + 1;
+    return 0;
+}
+
+fn jv_hexval(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    return -1;
+}
+
+// A character (a number of Unicode) as UTF-8 in the arena of bytes
+fn jv_put_utf8(cp: i64) -> i64 {
+    if cp < 0x80 { return jv_put_byte(cp); }
+    if cp < 0x800 {
+        if jv_put_byte(0xC0 | (cp >> 6)) != 0 { return -1; }
+        return jv_put_byte(0x80 | (cp & 63));
+    }
+    if cp < 0x10000 {
+        if jv_put_byte(0xE0 | (cp >> 12)) != 0 { return -1; }
+        if jv_put_byte(0x80 | ((cp >> 6) & 63)) != 0 { return -1; }
+        return jv_put_byte(0x80 | (cp & 63));
+    }
+    if jv_put_byte(0xF0 | (cp >> 18)) != 0 { return -1; }
+    if jv_put_byte(0x80 | ((cp >> 12) & 63)) != 0 { return -1; }
+    if jv_put_byte(0x80 | ((cp >> 6) & 63)) != 0 { return -1; }
+    return jv_put_byte(0x80 | (cp & 63));
+}
+
+// Four hex digits at the reading as a number, or -1
+fn jv_hex4() -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < 4 {
+        if jv_p >= jv_tl { return -1; }
+        var h: i64 = jv_hexval(p_mem_read8(jv_t + jv_p));
+        if h < 0 { return -1; }
+        v = v * 16 + h;
+        jv_p = jv_p + 1;
+        i = i + 1;
+    }
+    return v;
+}
+
+// A string (the reading is at its opening quote) in the arena of bytes:
+// its node, or -1
+fn jv_parse_string() -> i64 {
+    jv_p = jv_p + 1;
+    var start: i64 = jv_bc;
+    while 1 == 1 {
+        if jv_p >= jv_tl { return jv_fail("a string is not ended" as i64); }
+        var c: i64 = p_mem_read8(jv_t + jv_p);
+        if c == 34 {
+            jv_p = jv_p + 1;
+            return jv_mkstr_at(start, jv_bc - start);
+        }
+        if c == 92 {
+            jv_p = jv_p + 1;
+            if jv_p >= jv_tl { return jv_fail("a string is not ended" as i64); }
+            var e: i64 = p_mem_read8(jv_t + jv_p);
+            jv_p = jv_p + 1;
+            var r: i64 = 0;
+            if e == 117 {
+                // \uXXXX, and a low half after a high one
+                var cp: i64 = jv_hex4();
+                if cp < 0 { return jv_fail("a string's \\u is not four hex digits" as i64); }
+                if cp >= 0xD800 && cp <= 0xDBFF && jv_p + 1 < jv_tl &&
+                   p_mem_read8(jv_t + jv_p) == 92 && p_mem_read8(jv_t + jv_p + 1) == 117 {
+                    var save: i64 = jv_p;
+                    jv_p = jv_p + 2;
+                    var lo: i64 = jv_hex4();
+                    if lo >= 0xDC00 && lo <= 0xDFFF {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    } else {
+                        jv_p = save;
+                    }
+                }
+                r = jv_put_utf8(cp);
+            } else if e == 34 || e == 92 || e == 47 {
+                r = jv_put_byte(e);
+            } else if e == 98 {
+                r = jv_put_byte(8);
+            } else if e == 102 {
+                r = jv_put_byte(12);
+            } else if e == 110 {
+                r = jv_put_byte(10);
+            } else if e == 114 {
+                r = jv_put_byte(13);
+            } else if e == 116 {
+                r = jv_put_byte(9);
+            } else {
+                return jv_fail("a string's escape is not one" as i64);
+            }
+            if r != 0 { return -1; }
+        } else if c < 32 {
+            return jv_fail("a string holds a character it may not" as i64);
+        } else {
+            if jv_put_byte(c) != 0 { return -1; }
+            jv_p = jv_p + 1;
+        }
+    }
+    return -1;
+}
+
+// A number (the reading is at its first digit or sign): its node, or -1
+fn jv_parse_number() -> i64 {
+    var neg: i64 = 0;
+    if jv_p < jv_tl && p_mem_read8(jv_t + jv_p) == 45 {
+        neg = 1;
+        jv_p = jv_p + 1;
+    }
+    if jv_p >= jv_tl { return jv_fail("a number is not one" as i64); }
+    var v: i64 = 0;
+    var digits: i64 = 0;
+    if p_mem_read8(jv_t + jv_p) == 48 {
+        jv_p = jv_p + 1;
+        digits = 1;
+    } else {
+        while jv_p < jv_tl && jv_digit(p_mem_read8(jv_t + jv_p)) == 1 {
+            var d: i64 = p_mem_read8(jv_t + jv_p) - 48;
+            if v > (JV_MAX - d) / 10 { return jv_fail("a number is too large" as i64); }
+            v = v * 10 + d;
+            jv_p = jv_p + 1;
+            digits = digits + 1;
+        }
+    }
+    if digits == 0 { return jv_fail("a number is not one" as i64); }
+    var isreal: i64 = 0;
+    var scale: i64 = 1;
+    var fd: i64 = 0;
+    if jv_p < jv_tl && p_mem_read8(jv_t + jv_p) == 46 {
+        isreal = 1;
+        jv_p = jv_p + 1;
+        while jv_p < jv_tl && jv_digit(p_mem_read8(jv_t + jv_p)) == 1 {
+            var d: i64 = p_mem_read8(jv_t + jv_p) - 48;
+            // (four decimals are kept; the rest are not looked at)
+            if fd < 4 {
+                if v > (JV_MAX - d) / 10 { return jv_fail("a number is too large" as i64); }
+                v = v * 10 + d;
+                scale = scale * 10;
+                fd = fd + 1;
+            }
+            jv_p = jv_p + 1;
+            digits = digits + 1000;
+        }
+        if digits < 1000 { return jv_fail("a number is not one" as i64); }
+    }
+    if jv_p < jv_tl && (p_mem_read8(jv_t + jv_p) == 101 || p_mem_read8(jv_t + jv_p) == 69) {
+        isreal = 1;
+        jv_p = jv_p + 1;
+        var eneg: i64 = 0;
+        if jv_p < jv_tl && p_mem_read8(jv_t + jv_p) == 45 {
+            eneg = 1;
+            jv_p = jv_p + 1;
+        } else if jv_p < jv_tl && p_mem_read8(jv_t + jv_p) == 43 {
+            jv_p = jv_p + 1;
+        }
+        var e: i64 = 0;
+        var ed: i64 = 0;
+        while jv_p < jv_tl && jv_digit(p_mem_read8(jv_t + jv_p)) == 1 {
+            if e < 1000 { e = e * 10 + (p_mem_read8(jv_t + jv_p) - 48); }
+            jv_p = jv_p + 1;
+            ed = ed + 1;
+        }
+        if ed == 0 || e > 18 { return jv_fail("a number's exponent is not one" as i64); }
+        while e > 0 {
+            if eneg == 1 {
+                if scale > JV_MAX / 10 { return jv_fail("a number is too small" as i64); }
+                scale = scale * 10;
+            } else {
+                if v > JV_MAX / 10 { return jv_fail("a number is too large" as i64); }
+                v = v * 10;
+            }
+            e = e - 1;
+        }
+    }
+    if isreal == 1 {
+        // v / scale, in ten-thousandths
+        if v / scale > JV_REALMAX / 10000 { return jv_fail("a number is too large" as i64); }
+        // (the rest is divided before it is multiplied when multiplying it
+        // would not fit in 64 bits: the scale is then a power of ten with
+        // more than four zeroes, so that division is exact)
+        var frac: i64 = v % scale;
+        if frac > JV_MAX / 10000 {
+            frac = frac / (scale / 10000);
+        } else {
+            frac = (frac * 10000) / scale;
+        }
+        var r: i64 = (v / scale) * 10000 + frac;
+        v = r;
+    }
+    if neg == 1 { v = 0 - v; }
+    if isreal == 1 { return jv_mknum(JV_REAL, v); }
+    return jv_mknum(JV_INT, v);
+}
+
+// A value (the reading is at its first character): its node, or -1
+fn jv_parse_value(depth: i64) -> i64 {
+    if depth > 64 { return jv_fail("the file is nested too deep" as i64); }
+    jv_ws();
+    if jv_p >= jv_tl { return jv_fail("a value is not there" as i64); }
+    var c: i64 = p_mem_read8(jv_t + jv_p);
+    if c == 123 {
+        jv_p = jv_p + 1;
+        var o: i64 = jv_object();
+        if o == 0 { return -1; }
+        jv_ws();
+        if jv_p < jv_tl && p_mem_read8(jv_t + jv_p) == 125 {
+            jv_p = jv_p + 1;
+            return o;
+        }
+        while 1 == 1 {
+            jv_ws();
+            if jv_p >= jv_tl || p_mem_read8(jv_t + jv_p) != 34 { return jv_fail("an object's key is not a string" as i64); }
+            var k: i64 = jv_parse_string();
+            if k <= 0 { return -1; }
+            jv_ws();
+            if jv_p >= jv_tl || p_mem_read8(jv_t + jv_p) != 58 { return jv_fail("an object has no colon" as i64); }
+            jv_p = jv_p + 1;
+            var val: i64 = jv_parse_value(depth + 1);
+            if val <= 0 { return -1; }
+            if jv_put(o, k, val) == 0 { return -1; }
+            jv_ws();
+            if jv_p >= jv_tl { return jv_fail("an object is not ended" as i64); }
+            c = p_mem_read8(jv_t + jv_p);
+            jv_p = jv_p + 1;
+            if c == 125 { return o; }
+            if c != 44 { return jv_fail("an object has a comma or a brace missing" as i64); }
+        }
+    }
+    if c == 91 {
+        jv_p = jv_p + 1;
+        var a: i64 = jv_array();
+        if a == 0 { return -1; }
+        jv_ws();
+        if jv_p < jv_tl && p_mem_read8(jv_t + jv_p) == 93 {
+            jv_p = jv_p + 1;
+            return a;
+        }
+        while 1 == 1 {
+            var e: i64 = jv_parse_value(depth + 1);
+            if e <= 0 { return -1; }
+            jv_add(a, e);
+            jv_ws();
+            if jv_p >= jv_tl { return jv_fail("an array is not ended" as i64); }
+            c = p_mem_read8(jv_t + jv_p);
+            jv_p = jv_p + 1;
+            if c == 93 { return a; }
+            if c != 44 { return jv_fail("an array has a comma or a bracket missing" as i64); }
+        }
+    }
+    if c == 34 { return jv_parse_string(); }
+    if c == 116 {
+        if jv_p + 4 <= jv_tl && cr_eq_n(jv_t + jv_p, "true" as i64, 4) == 1 {
+            jv_p = jv_p + 4;
+            return jv_new(JV_TRUE);
+        }
+        return jv_fail("true is not true" as i64);
+    }
+    if c == 102 {
+        if jv_p + 5 <= jv_tl && cr_eq_n(jv_t + jv_p, "false" as i64, 5) == 1 {
+            jv_p = jv_p + 5;
+            return jv_new(JV_FALSE);
+        }
+        return jv_fail("false is not false" as i64);
+    }
+    if c == 110 {
+        if jv_p + 4 <= jv_tl && cr_eq_n(jv_t + jv_p, "null" as i64, 4) == 1 {
+            jv_p = jv_p + 4;
+            return jv_new(JV_NULL);
+        }
+        return jv_fail("null is not null" as i64);
+    }
+    return jv_parse_number();
+}
+
+// The JSON value in the `len` bytes at `text` (only one, and nothing after
+// it but space): its node, or -1 (jv_failed says, jv_why_not what)
+pub fn jv_parse(text: i64, len: i64) -> i64 {
+    jv_t = text;
+    jv_tl = len;
+    jv_p = 0;
+    var v: i64 = jv_parse_value(0);
+    if v <= 0 { return -1; }
+    jv_ws();
+    if jv_p != jv_tl { return jv_fail("something follows the value" as i64); }
+    return v;
+}

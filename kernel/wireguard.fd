@@ -1,0 +1,1147 @@
+// kernel/wireguard.fd — WireGuard client (Roadmap 82)
+// Real BLAKE2s-256, Noise_IKpsk2 handshake, and ChaCha20-Poly1305 transport over UDP.
+//
+// Commands:
+//   wg genkey
+//   wg up <peer_ip> <port> <peer_pub_hex>
+//   wg send <message...>
+//   wg status
+//   wg down
+
+module wireguard;
+
+use console;
+use clock;
+use wait;
+use layout;
+use vm;
+use crypt;
+use curve;
+use net;
+use tcpstream;
+use netfilter;
+
+const WGQ_INBUF: i64 = 0x80000;
+const WGQ_PORT: i64 = 51820;
+
+// 1 while `wg debug` is on: fixed keys and indexes, so that the packet
+// can be compared with what scripts/tests/wgpeer.py makes of the same
+pub var wgq_debug: i64 = 0;
+
+// Persistent state page (4096 B)
+var wgq_st: i64 = 0;
+// Offsets in wgq_st:
+//   0: up (8), 8: peer_ip (8), 16: peer_port (8), 24: my_idx (8), 32: peer_idx (8)
+//   40: tx_cnt (8), 48: rx_cnt (8), 56: has_key (8)
+//   64: s_priv (32), 96: s_pub (32), 128: p_pub (32)
+//   160: t_send (32), 192: t_recv (32)
+
+// Scratch: the 32 KB region layout.fd gives WireGuard (LM_WG_SCRATCH)
+const WGQ_B2V: i64 = LM_WG_SCRATCH;   // 64 B (16 x u32)
+const WGQ_B2M: i64 = LM_WG_SCRATCH + 0x40;   // 64 B (16 x u32)
+const WGQ_B2H: i64 = LM_WG_SCRATCH + 0x80;   // 32 B (8 x u32)
+const WGQ_B2B: i64 = LM_WG_SCRATCH + 0xA0;   // 64 B block
+const WGQ_C: i64 = LM_WG_SCRATCH + 0x100;     // 32 B chaining key
+const WGQ_H: i64 = LM_WG_SCRATCH + 0x120;     // 32 B handshake hash
+const WGQ_K: i64 = LM_WG_SCRATCH + 0x140;     // 32 B temp AEAD key
+const WGQ_EPRIV: i64 = LM_WG_SCRATCH + 0x160; // 32 B ephemeral priv
+const WGQ_EPUB: i64 = LM_WG_SCRATCH + 0x180;  // 32 B ephemeral pub
+const WGQ_DH: i64 = LM_WG_SCRATCH + 0x1A0;    // 32 B DH output
+const WGQ_NONCE: i64 = LM_WG_SCRATCH + 0x1C0; // 12 B nonce
+const WGQ_HK: i64 = LM_WG_SCRATCH + 0x1E0;    // 64 B hmac pad
+const WGQ_PKT: i64 = LM_WG_SCRATCH + 0x400;   // 1600 B: a packet sent or received
+const WGQ_TMP: i64 = LM_WG_SCRATCH + 0xC00;   // 1024 B: of the helpers (their pads live at +0..96)
+const WGQ_PSK: i64 = LM_WG_SCRATCH + 0x1000;  // 32 B: the pre-shared key (zeroes: none)
+const WGQ_T2: i64 = LM_WG_SCRATCH + 0x1040;   // 32 B: the middle answer of KDF3
+const WGQ_MAIL: i64 = LM_WG_SCRATCH + 0x1100; // 1600 B: the datagram that came last
+const WGQ_FRAME: i64 = LM_WG_SCRATCH + 0x1800; // 1600 B: a packet of the tunnel as a frame
+const WGQ_OUT: i64 = LM_WG_SCRATCH + 0x2000;   // 8 KB: a packet going out, out of the stack's buffers
+
+// The largest packet the tunnel carries whole (16 bytes of header and 16 of
+// tag come to it, and all must fit one datagram of the wire's 1500 bytes),
+// and how much of a longer one goes into a fragment (a multiple of 8)
+const WGQ_MTU: i64 = 1420;
+const WGQ_FRAG: i64 = 1376;
+
+fn wgq_init() -> i64 {
+    if wgq_st == 0 {
+        wgq_st = vm_alloc_page();
+        if wgq_st != 0 { cr_zero(wgq_st, 4096); }
+    }
+    return wgq_st;
+}
+
+fn wgq_le32(p: i64) -> i64 {
+    return p_mem_read8(p) | (p_mem_read8(p + 1) << 8) | (p_mem_read8(p + 2) << 16) | (p_mem_read8(p + 3) << 24);
+}
+
+fn wgq_put_le32(p: i64, v: i64) -> void {
+    p_mem_write8(p, v & 0xFF);
+    p_mem_write8(p + 1, (v >> 8) & 0xFF);
+    p_mem_write8(p + 2, (v >> 16) & 0xFF);
+    p_mem_write8(p + 3, (v >> 24) & 0xFF);
+}
+
+fn wgq_put_le64(p: i64, v: i64) -> void {
+    wgq_put_le32(p, v & 0xFFFFFFFF);
+    wgq_put_le32(p + 4, (v >> 32) & 0xFFFFFFFF);
+}
+
+fn wgq_rotr32(x: i64, n: i64) -> i64 {
+    var u: i64 = x & 0xFFFFFFFF;
+    return ((u >> n) | (u << (32 - n))) & 0xFFFFFFFF;
+}
+
+fn wgq_b2_iv(i: i64) -> i64 {
+    if i == 0 { return 0x6A09E667; }
+    if i == 1 { return 0xBB67AE85; }
+    if i == 2 { return 0x3C6EF372; }
+    if i == 3 { return 0xA54FF53A; }
+    if i == 4 { return 0x510E527F; }
+    if i == 5 { return 0x9B05688C; }
+    if i == 6 { return 0x1F83D9AB; }
+    return 0x5BE0CD19;
+}
+
+fn wgq_b2_sig(r: i64, k: i64) -> i64 {
+    var s: i64 = "0123456789abcdefea489fd61c02b753b8c052fdae3671947931dcbe265a40f8905724afe1bc683d2c6a0b834d75fe19c51fed4a0763928bdb7ec13950f4862a6fe9b308c2d714a5a2847615fb9e3cd0" as i64;
+    var c: i64 = p_mem_read8(s + (r % 10) * 16 + k);
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    return c - 55;
+}
+
+fn wgq_b2_g(a: i64, b: i64, c: i64, d: i64, x: i64, y: i64) -> void {
+    var va: i64 = wgq_le32(WGQ_B2V + a * 4);
+    var vb: i64 = wgq_le32(WGQ_B2V + b * 4);
+    var vc: i64 = wgq_le32(WGQ_B2V + c * 4);
+    var vd: i64 = wgq_le32(WGQ_B2V + d * 4);
+    va = (va + vb + x) & 0xFFFFFFFF;
+    vd = wgq_rotr32(vd ^ va, 16);
+    vc = (vc + vd) & 0xFFFFFFFF;
+    vb = wgq_rotr32(vb ^ vc, 12);
+    va = (va + vb + y) & 0xFFFFFFFF;
+    vd = wgq_rotr32(vd ^ va, 8);
+    vc = (vc + vd) & 0xFFFFFFFF;
+    vb = wgq_rotr32(vb ^ vc, 7);
+    wgq_put_le32(WGQ_B2V + a * 4, va);
+    wgq_put_le32(WGQ_B2V + b * 4, vb);
+    wgq_put_le32(WGQ_B2V + c * 4, vc);
+    wgq_put_le32(WGQ_B2V + d * 4, vd);
+}
+
+fn wgq_b2_compress(t: i64, last: i64) -> void {
+    var i: i64 = 0;
+    while i < 8 {
+        wgq_put_le32(WGQ_B2V + i * 4, wgq_le32(WGQ_B2H + i * 4));
+        wgq_put_le32(WGQ_B2V + (i + 8) * 4, wgq_b2_iv(i));
+        i = i + 1;
+    }
+    wgq_put_le32(WGQ_B2V + 48, wgq_le32(WGQ_B2V + 48) ^ (t & 0xFFFFFFFF));
+    wgq_put_le32(WGQ_B2V + 52, wgq_le32(WGQ_B2V + 52) ^ ((t >> 32) & 0xFFFFFFFF));
+    if last == 1 {
+        wgq_put_le32(WGQ_B2V + 56, wgq_le32(WGQ_B2V + 56) ^ 0xFFFFFFFF);
+    }
+    i = 0;
+    while i < 16 {
+        wgq_put_le32(WGQ_B2M + i * 4, wgq_le32(WGQ_B2B + i * 4));
+        i = i + 1;
+    }
+    var r: i64 = 0;
+    while r < 10 {
+        wgq_b2_g(0, 4, 8, 12, wgq_le32(WGQ_B2M + wgq_b2_sig(r, 0) * 4), wgq_le32(WGQ_B2M + wgq_b2_sig(r, 1) * 4));
+        wgq_b2_g(1, 5, 9, 13, wgq_le32(WGQ_B2M + wgq_b2_sig(r, 2) * 4), wgq_le32(WGQ_B2M + wgq_b2_sig(r, 3) * 4));
+        wgq_b2_g(2, 6, 10, 14, wgq_le32(WGQ_B2M + wgq_b2_sig(r, 4) * 4), wgq_le32(WGQ_B2M + wgq_b2_sig(r, 5) * 4));
+        wgq_b2_g(3, 7, 11, 15, wgq_le32(WGQ_B2M + wgq_b2_sig(r, 6) * 4), wgq_le32(WGQ_B2M + wgq_b2_sig(r, 7) * 4));
+        wgq_b2_g(0, 5, 10, 15, wgq_le32(WGQ_B2M + wgq_b2_sig(r, 8) * 4), wgq_le32(WGQ_B2M + wgq_b2_sig(r, 9) * 4));
+        wgq_b2_g(1, 6, 11, 12, wgq_le32(WGQ_B2M + wgq_b2_sig(r, 10) * 4), wgq_le32(WGQ_B2M + wgq_b2_sig(r, 11) * 4));
+        wgq_b2_g(2, 7, 8, 13, wgq_le32(WGQ_B2M + wgq_b2_sig(r, 12) * 4), wgq_le32(WGQ_B2M + wgq_b2_sig(r, 13) * 4));
+        wgq_b2_g(3, 4, 9, 14, wgq_le32(WGQ_B2M + wgq_b2_sig(r, 14) * 4), wgq_le32(WGQ_B2M + wgq_b2_sig(r, 15) * 4));
+        r = r + 1;
+    }
+    i = 0;
+    while i < 8 {
+        var nv: i64 = wgq_le32(WGQ_B2H + i * 4) ^ wgq_le32(WGQ_B2V + i * 4) ^ wgq_le32(WGQ_B2V + (i + 8) * 4);
+        wgq_put_le32(WGQ_B2H + i * 4, nv);
+        i = i + 1;
+    }
+}
+
+// BLAKE2s(key, klen, data, dlen, out, outlen)
+fn wgq_b2s(key: i64, klen: i64, data: i64, dlen: i64, out: i64, outlen: i64) -> void {
+    var i: i64 = 0;
+    while i < 8 {
+        wgq_put_le32(WGQ_B2H + i * 4, wgq_b2_iv(i));
+        i = i + 1;
+    }
+    // (the parameter word: 0x0101 in the top bytes, the key's length in
+    // bits in the third, the digest's length in the last)
+    var p0: i64 = 0x01010000 | (klen << 8) | outlen;
+    wgq_put_le32(WGQ_B2H, wgq_le32(WGQ_B2H) ^ p0);
+
+    var t: i64 = 0;
+    var blen: i64 = 0;
+    cr_zero(WGQ_B2B, 64);
+    if klen > 0 {
+        cr_copy(key, WGQ_B2B, klen);
+        blen = 64;
+    }
+    var pos: i64 = 0;
+    while pos < dlen {
+        if blen == 64 {
+            t = t + 64;
+            wgq_b2_compress(t, 0);
+            cr_zero(WGQ_B2B, 64);
+            blen = 0;
+        }
+        p_mem_write8(WGQ_B2B + blen, p_mem_read8(data + pos));
+        blen = blen + 1;
+        pos = pos + 1;
+    }
+    t = t + blen;
+    wgq_b2_compress(t, 1);
+    cr_copy(WGQ_B2H, out, outlen);
+}
+
+fn wgq_b2s_2(a: i64, alen: i64, b: i64, blen: i64, out: i64) -> void {
+    cr_copy(a, WGQ_TMP + 512, alen);
+    cr_copy(b, WGQ_TMP + 512 + alen, blen);
+    wgq_b2s(0, 0, WGQ_TMP + 512, alen + blen, out, 32);
+}
+
+// HMAC-BLAKE2s-256(key, klen, msg, mlen, out)
+// HMAC-BLAKE2s(key, msg): 32 bytes at `out`. The key and the message are
+// copied out of the way before any scratch is written (a caller may keep
+// either in WGQ_TMP: the pre-shared key used to be hashed as the inner pad)
+fn wgq_hmac(key: i64, klen: i64, msg: i64, mlen: i64, out: i64) -> void {
+    cr_zero(WGQ_HK, 64);
+    cr_copy(key, WGQ_HK, klen);
+    cr_copy(msg, WGQ_TMP + 64, mlen);
+    var i: i64 = 0;
+    while i < 64 {
+        p_mem_write8(WGQ_TMP + i, p_mem_read8(WGQ_HK + i) ^ 0x36);
+        i = i + 1;
+    }
+    wgq_b2s(0, 0, WGQ_TMP, 64 + mlen, WGQ_TMP + 256, 32);
+    i = 0;
+    while i < 64 {
+        p_mem_write8(WGQ_TMP + i, p_mem_read8(WGQ_HK + i) ^ 0x5C);
+        i = i + 1;
+    }
+    cr_copy(WGQ_TMP + 256, WGQ_TMP + 64, 32);
+    wgq_b2s(0, 0, WGQ_TMP, 96, out, 32);
+}
+
+// WireGuard KDF1 / KDF2 / KDF3
+fn wgq_kdf1(ck: i64, inp: i64, ilen: i64, t1: i64) -> void {
+    wgq_hmac(ck, 32, inp, ilen, WGQ_TMP + 320);
+    p_mem_write8(WGQ_TMP + 384, 1);
+    wgq_hmac(WGQ_TMP + 320, 32, WGQ_TMP + 384, 1, t1);
+}
+
+fn wgq_kdf2(ck: i64, inp: i64, ilen: i64, t1: i64, t2: i64) -> void {
+    wgq_hmac(ck, 32, inp, ilen, WGQ_TMP + 320);
+    p_mem_write8(WGQ_TMP + 384, 1);
+    wgq_hmac(WGQ_TMP + 320, 32, WGQ_TMP + 384, 1, t1);
+    cr_copy(t1, WGQ_TMP + 384, 32);
+    p_mem_write8(WGQ_TMP + 416, 2);
+    wgq_hmac(WGQ_TMP + 320, 32, WGQ_TMP + 384, 33, t2);
+}
+
+fn wgq_kdf3(ck: i64, inp: i64, ilen: i64, t1: i64, t2: i64, t3: i64) -> void {
+    wgq_hmac(ck, 32, inp, ilen, WGQ_TMP + 320);
+    p_mem_write8(WGQ_TMP + 384, 1);
+    wgq_hmac(WGQ_TMP + 320, 32, WGQ_TMP + 384, 1, t1);
+    cr_copy(t1, WGQ_TMP + 384, 32);
+    p_mem_write8(WGQ_TMP + 416, 2);
+    wgq_hmac(WGQ_TMP + 320, 32, WGQ_TMP + 384, 33, t2);
+    cr_copy(t2, WGQ_TMP + 384, 32);
+    p_mem_write8(WGQ_TMP + 416, 3);
+    wgq_hmac(WGQ_TMP + 320, 32, WGQ_TMP + 384, 33, t3);
+}
+
+// Days from 1970-01-01 to the first of the month (Howard Hinnant's arithmetic;
+// the month is moved to start in March, so that the short one is last)
+fn wgq_days_from_civil(y: i64, m: i64) -> i64 {
+    var yy: i64 = y;
+    if m <= 2 { yy = yy - 1; }
+    var era: i64 = yy / 400;
+    var yoe: i64 = yy - era * 400;
+    var mp: i64 = m - 3;
+    if m <= 2 { mp = m + 9; }
+    var doy: i64 = (153 * mp + 2) / 5;
+    var doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+// The time as WireGuard writes it (12 bytes at `out`): 2^56 plus the seconds
+// since 1970, big-endian, then the nanoseconds. The PC's clock gives two
+// seconds at a time, so a handshake made in the same step as the last gets
+// a nanosecond more: the time must always grow (a responder takes a
+// handshake only when its time is newer than the last one it took). The
+// state keeps the last time at +224 and +232.
+fn wgq_tai64n(out: i64) -> void {
+    clk_stamp(WGQ_TMP + 768);
+    var t: i64 = p_mem_read16(WGQ_TMP + 768);
+    var d: i64 = p_mem_read16(WGQ_TMP + 770);
+    var secs: i64 = 0;
+    if d != 0 {
+        var days: i64 = wgq_days_from_civil(1980 + (d >> 9), (d >> 5) & 15) + ((d & 31) - 1);
+        secs = days * 86400 + (t >> 11) * 3600 + ((t >> 5) & 63) * 60 + (t & 31) * 2;
+    }
+    var nsec: i64 = 0;
+    if secs == p_mem_read64(wgq_st + 224) {
+        nsec = p_mem_read64(wgq_st + 232) + 1;
+        if nsec > 999999999 { nsec = 0; secs = secs + 1; }
+    }
+    p_mem_write64(wgq_st + 224, secs);
+    p_mem_write64(wgq_st + 232, nsec);
+    // 2^56 + secs, big-endian
+    wgq_put_le32(out, 0x40000000);
+    wgq_put_le32(out + 4, secs & 0xFFFFFFFF);
+    p_mem_write8(out, 0x40);
+    p_mem_write8(out + 1, 0);
+    p_mem_write8(out + 2, 0);
+    p_mem_write8(out + 3, 0);
+    p_mem_write8(out + 4, (secs >> 24) & 0xFF);
+    p_mem_write8(out + 5, (secs >> 16) & 0xFF);
+    p_mem_write8(out + 6, (secs >> 8) & 0xFF);
+    p_mem_write8(out + 7, secs & 0xFF);
+    p_mem_write8(out + 8, (nsec >> 24) & 0xFF);
+    p_mem_write8(out + 9, (nsec >> 16) & 0xFF);
+    p_mem_write8(out + 10, (nsec >> 8) & 0xFF);
+    p_mem_write8(out + 11, nsec & 0xFF);
+}
+
+fn wgq_wstart(pos: i64, len: i64) -> i64 {
+    var i: i64 = pos;
+    while i < len && p_mem_read8(WGQ_INBUF + i) == 32 { i = i + 1; }
+    return i;
+}
+
+fn wgq_wlen(pos: i64, len: i64) -> i64 {
+    var i: i64 = pos;
+    while i < len && p_mem_read8(WGQ_INBUF + i) != 32 { i = i + 1; }
+    return i - pos;
+}
+
+fn wgq_parse_dec(addr: i64, len: i64) -> i64 {
+    if len <= 0 { return -1; }
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(addr + i);
+        if c < 48 || c > 57 { return -1; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn wgq_hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    return -1;
+}
+
+fn wgq_parse_hex32(src: i64, slen: i64, dst: i64) -> i64 {
+    if slen != 64 { return -1; }
+    var i: i64 = 0;
+    while i < 32 {
+        var hi: i64 = wgq_hex_val(p_mem_read8(src + i * 2));
+        var lo: i64 = wgq_hex_val(p_mem_read8(src + i * 2 + 1));
+        if hi < 0 || lo < 0 { return -1; }
+        p_mem_write8(dst + i, (hi << 4) | lo);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn wgq_ensure_key(st: i64) -> void {
+    if p_mem_read64(st + 56) == 1 { return; }
+    cr_random(st + 64, 32);
+    cr_zero(WGQ_TMP, 32);
+    p_mem_write8(WGQ_TMP, 9);
+    x25519(st + 64, WGQ_TMP, st + 96, LM_X25519);
+    p_mem_write64(st + 56, 1);
+}
+
+// A line "wg test: <what>= <hex of n bytes at `at`>"
+fn wgq_put(what: i64, at: i64, n: i64) -> void {
+    con_puts("wg test: ");
+    con_putz(what);
+    con_puts("= ");
+    var i: i64 = 0;
+    while i < n { print_hex8(p_mem_read8(at + i)); i = i + 1; }
+    con_putc(10);
+}
+
+fn wgq_say_pub() -> void {
+    con_puts("wg: public key ");
+    var i: i64 = 0;
+    while i < 32 { print_hex8(p_mem_read8(wgq_st + 96 + i)); i = i + 1; }
+    con_putc(10);
+}
+
+// ─── The primitives as `wg test` shows them ──────────────────────────────
+
+// Against answers made elsewhere (scripts/tests/wgvectors.txt). K = 00..1f,
+// M = 20..3f, N = 00..0b and P = 40..5f are laid out in WGQ_PKT, the answers
+// after them
+fn wgq_test() -> void {
+    // The primitives against answers made elsewhere (scripts/tests/wgvectors.txt):
+    // K = 00..1f, M = 20..3f, N = 00..0b, P = 40..5f, all laid out in WGQ_PKT
+    var i: i64 = 0;
+    while i < 32 {
+        p_mem_write8(WGQ_PKT + i, i);
+        p_mem_write8(WGQ_PKT + 32 + i, 32 + i);
+        p_mem_write8(WGQ_PKT + 80 + i, 64 + i);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 12 { p_mem_write8(WGQ_PKT + 64 + i, i); i = i + 1; }
+    wgq_b2s(0, 0, "abc" as i64, 3, WGQ_PKT + 200, 32);
+    wgq_put("blake2s(abc)    " as i64, WGQ_PKT + 200, 32);
+    wgq_b2s(WGQ_PKT, 32, "message" as i64, 7, WGQ_PKT + 200, 32);
+    wgq_put("blake2s(K32:msg)" as i64, WGQ_PKT + 200, 32);
+    wgq_b2s(0, 0, "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s" as i64, 37, WGQ_PKT + 200, 32);
+    wgq_put("blake2s(noise)  " as i64, WGQ_PKT + 200, 32);
+    wgq_hmac(WGQ_PKT, 32, WGQ_PKT + 32, 32, WGQ_PKT + 200);
+    wgq_put("hmac(k32,m32)   " as i64, WGQ_PKT + 200, 32);
+    p_mem_write8(WGQ_PKT + 64, 1);
+    wgq_hmac(WGQ_PKT, 32, WGQ_PKT + 32, 33, WGQ_PKT + 200);
+    wgq_put("hmac(k32,m32|1) " as i64, WGQ_PKT + 200, 32);
+    wgq_hmac(WGQ_PKT, 32, WGQ_PKT + 64, 1, WGQ_PKT + 200);
+    wgq_put("hmac(k32,01)    " as i64, WGQ_PKT + 200, 32);
+    i = 0;
+    while i < 12 { p_mem_write8(WGQ_PKT + 64 + i, i); i = i + 1; }
+    cr_seal(WGQ_PKT, WGQ_PKT + 64, WGQ_PKT + 32, 32, WGQ_PKT + 80, 32, WGQ_PKT + 112);
+    wgq_put("seal a32 p32    " as i64, WGQ_PKT + 80, 48);
+    cr_copy("hello wiregua" as i64, WGQ_PKT + 160, 12);
+    cr_seal(WGQ_PKT, WGQ_PKT + 64, "aad" as i64, 3, WGQ_PKT + 160, 12, WGQ_PKT + 176);
+    wgq_put("seal a3 p12 ct   " as i64, WGQ_PKT + 160, 12);
+    wgq_put("seal a3 p12 tag  " as i64, WGQ_PKT + 176, 16);
+    cr_seal(WGQ_PKT, WGQ_PKT + 64, WGQ_PKT + 32, 32, WGQ_PKT + 200, 0, WGQ_PKT + 208);
+    wgq_put("seal a32 p0     " as i64, WGQ_PKT + 208, 16);
+    cr_seal(WGQ_PKT, WGQ_PKT + 64, WGQ_PKT + 200, 0, WGQ_PKT + 200, 0, WGQ_PKT + 224);
+    wgq_put("seal a0 p0      " as i64, WGQ_PKT + 224, 16);
+    cr_zero(WGQ_TMP, 32);
+    p_mem_write8(WGQ_TMP, 9);
+    x25519(WGQ_PKT, WGQ_TMP, WGQ_PKT + 240, LM_X25519);
+    wgq_put("x25519 pub      " as i64, WGQ_PKT + 240, 32);
+    x25519(WGQ_PKT + 32, WGQ_TMP, WGQ_PKT + 272, LM_X25519);
+    wgq_put("x25519 pub2     " as i64, WGQ_PKT + 272, 32);
+    x25519(WGQ_PKT, WGQ_PKT + 272, WGQ_PKT + 304, LM_X25519);
+    wgq_put("x25519 shared   " as i64, WGQ_PKT + 304, 32);
+    // The window against replays, on a state of its own: the counters of the
+    // list one by one, "1" where one is taken and "0" where it is not
+    var ws: i64 = WGQ_PKT + 1200;
+    cr_zero(ws, 328);
+    p_mem_write64(ws + 264, -1);
+    var seq: i64 = "0 1 2 1 5 4 3 140 10 139 140 300 299 200 " as i64;
+    var at: i64 = 0;
+    var n: i64 = 0;
+    var got: i64 = 0;
+    while p_mem_read8(seq + at) != 0 {
+        var c: i64 = p_mem_read8(seq + at);
+        if c == 32 {
+            var taken: i64 = wgq_window_ok(ws + 264, ws + 304, n);
+            if taken == 1 { wgq_window_take(ws + 264, ws + 304, n); }
+            p_mem_write8(WGQ_PKT + 1560 + got, 48 + taken);
+            got = got + 1;
+            n = 0;
+        } else {
+            n = n * 10 + (c - 48);
+        }
+        at = at + 1;
+    }
+    con_puts("wg test: window         = ");
+    con_putn(WGQ_PKT + 1560, got);
+    con_putc(10);
+}
+
+// ─── The handshake ───────────────────────────────────────────────────────
+
+// An initiation made and sent to the peer. What its answer needs (the
+// chaining key, the hash, the ephemeral private key, our index) stays in
+// this module's scratch until then: the data packets touch none of it. The
+// tunnel is then "2": a handshake is on its way (when it was sent, and how
+// many were, at st + 320 and st + 328). It only sends, so it may run from
+// anywhere, the receive path included.
+fn wgq_initiate() -> void {
+    var st: i64 = wgq_st;
+    var pip: i64 = p_mem_read64(st + 8);
+    var pport: i64 = p_mem_read64(st + 16);
+
+    // chaining_key = HASH(CONSTRUCTION); hash = HASH(HASH(chaining_key ||
+    // IDENTIFIER) || responder.static_public)
+    wgq_b2s(0, 0, "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s" as i64, 37, WGQ_C, 32);
+    wgq_b2s_2(WGQ_C, 32, "WireGuard v1 zx2c4 Jason@zx2c4.com" as i64, 34, WGQ_H);
+    wgq_b2s_2(WGQ_H, 32, st + 128, 32, WGQ_H);
+
+    // The ephemeral keypair (00..1f under `wg debug`, random otherwise)
+    cr_zero(WGQ_TMP, 32);
+    p_mem_write8(WGQ_TMP, 9);
+    if wgq_debug == 1 {
+        var ei: i64 = 0;
+        while ei < 32 { p_mem_write8(WGQ_EPRIV + ei, ei); ei = ei + 1; }
+    } else {
+        cr_random(WGQ_EPRIV, 32);
+    }
+    x25519(WGQ_EPRIV, WGQ_TMP, WGQ_EPUB, LM_X25519);
+
+    // The initiation: type, three zero bytes, sender index, the ephemeral key
+    cr_zero(WGQ_PKT, 148);
+    p_mem_write8(WGQ_PKT, 1);
+    var my_idx: i64 = 0x12345678;
+    if wgq_debug == 0 || p_mem_read64(st + 328) != 0 {
+        // (under `wg debug` only the first handshake has the fixed index: a
+        // later session must have another, or its packets could not be told
+        // from the ones of the session before)
+        cr_random(WGQ_TMP + 96, 4);
+        my_idx = p_mem_read32(WGQ_TMP + 96) & 0xFFFFFFFF;
+        if my_idx == 0 { my_idx = 1; }
+    }
+    // (the session's own index, st + 24, is this one's when the answer comes)
+    p_mem_write64(st + 464, my_idx);
+    wgq_put_le32(WGQ_PKT + 4, my_idx);
+    cr_copy(WGQ_EPUB, WGQ_PKT + 8, 32);
+
+    // hash = HASH(hash || ephemeral); chaining_key = KDF1(chaining_key, ephemeral)
+    wgq_b2s_2(WGQ_H, 32, WGQ_EPUB, 32, WGQ_H);
+    wgq_kdf1(WGQ_C, WGQ_EPUB, 32, WGQ_C);
+
+    // es: (chaining_key, key) = KDF2(chaining_key, DH(ephemeral, responder));
+    // our static key sealed with it over the hash; hash = HASH(hash || it)
+    x25519(WGQ_EPRIV, st + 128, WGQ_DH, LM_X25519);
+    wgq_kdf2(WGQ_C, WGQ_DH, 32, WGQ_C, WGQ_K);
+    cr_zero(WGQ_NONCE, 12);
+    cr_copy(st + 96, WGQ_PKT + 40, 32);
+    cr_seal(WGQ_K, WGQ_NONCE, WGQ_H, 32, WGQ_PKT + 40, 32, WGQ_PKT + 72);
+    wgq_b2s_2(WGQ_H, 32, WGQ_PKT + 40, 48, WGQ_H);
+
+    // ss: the same with DH(our static, responder), and the time sealed
+    x25519(st + 64, st + 128, WGQ_DH, LM_X25519);
+    wgq_kdf2(WGQ_C, WGQ_DH, 32, WGQ_C, WGQ_K);
+    cr_zero(WGQ_PKT + 88, 12);
+    if wgq_debug == 1 && p_mem_read64(st + 328) == 0 {
+        // TAI64N of the epoch, as the self-test's packet has (the first
+        // handshake only: a peer refuses a time not newer than the last)
+        p_mem_write8(WGQ_PKT + 88, 0x40);
+    } else {
+        wgq_tai64n(WGQ_PKT + 88);
+    }
+    cr_seal(WGQ_K, WGQ_NONCE, WGQ_H, 32, WGQ_PKT + 88, 12, WGQ_PKT + 100);
+    wgq_b2s_2(WGQ_H, 32, WGQ_PKT + 88, 28, WGQ_H);
+
+    // mac1 = MAC(HASH("mac1----" || responder.static_public), the first 116
+    // bytes); mac2 is zeroes (no cookie was asked for)
+    wgq_b2s_2("mac1----" as i64, 8, st + 128, 32, WGQ_TMP + 700);
+    wgq_b2s(WGQ_TMP + 700, 32, WGQ_PKT, 116, WGQ_PKT + 116, 16);
+
+    if wgq_debug == 1 {
+        wgq_put("initiation 0..73 " as i64, WGQ_PKT, 74);
+        wgq_put("initiation 74..147" as i64, WGQ_PKT + 74, 74);
+    }
+    udp_send(pip, pport, WGQ_PORT, WGQ_PKT, 148);
+    p_mem_write64(st + 0, 2);
+    p_mem_write64(st + 320, wait_now());
+    p_mem_write64(st + 328, p_mem_read64(st + 328) + 1);
+}
+
+// Why the last answer was refused: 1 it was not the answer to ours (another
+// session's, or too short); 2 its mac1 is wrong; 3 its tag is wrong
+var wgq_why: i64 = 0;
+
+// The answer to the initiation on its way (`len` bytes at `data`, handed
+// over by the receive path). When it is good, the keys of the transport are
+// made (at st + 160 to send, st + 192 to receive) and the tunnel is up with
+// its counters at zero: 0. -1 when it is not (nothing changes; wgq_why says)
+fn wgq_take_response(data: i64, len: i64) -> i64 {
+    var st: i64 = wgq_st;
+    if len < 92 || p_mem_read8(data) != 2 || wgq_le32(data + 8) != p_mem_read64(st + 464) {
+        wgq_why = 1;
+        return -1;
+    }
+    cr_copy(data, WGQ_PKT, len);
+    // The response's mac1: over its first 60 bytes, under the key made from
+    // our own static key (the responder authenticates to us)
+    wgq_b2s_2("mac1----" as i64, 8, st + 96, 32, WGQ_TMP + 700);
+    wgq_b2s(WGQ_TMP + 700, 32, WGQ_PKT, 60, WGQ_TMP + 736, 16);
+    if cr_eq_n(WGQ_TMP + 736, WGQ_PKT + 60, 16) == 0 {
+        wgq_why = 2;
+        return -1;
+    }
+    // hash = HASH(hash || its ephemeral); chaining_key = KDF1 for it, then for
+    // DH(our ephemeral, its), then for DH(our static, its)
+    wgq_b2s_2(WGQ_H, 32, WGQ_PKT + 12, 32, WGQ_H);
+    wgq_kdf1(WGQ_C, WGQ_PKT + 12, 32, WGQ_C);
+    x25519(WGQ_EPRIV, WGQ_PKT + 12, WGQ_DH, LM_X25519);
+    wgq_kdf1(WGQ_C, WGQ_DH, 32, WGQ_C);
+    x25519(st + 64, WGQ_PKT + 12, WGQ_DH, LM_X25519);
+    wgq_kdf1(WGQ_C, WGQ_DH, 32, WGQ_C);
+    // (chaining_key, temp2, key) = KDF3(chaining_key, psk); hash = HASH(hash ||
+    // temp2); encrypted_nothing must open under key with that hash
+    // (the pre-shared key both sides have: zeroes when none was set)
+    cr_zero(WGQ_NONCE, 12);
+    wgq_kdf3(WGQ_C, st + 336, 32, WGQ_C, WGQ_T2, WGQ_K);
+    wgq_b2s_2(WGQ_H, 32, WGQ_T2, 32, WGQ_H);
+    if cr_open(WGQ_K, WGQ_NONCE, WGQ_H, 32, WGQ_TMP, 0, WGQ_PKT + 44) != 0 {
+        wgq_why = 3;
+        return -1;
+    }
+    // The session before this one is put by first (its key to answer by is
+    // still where it was: a packet sent by the keys of before just after
+    // the handshake was started is answered by them), then the keys of the
+    // transport are made over its place: temp1 = HMAC(chaining_key, empty);
+    // to send HMAC(temp1, 0x1), to receive HMAC(temp1, that || 0x2)
+    wgq_session_new();
+    wgq_kdf2(WGQ_C, WGQ_T2, 0, st + 160, st + 192);
+    // (good: the session is this one's from now on, the one before kept a
+    // moment for what it still answers)
+    p_mem_write64(st + 32, wgq_le32(WGQ_PKT + 4));
+    cr_zero(WGQ_C, 32);
+    cr_zero(WGQ_H, 32);
+    cr_zero(WGQ_K, 32);
+    cr_zero(WGQ_EPRIV, 32);
+    cr_zero(WGQ_DH, 32);
+    p_mem_write64(st + 24, p_mem_read64(st + 464));
+    return 0;
+}
+
+// How old a session is when its keys are made anew (two minutes: a peer
+// stops taking a key three minutes after it was made; five seconds under
+// `wg debug`, to try it by hand)
+fn wgq_rekey_age() -> i64 {
+    if wgq_debug == 1 { return 5000; }
+    return 120000;
+}
+
+// How long the keys of before still serve while a new handshake is on its
+// way (three minutes: after that a peer takes them no more)
+fn wgq_keys_last() -> i64 {
+    if wgq_debug == 1 { return 15000; }
+    return 180000;
+}
+
+// A handshake on its way with no answer for five seconds is asked for again
+// (for as long as the tunnel is wanted: the keys of before serve meanwhile)
+fn wgq_ask_again() -> void {
+    var st: i64 = wgq_st;
+    if p_mem_read64(st + 0) != 2 { return; }
+    if ((wait_now() - p_mem_read64(st + 320)) & 0xFFFFFFFF) < 5000 { return; }
+    wgq_initiate();
+}
+
+// `wg up`: wait for the answer to the initiation on its way (asked for
+// again after five seconds, three times in all). 0, with the tunnel up; -1,
+// with the reason said and the tunnel down
+fn wgq_wait_handshake() -> i64 {
+    var st: i64 = wgq_st;
+    var deadline: i64 = wait_begin(5000);
+    while p_mem_read64(st + 0) == 2 {
+        net_poll();
+        if p_mem_read64(st + 0) == 1 { return 0; }
+        if wait_past(deadline) == 1 {
+            if p_mem_read64(st + 328) >= 3 { break; }
+            wgq_initiate();
+            deadline = wait_begin(5000);
+        }
+        wait_pause();
+    }
+    if p_mem_read64(st + 0) == 1 { return 0; }
+    con_puts("wg: no handshake response");
+    if wgq_why == 2 { con_puts(" (one came, but its mac1 is wrong)"); }
+    if wgq_why == 3 { con_puts(" (one came, but its tag is wrong: the peer's key, or the pre-shared key?)"); }
+    con_puts("\n");
+    p_mem_write64(st + 0, 0);
+    return -1;
+}
+
+// ─── Against replays ─────────────────────────────────────────────────────
+// The last 128 counters taken are remembered, a bit for each by its place
+// among them (four words of 32), and the newest: a packet that comes out of
+// order is taken, one that comes twice, or older than the window, is not.
+// There is one window for the session and one for the session before it
+
+// May the counter of a data packet be taken? 1, or 0. (`newest_at`: where
+// the newest counter taken is; `win`: the four words)
+fn wgq_window_ok(newest_at: i64, win: i64, counter: i64) -> i64 {
+    var newest: i64 = p_mem_read64(newest_at);
+    if counter > newest { return 1; }
+    if newest - counter >= 128 { return 0; }
+    var word: i64 = win + ((counter & 127) >> 5) * 4;
+    if (p_mem_read32(word) & (1 << (counter & 31))) != 0 { return 0; }
+    return 1;
+}
+
+// The counter taken (its tag was good): its place marked, the places that
+// are another packet's now forgotten
+fn wgq_window_take(newest_at: i64, win: i64, counter: i64) -> void {
+    var newest: i64 = p_mem_read64(newest_at);
+    if counter > newest {
+        var jump: i64 = counter - newest;
+        if jump >= 128 {
+            cr_zero(win, 16);
+        } else {
+            var k: i64 = 0;
+            while k < jump {
+                var q: i64 = (newest + k + 1) & 127;
+                var qw: i64 = win + (q >> 5) * 4;
+                p_mem_write32(qw, p_mem_read32(qw) & (0xFFFFFFFF ^ (1 << (q & 31))));
+                k = k + 1;
+            }
+        }
+        p_mem_write64(newest_at, counter);
+    }
+    var word: i64 = win + ((counter & 127) >> 5) * 4;
+    p_mem_write32(word, p_mem_read32(word) | (1 << (counter & 31)));
+}
+
+// The session before the one now, for the packets of it still on their way
+// when a new one came (a peer answers a packet by the keys it was sent
+// with). st + 384 says whether there is one; st + 392 is its index (ours, as
+// the peer names it in what it sends back); st + 400 its newest counter;
+// st + 408 its window; st + 424 the key its packets open by; st + 456 when
+// it was left. It serves for fifteen seconds, then its key is zeroed.
+
+// A session from nothing: the counters at zero, its time, no data packet
+// taken yet
+fn wgq_session_new() -> void {
+    var st: i64 = wgq_st;
+    // (the session before, if there was one: what was sent by its keys is
+    // answered by them for a moment yet)
+    if p_mem_read64(st + 280) == 1 {
+        cr_copy(st + 304, st + 408, 16);
+        cr_copy(st + 192, st + 424, 32);
+        p_mem_write64(st + 392, p_mem_read64(st + 24));
+        p_mem_write64(st + 400, p_mem_read64(st + 264));
+        p_mem_write64(st + 456, wait_now());
+        p_mem_write64(st + 384, 1);
+    }
+    p_mem_write64(st + 0, 1);
+    p_mem_write64(st + 280, 1);
+    p_mem_write64(st + 40, 0);
+    p_mem_write64(st + 48, 0);
+    p_mem_write64(st + 256, wait_now());
+    p_mem_write64(st + 264, -1);
+    cr_zero(st + 304, 16);
+}
+
+// ─── The transport ───────────────────────────────────────────────────────
+
+// A data packet: type, three zero bytes, the peer's index, our counter, and
+// `plen` bytes at `plain` sealed with the key we send by. Its length, or -1
+fn wgq_data(plain: i64, plen: i64) -> i64 {
+    var st: i64 = wgq_st;
+    var cnt: i64 = p_mem_read64(st + 40);
+    cr_zero(WGQ_PKT, 16);
+    p_mem_write8(WGQ_PKT, 4);
+    wgq_put_le32(WGQ_PKT + 4, p_mem_read64(st + 32));
+    wgq_put_le64(WGQ_PKT + 8, cnt);
+    cr_zero(WGQ_NONCE, 12);
+    wgq_put_le64(WGQ_NONCE + 4, cnt);
+    cr_copy(plain, WGQ_PKT + 16, plen);
+    cr_seal(st + 160, WGQ_NONCE, WGQ_TMP, 0, WGQ_PKT + 16, plen, WGQ_PKT + 16 + plen);
+    p_mem_write64(st + 40, cnt + 1);
+    return udp_send(p_mem_read64(st + 8), p_mem_read64(st + 16), WGQ_PORT, WGQ_PKT, 16 + plen + 16);
+}
+
+// ─── The tunnel: the kernel's own packets inside the transport ───────────
+//
+// `wg route <net>/<bits>` says which addresses are reached through the
+// tunnel. net.fd asks wgq_captures() of every IPv4 packet before it would go
+// on the wire, and gives it to wgq_output() instead; and it hands wgq_input()
+// every datagram that comes to our port at once.
+
+// Is `port` the one the tunnel speaks on?
+pub fn wgq_ours(port: i64) -> i64 {
+    if port == WGQ_PORT { return 1; }
+    return 0;
+}
+
+// Does the tunnel carry a packet for `dst_ip`? (Never one for the peer
+// itself: that would go round for ever.)
+pub fn wgq_captures(dst_ip: i64) -> i64 {
+    var st: i64 = wgq_st;
+    if st == 0 { return 0; }
+    if p_mem_read64(st + 0) == 0 { return 0; }
+    var mask: i64 = p_mem_read64(st + 248);
+    if mask == 0 { return 0; }
+    if dst_ip == p_mem_read64(st + 8) { return 0; }
+    if (dst_ip & mask) == p_mem_read64(st + 240) { return 1; }
+    return 0;
+}
+
+// An IPv4 packet of the kernel's own (`len` bytes at `pkt`) into the tunnel.
+// One longer than the tunnel's MTU goes in fragments, cut as a router would
+// cut them (the one who gets them puts them together again).
+pub fn wgq_output(pkt: i64, len: i64) -> i64 {
+    var st: i64 = wgq_st;
+    // The packet is copied out of the stack's buffers before anything else:
+    // a handshake begun here sends too, through the same two buffers the
+    // caller's packet sits in (IP_BUF and PKT_BUF), and would eat it
+    if len < 0 || len > 8192 { return -1; }
+    cr_copy(pkt, WGQ_OUT, len);
+    var p: i64 = WGQ_OUT;
+    var age: i64 = (wait_now() - p_mem_read64(st + 256)) & 0xFFFFFFFF;
+    if p_mem_read64(st + 0) == 2 {
+        // A handshake on its way: asked for again after five seconds. The keys
+        // of before serve until its answer comes, and no longer than a peer
+        // takes them (three minutes)
+        wgq_ask_again();
+        if p_mem_read64(st + 280) != 1 { return -1; }
+        if age >= wgq_keys_last() { return -1; }
+    } else {
+        if p_mem_read64(st + 0) != 1 { return -1; }
+        // (two minutes old: made anew, as a peer stops taking a key three
+        // minutes after it was made; the keys of before serve meanwhile)
+        if age >= wgq_rekey_age() { wgq_initiate(); }
+    }
+    if len <= WGQ_MTU { return wgq_data(p, len); }
+    var frag_id: i64 = (p_mem_read64(wgq_st + 272) + 1) & 0xFFFF;
+    p_mem_write64(wgq_st + 272, frag_id);
+    var at: i64 = 20;
+    var r: i64 = 0;
+    while at < len {
+        var n: i64 = len - at;
+        var more: i64 = 0;
+        if n > WGQ_FRAG { n = WGQ_FRAG; more = 1; }
+        var fh: i64 = WGQ_TMP + 128;
+        cr_copy(p, fh, 20);
+        var off: i64 = (at - 20) >> 3;
+        p_mem_write8(fh + 2, ((20 + n) >> 8) & 0xFF);
+        p_mem_write8(fh + 3, (20 + n) & 0xFF);
+        p_mem_write8(fh + 4, (frag_id >> 8) & 0xFF);
+        p_mem_write8(fh + 5, frag_id & 0xFF);
+        // No "don't fragment" now: "more fragments" and where this belongs
+        p_mem_write8(fh + 6, (more << 5) | ((off >> 8) & 0x1F));
+        p_mem_write8(fh + 7, off & 0xFF);
+        p_mem_write8(fh + 10, 0);
+        p_mem_write8(fh + 11, 0);
+        var ck: i64 = ipv4_checksum(fh, 20);
+        p_mem_write8(fh + 10, (ck >> 8) & 0xFF);
+        p_mem_write8(fh + 11, ck & 0xFF);
+        cr_copy(p + at, fh + 20, n);
+        r = wgq_data(fh, 20 + n);
+        at = at + n;
+    }
+    return r;
+}
+
+// 1 while a datagram of the tunnel is being dealt with: one nested in
+// another is dropped instead of being followed
+var wgq_busy: i64 = 0;
+
+// A datagram that came to our port (`len` bytes at `data`). A handshake's
+// answer is kept for the command that waits for it; a data packet is opened,
+// and the packet inside let into the stack as a frame of its own. (net.fd
+// calls this from its receive path.)
+pub fn wgq_input(data: i64, len: i64) -> i64 {
+    var st: i64 = wgq_st;
+    if st == 0 || len < 1 || len > 1600 { return -1; }
+    var kind: i64 = p_mem_read8(data);
+    if kind == 2 {
+        // The answer to the initiation on its way
+        if p_mem_read64(st + 0) == 2 { return wgq_take_response(data, len); }
+        return 0;
+    }
+    if kind == 3 {
+        // A cookie reply: the peer asks for one under a load, and without it
+        // no handshake goes through. None is made here (said once in five
+        // seconds, so that a flood of them cannot cover the screen)
+        if p_mem_read64(st + 0) == 2 {
+            if ((wait_now() - p_mem_read64(st + 376)) & 0xFFFFFFFF) >= 5000 {
+                p_mem_write64(st + 376, wait_now());
+                con_puts("wg: the peer answered a handshake with a cookie; none is made here\n");
+            }
+        }
+        return 0;
+    }
+    if kind != 4 { return -1; }
+    if p_mem_read64(st + 280) != 1 || len < 32 { return -1; }
+    if wgq_busy == 1 { return -1; }
+    // For this session, or for the one before it (a new handshake may be on
+    // its way, or have just come): the key, the newest counter and the window
+    // are theirs
+    var key_at: i64 = st + 192;
+    var newest_at: i64 = st + 264;
+    var win: i64 = st + 304;
+    if wgq_le32(data + 4) != p_mem_read64(st + 24) {
+        if p_mem_read64(st + 384) != 1 { return -1; }
+        if wgq_le32(data + 4) != p_mem_read64(st + 392) { return -1; }
+        if ((wait_now() - p_mem_read64(st + 456)) & 0xFFFFFFFF) >= 15000 {
+            cr_zero(st + 424, 32);
+            p_mem_write64(st + 384, 0);
+            return -1;
+        }
+        key_at = st + 424;
+        newest_at = st + 400;
+        win = st + 408;
+    }
+    // ... and a counter the window lets through
+    var counter: i64 = wgq_le32(data + 8) | (wgq_le32(data + 12) << 32);
+    if wgq_window_ok(newest_at, win, counter) == 0 { return -1; }
+    var plen: i64 = len - 32;
+    cr_copy(data, WGQ_MAIL, len);
+    cr_zero(WGQ_NONCE, 12);
+    wgq_put_le64(WGQ_NONCE + 4, counter);
+    if cr_open(key_at, WGQ_NONCE, WGQ_TMP, 0, WGQ_MAIL + 16, plen, WGQ_MAIL + 16 + plen) != 0 {
+        con_puts("wg: a data packet failed its tag\n");
+        return -1;
+    }
+    // (its tag was good: taken)
+    wgq_window_take(newest_at, win, counter);
+    p_mem_write64(st + 48, p_mem_read64(st + 48) + 1);
+    // An IPv4 packet, whole? (A version of 4, a header of 20 bytes at least,
+    // and no more in it than came)
+    if plen < 20 { return 0; }
+    if (p_mem_read8(WGQ_MAIL + 16) >> 4) != 4 { return 0; }
+    if (p_mem_read8(WGQ_MAIL + 16) & 15) < 5 { return 0; }
+    var total: i64 = (p_mem_read8(WGQ_MAIL + 16 + 2) << 8) | p_mem_read8(WGQ_MAIL + 16 + 3);
+    if total < 20 || total > plen { return 0; }
+    // As a frame of the machine's own, for the stack's receive path
+    cr_zero(WGQ_FRAME, 14);
+    cr_copy(WGQ_MAIL + 16, WGQ_FRAME + 14, total);
+    p_mem_write8(WGQ_FRAME + 12, 0x08);
+    p_mem_write8(WGQ_FRAME + 13, 0x00);
+    wgq_busy = 1;
+    var r: i64 = eth_handle_frame(WGQ_FRAME, 14 + total);
+    wgq_busy = 0;
+    return r;
+}
+
+// Asked when the machine has nothing to do (net.fd's idle poll): a session
+// two minutes old is made anew, as a peer stops taking a key three minutes
+// after it was made (a packet going out does the same: wgq_output)
+pub fn wgq_idle() -> void {
+    var st: i64 = wgq_st;
+    if st == 0 { return; }
+    // (under `wg debug` only a packet going out starts one, to try that path)
+    if wgq_debug == 1 { return; }
+    if p_mem_read64(st + 0) == 1 {
+        var age: i64 = (wait_now() - p_mem_read64(st + 256)) & 0xFFFFFFFF;
+        if age >= wgq_rekey_age() { wgq_initiate(); }
+        return;
+    }
+    wgq_ask_again();
+}
+
+// "a.b.c.d/n": the network at st + 240, its mask at st + 248 and n at st +
+// 296. 0, or -1
+fn wgq_parse_cidr(addr: i64, len: i64) -> i64 {
+    var slash: i64 = -1;
+    var i: i64 = 0;
+    while i < len {
+        if p_mem_read8(addr + i) == 47 { slash = i; }
+        i = i + 1;
+    }
+    if slash < 0 { return -1; }
+    var net: i64 = ts_parse_ip(addr, slash);
+    var bits: i64 = wgq_parse_dec(addr + slash + 1, len - slash - 1);
+    if net < 0 || bits < 0 || bits > 32 { return -1; }
+    var mask: i64 = 0;
+    if bits > 0 { mask = (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF; }
+    p_mem_write64(wgq_st + 240, net & mask);
+    p_mem_write64(wgq_st + 248, mask);
+    p_mem_write64(wgq_st + 296, bits);
+    return 0;
+}
+
+// An address as text
+fn wgq_say_ip(ip: i64) -> void {
+    print_dec((ip >> 24) & 0xFF);
+    con_putc(46);
+    print_dec((ip >> 16) & 0xFF);
+    con_putc(46);
+    print_dec((ip >> 8) & 0xFF);
+    con_putc(46);
+    print_dec(ip & 0xFF);
+}
+
+fn wgq_say_route() -> void {
+    if p_mem_read64(wgq_st + 248) == 0 {
+        con_puts("no address is reached through it (wg route <net>/<bits>)");
+    } else {
+        con_puts("through it: ");
+        wgq_say_ip(p_mem_read64(wgq_st + 240));
+        con_putc(47);
+        print_dec(p_mem_read64(wgq_st + 296));
+    }
+    con_putc(10);
+}
+
+pub fn cmd_wg_real(input_len: i64) -> void {
+    var st: i64 = wgq_init();
+    if st == 0 { con_puts("wg: out of memory\n"); return; }
+
+    var s1: i64 = wgq_wstart(2, input_len);
+    var l1: i64 = wgq_wlen(s1, input_len);
+    var s2: i64 = wgq_wstart(s1 + l1, input_len);
+    var l2: i64 = wgq_wlen(s2, input_len);
+    var s3: i64 = wgq_wstart(s2 + l2, input_len);
+    var l3: i64 = wgq_wlen(s3, input_len);
+    var s4: i64 = wgq_wstart(s3 + l3, input_len);
+    var l4: i64 = wgq_wlen(s4, input_len);
+
+    if l1 == 6 && cr_eq_n(WGQ_INBUF + s1, "genkey" as i64, 6) == 1 {
+        p_mem_write64(st + 56, 0);
+        wgq_ensure_key(st);
+        wgq_say_pub();
+        return;
+    }
+
+    if l1 == 6 && cr_eq_n(WGQ_INBUF + s1, "pubkey" as i64, 6) == 1 {
+        // What the other side's configuration names
+        wgq_ensure_key(st);
+        wgq_say_pub();
+        return;
+    }
+
+    if l1 == 6 && cr_eq_n(WGQ_INBUF + s1, "setkey" as i64, 6) == 1 {
+        // A private key made elsewhere (kept, never printed)
+        if l2 != 64 {
+            con_puts("usage: wg setkey <private key, 64 hex digits> (the other side is given what `wg pubkey` says)\n");
+            return;
+        }
+        if wgq_parse_hex32(WGQ_INBUF + s2, l2, st + 64) != 0 { con_puts("wg: bad private key hex\n"); return; }
+        cr_zero(WGQ_TMP, 32);
+        p_mem_write8(WGQ_TMP, 9);
+        x25519(st + 64, WGQ_TMP, st + 96, LM_X25519);
+        p_mem_write64(st + 56, 1);
+        con_puts("wg: private key set; ");
+        wgq_say_pub();
+        return;
+    }
+
+    if l1 == 3 && cr_eq_n(WGQ_INBUF + s1, "psk" as i64, 3) == 1 {
+        // A pre-shared key both sides have, in addition to the keys: 32 bytes
+        // as 64 hex digits (used from the next handshake on); none when
+        // nothing is given
+        cr_zero(st + 336, 32);
+        if l2 == 0 {
+            con_puts("wg: no pre-shared key\n");
+            return;
+        }
+        if l2 != 64 {
+            con_puts("usage: wg psk <64 hex digits>   (or nothing, for none)\n");
+            return;
+        }
+        if wgq_parse_hex32(WGQ_INBUF + s2, l2, st + 336) != 0 { con_puts("wg: bad pre-shared key hex\n"); return; }
+        con_puts("wg: pre-shared key set\n");
+        return;
+    }
+
+    if l1 == 4 && cr_eq_n(WGQ_INBUF + s1, "test" as i64, 4) == 1 {
+        wgq_test();
+        return;
+    }
+
+    if l1 == 2 && cr_eq_n(WGQ_INBUF + s1, "up" as i64, 2) == 1 {
+        if l2 == 0 || l3 == 0 || l4 != 64 {
+            con_puts("usage: wg up <peer_ip> <port> <peer_pub_64hex>   (then: wg route <net>/<bits>)\n");
+            return;
+        }
+        var pip: i64 = ts_parse_ip(WGQ_INBUF + s2, l2);
+        var pport: i64 = wgq_parse_dec(WGQ_INBUF + s3, l3);
+        if pip < 0 || pport < 1 || pport > 65535 { con_puts("wg: bad peer ip/port\n"); return; }
+        if wgq_parse_hex32(WGQ_INBUF + s4, l4, st + 128) != 0 { con_puts("wg: bad peer pubkey hex\n"); return; }
+        // A range set before must not hold the peer itself
+        var mask: i64 = p_mem_read64(st + 248);
+        if mask != 0 && (pip & mask) == p_mem_read64(st + 240) {
+            con_puts("wg: the range routed through the tunnel holds the peer itself (wg route)\n");
+            return;
+        }
+        wgq_ensure_key(st);
+        if wgq_debug == 1 {
+            // the static key 20..3f, as wgpeer.py's self-test uses
+            cr_zero(WGQ_TMP + 64, 32);
+            p_mem_write8(WGQ_TMP + 64, 9);
+            var si: i64 = 0;
+            while si < 32 { p_mem_write8(st + 64 + si, 0x20 + si); si = si + 1; }
+            x25519(st + 64, WGQ_TMP + 64, st + 96, LM_X25519);
+        }
+        nf_allow(1, pport);
+        p_mem_write64(st + 8, pip);
+        p_mem_write64(st + 16, pport);
+        // (no keys that serve while this one is on its way)
+        p_mem_write64(st + 280, 0);
+        p_mem_write64(st + 0, 0);
+        p_mem_write64(st + 248, 0);
+        p_mem_write64(st + 328, 0);
+        wgq_why = 0;
+        wgq_initiate();
+        if wgq_wait_handshake() != 0 { return; }
+        p_mem_write64(st + 248, mask);
+        con_puts("wg: tunnel up (the handshake verified); ");
+        wgq_say_route();
+        return;
+    }
+
+    if l1 == 5 && cr_eq_n(WGQ_INBUF + s1, "route" as i64, 5) == 1 {
+        if l2 == 0 {
+            if p_mem_read64(st + 0) != 1 {
+                con_puts("wg: the tunnel is down (wg up <peer> first)\n");
+            } else {
+                con_puts("wg: ");
+                wgq_say_route();
+            }
+            return;
+        }
+        if p_mem_read64(st + 0) != 1 { con_puts("wg: the tunnel is down (wg up <peer> first)\n"); return; }
+        if wgq_parse_cidr(WGQ_INBUF + s2, l2) != 0 {
+            con_puts("usage: wg route <net>/<bits>   (10.9.0.0/24, or 10.9.0.1/32)\n");
+            return;
+        }
+        if (p_mem_read64(st + 8) & p_mem_read64(st + 248)) == p_mem_read64(st + 240) {
+            p_mem_write64(st + 248, 0);
+            con_puts("wg: that range holds the peer itself\n");
+            return;
+        }
+        con_puts("wg: tunnel up; ");
+        wgq_say_route();
+        return;
+    }
+
+    if l1 == 5 && cr_eq_n(WGQ_INBUF + s1, "debug" as i64, 5) == 1 {
+        // Fixed keys and indexes, and the packet printed: to compare a
+        // handshake step by step with scripts/tests/wgpeer.py --selftest
+        wgq_debug = 1;
+        if l2 == 3 && cr_eq_n(WGQ_INBUF + s2, "off" as i64, 3) == 1 { wgq_debug = 0; }
+        con_puts("wg: debug ");
+        if wgq_debug == 1 { con_puts("on (fixed keys and indexes; a new handshake after five seconds, started only by a packet going out)\n"); } else { con_puts("off\n"); }
+        return;
+    }
+
+    if l1 == 4 && cr_eq_n(WGQ_INBUF + s1, "down" as i64, 4) == 1 {
+        cr_zero(st + 160, 64);
+        cr_zero(st + 424, 32);
+        p_mem_write64(st + 384, 0);
+        cr_zero(WGQ_C, 32);
+        cr_zero(WGQ_H, 32);
+        cr_zero(WGQ_K, 32);
+        cr_zero(WGQ_EPRIV, 32);
+        p_mem_write64(st + 0, 0);
+        p_mem_write64(st + 280, 0);
+        con_puts("wg: tunnel down (the session's keys zeroed)\n");
+        return;
+    }
+
+    if p_mem_read64(st + 280) == 1 {
+        var age: i64 = (wait_now() - p_mem_read64(st + 256)) & 0xFFFFFFFF;
+        con_puts("wg: tunnel up; sent ");
+        print_dec(p_mem_read64(st + 40));
+        con_puts(", taken ");
+        print_dec(p_mem_read64(st + 48));
+        con_puts("; keys ");
+        print_dec(age / 1000);
+        con_puts(" s old");
+        if p_mem_read64(st + 0) == 2 { con_puts(" (a new handshake on its way)"); }
+        if p_mem_read64(st + 336) != 0 { con_puts("; pre-shared key in use"); }
+        con_puts("; ");
+        wgq_say_route();
+        return;
+    }
+    con_puts("wg: tunnel down (use: wg genkey | wg setkey <hex> | wg pubkey | wg psk <hex> | wg up <ip> <port> <pub> | wg route <net>/<bits> | wg down | wg debug on|off | wg test)\n");
+}

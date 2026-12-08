@@ -24,13 +24,17 @@ typedef struct {
     uint8_t data4[8];
 } __attribute__((packed)) efi_guid_t;
 
-/* Status codes */
+/* Status codes, as the firmware answers them: an error has its highest bit
+ * set, and nothing less is one (a constant without the bit never matched
+ * what the firmware said, and a key of the platform that was there read as
+ * one that was not) */
 #define EFI_SUCCESS 0
-#define EFI_LOAD_ERROR 1
-#define EFI_INVALID_PARAMETER 2
-#define EFI_UNSUPPORTED 3
-#define EFI_BUFFER_TOO_SMALL 5
-#define EFI_NOT_FOUND 14
+#define EFI_LOAD_ERROR 0x8000000000000001
+#define EFI_INVALID_PARAMETER 0x8000000000000002
+#define EFI_UNSUPPORTED 0x8000000000000003
+#define EFI_BUFFER_TOO_SMALL 0x8000000000000005
+#define EFI_NOT_FOUND 0x800000000000000e
+#define EFI_SECURITY_VIOLATION 0x800000000000001a
 
 typedef struct {
     uint64_t signature;
@@ -57,14 +61,23 @@ typedef struct {
     void *configuration_table;
 } __attribute__((packed)) efi_system_table_t;
 
-/* con_out: Revision, Reset, OutputString, ... */
+/* con_out: in the order the specification gives its functions */
 typedef struct {
     uint64_t revision;
     efi_status_t (*reset)(void *this, int extended_verification);
     efi_status_t (*output_string)(void *this, char16_t *string);
+    void *test_string;
+    void *query_mode;
+    void *set_mode;
+    void *set_attribute;
+    efi_status_t (*clear_screen)(void *this);
+    void *set_cursor_position;
+    void *enable_cursor;
+    void *query_mode_2;
 } efi_simple_text_output_t;
 
-/* boot_services, by index */
+/* boot_services, by index (the place of each in the table; the spec's
+ * numbers are the same, the reserved one at 17 counted) */
 enum {
     BS_ALLOCATE_PAGES = 2,
     BS_FREE_PAGES = 3,
@@ -77,6 +90,18 @@ enum {
     BS_STALL = 28,
     BS_SET_WATCHDOG_TIMER = 29,
     BS_LOCATE_PROTOCOL = 37,
+};
+
+/* runtime_services, by index (after its table header): the services of the
+ * clock and of the calendar come first, then those of the memory's addresses.
+ * (Checked against the specification's own table, UefiSpec.h: the places 0, 2
+ * and 3 are GetTime, GetWakeupTime and SetWakeupTime, which answer success to
+ * anything and do nothing.) */
+enum {
+    RS_GET_VARIABLE = 6,
+    RS_GET_NEXT_VARIABLE_NAME = 7,
+    RS_SET_VARIABLE = 8,
+    RS_RESET_SYSTEM = 10,
 };
 
 #define EFI_LOADER_IMAGE 1
@@ -201,5 +226,31 @@ typedef struct {
     { 0x9042a9de, 0x23dc, 0x4a38, { 0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a } }
 #define EFI_GUID_FILE_INFO \
     { 0x09576e92, 0x6d3f, 0x11d2, { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } }
+
+/* The variables of the specification itself (SecureBoot, PK, KEK, db), the
+ * lists of signatures programs are started by, and the kind of a list that
+ * holds certificates. (Each was checked against the firmware's own source,
+ * MdePkg.dec, which writes the first three numbers the other way round, as
+ * they lie in memory: a GUID alike differs in a few digits, and nothing then
+ * works, and nothing says so: the firmware takes the variable for one of
+ * anybody's.) */
+#define EFI_GUID_GLOBAL_VARIABLE \
+    { 0x8be4df61, 0x93ca, 0x11d2, { 0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c } }
+#define EFI_GUID_IMAGE_SECURITY_DATABASE \
+    { 0xd719b2cb, 0x3d3a, 0x4596, { 0xa3, 0xbc, 0xda, 0xd0, 0x0e, 0x67, 0x65, 0x6f } }
+#define EFI_GUID_CERT_X509 \
+    { 0xa5c059a1, 0x94e4, 0x4aa7, { 0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b, 0xf0, 0x72 } }
+/* The kind of a signature in the descriptor before a list of keys */
+#define EFI_GUID_CERT_PKCS7 \
+    { 0x4aafd29d, 0x68df, 0x49ee, { 0x8a, 0xa9, 0x34, 0x7d, 0x37, 0x56, 0x65, 0xa7 } }
+/* The switch of Secure Boot in the setup of some firmwares (the emulator's) */
+#define EFI_GUID_SECURE_BOOT_ENABLE \
+    { 0xf0a30bc7, 0xaf08, 0x4556, { 0x99, 0xc4, 0x00, 0x10, 0x09, 0xc9, 0x3a, 0x44 } }
+/* The switch into the custom mode of some firmwares' setup (the emulator's) */
+#define EFI_GUID_CUSTOM_MODE \
+    { 0xc076ec0c, 0x7028, 0x4399, { 0xa0, 0x72, 0x71, 0xee, 0x5c, 0x44, 0x8b, 0x9f } }
+/* Who put a signature into a list: the loader, or ENROLL.EFI */
+#define EFI_GUID_FIDES_ENROLL_OWNER \
+    { 0x63b1e0d4, 0x7a55, 0x4c6e, { 0xa1, 0x39, 0x0f, 0x52, 0x77, 0xc4, 0x2d, 0x9b } }
 
 #endif /* FIDES_EFI_H */

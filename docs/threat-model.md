@@ -44,7 +44,7 @@ program's network and file access is checked by the gate, not confined after.
 
 ### B. The network
 
-**Built on December 1, not run:**
+**Built on December 1; run in QEMU on December 6, and against a capture of the emulator's wire on December 7:**
 
 - The **firewall** (`firewall on`, `netfilter.fd`): asked of every packet
   where it leaves, at three places (the frame, IPv4, IPv6; every send path
@@ -64,8 +64,21 @@ program's network and file access is checked by the gate, not confined after.
 - The **network stack runs in kernel space and was never fuzzed**: its
   parsers for ARP, IP, TCP, UDP and ICMP take what the card brings. This is
   the kernel's most exposed surface, and the one that was hardened least.
-- DNS goes in the clear to the name server DHCP named.
+- DNS goes in the clear to the name server DHCP named, except with `proxy <gateway> <port> only`: then `fetch` and
+  `browse` give the proxy the site's name (nothing here looks it up), and the firewall refuses every other
+  question. `only` lets TCP to the proxy's port alone leave, asks for no other address on the wire (ARP), and lets
+  the broadcast question for an address of one's own (DHCP) through; a line of STARTUP.TXT sets it at boot. This
+  was shown by the capture of the emulator's wire on December 7, 2026: with `only`, 57 packets left the card after the first connection and every one was TCP to the proxy's port (pages fetched by address and by a name the proxy looked up itself), while `resolve`, `ping`, `ntp` and IPv6 were refused; with the kill-switch on, nothing left; without `only` the same commands put a DNS question, pings, NTP datagrams and IPv6 on the wire. At start-up two frames of IPv6 (asking whether the
+  link-local address is taken) leave, on the local wire. Only the commands tried were tried: no mail, torrent,
+  WireGuard or SSH client was, and the proxy was a SOCKS5 server of the test, not a Tor gateway.
 - No Tor, no VPN, no DNS over TLS.
+- The **browser's readers run in kernel space and were never fuzzed**: the page
+  (`webdoc.fd`), its style sheets since December 7, the HTTP answer and the TLS
+  1.3 handshake take what a site sends. Every table of them is bounded and a page
+  is cut where they are full; that is a limit, not a proof.
+- **The time comes from unsigned sources** (`ntp`, the Date line of a site; `timesync.fd`, December 7): whoever
+  answers is believed. It can make a certificate that was valid on another day pass; it cannot make one. A clock
+  that says nothing now fails a certificate's dates (until December 7 it let every one through).
 - The firewall is a rule on what the kernel's protocols send, not a sandbox:
   kernel code that calls the card itself is stopped only by the kill-switch.
 
@@ -73,7 +86,9 @@ program's network and file access is checked by the gate, not confined after.
 
 **Run in QEMU:** disks are read-only unless mounted otherwise.
 
-**Built on December 1, not run:** a **RAM wipe at every power-off and reset**
+**Run in QEMU (December 8, 2026):** `toram` copies the stick whole into memory and mounts the copy in its place: nothing is written to the stick, and it can be taken out while the copy is still read (the copy is block for block the stick's).
+
+**Run in QEMU (December 6, 2026):** a **RAM wipe at every power-off and reset**
 and at `panic` (`ramwipe.fd`): the card stopped; the memory files deleted;
 every free page of the pool taken (and so zeroed); the clipboard; 63 named
 buffers (7.3 MB) that hold what was read, what was typed, the vault, the keys,
@@ -87,6 +102,7 @@ the screen.
 - No disk encryption: the vault is one file; a disk left with the machine can
   be read.
 - What the user wrote to a disk is there.
+- No LUKS, no BitLocker, no encrypted system disk: the vault and `encrypt` are formats of Fides OS's own, and the processor's random instruction is not used.
 
 ### D. A fault in a kernel module, or a module replaced
 
@@ -116,6 +132,10 @@ read the typed line may rewrite the kernel. The entry module may use whatever
 it grants. On December 1 every module held only what it calls; that is as far
 as this mechanism goes without a change of the interfaces.
 
+**The readers under changed bytes** (`fuzzread`): run in QEMU on December 7 and 8, 2026, each to its end or its time: frames 60,000 rounds, TCP segments 60,000, certificates 58,816, a program's segments 11,520 and 51,072, pages, style sheets and deflated streams 20,000 each, PNG images 5,000, JPEG images 968. Three faults were found and repaired (the PNG chunk count never reset; an ELF header whose addition overflowed and stopped the machine; a JPEG block asking for more bits than a JPEG has, which did the same). The class is worth saying: an overflow in a reader stops the whole machine, since nothing isolates it. Not yet under changed bytes: the TLS handshake, HTTP headers, the sound decoders.
+
+**Devices and memory above 4 GB** (found December 8, 2026, with `toram`): the USB storage driver gave the device 32-bit addresses, so a page of the pool above 4 GB was written at its low half, in the kernel's own tables. It is repaired, and so are the ring bases AHCI, the sound controller and the RTL8168 were given with their upper half as 0; those repairs have not been exercised above 4 GB.
+
 **What would change it** (`docs/fractal-vision.md`): interfaces that hand a
 module what it asked for instead of its address, so that `PhysMem` can be
 taken back module by module; drivers in a domain of their own reached by
@@ -123,27 +143,44 @@ messages; then a fault in one ends that one.
 
 ### E. Before boot
 
-**Nothing.** Secure Boot must be off for the stick to start; the loader, the
-kernel and the start-up file are neither signed nor measured. A stick changed
-by hand starts whatever is on it.
+An unsigned stick (the default of `scripts/mkusb.sh`) requires Secure Boot
+switched off and checks nothing before starting.
+
+A signed stick (`EFISIGN="<key.pem> <cert.pem>" bash scripts/mkusb.sh`) signs
+both `BOOTX64.EFI` and `kernel.bin` with Fides OS's own key
+(`scripts/sign-efi.py`), and embeds the certificate's SHA-256 into the loader
+under its own signature (`boot/efi/verify.c`). Where the firmware knows that
+key (in Setup Mode the loader's menu puts `db`, `KEK` and `PK` in once with
+key `E`), the firmware verifies the loader and refuses an unsigned one, and
+the signed loader verifies `kernel.bin` and refuses a changed or unsigned
+kernel. Both were verified in QEMU under OVMF only; never on real hardware.
+`STARTUP.TXT` (if present on the stick) is still not signed or measured.
+
+A kernel signed with the running kernel's key can be written over `kernel.bin` from the system itself (`update check`, `update apply`; run in QEMU on December 8, 2026): the kernel keeps the digest of its key under its own signature, and checks the new file as the loader checks a kernel. Not there: a version number, a rollback from the loader, a measurement by a TPM.
+
+Under a firmware with SMM (OVMF's Secure Boot firmware in the emulator, and every PC that has Secure Boot) the memory map reserves 0x30000-0x50000: until December 8, 2026 the FAT32 file system's tables stood there and the system's own stick was not mounted. They are pages of the page pool now. Other fixed places of the kernel (0x810000-0x1a10000 under that firmware) still lie in memory its map says the firmware keeps: the emulator left them alone, and real hardware may not.
 
 ## The compiler and the build
 
-The kernel is compiled by a compiler that calls itself unstable. Nothing
-checks that two builds of one release are the same, and no release is signed.
-What runs on a machine cannot be tied to what was read in the repository.
+The kernel is compiled by a compiler that calls itself unstable. Since
+December 7, 2026 `scripts/repro-build.sh` shows that one revision builds the
+same kernel, loader and stick image twice on one machine, unsigned and signed
+(`docs/reproducible-builds.md`); it has not been compared between two machines,
+the compiler itself is not built the same way, and no release is signed or
+frozen. What runs on a machine still cannot be tied to what was reviewed.
 
 ## Weaknesses, in the order of what they expose
 
-1. The network stack in kernel space, never fuzzed (B).
+1. The network stack and the browser's readers in kernel space: under changed bytes since December 7, 2026, three faults found and repaired; the TLS handshake, HTTP headers and the sound decoders not yet (B, D).
 2. Every module may write any memory (D).
 3. Boot is unsigned and unmeasured (E).
 4. The RAM wipe is partial, and disks are not encrypted (C).
-5. Names that still promise more than the code: the desktop's lock screen
-   opens with Enter; `contacts` is plain text; `pass` is not authenticated and
+5. Names that still promise more than the code: the desktop's lock is the
+   desktop's (a restart is not stopped); `contacts` is plain text; `pass` is not authenticated and
    prints every password; `usbnet` is a stub; `wifi` finds its device and no
    more. Each is in `docs/command-reference.md`.
-6. No reproducible builds, no review from outside.
+6. No review from outside; reproducible builds shown on one machine only, and
+   the compiler that builds the kernel has changes that are not committed.
 
 ## Routing through Tor: what it would take
 
@@ -151,7 +188,8 @@ Not built. Three ways, from the least to the most work:
 
 1. **A Tor gateway on the network** (a second device running Tor, as Whonix
    does): the system only has to be leak-proof, which is the firewall and the
-   kill-switch of December 1. No new cryptography in the kernel. Needs the
+   kill-switch of December 1 (shown so for the commands tried, by the capture of December 7: with `only`,
+   nothing but TCP to the gateway's port leaves the card). No new cryptography in the kernel. Needs the
    second device, and tests against the real Tor network.
 2. **A SOCKS port on a Tor daemon elsewhere**: the kernel's clients would send
    names to the proxy instead of resolving them here. The stream layer
