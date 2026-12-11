@@ -1,0 +1,253 @@
+// kernel/fsck.fd — FAT32 Filesystem Checker & Orphan-Cluster Repair (`fsckfat [fix YES]`)
+//
+// Walks the mounted FAT32 volume starting at the root directory (iterative
+// queue, no recursion), marks every reachable cluster in a page-pool bitmap,
+// detects out-of-range links, loops/cross-linked chains, size mismatches, and
+// lost (orphan) clusters left behind by interrupted writes or power cuts.
+// With `fsckfat fix YES` on a writable volume, frees lost clusters across the FAT.
+
+module fsck;
+
+use layout;
+use console;
+use vfs;
+use rofs;
+use vm;
+use fs;
+use user;
+
+fn fk_bit_get(bm: i64, cl: i64) -> i64 {
+    return (p_mem_read8(bm + (cl >> 3)) >> (cl & 7)) & 1;
+}
+
+fn fk_bit_set(bm: i64, cl: i64) -> void {
+    var off: i64 = cl >> 3;
+    p_mem_write8(bm + off, p_mem_read8(bm + off) | (1 << (cl & 7)));
+}
+
+fn fk_zero_pages(base: i64, pages: i64) -> void {
+    var i: i64 = 0;
+    var n: i64 = pages * 4096;
+    while i < n {
+        p_mem_write64(base + i, 0);
+        i = i + 8;
+    }
+}
+
+fn fk_free_pages(base: i64, pages: i64) -> void {
+    if base == 0 { return; }
+    var i: i64 = 0;
+    while i < pages {
+        vm_free_page(base + i * 4096);
+        i = i + 1;
+    }
+}
+
+fn fk_eq_arg(at: i64, len: i64, lit: i64) -> i64 {
+    return input_eq_lit(at, len, lit);
+}
+
+// Parse optional "fix YES" after "fsckfat"
+fn fk_want_fix(input_len: i64) -> i64 {
+    var p: i64 = 7;
+    while p < input_len && input_get(p) == 32 { p = p + 1; }
+    if p >= input_len { return 0; }
+    var e1: i64 = p;
+    while e1 < input_len && input_get(e1) != 32 { e1 = e1 + 1; }
+    if fk_eq_arg(p, e1 - p, "fix" as i64) != 1 { return -1; }
+    var p2: i64 = e1;
+    while p2 < input_len && input_get(p2) == 32 { p2 = p2 + 1; }
+    var e2: i64 = p2;
+    while e2 < input_len && input_get(e2) != 32 { e2 = e2 + 1; }
+    if fk_eq_arg(p2, e2 - p2, "YES" as i64) == 1 { return 1; }
+    return -1;
+}
+
+pub fn cmd_fsckfat(input_len: i64) -> void {
+    con_putc(10);
+    var fix: i64 = fk_want_fix(input_len);
+    if fix < 0 {
+        con_puts("usage: fsckfat [fix YES]\n");
+        return;
+    }
+    if vfs_fat_ready() != 1 || rofs_mounted() == 1 {
+        con_puts("fsckfat: requires a mounted FAT32 volume\n");
+        return;
+    }
+    if fix == 1 && vfs_writable() != 1 {
+        con_puts("fsckfat: volume is read-only (mount rw first to repair)\n");
+        return;
+    }
+    var spc: i64 = p_mem_read32(FAT_SECTORS_PER_CLUSTER);
+    var cl_bytes: i64 = spc * 512;
+    var total: i64 = fat32_total_clusters();
+    var root: i64 = p_mem_read32(FAT_ROOT);
+    if spc <= 0 || total <= 0 || root < 2 {
+        con_puts("fsckfat: invalid FAT32 BPB\n");
+        return;
+    }
+    var max_cl: i64 = total + 2;
+    if max_cl > 524288 { max_cl = 524288; }
+    var bpages: i64 = (max_cl + 32767) / 32768;
+    var cpages: i64 = (cl_bytes + 4095) / 4096;
+    if cpages < 1 { cpages = 1; }
+
+    var bm: i64 = vm_alloc_pages(bpages);
+    var q: i64 = vm_alloc_pages(1);      // up to 512 queued directories (8 bytes each)
+    var cbuf: i64 = vm_alloc_pages(cpages);
+    if bm == 0 || q == 0 || cbuf == 0 {
+        fk_free_pages(bm, bpages);
+        fk_free_pages(q, 1);
+        fk_free_pages(cbuf, cpages);
+        con_puts("fsckfat: out of memory\n");
+        return;
+    }
+    fk_zero_pages(bm, bpages);
+
+    var files: i64 = 0;
+    var dirs: i64 = 0;
+    var reachable: i64 = 0;
+    var cross_links: i64 = 0;
+    var bad_links: i64 = 0;
+    var size_err: i64 = 0;
+
+    // Seed BFS queue with root directory
+    var qh: i64 = 0;
+    var qt: i64 = 0;
+    p_mem_write64(q, root);
+    qt = 1;
+
+    user_lock = 1;
+    while qh < qt {
+        var dir_cl: i64 = p_mem_read64(q + qh * 8);
+        qh = qh + 1;
+        dirs = dirs + 1;
+        var cl: i64 = dir_cl;
+        var steps: i64 = 0;
+        while cl >= 2 && cl < max_cl && steps < 65536 {
+            if fk_bit_get(bm, cl) == 1 {
+                cross_links = cross_links + 1;
+                break;
+            }
+            fk_bit_set(bm, cl);
+            reachable = reachable + 1;
+            if fat32_read_cluster(cl, cbuf) != 0 {
+                bad_links = bad_links + 1;
+                break;
+            }
+            var off: i64 = 0;
+            while off + 32 <= cl_bytes {
+                var b0: i64 = p_mem_read8(cbuf + off);
+                if b0 == 0 { break; }
+                var attr: i64 = p_mem_read8(cbuf + off + 11);
+                if b0 != 0xE5 && attr != 0x0F && (attr & 0x08) == 0 {
+                    // Skip "." and ".."
+                    var b1: i64 = p_mem_read8(cbuf + off + 1);
+                    var is_dot: i64 = 0;
+                    if b0 == 46 && (b1 == 32 || (b1 == 46 && p_mem_read8(cbuf + off + 2) == 32)) { is_dot = 1; }
+                    if is_dot == 0 {
+                        var hi: i64 = p_mem_read16(cbuf + off + 20) & 0xFFFF;
+                        var lo: i64 = p_mem_read16(cbuf + off + 26) & 0xFFFF;
+                        var fcl: i64 = ((hi << 16) | lo) & 0x0FFFFFFF;
+                        var fsz: i64 = p_mem_read32(cbuf + off + 28) & 0xFFFFFFFF;
+                        if (attr & 0x10) != 0 {
+                            if fcl >= 2 && fcl < max_cl && qt < 512 {
+                                p_mem_write64(q + qt * 8, fcl);
+                                qt = qt + 1;
+                            } else if fcl != 0 {
+                                bad_links = bad_links + 1;
+                            }
+                        } else {
+                            files = files + 1;
+                            var c_cnt: i64 = 0;
+                            var cur: i64 = fcl;
+                            while cur >= 2 && cur < max_cl && c_cnt < total {
+                                if fk_bit_get(bm, cur) == 1 {
+                                    cross_links = cross_links + 1;
+                                    break;
+                                }
+                                fk_bit_set(bm, cur);
+                                reachable = reachable + 1;
+                                c_cnt = c_cnt + 1;
+                                var nxt: i64 = fat32_read_fat(cur);
+                                if nxt >= 0x0FFFFFF8 { break; }
+                                if nxt < 2 || nxt >= max_cl {
+                                    bad_links = bad_links + 1;
+                                    break;
+                                }
+                                cur = nxt;
+                            }
+                            if fcl != 0 && (fcl < 2 || fcl >= max_cl) {
+                                bad_links = bad_links + 1;
+                            }
+                            if fsz > c_cnt * cl_bytes {
+                                size_err = size_err + 1;
+                            }
+                        }
+                    }
+                }
+                off = off + 32;
+            }
+            var d_nxt: i64 = fat32_read_fat(cl);
+            if d_nxt >= 0x0FFFFFF8 { break; }
+            if d_nxt < 2 || d_nxt >= max_cl {
+                bad_links = bad_links + 1;
+                break;
+            }
+            cl = d_nxt;
+            steps = steps + 1;
+        }
+    }
+
+    // Scan FAT for allocated, free, bad, and lost (orphan) clusters
+    var alloc_cl: i64 = 0;
+    var free_cl: i64 = 0;
+    var bad_cl: i64 = 0;
+    var lost_cl: i64 = 0;
+    var fixed_cl: i64 = 0;
+    var ci: i64 = 2;
+    while ci < max_cl {
+        var v: i64 = fat32_read_fat(ci);
+        if v == 0 {
+            free_cl = free_cl + 1;
+        } else if v == 0x0FFFFFF7 {
+            bad_cl = bad_cl + 1;
+        } else {
+            alloc_cl = alloc_cl + 1;
+            if fk_bit_get(bm, ci) == 0 {
+                lost_cl = lost_cl + 1;
+                if fix == 1 {
+                    if fat32_write_fat(ci, 0) == 0 {
+                        fixed_cl = fixed_cl + 1;
+                    }
+                }
+            }
+        }
+        ci = ci + 1;
+    }
+    if fixed_cl > 0 { fs_read_cache_reset(); }
+    user_lock = 0;
+
+    fk_free_pages(bm, bpages);
+    fk_free_pages(q, 1);
+    fk_free_pages(cbuf, cpages);
+
+    con_puts("=== FAT32 Check (fsckfat) ===\n");
+    con_puts("  Clusters  : "); print_dec(max_cl - 2); con_puts(" total, ");
+    print_dec(alloc_cl); con_puts(" allocated, "); print_dec(free_cl); con_puts(" free");
+    if bad_cl > 0 { con_puts(", "); print_dec(bad_cl); con_puts(" bad"); }
+    con_putc(10);
+    con_puts("  Tree      : "); print_dec(dirs); con_puts(" dirs, ");
+    print_dec(files); con_puts(" files, "); print_dec(reachable); con_puts(" reachable clusters\n");
+    con_puts("  Issues    : "); print_dec(lost_cl); con_puts(" lost, ");
+    print_dec(cross_links); con_puts(" cross-linked, ");
+    print_dec(bad_links); con_puts(" bad links, ");
+    print_dec(size_err); con_puts(" size mismatches\n");
+    if fix == 1 {
+        con_puts("  Repaired  : reclaimed "); print_dec(fixed_cl); con_puts(" lost cluster(s)\n");
+    } else if lost_cl > 0 {
+        con_puts("  Tip: mount rw and run `fsckfat fix YES` to reclaim lost clusters.\n");
+    } else if cross_links == 0 && bad_links == 0 && size_err == 0 {
+        con_puts("  Status    : CLEAN\n");
+    }
+}

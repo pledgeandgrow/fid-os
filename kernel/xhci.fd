@@ -109,6 +109,7 @@ const CC_RING_OVERRUN: i64 = 15;
 const PORT_PED: i64 = 1 << 1;
 const PORT_PR: i64 = 1 << 4;
 const PORT_PP: i64 = 1 << 9;
+const PORT_CSC: i64 = 1 << 17;
 const PORT_PRC: i64 = 1 << 21;
 
 pub var xhci_ready: i64 = 0;
@@ -122,6 +123,8 @@ pub var x_where: i64 = 0;           // where the registers were found to be
 pub var xhci_keyboards: i64 = 0;
 pub var xhci_mice: i64 = 0;
 pub var xhci_storages: i64 = 0;     // USB sticks and disks on the controller
+pub var xhci_prn_slot: i64 = 0;     // USB Printer Class (0x07/0x01) slot
+pub var xhci_bt_slot: i64 = 0;      // USB Bluetooth HCI (0xE0/0x01/0x01) slot
 pub var xhci_hubs: i64 = 0;         // hubs (and what hangs off them is counted too)
 pub var x_hub_note: i64 = 0;        // for `usb`: the last hub port's status before its reset
 pub var x_hub_after: i64 = 0;       // ... and after it
@@ -258,7 +261,8 @@ pub fn xhci_poll() -> void {
                         // (whatever endpoint it was on)
                         // (A ring's underrun or overrun is told of with a
                         // transfer event: not the end of anything)
-                        if p_mem_read64(x_slot(slot)) == 3 {
+                        var srole: i64 = p_mem_read64(x_slot(slot));
+                        if srole == 3 || srole == 5 {
                             if code != CC_RING_UNDERRUN && code != CC_RING_OVERRUN {
                                 x_done = 1;
                                 x_code = code;
@@ -442,18 +446,22 @@ fn x_device(port: i64, route: i64, tier: i64) -> i64 {
     var ps: i64 = x_port(port);
     var speed: i64 = route >> 20 & 0xF;
     if tier == 0 {
-        // Reset the port: asked for, then waited for (its "reset" bit drops
-        // and its "reset done" rises); the change is then acknowledged
-        p_mem_write32(ps, PORT_PP | PORT_PR);
-        var dl: i64 = wait_begin(XHCI_RESET_MS);
-        var done: i64 = 0;
-        while done == 0 && wait_past(dl) == 0 {
-            var v: i64 = p_mem_read32(ps);
-            if (v & PORT_PRC) != 0 && (v & PORT_PED) != 0 { done = 1; }
-            if done == 0 { wait_pause(); }
+        // USB 3.0 SuperSpeed ports transition directly to Enabled (PED=1) on connect;
+        // USB 2.0 ports require Port Reset (PORT_PR) until PRC=1 && PED=1.
+        if (p_mem_read32(ps) & PORT_PED) == 0 {
+            p_mem_write32(ps, PORT_PP | PORT_PR);
+            var dl: i64 = wait_begin(XHCI_RESET_MS);
+            var done: i64 = 0;
+            while done == 0 && wait_past(dl) == 0 {
+                var v: i64 = p_mem_read32(ps);
+                if (v & PORT_PRC) != 0 && (v & PORT_PED) != 0 { done = 1; }
+                if done == 0 { wait_pause(); }
+            }
+            p_mem_write32(ps, PORT_PP | PORT_PRC);
+            if done == 0 { return 0; }
+        } else {
+            p_mem_write32(ps, PORT_PP | PORT_CSC | PORT_PRC);
         }
-        p_mem_write32(ps, PORT_PP | PORT_PRC);
-        if done == 0 { return 0; }
         speed = (p_mem_read32(ps) >> 10) & 0xF;
         route = 0;
     } else {
@@ -490,12 +498,14 @@ fn x_device(port: i64, route: i64, tier: i64) -> i64 {
     // bytes; 8 for a slow one), its ring, and a transfer's usual length
     var mps0: i64 = 64;
     if speed == 2 { mps0 = 8; }
+    if speed == 4 { mps0 = 512; }
     x_clear(ctx);
     p_mem_write32(ctx + 4, 3);
     p_mem_write32(ctx + 32, (speed << 20) | route | (1 << 27));
     p_mem_write32(ctx + 36, (port + 1) << 16);
     p_mem_write32(ctx + 68, (3 << 1) | (EP_CONTROL << 3) | (mps0 << 16));
     p_mem_write32(ctx + 72, ring0 | 1);
+    p_mem_write32(ctx + 76, ring0 >> 32);
     p_mem_write32(ctx + 80, 8);
     if x_command(ctx, ctx >> 32, 0, CR_ADDRESS, slot) != CC_SUCCESS { return x_fail(1); }
 
@@ -505,6 +515,7 @@ fn x_device(port: i64, route: i64, tier: i64) -> i64 {
     // of 0 would bring nothing back, and the class byte with it)
     if x_control(slot, 0x01000680, 0x00080000, x_data, 8, 1) != CC_SUCCESS { return x_fail(2); }
     var mps: i64 = p_mem_read8(x_data + 7);
+    if speed == 4 && mps == 9 { mps = 512; }
     // The class of the whole device (9: a hub)
     var devclass: i64 = p_mem_read8(x_data + 4);
     if mps != mps0 && mps >= 1 && mps <= 64 {
@@ -575,6 +586,18 @@ fn x_device(port: i64, route: i64, tier: i64) -> i64 {
                     }
                     if bulk_in != 0 && bulk_out != 0 { role = 3; }
                 }
+                // USB Printer Class (0x07/0x01): bulk-OUT endpoint
+                if cls == 7 && sub == 1 && (address & 0x80) == 0 && kind == 2 {
+                    bulk_out = address;
+                    out_mps = this_mps;
+                    role = 5;
+                }
+                // USB Bluetooth HCI (0xE0/0x01/0x01): interrupt-IN event endpoint
+                if cls == 0xE0 && sub == 1 && proto == 1 && (address & 0x80) != 0 && kind == 3 {
+                    ep_mps = this_mps;
+                    iv = p_mem_read8(x_data + at + 6);
+                    role = 6;
+                }
             }
             at = at + dlen;
         }
@@ -589,15 +612,29 @@ fn x_device(port: i64, route: i64, tier: i64) -> i64 {
         if x_control(slot, 0x00000B21, iface, 0, 0, 0) != CC_SUCCESS { role = 0; }
     }
 
-    if role == 3 {
-        // The stick's two bulk endpoints (the second and third contexts,
-        // after the control endpoint's): each with its kind, three tries
-        // per transfer, its packet size and its own ring
+    if role == 3 || role == 5 {
+        // Bulk endpoints (mass storage: IN+OUT; printer: OUT)
         ring2 = x_page();
         p_mem_write64(t + 96, ring2);
         p_mem_write64(t + 104, 0);
         p_mem_write64(t + 112, 1);
         if ring2 == 0 { role = 0; }
+    }
+    if role == 5 {
+        var dci_pout: i64 = 2 * (bulk_out & 0x0F);
+        var pout_ctx: i64 = ctx + 32 + 32 * dci_pout;
+        p_mem_write8(t + 120, dci_pout);
+        x_clear(ctx);
+        var pi: i64 = 0;
+        while pi < 32 { p_mem_write8(ctx + 32 + pi, p_mem_read8(dev + pi)); pi = pi + 1; }
+        var pentries: i64 = p_mem_read32(ctx + 32);
+        p_mem_write32(ctx + 32, (pentries & 0xF8FFFFFF) | ((dci_pout + 1) << 27));
+        p_mem_write32(ctx + 4, 1 | (1 << dci_pout));
+        p_mem_write32(pout_ctx + 4, (3 << 1) | (EP_BULK_OUT << 3) | (out_mps << 16));
+        p_mem_write32(pout_ctx + 8, ring2 | 1);
+        p_mem_write32(pout_ctx + 16, 1024);
+        if x_command(ctx, ctx >> 32, 0, CR_CONFIGURE, slot) != CC_SUCCESS { role = 0; }
+        else { p_mem_write64(t, 5); xhci_prn_slot = slot; }
     }
     if role == 3 {
         // How the controller tells endpoints apart: by a number that is
@@ -623,11 +660,15 @@ fn x_device(port: i64, route: i64, tier: i64) -> i64 {
         // The bulk one out
         p_mem_write32(out_ctx + 4, (3 << 1) | (EP_BULK_OUT << 3) | (out_mps << 16));
         p_mem_write32(out_ctx + 8, ring2 | 1);
+        p_mem_write32(out_ctx + 12, ring2 >> 32);
         p_mem_write32(out_ctx + 16, 1024);
         // The bulk one in
         p_mem_write32(in_ctx + 4, (3 << 1) | (EP_BULK_IN << 3) | (in_mps << 16));
         p_mem_write32(in_ctx + 8, ring1 | 1);
+        p_mem_write32(in_ctx + 12, ring1 >> 32);
         p_mem_write32(in_ctx + 16, 1024);
+        p_mem_write64(t + 80, 0);
+        p_mem_write64(t + 88, 1);
         if x_command(ctx, ctx >> 32, 0, CR_CONFIGURE, slot) != CC_SUCCESS { role = 0; }
     }
 
@@ -637,7 +678,7 @@ fn x_device(port: i64, route: i64, tier: i64) -> i64 {
         if iv < 1 { iv = 1; }
         if iv > 255 { iv = 255; }
     }
-    if role == 1 || role == 2 {
+    if role == 1 || role == 2 || role == 6 {
         // The interrupt endpoint: an "in" endpoint of the interrupt kind,
         // with its ring, its packet size and how often to ask (its context
         // is the third: after the control endpoint's and endpoint 1 out's).
@@ -657,6 +698,7 @@ fn x_device(port: i64, route: i64, tier: i64) -> i64 {
         p_mem_write32(ctx + 136, ring1 | 1);
         p_mem_write32(ctx + 144, ep_mps);
         if x_command(ctx, ctx >> 32, 0, CR_CONFIGURE, slot) != CC_SUCCESS { role = 0; }
+        else if role == 6 { p_mem_write64(t, 6); xhci_bt_slot = slot; }
     }
 
     if role == 0 && devclass == 9 {
@@ -854,29 +896,37 @@ fn x_scsi(slot: i64, cdb: i64, cmd_len: i64, data: i64, len: i64, from_device: i
 }
 
 // How many 512-byte blocks a stick has: 0 if it does not say, or if its
-// blocks are not 512 bytes
+// blocks are not 512 bytes. Retries past initial UNIT ATTENTION on hot-plug.
 fn usb_storage_capacity_slot(slot: i64) -> i64 {
     var cdb: i64 = x_bot + 64;
     var data: i64 = x_bot + 96;
-    var i: i64 = 0;
-    while i < 16 {
-        p_mem_write8(cdb + i, 0);
-        i = i + 1;
+    var attempt: i64 = 0;
+    while attempt < 5 {
+        var i: i64 = 0;
+        while i < 16 { p_mem_write8(cdb + i, 0); i = i + 1; }
+        // Read capacity (10): last LBA + block size (big-endian)
+        p_mem_write8(cdb, 0x25);
+        if x_scsi(slot, cdb, 10, data, 8, 1) == 0 {
+            var last: i64 = 0;
+            var size: i64 = 0;
+            i = 0;
+            while i < 4 {
+                last = (last << 8) | p_mem_read8(data + i);
+                size = (size << 8) | p_mem_read8(data + 4 + i);
+                i = i + 1;
+            }
+            if size == 512 && last > 0 { return last + 1; }
+            return 0;
+        }
+        // Clear UNIT ATTENTION via REQUEST SENSE (0x03) before retrying
+        i = 0;
+        while i < 16 { p_mem_write8(cdb + i, 0); i = i + 1; }
+        p_mem_write8(cdb, 0x03);
+        p_mem_write8(cdb + 4, 18);
+        x_scsi(slot, cdb, 6, data, 18, 1);
+        attempt = attempt + 1;
     }
-    // Read capacity: the last block's number, and the block size, each
-    // four bytes with the highest first
-    p_mem_write8(cdb, 0x25);
-    if x_scsi(slot, cdb, 10, data, 8, 1) != 0 { return 0; }
-    var last: i64 = 0;
-    var size: i64 = 0;
-    i = 0;
-    while i < 4 {
-        last = (last << 8) | p_mem_read8(data + i);
-        size = (size << 8) | p_mem_read8(data + 4 + i);
-        i = i + 1;
-    }
-    if size != 512 { return 0; }
-    return last + 1;
+    return 0;
 }
 
 // ─── The sticks, to the block layer ──────────────────────────────────────
@@ -954,6 +1004,8 @@ pub fn xhci_init() -> i64 {
     xhci_keyboards = 0;
     xhci_mice = 0;
     xhci_storages = 0;
+    xhci_prn_slot = 0;
+    xhci_bt_slot = 0;
     xhci_hubs = 0;
     var found: i64 = -1;
     var bus: i64 = 0;
@@ -1208,6 +1260,52 @@ pub fn usb_storage_eject(unit: i64) -> i64 {
         p = p + 1;
     }
     return 0;
+}
+
+// ─── USB Printer (class 0x07/0x01) & Bluetooth HCI (class 0xE0/0x01/0x01) ─
+
+pub fn usb_printer_ready() -> i64 {
+    if xhci_ready == 1 && xhci_prn_slot > 0 { return 1; }
+    return 0;
+}
+
+pub fn usb_printer_write(buf: i64, len: i64) -> i64 {
+    if usb_printer_ready() == 0 || len <= 0 { return -1; }
+    var slot: i64 = xhci_prn_slot;
+    var t: i64 = x_slot(slot);
+    var ring2: i64 = p_mem_read64(t + 96);
+    var dci_out: i64 = p_mem_read8(t + 120);
+    if ring2 == 0 || dci_out == 0 { return -1; }
+    return x_bulk(slot, ring2, t + 104, dci_out, buf, len, 0);
+}
+
+pub fn usb_bt_ready() -> i64 {
+    if xhci_ready == 1 && xhci_bt_slot > 0 { return 1; }
+    return 0;
+}
+
+// Send an HCI Command packet via USB EP0 class-specific control transfer (bmRequestType=0x20, bRequest=0x00)
+pub fn usb_bt_hci_cmd(buf: i64, len: i64) -> i64 {
+    if usb_bt_ready() == 0 || len < 3 || len > 258 { return -1; }
+    var i: i64 = 0;
+    while i < len { p_mem_write8(x_data + i, p_mem_read8(buf + i)); i = i + 1; }
+    if x_control(xhci_bt_slot, 0x00000020, len << 16, x_data, len, 0) != CC_SUCCESS { return -1; }
+    return 0;
+}
+
+// Poll for a USB Bluetooth HCI Event packet on the Interrupt-IN endpoint: returns byte length or 0
+pub fn usb_bt_poll_event(out: i64, max: i64) -> i64 {
+    if usb_bt_ready() == 0 { return 0; }
+    xhci_poll();
+    var r: i64 = xhci_take(6);
+    if r == 0 { return 0; }
+    var plen: i64 = p_mem_read8(r + 1);
+    var tot: i64 = 2 + plen;
+    if tot > max { tot = max; }
+    if tot > 16 { tot = 16; }
+    var i: i64 = 0;
+    while i < tot { p_mem_write8(out + i, p_mem_read8(r + i)); i = i + 1; }
+    return tot;
 }
 
 // ─── Reports ─────────────────────────────────────────────────────────────

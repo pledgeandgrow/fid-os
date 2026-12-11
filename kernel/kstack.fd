@@ -1,0 +1,214 @@
+// kernel/kstack.fd — the kernel's stacks: pages of the pool, and a guard below
+//
+// Until December 9, 2026 the shell ran every command on the boot loader's
+// stack (0x85000..0x90000: 44 KB, with about 4 KB left under the shell's
+// own call chain), and every kernel thread had 4 KB (0x340000). Nothing
+// watched the bottom of either: a call chain that went past it wrote over
+// what lay below — the shell's buffers, the kernel's tables, the next
+// thread's stack — and the machine went on until something else broke. It
+// happened twice in two days (the page interpreter's script, 50 KB down;
+// the browser's fetch, 18 KB).
+//
+// A stack is now pages of the page pool with guard pages below it that are
+// not mapped. The first write past the stack is a page fault, and a page
+// fault is taken on a stack of its own (the gate's IST: kstack_ist), so
+// that the fault can be told of and the context that overflowed ended as
+// any is that faults in the kernel (isr.fd: a command is dropped, a thread
+// is ended) — instead of its going on through other memory.
+//
+//   the shell: KSTACK_SHELL_PAGES (1 MB), taken once at the kernel's start;
+//              the shell changes over to it at once, and every command is
+//              on it (shell.fd)
+//   a thread:  KSTACK_THREAD_PAGES (128 KB), taken when the thread is made
+//              and given back when its slot is joined or used again
+//              (sched.fd)
+//
+// When the pool has no run of pages next to each other that long, half as
+// many are taken, and half again, down to KSTACK_LEAST_PAGES. With none, a
+// stack is the old fixed one, with no guard: as it was.
+//
+// Not touched here: a program's kernel stack (user.fd: 16 KB, the kernel's
+// side of its calls), the stack interrupts from a program of the foreground
+// kind take (user.fd: 8 KB at 0x360000), and the other processors' (smp.fd).
+
+module kstack;
+
+use layout;
+use console;
+use vm;
+
+// Below a stack, pages that nothing maps: a write there is a page fault
+pub const KSTACK_GUARD_PAGES: i64 = 4;         // 16 KB: more than any one frame is deep
+// Kept free above the first stack pointer of a stack, for whatever the
+// compiler keeps above it
+pub const KSTACK_MARGIN: i64 = 1024;
+
+pub const KSTACK_SHELL_PAGES: i64 = 256;       // 1 MB
+pub const KSTACK_THREAD_PAGES: i64 = 32;       // 128 KB
+pub const KSTACK_LEAST_PAGES: i64 = 8;         // 32 KB: below this, the old fixed stack
+
+// What was taken for each stack (kernel/layout.fd): record 0 is the shell's,
+// 1 + tid a thread's
+const KSTACK_TABLE: i64 = LM_KSTACK_TABLE;
+const KSTACK_OWNERS: i64 = 17;
+pub const KSTACK_SHELL: i64 = 0;
+
+// The stacks a page fault and a double fault are taken on (kstack_ist): the
+// top 32 KB and the 12 KB under them of the boot loader's stack, which
+// nothing runs on once the shell has changed over. A fault handler must have
+// room below the stack pointer it is given: the pointer it comes with may
+// be in the guard it is told of.
+const KSTACK_IST_PF_TOP: i64 = 0x90000;
+const KSTACK_IST_DF_TOP: i64 = 0x88000;
+
+const KS_TSS: i64 = 0x4000;                       // fixed by the compiler's boot code (layout.fd)
+const KS_TSS_IST1: i64 = 36;
+const KS_TSS_IST2: i64 = 44;
+const KS_IDT: i64 = 0x1000;
+const KS_VEC_DF: i64 = 8;
+const KS_VEC_PF: i64 = 14;
+
+// The record of a stack; 0 when there is none for that owner
+fn ks_record(owner: i64) -> i64 {
+    return KSTACK_TABLE + owner * 16;
+}
+
+// A stack for `owner` (KSTACK_SHELL, or 1 + tid): `pages` of pages, or half
+// as many, and half again, down to `least`. What the owner had before is
+// given back first. Returns where its stack pointer starts (the top, under
+// KSTACK_MARGIN), or 0 when the pool had no run of `least` pages next to
+// each other: the owner keeps to a fixed stack then.
+pub fn kstack_take(owner: i64, pages: i64, least: i64) -> i64 {
+    if owner < 0 || owner >= KSTACK_OWNERS { return 0; }
+    kstack_give(owner);
+    var rec: i64 = ks_record(owner);
+    var want: i64 = pages;
+    while want >= least {
+        var all: i64 = want + KSTACK_GUARD_PAGES;
+        var base: i64 = vm_alloc_pages(all);
+        if base != 0 {
+            // The guard: pages nothing maps. (The first of them makes the
+            // page table of its 2 MB page, vm.fd; one that cannot be made
+            // leaves the stack whole and without a guard.)
+            var g: i64 = 0;
+            while g < KSTACK_GUARD_PAGES {
+                vm_unmap_page(KERNEL_PML4, base + g * 0x1000);
+                g = g + 1;
+            }
+            p_mem_write64(rec, base);
+            p_mem_write64(rec + 8, all);
+            return base + all * 0x1000 - KSTACK_MARGIN;
+        }
+        want = want / 2;
+    }
+    return 0;
+}
+
+// Give back the stack of `owner`: its guard is mapped again first, for the
+// pages are like any others once they are free
+pub fn kstack_give(owner: i64) -> void {
+    if owner < 0 || owner >= KSTACK_OWNERS { return; }
+    var rec: i64 = ks_record(owner);
+    var base: i64 = p_mem_read64(rec);
+    if base == 0 { return; }
+    var all: i64 = p_mem_read64(rec + 8);
+    var g: i64 = 0;
+    while g < KSTACK_GUARD_PAGES {
+        vm_map_page(KERNEL_PML4, base + g * 0x1000, base + g * 0x1000, 0);
+        g = g + 1;
+    }
+    var i: i64 = 0;
+    while i < all {
+        vm_free_page(base + i * 0x1000);
+        i = i + 1;
+    }
+    p_mem_write64(rec, 0);
+    p_mem_write64(rec + 8, 0);
+}
+
+// Where the stack pointer of `owner` starts; 0 when it has none of its own
+pub fn kstack_top(owner: i64) -> i64 {
+    if owner < 0 || owner >= KSTACK_OWNERS { return 0; }
+    var rec: i64 = ks_record(owner);
+    if p_mem_read64(rec) == 0 { return 0; }
+    return p_mem_read64(rec) + p_mem_read64(rec + 8) * 0x1000 - KSTACK_MARGIN;
+}
+
+// The pages of the stack of `owner`, the guard's not counted; 0 when it has
+// none of its own
+pub fn kstack_pages(owner: i64) -> i64 {
+    if owner < 0 || owner >= KSTACK_OWNERS { return 0; }
+    var rec: i64 = ks_record(owner);
+    if p_mem_read64(rec) == 0 { return 0; }
+    return p_mem_read64(rec + 8) - KSTACK_GUARD_PAGES;
+}
+
+// The page fault and the double fault on stacks of their own: the IST of
+// their gates (the fifth byte of an entry, after the selector, is its
+// number, 1 to 7: the compiler's own code for a gate writes it at +4) and the
+// stacks in the TSS. Called by the shell once it has changed over, and not
+// before: the memory is the boot loader's stack until then.
+pub fn kstack_ist() -> void {
+    p_mem_write64(KS_TSS + KS_TSS_IST1, KSTACK_IST_PF_TOP);
+    p_mem_write64(KS_TSS + KS_TSS_IST2, KSTACK_IST_DF_TOP);
+    var at: i64 = KS_IDT + KS_VEC_PF * 16 + 4;
+    p_mem_write8(at, (p_mem_read8(at) & 0xF8) | 1);
+    at = KS_IDT + KS_VEC_DF * 16 + 4;
+    p_mem_write8(at, (p_mem_read8(at) & 0xF8) | 2);
+}
+
+// Before the machine stops (ramwipe.fd): what the stacks hold. The shell's
+// stack is the one this runs on when a command of the shell asks for the
+// machine to go off: of it, what lies below the page the stack pointer is
+// in is wiped (what earlier commands left down there), and the frames of
+// the callers above it stay until the machine is off. A thread's stack is
+// wiped whole: no thread runs again. A stack given back is free pages of
+// the pool, which the wipe takes as any other.
+pub fn kstack_wipe() -> void {
+    var owner: i64 = 0;
+    while owner < KSTACK_OWNERS {
+        var rec: i64 = ks_record(owner);
+        var first: i64 = p_mem_read64(rec);
+        var all: i64 = p_mem_read64(rec + 8);
+        if first != 0 && all != 0 {
+            var low: i64 = first + KSTACK_GUARD_PAGES * 0x1000;
+            var high: i64 = first + all * 0x1000;
+            // (Said only when the pointer is in this stack: from a panic
+            // on another stack, the whole of the shell's is wiped)
+            if owner == KSTACK_SHELL {
+                var page: i64 = p_get_rsp() & (0 - 0x1000);
+                if page > low && page < high { high = page; }
+            }
+            var at: i64 = low;
+            while at < high {
+                p_mem_write64(at, 0);
+                at = at + 8;
+            }
+        }
+        owner = owner + 1;
+    }
+}
+
+// Said with a page fault at `addr` while the context `cur` runs (-1: the
+// shell, a thread's number else), when `addr` is in the guard under that
+// context's stack: which is to say its call chain went past its stack.
+pub fn kstack_say_overflow(addr: i64, cur: i64) -> void {
+    var owner: i64 = KSTACK_SHELL;
+    if cur >= 0 { owner = cur + 1; }
+    if owner >= KSTACK_OWNERS { return; }
+    var rec: i64 = ks_record(owner);
+    var base: i64 = p_mem_read64(rec);
+    if base == 0 { return; }
+    if addr < base { return; }
+    if addr >= base + KSTACK_GUARD_PAGES * 0x1000 { return; }
+    con_puts("the stack of ");
+    if cur < 0 {
+        con_puts("the shell's command");
+    } else {
+        con_puts("kernel thread ");
+        print_dec(cur);
+    }
+    con_puts(" overflowed: its call chain went past its ");
+    print_dec(kstack_pages(owner) * 4096 / 1024);
+    con_puts(" KB and into the guard below it\n");
+}

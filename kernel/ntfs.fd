@@ -984,6 +984,9 @@ fn nt_lookup_abs(len: i64) -> i64 {
         if nt_component(nth + 1, len) == 0 {
             ntfs_size = nt_key_size();
             ntfs_was_dir = nt_key_is_dir();
+            if ntfs_was_dir == 0 && nt_load(found) == 0 {
+                ntfs_size = nt_f_size;
+            }
             return found;
         }
         if nt_key_is_dir() == 0 { return 0; }
@@ -1394,6 +1397,617 @@ pub fn ntfs_dir_next(out: i64) -> i64 {
         }
         ntfs_entry_dir = nt_key_is_dir();
         return n;
+    }
+    return 0;
+}
+
+// ─── NTFS Write Support (resident + non-resident + create/delete) ─────────
+
+fn nt_w16(a: i64, v: i64) -> void { p_mem_write16(a, v & 0xFFFF); }
+fn nt_w32(a: i64, v: i64) -> void { p_mem_write32(a, v & 0xFFFFFFFF); }
+fn nt_w64(a: i64, v: i64) -> void { p_mem_write64(a, v); }
+
+// Apply Update Sequence Array fixups before writing an MFT record or INDX block to disk
+fn nt_apply_usa(buf: i64, size: i64) -> i64 {
+    var off: i64 = nt_r16(buf + 4);
+    var num: i64 = nt_r16(buf + 6);
+    if off < 0x10 || off + num * 2 > size || num != size / 512 + 1 { return -1; }
+    var usn: i64 = (nt_r16(buf + off) + 1) & 0xFFFF;
+    if usn == 0 || usn == 0xFFFF { usn = 1; }
+    nt_w16(buf + off, usn);
+    var i: i64 = 1;
+    while i < num {
+        var at: i64 = i * 512 - 2;
+        nt_w16(buf + off + 2 * i, nt_r16(buf + at));
+        nt_w16(buf + at, usn);
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Write one cluster at `lcn` from `buf`: 0 or -1
+fn nt_write_lcn(lcn: i64, buf: i64) -> i64 {
+    var spc: i64 = nt_cluster / 512;
+    var i: i64 = 0;
+    while i < spc {
+        if blk_mounted_write(lcn * spc + i, buf + i * 512) != 0 { return -1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Write MFT record `n` from `buf` (leaves caller's `buf` un-fixed in memory)
+fn nt_mft_write(n: i64, buf: i64) -> i64 {
+    if n < 0 || n >= nt_mft_records { return -1; }
+    var off: i64 = n * nt_rec_size;
+    var vcn: i64 = off / nt_cluster;
+    var within: i64 = off % nt_cluster;
+    var lcn: i64 = nt_run_find(nt_mft_runs, nt_mft_n, vcn);
+    if lcn < 0 { return -1; }
+    if nt_read_lcn(lcn, 1, nt_tmp) != 0 { return -1; }
+    // Copy record into nt_tmp + within and apply USA fixups to the on-disk copy only
+    nt_copy(buf, nt_tmp + within, nt_rec_size);
+    if nt_apply_usa(nt_tmp + within, nt_rec_size) != 0 { return -1; }
+    if nt_write_lcn(lcn, nt_tmp) != 0 { return -1; }
+    return 0;
+}
+
+// Read/write one byte of $Bitmap (MFT record 6): returns byte or -1, or sets bit
+fn nt_bmp_find_runs() -> i64 {
+    if nt_mft_read(6, nt_rec2) != 0 { return -1; }
+    var a: i64 = nt_attr_first(nt_rec2);
+    while a != 0 {
+        if nt_a_type(a) == 0x80 && nt_a_name_len(a) == 0 {
+            if nt_a_nonres(a) == 0 { return -2; } // tiny resident bitmap
+            var tn: i64 = nt_runs_parse(a + nt_a_runoff(a), a + nt_a_size(a), nt_iruns, NT_IRUNS_MAX, 0);
+            if tn <= 0 { return -1; }
+            return tn;
+        }
+        a = nt_attr_next(nt_rec2, a);
+    }
+    return -1;
+}
+
+// Allocate `need` contiguous free clusters from $Bitmap (record 6): returns start LCN or -1
+fn nt_bmp_alloc(need: i64) -> i64 {
+    if need <= 0 { return -1; }
+    var tn: i64 = nt_bmp_find_runs();
+    if tn < 0 { return -1; }
+    // Walk cluster 0 of $Bitmap (covers up to nt_cluster * 8 clusters = 32768 clusters = 128 MB)
+    var b_lcn: i64 = nt_run_find(nt_iruns, tn, 0);
+    if b_lcn < 0 { return -1; }
+    if nt_read_lcn(b_lcn, 1, nt_data) != 0 { return -1; }
+    var vol_cl: i64 = (blk_mount_blocks() * 512) / nt_cluster;
+    var max_bit: i64 = nt_cluster * 8;
+    if vol_cl < max_bit { max_bit = vol_cl; }
+    var run_start: i64 = -1;
+    var run_len: i64 = 0;
+    var c: i64 = 16; // keep low metadata clusters untouched
+    while c < max_bit {
+        var b: i64 = p_mem_read8(nt_data + (c >> 3));
+        if ((b >> (c & 7)) & 1) == 0 {
+            if run_len == 0 { run_start = c; }
+            run_len = run_len + 1;
+            if run_len == need {
+                // Mark all `need` bits allocated
+                var k: i64 = 0;
+                while k < need {
+                    var cc: i64 = run_start + k;
+                    p_mem_write8(nt_data + (cc >> 3), p_mem_read8(nt_data + (cc >> 3)) | (1 << (cc & 7)));
+                    k = k + 1;
+                }
+                if nt_write_lcn(b_lcn, nt_data) != 0 { return -1; }
+                return run_start;
+            }
+        } else {
+            run_len = 0;
+        }
+        c = c + 1;
+    }
+    return -1;
+}
+
+// Free `count` clusters starting at `lcn` in $Bitmap (record 6)
+fn nt_bmp_free(lcn: i64, count: i64) -> void {
+    if lcn < 16 || count <= 0 { return; }
+    var tn: i64 = nt_bmp_find_runs();
+    if tn < 0 { return; }
+    var b_lcn: i64 = nt_run_find(nt_iruns, tn, 0);
+    if b_lcn < 0 { return; }
+    if nt_read_lcn(b_lcn, 1, nt_data) != 0 { return; }
+    var max_bit: i64 = nt_cluster * 8;
+    var k: i64 = 0;
+    while k < count {
+        var cc: i64 = lcn + k;
+        if cc < max_bit {
+            p_mem_write8(nt_data + (cc >> 3), p_mem_read8(nt_data + (cc >> 3)) & (~(1 << (cc & 7))));
+        }
+        k = k + 1;
+    }
+    nt_write_lcn(b_lcn, nt_data);
+}
+
+// Toggle bit `ino` inside $MFT's resident/non-resident $BITMAP attribute (0xB0)
+fn nt_mft_bmp_set(ino: i64, val: i64) -> void {
+    if ino < 24 || nt_mft_read(0, nt_rec2) != 0 { return; }
+    var a: i64 = nt_attr_first(nt_rec2);
+    while a != 0 {
+        if nt_a_type(a) == 0xB0 {
+            if nt_a_nonres(a) == 0 {
+                var off: i64 = nt_a_roff(a);
+                var rsz: i64 = nt_a_rsize(a);
+                if (ino >> 3) < rsz {
+                    var b: i64 = p_mem_read8(a + off + (ino >> 3));
+                    if val == 1 { b = b | (1 << (ino & 7)); } else { b = b & (~(1 << (ino & 7))); }
+                    p_mem_write8(a + off + (ino >> 3), b);
+                    nt_mft_write(0, nt_rec2);
+                }
+            } else {
+                var tn: i64 = nt_runs_parse(a + nt_a_runoff(a), a + nt_a_size(a), nt_iruns, NT_IRUNS_MAX, 0);
+                if tn > 0 {
+                    var bl: i64 = nt_run_find(nt_iruns, tn, (ino >> 3) / nt_cluster);
+                    if bl >= 0 && nt_read_lcn(bl, 1, nt_data) == 0 {
+                        var bo: i64 = (ino >> 3) % nt_cluster;
+                        var b2: i64 = p_mem_read8(nt_data + bo);
+                        if val == 1 { b2 = b2 | (1 << (ino & 7)); } else { b2 = b2 & (~(1 << (ino & 7))); }
+                        p_mem_write8(nt_data + bo, b2);
+                        nt_write_lcn(bl, nt_data);
+                    }
+                }
+            }
+            return;
+        }
+        a = nt_attr_next(nt_rec2, a);
+    }
+}
+
+// Encode a single positive run `(count, lcn)` into NTFS mapping pairs at `out`: returns byte length
+fn nt_encode_single_run(out: i64, count: i64, lcn: i64) -> i64 {
+    var ls: i64 = 1;
+    if count >= 0x80 { ls = 2; }
+    if count >= 0x8000 { ls = 3; }
+    if count >= 0x800000 { ls = 4; }
+    var os: i64 = 1;
+    if lcn >= 0x80 { os = 2; }
+    if lcn >= 0x8000 { os = 3; }
+    if lcn >= 0x800000 { os = 4; }
+    p_mem_write8(out, (os << 4) | ls);
+    var p: i64 = 1;
+    var i: i64 = 0;
+    while i < ls { p_mem_write8(out + p, (count >> (8 * i)) & 0xFF); p = p + 1; i = i + 1; }
+    i = 0;
+    while i < os { p_mem_write8(out + p, (lcn >> (8 * i)) & 0xFF); p = p + 1; i = i + 1; }
+    p_mem_write8(out + p, 0);
+    return p + 1;
+}
+
+// Update $FILE_NAME sizes inside an MFT record in memory (and matching root $INDEX_ROOT entry)
+fn nt_sync_sizes(ino: i64, rec: i64, alloc_sz: i64, real_sz: i64) -> void {
+    var a: i64 = nt_attr_first(rec);
+    while a != 0 {
+        if nt_a_type(a) == 0x30 && nt_a_nonres(a) == 0 {
+            var fnv: i64 = a + nt_a_roff(a);
+            nt_w64(fnv + 40, alloc_sz);
+            nt_w64(fnv + 48, real_sz);
+        }
+        a = nt_attr_next(rec, a);
+    }
+    // Also update root $INDEX_ROOT entry if resident so `ls` shows the new size immediately
+    if nt_mft_read(NT_ROOT, nt_rec2) == 0 {
+        var r: i64 = nt_attr_first(nt_rec2);
+        while r != 0 {
+            if nt_a_type(r) == 0x90 && nt_a_nonres(r) == 0 {
+                var rv: i64 = r + nt_a_roff(r);
+                var eo: i64 = nt_r32(rv + 16);
+                var tot: i64 = nt_r32(rv + 20);
+                var p: i64 = rv + 16 + eo;
+                var end: i64 = rv + 16 + tot;
+                while p + 16 <= end {
+                    var elen: i64 = nt_r16(p + 8);
+                    var fl: i64 = nt_r32(p + 12);
+                    if elen < 16 || p + elen > end { break; }
+                    if (fl & 2) != 0 { break; }
+                    if (nt_r64(p) & 0xFFFFFFFFFFFF) == ino && nt_r16(p + 10) >= 56 {
+                        nt_w64(p + 16 + 40, alloc_sz);
+                        nt_w64(p + 16 + 48, real_sz);
+                        nt_mft_write(NT_ROOT, nt_rec2);
+                        break;
+                    }
+                    p = p + elen;
+                }
+            }
+            r = nt_attr_next(nt_rec2, r);
+        }
+    }
+}
+
+pub fn ntfs_writable() -> i64 {
+    if ntfs_on == 1 && blk_mount_writable() == 1 && ntfs_dirty == 0 { return 1; }
+    return 0;
+}
+
+pub fn ntfs_total_bytes() -> i64 {
+    if ntfs_on == 0 { return -1; }
+    return blk_mount_blocks() * 512;
+}
+
+pub fn ntfs_free_bytes() -> i64 {
+    if ntfs_on == 0 { return -1; }
+    var tn: i64 = nt_bmp_find_runs();
+    if tn < 0 { return -1; }
+    var b_lcn: i64 = nt_run_find(nt_iruns, tn, 0);
+    if b_lcn < 0 || nt_read_lcn(b_lcn, 1, nt_data) != 0 { return -1; }
+    var vol_cl: i64 = (blk_mount_blocks() * 512) / nt_cluster;
+    var max_bit: i64 = nt_cluster * 8;
+    if vol_cl < max_bit { max_bit = vol_cl; }
+    var free_cl: i64 = 0;
+    var c: i64 = 0;
+    while c < max_bit {
+        if ((p_mem_read8(nt_data + (c >> 3)) >> (c & 7)) & 1) == 0 { free_cl = free_cl + 1; }
+        c = c + 1;
+    }
+    return free_cl * nt_cluster;
+}
+
+// Write `size` bytes into NTFS file `ino` at `offset` (grows resident -> non-resident if needed)
+pub fn ntfs_write_at(ino: i64, offset: i64, data: i64, size: i64) -> i64 {
+    if ntfs_writable() != 1 || ino < 16 || offset < 0 || size < 0 { return -1; }
+    if size == 0 { return 0; }
+    if nt_mft_read(ino, nt_rec) != 0 { return -1; }
+    if (nt_r16(nt_rec + 22) & 2) != 0 { return -1; } // directory
+    var da: i64 = 0;
+    var a: i64 = nt_attr_first(nt_rec);
+    while a != 0 {
+        if nt_a_type(a) == 0x80 && nt_a_name_len(a) == 0 { da = a; break; }
+        a = nt_attr_next(nt_rec, a);
+    }
+    if da == 0 { return -1; }
+    if (nt_a_flags(da) & 0x4001) != 0 { return -1; } // compressed or encrypted
+
+    var end_pos: i64 = offset + size;
+    var attr_off: i64 = da - nt_rec;
+    var cur_nonres: i64 = nt_a_nonres(da);
+    var old_size: i64 = 0;
+    if cur_nonres == 0 { old_size = nt_a_rsize(da); } else { old_size = nt_a_dsize(da); }
+    var new_size: i64 = old_size;
+    if end_pos > new_size { new_size = end_pos; }
+
+    // Case 1: Resident $DATA and new_size still fits comfortably in the MFT record
+    var max_res: i64 = nt_rec_size - attr_off - 0x28;
+    if cur_nonres == 0 && new_size <= max_res {
+        // Check if $DATA is the last attribute before 0xFFFFFFFF (standard layout)
+        var nxt: i64 = nt_attr_next(nt_rec, da);
+        if nxt == 0 || nt_a_type(nxt) == 0xFFFFFFFF {
+            var roff: i64 = nt_a_roff(da);
+            if roff < 0x18 { roff = 0x18; }
+            var z: i64 = old_size;
+            while z < offset { p_mem_write8(da + roff + z, 0); z = z + 1; }
+            nt_copy(data, da + roff + offset, size);
+            var asz: i64 = (roff + new_size + 7) & (~7);
+            nt_w32(da + 4, asz);
+            nt_w32(da + 16, new_size);
+            nt_w16(da + 20, roff);
+            nt_w32(da + asz, 0xFFFFFFFF);
+            nt_w32(nt_rec + 0x18, attr_off + asz + 8);
+            nt_sync_sizes(ino, nt_rec, (new_size + 7) & (~7), new_size);
+            if nt_mft_write(ino, nt_rec) != 0 { return -1; }
+            return size;
+        }
+    }
+
+    // Case 2: Non-resident $DATA (or promoting resident -> non-resident)
+    var need_cl: i64 = (new_size + nt_cluster - 1) / nt_cluster;
+    if need_cl < 1 { need_cl = 1; }
+    var have_cl: i64 = 0;
+    var rn: i64 = 0;
+    if cur_nonres == 1 {
+        rn = nt_runs_parse(da + nt_a_runoff(da), da + nt_a_size(da), nt_runs, NT_RUNS_MAX, 0);
+        if rn < 0 { return -1; }
+        var ri: i64 = 0;
+        while ri < rn {
+            if p_mem_read64(nt_runs + ri * 24 + 8) < 0 { return -1; } // sparse run
+            have_cl = have_cl + p_mem_read64(nt_runs + ri * 24 + 16);
+            ri = ri + 1;
+        }
+    }
+
+    // If we need more clusters (or promoting from resident), allocate a fresh contiguous run and copy old data
+    if cur_nonres == 0 || need_cl > have_cl {
+        var new_lcn: i64 = nt_bmp_alloc(need_cl);
+        if new_lcn < 0 { return -7; } // volume full
+        // Copy existing content into the new clusters
+        var ci: i64 = 0;
+        while ci < need_cl {
+            var z2: i64 = 0;
+            while z2 < nt_cluster { p_mem_write64(nt_data + z2, 0); z2 = z2 + 8; }
+            if cur_nonres == 0 {
+                if ci == 0 && old_size > 0 {
+                    nt_copy(da + nt_a_roff(da), nt_data, old_size);
+                }
+            } else if ci < have_cl {
+                var olcn: i64 = nt_run_find(nt_runs, rn, ci);
+                if olcn >= 0 { nt_read_lcn(olcn, 1, nt_data); }
+            }
+            if nt_write_lcn(new_lcn + ci, nt_data) != 0 {
+                nt_bmp_free(new_lcn, need_cl);
+                return -1;
+            }
+            ci = ci + 1;
+        }
+        // Free old non-resident runs if any
+        if cur_nonres == 1 {
+            var ri2: i64 = 0;
+            while ri2 < rn {
+                nt_bmp_free(p_mem_read64(nt_runs + ri2 * 24 + 8), p_mem_read64(nt_runs + ri2 * 24 + 16));
+                ri2 = ri2 + 1;
+            }
+        }
+        // Rebuild non-resident $DATA header (64 bytes) + mapping pair at +64
+        var aid: i64 = nt_a_id(da);
+        var z3: i64 = 0;
+        while z3 < 80 { p_mem_write8(da + z3, 0); z3 = z3 + 1; }
+        var rlen: i64 = nt_encode_single_run(da + 64, need_cl, new_lcn);
+        var asz2: i64 = (64 + rlen + 7) & (~7);
+        nt_w32(da, 0x80);
+        nt_w32(da + 4, asz2);
+        p_mem_write8(da + 8, 1); // non-resident
+        nt_w16(da + 14, aid);
+        nt_w64(da + 16, 0);               // start VCN
+        nt_w64(da + 24, need_cl - 1);     // last VCN
+        nt_w16(da + 32, 64);              // run offset
+        nt_w64(da + 40, need_cl * nt_cluster);
+        nt_w64(da + 48, new_size);
+        nt_w64(da + 56, new_size);
+        nt_w32(da + asz2, 0xFFFFFFFF);
+        nt_w32(nt_rec + 0x18, attr_off + asz2 + 8);
+        rn = nt_runs_parse(da + 64, da + asz2, nt_runs, NT_RUNS_MAX, 0);
+        if rn <= 0 { return -1; }
+    } else {
+        nt_w64(da + 48, new_size);
+        nt_w64(da + 56, new_size);
+    }
+
+    // Write `size` bytes across the non-resident cluster runs
+    var done: i64 = 0;
+    while done < size {
+        var pos: i64 = offset + done;
+        var vcn: i64 = pos / nt_cluster;
+        var in_cl: i64 = pos % nt_cluster;
+        var chunk: i64 = nt_cluster - in_cl;
+        if chunk > size - done { chunk = size - done; }
+        var lcn: i64 = nt_run_find(nt_runs, rn, vcn);
+        if lcn < 0 { return -1; }
+        if in_cl != 0 || chunk != nt_cluster {
+            if nt_read_lcn(lcn, 1, nt_data) != 0 { return -1; }
+        }
+        nt_copy(data + done, nt_data + in_cl, chunk);
+        if nt_write_lcn(lcn, nt_data) != 0 { return -1; }
+        done = done + chunk;
+    }
+    nt_sync_sizes(ino, nt_rec, need_cl * nt_cluster, new_size);
+    if nt_mft_write(ino, nt_rec) != 0 { return -1; }
+    return size;
+}
+
+// Create or truncate a file in the root directory of an NTFS volume: 0 or < 0
+pub fn ntfs_make_file(name: i64, len: i64) -> i64 {
+    if ntfs_writable() != 1 { return -1; }
+    if len < 1 || len > 100 { return -3; }
+    // Check if file already exists -> truncate its $DATA to 0 bytes in place
+    var existing: i64 = ntfs_lookup(name, len);
+    if existing != 0 {
+        if ntfs_was_dir == 1 { return -5; }
+        if nt_mft_read(existing, nt_rec) != 0 { return -1; }
+        var da: i64 = 0;
+        var a: i64 = nt_attr_first(nt_rec);
+        while a != 0 {
+            if nt_a_type(a) == 0x80 && nt_a_name_len(a) == 0 { da = a; break; }
+            a = nt_attr_next(nt_rec, a);
+        }
+        if da == 0 { return -1; }
+        if nt_a_nonres(da) == 1 {
+            var rn: i64 = nt_runs_parse(da + nt_a_runoff(da), da + nt_a_size(da), nt_runs, NT_RUNS_MAX, 0);
+            var ri: i64 = 0;
+            while ri < rn {
+                nt_bmp_free(p_mem_read64(nt_runs + ri * 24 + 8), p_mem_read64(nt_runs + ri * 24 + 16));
+                ri = ri + 1;
+            }
+        }
+        var aid: i64 = nt_a_id(da);
+        var z: i64 = 0;
+        while z < 32 { p_mem_write8(da + z, 0); z = z + 1; }
+        nt_w32(da, 0x80);
+        nt_w32(da + 4, 24);
+        p_mem_write8(da + 8, 0);
+        nt_w16(da + 14, aid);
+        nt_w32(da + 16, 0);
+        nt_w16(da + 20, 24);
+        nt_w32(da + 24, 0xFFFFFFFF);
+        nt_w32(nt_rec + 0x18, (da - nt_rec) + 32);
+        nt_sync_sizes(existing, nt_rec, 0, 0);
+        return nt_mft_write(existing, nt_rec);
+    }
+
+    // New file in root directory (reject nested paths for now if '/' present)
+    var slash: i64 = 0;
+    while slash < len { if p_mem_read8(name + slash) == 47 { return -1; } slash = slash + 1; }
+
+    // Read root MFT record (5) and locate its resident $INDEX_ROOT (0x90)
+    if nt_mft_read(NT_ROOT, nt_rec2) != 0 { return -1; }
+    var ir: i64 = 0;
+    var a2: i64 = nt_attr_first(nt_rec2);
+    while a2 != 0 {
+        if nt_a_type(a2) == 0x90 && nt_a_nonres(a2) == 0 { ir = a2; break; }
+        a2 = nt_attr_next(nt_rec2, a2);
+    }
+    if ir == 0 { return -1; }
+    // Only insert new root entries when $INDEX_ROOT is a single resident leaf (no $INDEX_ALLOCATION B-tree)
+    var ir_val: i64 = ir + nt_a_roff(ir);
+    if (nt_r32(ir_val + 28) & 1) != 0 { return -1; }
+    // Ensure root $INDEX_ROOT has room for a new entry (~88 + 2*len bytes)
+    var key_len: i64 = 66 + len * 2;
+    var entry_len: i64 = (16 + key_len + 7) & (~7);
+    var ir_off: i64 = ir - nt_rec2;
+    var ir_used: i64 = nt_r32(nt_rec2 + 0x18);
+    if ir_used + entry_len + 8 > nt_rec_size { return -7; }
+
+    // Find a free MFT record (24..nt_mft_records-1) with IN_USE bit 0
+    var ino: i64 = -1;
+    var cand: i64 = 24;
+    while cand < nt_mft_records && cand < 4096 {
+        if nt_mft_read(cand, nt_rec) == 0 {
+            if (nt_r16(nt_rec + 22) & 1) == 0 { ino = cand; break; }
+        } else {
+            // Uninitialized zero slot in $MFT is also free
+            ino = cand;
+            break;
+        }
+        cand = cand + 1;
+    }
+    if ino < 0 { return -7; }
+
+    // Build a clean new MFT record for `ino`
+    var z2: i64 = 0;
+    while z2 < nt_rec_size { p_mem_write8(nt_rec + z2, 0); z2 = z2 + 1; }
+    nt_w32(nt_rec, 0x454C4946);          // "FILE"
+    nt_w16(nt_rec + 4, 48);              // USA offset
+    nt_w16(nt_rec + 6, nt_rec_size / 512 + 1);
+    nt_w16(nt_rec + 16, 1);              // seq number
+    nt_w16(nt_rec + 18, 1);              // link count
+    nt_w16(nt_rec + 20, 56);             // first attr offset
+    nt_w16(nt_rec + 22, 1);              // IN_USE
+    nt_w32(nt_rec + 28, nt_rec_size);    // alloc size
+    nt_w16(nt_rec + 40, 3);              // next attr id
+    nt_w32(nt_rec + 44, ino);            // record number
+    nt_w16(nt_rec + 48, 1);              // initial USN
+
+    // Attr 0x10: $STANDARD_INFORMATION (resident, 48 B value, 72 B total)
+    var p: i64 = nt_rec + 56;
+    nt_w32(p, 0x10); nt_w32(p + 4, 72); nt_w16(p + 14, 0);
+    nt_w32(p + 16, 48); nt_w16(p + 20, 24);
+    p = p + 72;
+
+    // Attr 0x30: $FILE_NAME (resident, 66 + 2*len B value)
+    var fn_asz: i64 = (24 + key_len + 7) & (~7);
+    nt_w32(p, 0x30); nt_w32(p + 4, fn_asz); nt_w16(p + 14, 1);
+    nt_w32(p + 16, key_len); nt_w16(p + 20, 24); p_mem_write8(p + 22, 1); // indexed
+    var fnv: i64 = p + 24;
+    nt_w64(fnv, NT_ROOT | (5 << 48));    // parent ref = root (seq 5)
+    p_mem_write8(fnv + 64, len);
+    p_mem_write8(fnv + 65, 3);           // Win32 & DOS namespace
+    var k: i64 = 0;
+    while k < len { nt_w16(fnv + 66 + k * 2, p_mem_read8(name + k)); k = k + 1; }
+    p = p + fn_asz;
+
+    // Attr 0x80: empty resident $DATA (24 B)
+    nt_w32(p, 0x80); nt_w32(p + 4, 24); nt_w16(p + 14, 2);
+    nt_w32(p + 16, 0); nt_w16(p + 20, 24);
+    p = p + 24;
+    nt_w32(p, 0xFFFFFFFF);
+    nt_w32(nt_rec + 0x18, (p - nt_rec) + 8);
+
+    if nt_mft_write(ino, nt_rec) != 0 { return -1; }
+    nt_mft_bmp_set(ino, 1);
+
+    // Insert sorted $I30 entry into root's resident $INDEX_ROOT (in nt_rec2)
+    var rv: i64 = ir + nt_a_roff(ir);
+    var eo: i64 = nt_r32(rv + 16);
+    var tot: i64 = nt_r32(rv + 20);
+    var pos: i64 = rv + 16 + eo;
+    var end: i64 = rv + 16 + tot;
+    var ins: i64 = end;
+    while pos + 16 <= end {
+        var el: i64 = nt_r16(pos + 8);
+        var fl: i64 = nt_r32(pos + 12);
+        if el < 16 || pos + el > end { break; }
+        if (fl & 2) != 0 { ins = pos; break; }
+        if nt_cmp_key(pos + 16, name, len) > 0 { ins = pos; break; }
+        pos = pos + el;
+    }
+    // Shift tail of nt_rec2 forward by entry_len bytes
+    var tail_end: i64 = nt_rec2 + ir_used;
+    var mv: i64 = tail_end - 1;
+    while mv >= ins {
+        p_mem_write8(mv + entry_len, p_mem_read8(mv));
+        mv = mv - 1;
+    }
+    var z3: i64 = 0;
+    while z3 < entry_len { p_mem_write8(ins + z3, 0); z3 = z3 + 1; }
+    nt_w64(ins, ino | (1 << 48));        // MFT ref + seq 1
+    nt_w16(ins + 8, entry_len);
+    nt_w16(ins + 10, key_len);
+    nt_w32(ins + 12, 0);
+    nt_copy(fnv, ins + 16, key_len);
+
+    // Update $INDEX_ROOT node sizes, attribute size, and MFT record used size
+    nt_w32(rv + 20, tot + entry_len);
+    nt_w32(rv + 24, nt_r32(rv + 24) + entry_len);
+    nt_w32(ir + 16, nt_r32(ir + 16) + entry_len);
+    nt_w32(ir + 4, nt_r32(ir + 4) + entry_len);
+    nt_w32(nt_rec2 + 0x18, ir_used + entry_len);
+    return nt_mft_write(NT_ROOT, nt_rec2);
+}
+
+// Delete a file in root directory of an NTFS volume: 0 or < 0
+pub fn ntfs_delete(name: i64, len: i64) -> i64 {
+    if ntfs_writable() != 1 { return -1; }
+    var ino: i64 = ntfs_lookup(name, len);
+    if ino < 24 { return -1; }
+    if ntfs_was_dir == 1 { return -9; }
+    if nt_mft_read(ino, nt_rec) != 0 { return -1; }
+    // Free non-resident $DATA clusters
+    var a: i64 = nt_attr_first(nt_rec);
+    while a != 0 {
+        if nt_a_type(a) == 0x80 && nt_a_name_len(a) == 0 && nt_a_nonres(a) == 1 {
+            var rn: i64 = nt_runs_parse(a + nt_a_runoff(a), a + nt_a_size(a), nt_runs, NT_RUNS_MAX, 0);
+            var ri: i64 = 0;
+            while ri < rn {
+                nt_bmp_free(p_mem_read64(nt_runs + ri * 24 + 8), p_mem_read64(nt_runs + ri * 24 + 16));
+                ri = ri + 1;
+            }
+        }
+        a = nt_attr_next(nt_rec, a);
+    }
+    // Mark MFT record free
+    nt_w16(nt_rec + 22, 0);
+    if nt_mft_write(ino, nt_rec) != 0 { return -1; }
+    nt_mft_bmp_set(ino, 0);
+
+    // Remove matching $I30 entry from root's resident $INDEX_ROOT
+    if nt_mft_read(NT_ROOT, nt_rec2) != 0 { return -1; }
+    var ir: i64 = 0;
+    var a2: i64 = nt_attr_first(nt_rec2);
+    while a2 != 0 {
+        if nt_a_type(a2) == 0x90 && nt_a_nonres(a2) == 0 { ir = a2; break; }
+        a2 = nt_attr_next(nt_rec2, a2);
+    }
+    if ir == 0 { return -1; }
+    var rv: i64 = ir + nt_a_roff(ir);
+    var eo: i64 = nt_r32(rv + 16);
+    var tot: i64 = nt_r32(rv + 20);
+    var pos: i64 = rv + 16 + eo;
+    var end: i64 = rv + 16 + tot;
+    var ir_used: i64 = nt_r32(nt_rec2 + 0x18);
+    while pos + 16 <= end {
+        var el: i64 = nt_r16(pos + 8);
+        var fl: i64 = nt_r32(pos + 12);
+        if el < 16 || pos + el > end { break; }
+        if (fl & 2) != 0 { break; }
+        if (nt_r64(pos) & 0xFFFFFFFFFFFF) == ino {
+            var mv: i64 = pos + el;
+            var lim: i64 = nt_rec2 + ir_used;
+            while mv < lim {
+                p_mem_write8(mv - el, p_mem_read8(mv));
+                mv = mv + 1;
+            }
+            nt_w32(rv + 20, tot - el);
+            nt_w32(rv + 24, nt_r32(rv + 24) - el);
+            nt_w32(ir + 16, nt_r32(ir + 16) - el);
+            nt_w32(ir + 4, nt_r32(ir + 4) - el);
+            nt_w32(nt_rec2 + 0x18, ir_used - el);
+            return nt_mft_write(NT_ROOT, nt_rec2);
+        }
+        pos = pos + el;
     }
     return 0;
 }

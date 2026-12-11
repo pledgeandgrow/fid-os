@@ -16,7 +16,10 @@
 # screendump ...; "@BUILD" in it names the directory of the log; "@sleep N"
 # waits N seconds; "@run PROGRAM" runs PROGRAM next to QEMU — a client of
 # something the kernel serves — with QEMU_LOG naming the live serial log,
-# and waits for it to end; what it prints joins the log at the end) or
+# and waits for it to end; what it prints joins the log at the end; "@menu
+# WORD KEY", before any prompt, waits until WORD is in the serial log (for a
+# minute at most) and then sends KEY to the machine, as the monitor names a
+# key: a key for the loader's menu, which comes before the shell) or
 # with "!" (it is typed at what is running, a user program that reads the
 # keyboard: there is no prompt then, only the log to be still).
 bin=$1; hostlog=$2; bq=$3; sq=$4; cmds=$5; tq=$6
@@ -181,6 +184,19 @@ type_line() {
   done
 }
 {
+  # A key for what comes before the shell's prompt, the loader's menu: the
+  # first line "@menu WORD KEY" of the commands waits until WORD is in the
+  # serial log and sends the key then (the menu says when it waits for keys)
+  menu=$(grep -m1 '^@menu ' "$cmds" 2>/dev/null)
+  if [ -n "$menu" ]; then
+    printf '%s\n' "$menu" | {
+      read -r tag word mkey
+      i=0
+      while [ $i -lt 240 ] && alive && ! grep -q -- "$word" "$log" 2>/dev/null; do sleep 0.25; i=$((i + 1)); done
+      sleep 0.5
+      alive && echo "sendkey $mkey"
+    }
+  fi
   if prompt; then
     # A prompt seen is not a prompt ready (the UEFI shell, for one, counts
     # down before it takes a key): first the screen must go still
@@ -195,6 +211,7 @@ type_line() {
       esac
       case "$line" in
         '@sleep '*) sleep "${line#@sleep }" ;;
+        '@menu '*) ;;
         '@run '*)
           # A client of the kernel's servers, on this side of QEMU. The
           # line after it waits until the program has ended (the kernel's

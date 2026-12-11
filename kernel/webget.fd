@@ -56,6 +56,23 @@ pub var wg_why: i64 = 0;            // 0 none; 1 no memory; 2 the address is not
 pub var wg_final: i64 = 0;          // the address fetched last (its length: wg_final_len)
 pub var wg_final_len: i64 = 0;
 
+// Session cookie jar (64 cookies x 128 B = 2 pages):
+//   [0] dlen, [1..31] domain (lowercase)
+//   [32] plen, [33..63] path
+//   [64] nlen, [65..95] name
+//   [96] vlen, [97..126] value
+//   [127] flags (bit 0 = used, bit 1 = secure, bit 2 = httponly)
+var wg_cj: i64 = 0;
+const WG_CJ_MAX: i64 = 64;
+const WG_CJ_REC: i64 = 128;
+
+// Pending POST payload for wg_fetch_inner (cleared immediately after send)
+var wg_post_on: i64 = 0;
+var wg_post_body: i64 = 0;
+var wg_post_blen: i64 = 0;
+var wg_post_ct: i64 = 0;
+var wg_post_ctlen: i64 = 0;
+
 var wg_m: i64 = 0;                  // four pages: the address fetched last (2048), a
                                     // location (2048), where an address is made
                                     // absolute (2048), the address without its
@@ -74,11 +91,239 @@ pub fn wg_alloc() -> i64 {
     if wg_buf != 0 { return 0; }
     var b: i64 = vm_alloc_pages(WG_PAGES);
     var m: i64 = vm_alloc_pages(4);
-    if b == 0 || m == 0 { return -1; }
+    var cj: i64 = vm_alloc_pages(2);
+    if b == 0 || m == 0 || cj == 0 { return -1; }
+    var z: i64 = 0;
+    while z < 8192 { p_mem_write64(cj + z, 0); z = z + 8; }
     wg_buf = b;
     wg_m = m;
     wg_final = m;
+    wg_cj = cj;
     return 0;
+}
+
+// ─── Cookie jar (RFC 6265 subset) ────────────────────────────────────────
+
+fn wg_lower_ch(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; }
+    return c;
+}
+
+fn wg_eq_ci(a: i64, al: i64, b: i64, bl: i64) -> i64 {
+    if al != bl { return 0; }
+    var i: i64 = 0;
+    while i < al {
+        if wg_lower_ch(wg_c(a + i)) != wg_lower_ch(wg_c(b + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn wg_eq_exact(a: i64, al: i64, b: i64, bl: i64) -> i64 {
+    if al != bl { return 0; }
+    var i: i64 = 0;
+    while i < al {
+        if wg_c(a + i) != wg_c(b + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Does `host` match cookie domain `dom` (exact or dot-suffix match)?
+fn wg_dom_match(host: i64, hl: i64, dom: i64, dl: i64) -> i64 {
+    if dl <= 0 || hl < dl { return 0; }
+    if hl == dl { return wg_eq_ci(host, hl, dom, dl); }
+    var off: i64 = hl - dl;
+    if wg_c(host + off - 1) != 46 { return 0; }
+    return wg_eq_ci(host + off, dl, dom, dl);
+}
+
+fn wg_path_match(path: i64, pl: i64, cpath: i64, cpl: i64) -> i64 {
+    if cpl <= 1 { return 1; }
+    if pl < cpl { return 0; }
+    var i: i64 = 0;
+    while i < cpl {
+        if wg_c(path + i) != wg_c(cpath + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Parse a Set-Cookie header value (`val`, `vlen`) from `host` (`hlen`) and store/delete
+pub fn wg_cookie_set(host: i64, hlen: i64, val: i64, vlen: i64) -> void {
+    if wg_cj == 0 || vlen <= 0 { return; }
+    // First segment up to ';' is name=value
+    var sc: i64 = 0;
+    while sc < vlen && wg_c(val + sc) != 59 { sc = sc + 1; }
+    var eq: i64 = 0;
+    while eq < sc && wg_c(val + eq) != 61 { eq = eq + 1; }
+    if eq == 0 || eq >= sc { return; }
+    var n_at: i64 = val;
+    var n_len: i64 = eq;
+    while n_len > 0 && wg_c(n_at) == 32 { n_at = n_at + 1; n_len = n_len - 1; }
+    while n_len > 0 && wg_c(n_at + n_len - 1) == 32 { n_len = n_len - 1; }
+    var v_at: i64 = val + eq + 1;
+    var v_len: i64 = sc - eq - 1;
+    while v_len > 0 && wg_c(v_at) == 32 { v_at = v_at + 1; v_len = v_len - 1; }
+    while v_len > 0 && wg_c(v_at + v_len - 1) == 32 { v_len = v_len - 1; }
+    if n_len <= 0 || n_len > 31 { return; }
+    if v_len > 30 { v_len = 30; }
+
+    var dom_at: i64 = host;
+    var dom_len: i64 = hlen;
+    var path_at: i64 = "/" as i64;
+    var path_len: i64 = 1;
+    var flags: i64 = 1;
+    var expire: i64 = 0;
+
+    // Parse attributes after ';'
+    var p: i64 = sc;
+    while p < vlen {
+        if wg_c(val + p) == 59 { p = p + 1; }
+        while p < vlen && wg_c(val + p) == 32 { p = p + 1; }
+        var e: i64 = p;
+        while e < vlen && wg_c(val + e) != 59 { e = e + 1; }
+        var ae: i64 = p;
+        while ae < e && wg_c(val + ae) != 61 { ae = ae + 1; }
+        var klen: i64 = ae - p;
+        if wg_eq_ci(val + p, klen, "secure" as i64, 6) == 1 {
+            flags = flags | 2;
+        } else if wg_eq_ci(val + p, klen, "httponly" as i64, 8) == 1 {
+            flags = flags | 4;
+        } else if ae < e {
+            var va: i64 = val + ae + 1;
+            var vl: i64 = e - ae - 1;
+            while vl > 0 && wg_c(va) == 32 { va = va + 1; vl = vl - 1; }
+            if wg_eq_ci(val + p, klen, "domain" as i64, 6) == 1 && vl > 0 {
+                if wg_c(va) == 46 { va = va + 1; vl = vl - 1; }
+                if vl > 0 && wg_dom_match(host, hlen, va, vl) == 1 {
+                    dom_at = va; dom_len = vl;
+                }
+            } else if wg_eq_ci(val + p, klen, "path" as i64, 4) == 1 && vl > 0 {
+                path_at = va; path_len = vl;
+            } else if wg_eq_ci(val + p, klen, "max-age" as i64, 7) == 1 && vl > 0 {
+                if wg_c(va) == 45 || (vl == 1 && wg_c(va) == 48) { expire = 1; }
+            }
+        }
+        p = e;
+    }
+    if dom_len > 31 { dom_len = 31; }
+    if path_len > 31 { path_len = 31; }
+
+    // Find matching slot or first free slot (evict slot 0 if full)
+    var slot: i64 = -1;
+    var free_slot: i64 = -1;
+    var i: i64 = 0;
+    while i < WG_CJ_MAX {
+        var r: i64 = wg_cj + i * WG_CJ_REC;
+        if (wg_c(r + 127) & 1) == 0 {
+            if free_slot < 0 { free_slot = i; }
+        } else {
+            if wg_eq_ci(r + 1, wg_c(r), dom_at, dom_len) == 1 && wg_eq_exact(r + 65, wg_c(r + 64), n_at, n_len) == 1 {
+                slot = i;
+                break;
+            }
+        }
+        i = i + 1;
+    }
+    if expire == 1 {
+        if slot >= 0 { p_mem_write8(wg_cj + slot * WG_CJ_REC + 127, 0); }
+        return;
+    }
+    if slot < 0 { slot = free_slot; }
+    if slot < 0 { slot = 0; }
+    var rec: i64 = wg_cj + slot * WG_CJ_REC;
+    p_mem_write8(rec, dom_len);
+    var k: i64 = 0;
+    while k < dom_len { p_mem_write8(rec + 1 + k, wg_lower_ch(wg_c(dom_at + k))); k = k + 1; }
+    p_mem_write8(rec + 32, path_len);
+    k = 0;
+    while k < path_len { p_mem_write8(rec + 33 + k, wg_c(path_at + k)); k = k + 1; }
+    p_mem_write8(rec + 64, n_len);
+    k = 0;
+    while k < n_len { p_mem_write8(rec + 65 + k, wg_c(n_at + k)); k = k + 1; }
+    p_mem_write8(rec + 96, v_len);
+    k = 0;
+    while k < v_len { p_mem_write8(rec + 97 + k, wg_c(v_at + k)); k = k + 1; }
+    p_mem_write8(rec + 127, flags);
+}
+
+// Write matching cookies into `out` as "a=1; b=2" (skipping HttpOnly when `for_js == 1`). Returns length.
+pub fn wg_cookie_build(host: i64, hlen: i64, path: i64, plen: i64, is_tls: i64, for_js: i64, out: i64, max: i64) -> i64 {
+    if wg_cj == 0 { return 0; }
+    var p: i64 = 0;
+    var i: i64 = 0;
+    while i < WG_CJ_MAX {
+        var r: i64 = wg_cj + i * WG_CJ_REC;
+        var fl: i64 = wg_c(r + 127);
+        if (fl & 1) != 0 {
+            var ok: i64 = 1;
+            if (fl & 2) != 0 && is_tls == 0 { ok = 0; }
+            if for_js == 1 && (fl & 4) != 0 { ok = 0; }
+            if ok == 1 && wg_dom_match(host, hlen, r + 1, wg_c(r)) == 1 && wg_path_match(path, plen, r + 33, wg_c(r + 32)) == 1 {
+                var nl: i64 = wg_c(r + 64);
+                var vl: i64 = wg_c(r + 96);
+                var need: i64 = nl + 1 + vl;
+                if p > 0 { need = need + 2; }
+                if p + need <= max {
+                    if p > 0 { p_mem_write8(out + p, 59); p_mem_write8(out + p + 1, 32); p = p + 2; }
+                    var k: i64 = 0;
+                    while k < nl { p_mem_write8(out + p, wg_c(r + 65 + k)); p = p + 1; k = k + 1; }
+                    p_mem_write8(out + p, 61); p = p + 1;
+                    k = 0;
+                    while k < vl { p_mem_write8(out + p, wg_c(r + 97 + k)); p = p + 1; k = k + 1; }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return p;
+}
+
+pub fn wg_cookie_clear() -> void {
+    if wg_cj == 0 { return; }
+    var i: i64 = 0;
+    while i < WG_CJ_MAX { p_mem_write8(wg_cj + i * WG_CJ_REC + 127, 0); i = i + 1; }
+}
+
+pub fn wg_cookie_count() -> i64 {
+    if wg_cj == 0 { return 0; }
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < WG_CJ_MAX {
+        if (wg_c(wg_cj + i * WG_CJ_REC + 127) & 1) != 0 { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+pub fn cmd_cookies(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = 7;
+    while s < input_len && input_get(s) == 32 { s = s + 1; }
+    if input_len - s >= 5 && input_eq_lit(s, 5, "clear" as i64) == 1 {
+        wg_cookie_clear();
+        con_puts("cookies: cleared.\n");
+        return;
+    }
+    if wg_cj == 0 || wg_cookie_count() == 0 {
+        con_puts("cookies: jar is empty\n");
+        return;
+    }
+    con_puts("=== Browser Session Cookies ===\n");
+    var i: i64 = 0;
+    while i < WG_CJ_MAX {
+        var r: i64 = wg_cj + i * WG_CJ_REC;
+        var fl: i64 = wg_c(r + 127);
+        if (fl & 1) != 0 {
+            con_puts("  "); con_putn(r + 1, wg_c(r)); con_putn(r + 33, wg_c(r + 32));
+            con_puts("  "); con_putn(r + 65, wg_c(r + 64)); con_putc(61); con_putn(r + 97, wg_c(r + 96));
+            if (fl & 2) != 0 { con_puts(" [Secure]"); }
+            if (fl & 4) != 0 { con_puts(" [HttpOnly]"); }
+            con_putc(10);
+        }
+        i = i + 1;
+    }
 }
 
 fn wg_c(at: i64) -> i64 {
@@ -474,6 +719,44 @@ fn wg_has_word(line: i64, len: i64, word: i64) -> i64 {
     return 0;
 }
 
+// Fuzz target: parse an HTTP/1.x status line + response headers from raw bytes
+pub fn wg_fuzz_http(buf: i64, len: i64) -> i64 {
+    if len < 12 { return -1; }
+    if wg_c(buf) != 72 || wg_c(buf + 1) != 84 || wg_c(buf + 2) != 84 || wg_c(buf + 3) != 80 { return -1; }
+    var pos: i64 = 0;
+    var lines: i64 = 0;
+    var status: i64 = 0;
+    while pos < len && lines < 128 {
+        var e: i64 = pos;
+        while e < len && wg_c(buf + e) != 10 { e = e + 1; }
+        var ll: i64 = e - pos;
+        if ll > 0 && wg_c(buf + pos + ll - 1) == 13 { ll = ll - 1; }
+        if ll == 0 { break; }
+        if lines == 0 {
+            var sp: i64 = 0;
+            while sp < ll && wg_c(buf + pos + sp) != 32 { sp = sp + 1; }
+            if sp + 3 < ll {
+                var d0: i64 = wg_c(buf + pos + sp + 1) - 48;
+                var d1: i64 = wg_c(buf + pos + sp + 2) - 48;
+                var d2: i64 = wg_c(buf + pos + sp + 3) - 48;
+                if d0 >= 0 && d0 <= 9 && d1 >= 0 && d1 <= 9 && d2 >= 0 && d2 <= 9 {
+                    status = d0 * 100 + d1 * 10 + d2;
+                }
+            }
+        } else {
+            wg_header(buf + pos, ll, "content-length" as i64);
+            wg_header(buf + pos, ll, "transfer-encoding" as i64);
+            wg_header(buf + pos, ll, "location" as i64);
+            wg_header(buf + pos, ll, "set-cookie" as i64);
+            wg_header(buf + pos, ll, "content-type" as i64);
+        }
+        pos = e + 1;
+        lines = lines + 1;
+    }
+    if status < 100 || status > 599 { return -1; }
+    return 0;
+}
+
 // The body kept, up to the capacity. 0, or -1 when it would not fit
 fn wg_more(sid: i64, want: i64) -> i64 {
     var left: i64 = want;
@@ -494,93 +777,200 @@ fn wg_more(sid: i64, want: i64) -> i64 {
     return 0;
 }
 
-// A datagram of the body read to the end of its line (chunked encoding)
-fn wg_skip_line(sid: i64) -> void {
-    var line: i64 = wg_m + WG_LINE;
-    ts_read_line(sid, line, 64, 8000);
+// Helpers abstracting plain TCP (`is_tls == 0`) and TLS 1.3 (`is_tls == 1`)
+fn wg_tr_send(is_tls: i64, sid: i64, buf: i64, len: i64) -> i64 {
+    if is_tls == 1 {
+        return tls_send(buf, len);
+    }
+    var off: i64 = 0;
+    while off < len {
+        var ch: i64 = len - off;
+        if ch > 1024 { ch = 1024; }
+        if ts_send(sid, buf + off, ch) <= 0 { return -1; }
+        off = off + ch;
+    }
+    return 0;
 }
 
-// HTTP/1.1, plain: the address is at `url`. 0, or -1 with wg_why said
-fn wg_http(url: i64, ulen: i64, parts: i64, hops: i64) -> i64 {
+fn wg_tr_read(is_tls: i64, sid: i64, buf: i64, max: i64) -> i64 {
+    if is_tls == 1 { return tls_read(buf, max); }
+    return ts_read(sid, buf, max, 8000);
+}
+
+fn wg_tr_read_line(is_tls: i64, sid: i64, buf: i64, max: i64) -> i64 {
+    if is_tls == 1 { return tls_read_line(buf, max); }
+    return ts_read_line(sid, buf, max, 8000);
+}
+
+fn wg_tr_close(is_tls: i64, sid: i64) -> void {
+    if is_tls == 1 { tls_close_session(); } else { ts_close(sid); }
+}
+
+fn wg_more_tr(is_tls: i64, sid: i64, want: i64) -> i64 {
+    var left: i64 = want;
+    while left > 0 {
+        var room: i64 = wg_cap - wg_len;
+        if room <= 0 {
+            wg_why = 6;
+            return -1;
+        }
+        var ask: i64 = left;
+        if ask > room { ask = room; }
+        if ask > 8192 { ask = 8192; }
+        var got: i64 = wg_tr_read(is_tls, sid, wg_buf + wg_len, ask);
+        if got <= 0 { return -1; }
+        wg_len = wg_len + got;
+        left = left - got;
+    }
+    return 0;
+}
+
+fn wg_skip_line_tr(is_tls: i64, sid: i64) -> void {
+    var line: i64 = wg_m + WG_LINE;
+    wg_tr_read_line(is_tls, sid, line, 64);
+}
+
+fn wg_put_lit(dst: i64, p: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while p_mem_read8(lit + i) != 0 {
+        p_mem_write8(dst + p, p_mem_read8(lit + i));
+        p = p + 1;
+        i = i + 1;
+    }
+    return p;
+}
+
+// Unified HTTP/1.1 client over plain TCP (is_tls=0) or TLS 1.3 (is_tls=1).
+// Supports GET & POST, Cookie/Set-Cookie jar, redirects (up to 5 hops),
+// Content-Length, Transfer-Encoding: chunked, and EOF-delimited bodies.
+fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 {
     var host: i64 = url + p_mem_read64(parts + 8);
     var host_len: i64 = p_mem_read64(parts + 16);
     var port: i64 = p_mem_read64(parts + 24);
     var line: i64 = wg_m + WG_LINE;
-    var ip: i64 = ts_parse_ip(host, host_len);
-    if ip < 0 {
-        if sp_on() != 0 {
-            // Through a proxy (socksproxy.fd): the name is given to it
-            ip = 0;
-        } else {
-            ip = tls_resolve(host, host_len);
-            if ip < 0 {
-                wg_why = 3;
-                return -1;
+    var sid: i64 = -1;
+
+    if is_tls == 1 {
+        if tls_open(host, host_len, 0, port) != 0 {
+            wg_why = 4;
+            return -1;
+        }
+    } else {
+        var ip: i64 = ts_parse_ip(host, host_len);
+        if ip < 0 {
+            if sp_on() != 0 {
+                ip = 0;
+            } else {
+                ip = tls_resolve(host, host_len);
+                if ip < 0 {
+                    wg_why = 3;
+                    return -1;
+                }
             }
         }
+        sid = sp_connect(host, host_len, ip, port);
+        if sid < 0 {
+            wg_why = 5;
+            return -1;
+        }
     }
-    var sid: i64 = sp_connect(host, host_len, ip, port);
-    if sid < 0 {
-        wg_why = 5;
-        return -1;
+
+    // Build HTTP/1.1 request headers into `line` (4096 B)
+    var p: i64 = 0;
+    if wg_post_on == 1 {
+        p = wg_put_lit(line, p, "POST " as i64);
+    } else {
+        p = wg_put_lit(line, p, "GET " as i64);
     }
-    // The request
-    var p: i64 = line;
-    var part: i64 = "GET " as i64;
-    var i: i64 = 0;
-    while p_mem_read8(part + i) != 0 { p_mem_write8(p + i, p_mem_read8(part + i)); i = i + 1; }
-    p = p + i;
     var pat: i64 = p_mem_read64(parts + 32);
     var plen: i64 = p_mem_read64(parts + 40);
+    var req_path: i64 = url + pat;
+    var req_plen: i64 = plen;
     if plen == 0 {
-        p_mem_write8(p, 47);
+        p_mem_write8(line + p, 47);
         p = p + 1;
+        req_path = "/" as i64;
+        req_plen = 1;
     } else {
-        i = 0;
-        while i < plen { p_mem_write8(p + i, wg_c(url + pat + i)); i = i + 1; }
-        p = p + plen;
+        var i0: i64 = 0;
+        while i0 < plen && p < 2200 { p_mem_write8(line + p, wg_c(url + pat + i0)); p = p + 1; i0 = i0 + 1; }
     }
-    part = " HTTP/1.1\r\nHost: " as i64;
-    i = 0;
-    while p_mem_read8(part + i) != 0 { p_mem_write8(p + i, p_mem_read8(part + i)); i = i + 1; }
-    p = p + i;
-    i = 0;
-    while i < host_len { p_mem_write8(p + i, wg_c(host + i)); i = i + 1; }
-    p = p + host_len;
-    if port != 80 {
-        p_mem_write8(p, 58);
-        p = wg_put_number(line, port, p - line) + line;
+    p = wg_put_lit(line, p, " HTTP/1.1\r\nHost: " as i64);
+    var i: i64 = 0;
+    while i < host_len && p < 2500 { p_mem_write8(line + p, wg_c(host + i)); p = p + 1; i = i + 1; }
+    var def_port: i64 = 80;
+    if is_tls == 1 { def_port = 443; }
+    if port != def_port {
+        p_mem_write8(line + p, 58); p = p + 1;
+        p = wg_put_number(line, port, p);
     }
-    part = "\r\nUser-Agent: FidesOS/1.0\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n" as i64;
-    i = 0;
-    while p_mem_read8(part + i) != 0 { p_mem_write8(p + i, p_mem_read8(part + i)); i = i + 1; }
-    p = p + i;
-    if ts_send(sid, line, p - line) < 0 {
-        ts_close(sid);
+    p = wg_put_lit(line, p, "\r\nUser-Agent: FidesOS/1.0\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n" as i64);
+
+    // Attach matching cookies from session jar
+    var ck_off: i64 = p + 8;
+    if ck_off + 1024 < WG_LINE_MAX {
+        var ckl: i64 = wg_cookie_build(host, host_len, req_path, req_plen, is_tls, 0, line + ck_off, 1000);
+        if ckl > 0 {
+            p = wg_put_lit(line, p, "Cookie: " as i64);
+            p = p + ckl;
+            p = wg_put_lit(line, p, "\r\n" as i64);
+        }
+    }
+
+    // POST Content-Type & Content-Length
+    if wg_post_on == 1 {
+        p = wg_put_lit(line, p, "Content-Type: " as i64);
+        if wg_post_ct != 0 && wg_post_ctlen > 0 {
+            var ci: i64 = 0;
+            while ci < wg_post_ctlen && p < WG_LINE_MAX - 128 {
+                p_mem_write8(line + p, wg_c(wg_post_ct + ci));
+                p = p + 1; ci = ci + 1;
+            }
+        } else {
+            p = wg_put_lit(line, p, "application/x-www-form-urlencoded" as i64);
+        }
+        p = wg_put_lit(line, p, "\r\nContent-Length: " as i64);
+        p = wg_put_number(line, wg_post_blen, p);
+        p = wg_put_lit(line, p, "\r\n" as i64);
+    }
+    p = wg_put_lit(line, p, "\r\n" as i64);
+
+    if wg_tr_send(is_tls, sid, line, p) != 0 {
+        wg_tr_close(is_tls, sid);
         wg_why = 5;
         return -1;
     }
-    // The status line
-    var n: i64 = ts_read_line(sid, line, 1024, 8000);
-    if n <= 12 {
-        ts_close(sid);
+    if wg_post_on == 1 && wg_post_body != 0 && wg_post_blen > 0 {
+        if wg_tr_send(is_tls, sid, wg_post_body, wg_post_blen) != 0 {
+            wg_tr_close(is_tls, sid);
+            wg_why = 5;
+            return -1;
+        }
+    }
+
+    // Read status line
+    var n: i64 = wg_tr_read_line(is_tls, sid, line, 1024);
+    if n < 12 {
+        wg_tr_close(is_tls, sid);
         wg_why = 5;
         return -1;
     }
     wg_status = wg_number(line + 9, 3);
-    // The headers
+
+    // Read response headers (capture Set-Cookie, Location, Content-Length, Transfer-Encoding)
     var length: i64 = -1;
     var chunked: i64 = 0;
     var loc: i64 = wg_m + WGU_LOC;
     var loc_len: i64 = 0;
     while 1 == 1 {
-        n = ts_read_line(sid, line, WG_LINE_MAX - 1, 8000);
-        if n < 0 { break; }
-        if n == 0 { break; }
+        n = wg_tr_read_line(is_tls, sid, line, WG_LINE_MAX - 1);
+        if n <= 0 { break; }
         var at: i64 = wg_header(line, n, "content-length" as i64);
         if at >= 0 { length = wg_number(line + at, n - at); }
         at = wg_header(line, n, "transfer-encoding" as i64);
         if at >= 0 && wg_has_word(line + at, n - at, "chunked" as i64) == 1 { chunked = 1; }
+        at = wg_header(line, n, "set-cookie" as i64);
+        if at >= 0 { wg_cookie_set(host, host_len, line + at, n - at); }
         at = wg_header(line, n, "location" as i64);
         if at >= 0 {
             loc_len = n - at;
@@ -589,43 +979,46 @@ fn wg_http(url: i64, ulen: i64, parts: i64, hops: i64) -> i64 {
             while i < loc_len { p_mem_write8(loc + i, wg_c(line + at + i)); i = i + 1; }
         }
     }
+
     if (wg_status == 301 || wg_status == 302 || wg_status == 303 || wg_status == 307 || wg_status == 308) && loc_len > 0 {
-        ts_close(sid);
+        wg_tr_close(is_tls, sid);
         if hops >= 5 {
+            wg_post_on = 0;
             wg_why = 4;
             return -1;
         }
-        // To the address it sends us to (it may be https)
+        // RFC 7231: 301/302/303 convert POST to GET; 307/308 preserve POST
+        if wg_status == 301 || wg_status == 302 || wg_status == 303 {
+            wg_post_on = 0;
+        }
         var next: i64 = wg_m + WGU_NEXT;
         var nl: i64 = wg_resolve(url, ulen, loc, loc_len, next);
         if nl <= 0 {
+            wg_post_on = 0;
             wg_why = 2;
             return -1;
         }
-        // The new address, where it can be resolved against
         var i4: i64 = 0;
         while i4 < nl { p_mem_write8(loc + i4, wg_c(next + i4)); i4 = i4 + 1; }
         p_mem_write8(loc + nl, 0);
         return wg_fetch_inner(loc, nl, hops + 1);
     }
-    // The body: into the page's buffer. (A whole response often arrives in
-    // one piece with the headers, and the stream keeps what followed the
-    // last line's end: that is taken before the stream is asked for more,
-    // which waits for what will never come. Not when the body is chunked:
-    // its size lines are read from the stream as it is.)
+
+    wg_post_on = 0;
+
     var carry: i64 = 0;
-    if chunked == 0 {
+    if is_tls == 0 && chunked == 0 {
         carry = ts_take(sid, wg_buf, wg_cap);
     }
     wg_len = carry;
     if (wg_status == 204 || wg_status == 304) {
-        ts_close(sid);
+        wg_tr_close(is_tls, sid);
         return 0;
     }
     var r: i64 = 0;
     if chunked == 1 {
         while r == 0 {
-            n = ts_read_line(sid, line, 256, 8000);
+            n = wg_tr_read_line(is_tls, sid, line, 256);
             if n <= 0 { break; }
             var size: i64 = 0;
             i = 0;
@@ -637,8 +1030,8 @@ fn wg_http(url: i64, ulen: i64, parts: i64, hops: i64) -> i64 {
                 i = i + 1;
             }
             if size == 0 { break; }
-            r = wg_more(sid, size);
-            if r == 0 { wg_skip_line(sid); }
+            r = wg_more_tr(is_tls, sid, size);
+            if r == 0 { wg_skip_line_tr(is_tls, sid); }
         }
     } else {
         while length < 0 || wg_len < length {
@@ -649,12 +1042,12 @@ fn wg_http(url: i64, ulen: i64, parts: i64, hops: i64) -> i64 {
             }
             var ask: i64 = room;
             if ask > 8192 { ask = 8192; }
-            var got: i64 = ts_read(sid, wg_buf + wg_len, ask, 8000);
+            var got: i64 = wg_tr_read(is_tls, sid, wg_buf + wg_len, ask);
             if got <= 0 { break; }
             wg_len = wg_len + got;
         }
     }
-    ts_close(sid);
+    wg_tr_close(is_tls, sid);
     return 0;
 }
 
@@ -698,20 +1091,10 @@ fn wg_fetch_inner(url: i64, ulen: i64, hops: i64) -> i64 {
     var way: i64 = p_mem_read64(parts);
     wg_keep_final(u, ul);
     if way == 1 {
-        var r: i64 = fetch_to_buf(u, ul, wg_buf, wg_cap);
-        wg_len = fetch_len;
-        wg_status = fetch_status();
-        if r != 0 {
-            wg_why = 4;
-            return -1;
-        }
-        if fetch_len >= wg_cap {
-            wg_why = 6;
-        }
-        return 0;
+        return wg_http_core(1, u, ul, parts, hops);
     }
     if way == 2 {
-        return wg_http(u, ul, parts, hops);
+        return wg_http_core(0, u, ul, parts, hops);
     }
     if way == 3 {
         // "file://" gone: the name of the file
@@ -745,7 +1128,58 @@ pub fn wg_get(url: i64, ulen: i64) -> i64 {
             return -1;
         }
     }
+    wg_post_on = 0;
     return wg_fetch_inner(url, ulen, 0);
+}
+
+// HTTP/HTTPS POST request with body (`body`, `blen`) and Content-Type (`ctype`, `ctlen`).
+// Captures Set-Cookie headers and follows redirects per RFC 7231.
+pub fn wg_post(url: i64, ulen: i64, body: i64, blen: i64, ctype: i64, ctlen: i64) -> i64 {
+    if wg_buf == 0 {
+        if wg_alloc() != 0 {
+            wg_why = 1;
+            return -1;
+        }
+    }
+    wg_post_on = 1;
+    wg_post_body = body;
+    wg_post_blen = blen;
+    wg_post_ct = ctype;
+    wg_post_ctlen = ctlen;
+    var r: i64 = wg_fetch_inner(url, ulen, 0);
+    wg_post_on = 0;
+    return r;
+}
+
+// Build `document.cookie` string for `url` into `out` (skipping HttpOnly when `for_js == 1`).
+pub fn wg_cookie_for_url(url: i64, ulen: i64, for_js: i64, out: i64, max: i64) -> i64 {
+    if wg_cj == 0 || wg_m == 0 || ulen <= 0 { return 0; }
+    var parts: i64 = wg_m + WGU_PARTS;
+    if wg_split(url, ulen, parts) != 0 { return 0; }
+    var way: i64 = p_mem_read64(parts);
+    if way != 1 && way != 2 { return 0; }
+    var is_tls: i64 = 0;
+    if way == 1 { is_tls = 1; }
+    var host: i64 = url + p_mem_read64(parts + 8);
+    var hlen: i64 = p_mem_read64(parts + 16);
+    var pat: i64 = p_mem_read64(parts + 32);
+    var plen: i64 = p_mem_read64(parts + 40);
+    var rp: i64 = url + pat;
+    var rpl: i64 = plen;
+    if rpl == 0 { rp = "/" as i64; rpl = 1; }
+    return wg_cookie_build(host, hlen, rp, rpl, is_tls, for_js, out, max);
+}
+
+// Store a cookie from JS `document.cookie = "name=val; ..."` scoped to `url`'s host.
+pub fn wg_cookie_set_url(url: i64, ulen: i64, val: i64, vlen: i64) -> void {
+    if wg_cj == 0 || wg_m == 0 || ulen <= 0 { return; }
+    var parts: i64 = wg_m + WGU_PARTS;
+    if wg_split(url, ulen, parts) != 0 { return; }
+    var way: i64 = p_mem_read64(parts);
+    if way != 1 && way != 2 { return; }
+    var host: i64 = url + p_mem_read64(parts + 8);
+    var hlen: i64 = p_mem_read64(parts + 16);
+    wg_cookie_set(host, hlen, val, vlen);
 }
 
 // The address fetched into another buffer, `max` bytes at most (an image's).
@@ -755,6 +1189,7 @@ pub fn wg_get_into(url: i64, ulen: i64, buf: i64, max: i64) -> i64 {
     var save_cap: i64 = wg_cap;
     var save_len: i64 = wg_len;
     var save_final_len: i64 = wg_final_len;
+    var save_post: i64 = wg_post_on;
     if wg_buf == 0 {
         if wg_alloc() != 0 {
             wg_why = 1;
@@ -763,6 +1198,7 @@ pub fn wg_get_into(url: i64, ulen: i64, buf: i64, max: i64) -> i64 {
     }
     wg_buf = buf;
     wg_cap = max;
+    wg_post_on = 0;
     var r: i64 = wg_fetch_inner(url, ulen, 0);
     var got: i64 = wg_len;
     var st: i64 = wg_status;
@@ -774,6 +1210,7 @@ pub fn wg_get_into(url: i64, ulen: i64, buf: i64, max: i64) -> i64 {
     wg_cap = save_cap;
     wg_len = save_len;
     wg_final_len = save_final_len;
+    wg_post_on = save_post;
     wg_get_last_status = st;
     wg_get_last_len = got;
     wg_get_last_why = why;
@@ -785,6 +1222,43 @@ pub var wg_get_last_status: i64 = 0;
 pub var wg_get_last_len: i64 = 0;
 pub var wg_get_last_why: i64 = 0;
 pub var wg_get_last_final_len: i64 = 0;
+
+// HTTP/HTTPS POST into an explicit caller buffer without modifying wg_buf
+pub fn wg_post_into(url: i64, ulen: i64, body: i64, blen: i64, ctype: i64, ctlen: i64, buf: i64, max: i64) -> i64 {
+    var save_buf: i64 = wg_buf;
+    var save_cap: i64 = wg_cap;
+    var save_len: i64 = wg_len;
+    var save_final_len: i64 = wg_final_len;
+    var save_post: i64 = wg_post_on;
+    if wg_buf == 0 {
+        if wg_alloc() != 0 {
+            wg_why = 1;
+            return -1;
+        }
+    }
+    wg_buf = buf;
+    wg_cap = max;
+    wg_post_on = 1;
+    wg_post_body = body;
+    wg_post_blen = blen;
+    wg_post_ct = ctype;
+    wg_post_ctlen = ctlen;
+    var r: i64 = wg_fetch_inner(url, ulen, 0);
+    var got: i64 = wg_len;
+    var st: i64 = wg_status;
+    var why: i64 = wg_why;
+    var final_len: i64 = wg_final_len;
+    wg_buf = save_buf;
+    wg_cap = save_cap;
+    wg_len = save_len;
+    wg_final_len = save_final_len;
+    wg_post_on = save_post;
+    wg_get_last_status = st;
+    wg_get_last_len = got;
+    wg_get_last_why = why;
+    wg_get_last_final_len = final_len;
+    return r;
+}
 
 // Why nothing came, said in a line for the browser's screen
 pub fn wg_why_text(out: i64) -> i64 {

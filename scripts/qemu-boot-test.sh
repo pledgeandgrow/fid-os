@@ -220,6 +220,11 @@ for k in "${KERNELS[@]}"; do
       echo "FAIL $k: build"; grep -v '^\[' "build/$src.build.log" | head -20 | sed 's/^/    /'
       badsrc="$badsrc$src "; fail=$((fail + 1)); continue
     fi
+    # The kernel's image fits where it goes (scripts/kernel-size.sh)
+    if [ "$src" = shell ]; then
+      out=$(bash scripts/kernel-size.sh "$bin" 2>&1) || { echo "FAIL $k: $out"; badsrc="$badsrc$src "; fail=$((fail + 1)); continue; }
+      echo "$out"
+    fi
     built="$built$src "
     echo "built    $src: $(wc -c < "$bin") bytes -> $bin"
   fi

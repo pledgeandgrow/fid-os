@@ -23,6 +23,7 @@ use layout;
 use perm with { PhysMem };
 use console;
 use vm;
+use aesgcm;
 use ata;
 use nvme;
 use ahci;
@@ -36,6 +37,7 @@ pub const BLK_NVME: i64 = 2;
 pub const BLK_USB: i64 = 3;
 pub const BLK_SATA: i64 = 4;
 pub const BLK_RAM: i64 = 5;         // a copy in the machine's memory (amnesia.fd makes one)
+pub const BLK_CRYPT: i64 = 6;       // AES-XTS-PLAIN64 encrypted block device (luks.fd / toram crypt)
 
 // Of a disk's 256 bytes: [0] kind, [8] unit (which one of its kind),
 // [16] blocks, [24] whether it can be written (1) — then its name (32
@@ -71,6 +73,7 @@ pub fn blk_read(disk: i64, lba: i64, buf: i64) -> i64 {
     var kind: i64 = p_mem_read64(d);
     var unit: i64 = p_mem_read64(d + 8);
     if kind == BLK_RAM { return b_ram_read(d, lba, buf); }
+    if kind == BLK_CRYPT { return b_crypt_read(d, lba, buf); }
     if kind == BLK_ATA { return ata_read_sector(lba, buf); }
     if kind == BLK_NVME { return nvme_read_block(lba, buf); }
     if kind == BLK_USB { return usb_storage_read(unit, lba, buf); }
@@ -86,6 +89,7 @@ pub fn blk_read_many(disk: i64, lba: i64, count: i64, buf: i64) -> i64 {
     var kind: i64 = p_mem_read64(d);
     var unit: i64 = p_mem_read64(d + 8);
     if kind == BLK_RAM { return b_ram_read_many(d, lba, count, buf); }
+    if kind == BLK_CRYPT { return b_crypt_read_many(d, lba, count, buf); }
     // The drivers that cannot do several at once are asked once a block
     if kind == BLK_NVME { return nvme_read_many(lba, count, buf); }
     if kind == BLK_ATA {
@@ -116,6 +120,7 @@ pub fn blk_write(disk: i64, lba: i64, buf: i64) -> i64 {
     var unit: i64 = p_mem_read64(d + 8);
     if p_mem_read64(d + 24) != 1 { return -1; }
     if kind == BLK_RAM { return b_ram_write(d, lba, buf); }
+    if kind == BLK_CRYPT { return b_crypt_write(d, lba, buf); }
     if kind == BLK_ATA { return ata_write_sector(lba, buf); }
     if kind == BLK_NVME { return nvme_write_block(lba, buf); }
     if kind == BLK_USB { return usb_storage_write(unit, lba, buf); }
@@ -132,6 +137,7 @@ pub fn blk_write_many(disk: i64, lba: i64, count: i64, buf: i64) -> i64 {
     var kind: i64 = p_mem_read64(d);
     var unit: i64 = p_mem_read64(d + 8);
     if kind == BLK_RAM { return b_ram_write_many(d, lba, count, buf); }
+    if kind == BLK_CRYPT { return b_crypt_write_many(d, lba, count, buf); }
     if kind == BLK_USB {
         var done: i64 = 0;
         while done < count {
@@ -200,6 +206,7 @@ pub fn blk_detach(disk: i64) -> void {
     if disk < 0 || disk >= b_disks { return; }
     if b_mounted == disk { blk_unmount(); }
     if p_mem_read64(b_disk(disk)) == BLK_RAM { blk_ram_free(b_disk(disk)); }
+    if p_mem_read64(b_disk(disk)) == BLK_CRYPT { blk_crypt_free(b_disk(disk)); }
     var i: i64 = 0;
     while i < 256 {
         p_mem_write8(b_disk(disk) + i, 0);
@@ -216,6 +223,7 @@ fn b_kind_name(kind: i64) -> i64 {
     if kind == BLK_NVME { return "nvme" as i64; }
     if kind == BLK_USB { return "usb" as i64; }
     if kind == BLK_RAM { return "ram" as i64; }
+    if kind == BLK_CRYPT { return "crypt" as i64; }
     return "sata" as i64;
 }
 
@@ -639,6 +647,173 @@ pub fn blk_ram_copy(ram: i64, disk: i64, lba: i64, count: i64) -> i64 {
     }
     if bad != 0 { return -1; }
     return done;
+}
+
+// ─── AES-XTS-PLAIN64 encrypted block devices (LUKS1 / toram crypt) ───────
+// Descriptor page layout (4096 B, stored in d+8):
+//   [0]        backing disk number
+//   [8]        backing start LBA (payload offset)
+//   [16]       AES rounds nr (10 for AES-128-XTS, 14 for AES-256-XTS)
+//   [24]       key_bytes (32 or 64)
+//   [32..271]  K1 expanded round keys (240 B)
+//   [288..527] K2 expanded round keys (240 B)
+//   [544..1055] 512 B bounce buffer for writes
+
+// IEEE P1619 AES-XTS-PLAIN64 on one 512-byte sector (src may alias dst).
+// encrypt: 1 = encrypt, 0 = decrypt. Uses b_scratch + 2048 for tweak/tmp.
+pub fn blk_xts_sector(rk1: i64, rk2: i64, nr: i64, iv_sec: i64, src: i64, dst: i64, encrypt: i64) -> void {
+    if b_pages() != 0 { return; }
+    var tw: i64 = b_scratch + 2048;
+    var tmp: i64 = b_scratch + 2064;
+    var i: i64 = 0;
+    while i < 8 {
+        p_mem_write8(tw + i, (iv_sec >> (i * 8)) & 0xFF);
+        i = i + 1;
+    }
+    while i < 16 {
+        p_mem_write8(tw + i, 0);
+        i = i + 1;
+    }
+    ag_encrypt_nr(rk2, nr, tw, tw);
+    var blk: i64 = 0;
+    while blk < 32 {
+        var off: i64 = blk * 16;
+        i = 0;
+        while i < 16 {
+            p_mem_write8(tmp + i, p_mem_read8(src + off + i) ^ p_mem_read8(tw + i));
+            i = i + 1;
+        }
+        if encrypt == 1 {
+            ag_encrypt_nr(rk1, nr, tmp, tmp);
+        } else {
+            ag_decrypt_nr(rk1, nr, tmp, tmp);
+        }
+        i = 0;
+        while i < 16 {
+            p_mem_write8(dst + off + i, p_mem_read8(tmp + i) ^ p_mem_read8(tw + i));
+            i = i + 1;
+        }
+        // T = T * x in GF(2^128) (polynomial x^128 + x^7 + x^2 + x + 1 -> 0x87)
+        var carry: i64 = (p_mem_read8(tw + 15) >> 7) & 1;
+        var b: i64 = 15;
+        while b >= 1 {
+            p_mem_write8(tw + b, ((p_mem_read8(tw + b) << 1) | (p_mem_read8(tw + b - 1) >> 7)) & 0xFF);
+            b = b - 1;
+        }
+        p_mem_write8(tw, (p_mem_read8(tw) << 1) & 0xFF);
+        if carry == 1 { p_mem_write8(tw, p_mem_read8(tw) ^ 0x87); }
+        blk = blk + 1;
+    }
+}
+
+fn b_crypt_read(d: i64, lba: i64, buf: i64) -> i64 {
+    if lba < 0 || lba >= p_mem_read64(d + 16) { return -1; }
+    var desc: i64 = p_mem_read64(d + 8);
+    if desc == 0 { return -1; }
+    var back: i64 = p_mem_read64(desc);
+    var base: i64 = p_mem_read64(desc + 8);
+    var nr: i64 = p_mem_read64(desc + 16);
+    if blk_read(back, base + lba, buf) != 0 { return -1; }
+    blk_xts_sector(desc + 32, desc + 288, nr, lba, buf, buf, 0);
+    return 0;
+}
+
+fn b_crypt_read_many(d: i64, lba: i64, count: i64, buf: i64) -> i64 {
+    var i: i64 = 0;
+    while i < count {
+        if b_crypt_read(d, lba + i, buf + i * 512) != 0 { return i; }
+        i = i + 1;
+    }
+    return count;
+}
+
+fn b_crypt_write(d: i64, lba: i64, buf: i64) -> i64 {
+    if lba < 0 || lba >= p_mem_read64(d + 16) { return -1; }
+    var desc: i64 = p_mem_read64(d + 8);
+    if desc == 0 { return -1; }
+    var back: i64 = p_mem_read64(desc);
+    var base: i64 = p_mem_read64(desc + 8);
+    var nr: i64 = p_mem_read64(desc + 16);
+    var bounce: i64 = desc + 544;
+    blk_xts_sector(desc + 32, desc + 288, nr, lba, buf, bounce, 1);
+    var r: i64 = blk_write(back, base + lba, bounce);
+    var z: i64 = 0;
+    while z < 512 { p_mem_write8(bounce + z, 0); z = z + 1; }
+    return r;
+}
+
+fn b_crypt_write_many(d: i64, lba: i64, count: i64, buf: i64) -> i64 {
+    var i: i64 = 0;
+    while i < count {
+        if b_crypt_write(d, lba + i, buf + i * 512) != 0 { return i; }
+        i = i + 1;
+    }
+    return count;
+}
+
+fn blk_crypt_free(d: i64) -> void {
+    var desc: i64 = p_mem_read64(d + 8);
+    if desc == 0 { return; }
+    // Wipe all expanded key material before returning the page to the pool
+    var z: i64 = 0;
+    while z < 4096 { p_mem_write8(desc + z, 0); z = z + 1; }
+    vm_free_page(desc);
+}
+
+// Attach an AES-XTS-PLAIN64 encrypted block device mapped over `back` starting at
+// `base_lba` for `blocks` sectors. key_bytes must be 32 (AES-128-XTS) or 64 (AES-256-XTS).
+// Returns the new disk number (named "crypt<n>"), or -1.
+pub fn blk_attach_crypt(back: i64, base_lba: i64, blocks: i64, key: i64, key_bytes: i64, writable: i64) -> i64 {
+    if b_pages() != 0 { return -1; }
+    if back < 0 || back >= b_disks || blocks < 8 { return -1; }
+    if key_bytes != 32 && key_bytes != 64 { return -1; }
+    var n: i64 = 0;
+    while n < b_disks && p_mem_read64(b_disk(n)) != 0 { n = n + 1; }
+    if n >= BLK_MAX { return -1; }
+    var desc: i64 = vm_alloc_page();
+    if desc == 0 { return -1; }
+    var z: i64 = 0;
+    while z < 4096 { p_mem_write8(desc + z, 0); z = z + 1; }
+    var nr: i64 = 10;
+    if key_bytes == 64 {
+        nr = 14;
+        ag_expand256(key, desc + 32);
+        ag_expand256(key + 32, desc + 288);
+    } else {
+        ag_expand(key, desc + 32);
+        ag_expand(key + 16, desc + 288);
+    }
+    p_mem_write64(desc, back);
+    p_mem_write64(desc + 8, base_lba);
+    p_mem_write64(desc + 16, nr);
+    p_mem_write64(desc + 24, key_bytes);
+    if n >= b_disks { b_disks = n + 1; }
+    var d: i64 = b_disk(n);
+    p_mem_write64(d, BLK_CRYPT);
+    p_mem_write64(d + 8, desc);
+    p_mem_write64(d + 16, blocks);
+    p_mem_write64(d + 24, writable);
+    b_text(d + 32, b_kind_name(BLK_CRYPT));
+    var i: i64 = 0;
+    while p_mem_read8(d + 32 + i) != 0 { i = i + 1; }
+    p_mem_write8(d + 32 + i, 48 + n);
+    p_mem_write8(d + 32 + i + 1, 0);
+    b_scan(n);
+    return n;
+}
+
+pub fn blk_crypt_backing(disk: i64) -> i64 {
+    if disk < 0 || disk >= b_disks || p_mem_read64(b_disk(disk)) != BLK_CRYPT { return -1; }
+    var desc: i64 = p_mem_read64(b_disk(disk) + 8);
+    if desc == 0 { return -1; }
+    return p_mem_read64(desc);
+}
+
+pub fn blk_crypt_keybits(disk: i64) -> i64 {
+    if disk < 0 || disk >= b_disks || p_mem_read64(b_disk(disk)) != BLK_CRYPT { return 0; }
+    var desc: i64 = p_mem_read64(b_disk(disk) + 8);
+    if desc == 0 { return 0; }
+    return p_mem_read64(desc + 24) * 8;
 }
 
 // ─── Mounting ────────────────────────────────────────────────────────────

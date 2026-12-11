@@ -1,0 +1,556 @@
+// kernel/kv.fd — the driver interface: the calls a driver makes on the kernel,
+// and the calls the kernel makes on a network card's driver
+//
+// A driver does not reach into the kernel's memory. It asks, and is given:
+//
+//   kv_puts(s)                a line of text (ended by a zero byte)
+//   kv_putc(c)                a character
+//   kv_hex(v)                 a number in hexadecimal; kv_hex8(v): two digits
+//   kv_dec(v)                 a number in decimal
+//   kv_wait_ms(ms)            a delay; kv_wait_begin(ms) a deadline, and
+//                             kv_wait_step(deadline) 1 once it has passed
+//   kv_dev_find(drv)          the device the table bound to the driver `drv`
+//                             (devtab.fd): its bus, slot and function packed
+//                             (bus << 16 | slot << 8 | function), or -1
+//   kv_cfg_read(bdf, off)     a long word of the device's PCI space (off 0:
+//   kv_cfg_write(bdf, off, v) vendor and device, 4: the command, 0x10: BAR 0)
+//   kv_bar_addr(bdf, n)       where BAR n is: a port, or an address in memory
+//   kv_bar_is_io(bdf, n)      1: BAR n is a window of ports
+//   kv_bar_size(bdf, n)       how many bytes BAR n is (0 none, -1: 4 GB or more)
+//   kv_bar_map(bdf, n)        a BAR in memory, mapped with its cache off: its
+//                             address, or 0
+//   kv_cmd_set(bdf, bits)     bits of the command register set (and read back)
+//   kv_cmd_clr(bdf, bits)     the same, cleared: the register as it is
+//   kv_irq(bdf)               the interrupt line the firmware gave it, or -1
+//   kv_intr_enable(bdf, vec)  its interrupt routed (intr.fd): how it comes, or -1
+//   kv_dma_alloc(bytes)       memory the device may write: zeroed, next to
+//   kv_dma_free(at, bytes)    each other, below 4 GB. Its address, or 0
+//   kv_mac_give(mac)          the card's address (6 bytes): the stack's own
+//
+// A driver built into the kernel calls these as they are. A driver loaded
+// from a file (devload.fd) cannot: it is given their addresses in a table,
+// kv_table(), and drivers/kv.fd makes them into functions again. The slot
+// numbers are written in both files and must stay the same; a driver file
+// names the version of the table it was built against (KV_VERSION), and the
+// loader refuses another.
+//
+// The other way, for a network card. Its driver gives its calls to the kernel
+// (kv_nic_begin, kv_nic_op, kv_nic_end), and the stack (net.fd) reaches the
+// card through them only (kv_nic_start, kv_nic_send, ...). A call is given as
+// the address of the driver's function. That is also how a driver file makes
+// the calls above: through an address. A call through an address carries its
+// first argument in another register than a plain call does, so both sides
+// put one empty argument in front; and no call of this interface has more
+// than three arguments (four for the card's), because more were never tried.
+//
+// What is not here: a driver as a program of its own, with access to its
+// device alone. A program cannot be given a device's ports and memory, nor be
+// talked to by messages, yet. A driver linked into the kernel or loaded into
+// it is the kernel: its fault is the machine's.
+
+module kv;
+
+use layout;
+use console;
+use pci;
+use wait;
+use intr;
+use vm;
+use devtab;
+
+// ─── The table, for a driver file ─────────────────────────────────────────
+
+// The table: 32 slots of 8 bytes at LM_DEVIF. Slot 0 holds the version of the
+// interface; each other slot the address of a call
+pub const KV_VERSION: i64 = 1;
+pub const KV_TABLE: i64 = LM_DEVIF;
+pub const KV_SLOTS: i64 = 32;
+
+pub const KV_S_VERSION: i64 = 0;
+pub const KV_S_PUTS: i64 = 1;
+pub const KV_S_PUTC: i64 = 2;
+pub const KV_S_HEX: i64 = 3;
+pub const KV_S_HEX8: i64 = 4;
+pub const KV_S_DEC: i64 = 5;
+pub const KV_S_WAIT_MS: i64 = 6;
+pub const KV_S_WAIT_BEGIN: i64 = 7;
+pub const KV_S_WAIT_STEP: i64 = 8;
+pub const KV_S_CFG_READ: i64 = 9;
+pub const KV_S_CFG_WRITE: i64 = 10;
+pub const KV_S_DEV_FIND: i64 = 11;
+pub const KV_S_BAR_ADDR: i64 = 12;
+pub const KV_S_BAR_IS_IO: i64 = 13;
+pub const KV_S_BAR_SIZE: i64 = 14;
+pub const KV_S_BAR_MAP: i64 = 15;
+pub const KV_S_CMD_SET: i64 = 16;
+pub const KV_S_CMD_CLR: i64 = 17;
+pub const KV_S_IRQ: i64 = 18;
+pub const KV_S_INTR_ENABLE: i64 = 19;
+pub const KV_S_DMA_ALLOC: i64 = 20;
+pub const KV_S_DMA_FREE: i64 = 21;
+pub const KV_S_NIC_BEGIN: i64 = 22;
+pub const KV_S_NIC_OP: i64 = 23;
+pub const KV_S_NIC_END: i64 = 24;
+pub const KV_S_MAC_GIVE: i64 = 25;
+pub const KV_S_LAST: i64 = 25;
+
+// The driver's numbers a driver file knows. devtab.fd has them too: a driver
+// file cannot read that module, so they are written twice, the same
+pub const KV_DRV_RTL8139: i64 = 3;
+
+fn kv_slot(n: i64, code: i64) -> void {
+    p_mem_write64(KV_TABLE + n * 8, code);
+}
+
+var kv_built: i64 = 0;
+
+// The table, made once. It is passed to a driver file's entry
+pub fn kv_table() -> i64 {
+    if kv_built == 0 {
+        p_mem_write64(KV_TABLE, KV_VERSION);
+        kv_slot(KV_S_PUTS, p_mem_read64(kv_puts as i64));
+        kv_slot(KV_S_PUTC, p_mem_read64(kv_putc as i64));
+        kv_slot(KV_S_HEX, p_mem_read64(kv_hex as i64));
+        kv_slot(KV_S_HEX8, p_mem_read64(kv_hex8 as i64));
+        kv_slot(KV_S_DEC, p_mem_read64(kv_dec as i64));
+        kv_slot(KV_S_WAIT_MS, p_mem_read64(kv_wait_ms as i64));
+        kv_slot(KV_S_WAIT_BEGIN, p_mem_read64(kv_wait_begin as i64));
+        kv_slot(KV_S_WAIT_STEP, p_mem_read64(kv_wait_step as i64));
+        kv_slot(KV_S_CFG_READ, p_mem_read64(kv_cfg_read as i64));
+        kv_slot(KV_S_CFG_WRITE, p_mem_read64(kv_cfg_write as i64));
+        kv_slot(KV_S_DEV_FIND, p_mem_read64(kv_dev_find as i64));
+        kv_slot(KV_S_BAR_ADDR, p_mem_read64(kv_bar_addr as i64));
+        kv_slot(KV_S_BAR_IS_IO, p_mem_read64(kv_bar_is_io as i64));
+        kv_slot(KV_S_BAR_SIZE, p_mem_read64(kv_bar_size as i64));
+        kv_slot(KV_S_BAR_MAP, p_mem_read64(kv_bar_map as i64));
+        kv_slot(KV_S_CMD_SET, p_mem_read64(kv_cmd_set as i64));
+        kv_slot(KV_S_CMD_CLR, p_mem_read64(kv_cmd_clr as i64));
+        kv_slot(KV_S_IRQ, p_mem_read64(kv_irq as i64));
+        kv_slot(KV_S_INTR_ENABLE, p_mem_read64(kv_intr_enable as i64));
+        kv_slot(KV_S_DMA_ALLOC, p_mem_read64(kv_dma_alloc as i64));
+        kv_slot(KV_S_DMA_FREE, p_mem_read64(kv_dma_free as i64));
+        kv_slot(KV_S_NIC_BEGIN, p_mem_read64(kv_nic_begin as i64));
+        kv_slot(KV_S_NIC_OP, p_mem_read64(kv_nic_op as i64));
+        kv_slot(KV_S_NIC_END, p_mem_read64(kv_nic_end as i64));
+        kv_slot(KV_S_MAC_GIVE, p_mem_read64(kv_mac_give as i64));
+        kv_built = 1;
+    }
+    return KV_TABLE;
+}
+
+// ─── Text and time ────────────────────────────────────────────────────────
+
+pub fn kv_puts(s: str) -> void {
+    var a: i64 = s as i64;
+    var i: i64 = 0;
+    while p_mem_read8(a + i) != 0 {
+        con_putc(p_mem_read8(a + i));
+        i = i + 1;
+    }
+}
+
+pub fn kv_putc(c: i64) -> void { con_putc(c); }
+pub fn kv_hex(v: i64) -> void { print_hex(v); }
+pub fn kv_hex8(v: i64) -> void { print_hex8(v); }
+pub fn kv_dec(v: i64) -> void { print_dec(v); }
+pub fn kv_wait_ms(ms: i64) -> void { wait_ms(ms); }
+
+pub fn kv_wait_begin(ms: i64) -> i64 {
+    return wait_begin(ms);
+}
+
+pub fn kv_wait_step(deadline: i64) -> i64 {
+    return wait_step(deadline);
+}
+
+// ─── The device on the PCI bus ────────────────────────────────────────────
+
+pub fn kv_dev_find(drv: i64) -> i64 {
+    return dvt_find_driver(drv);
+}
+
+pub fn kv_cfg_read(bdf: i64, off: i64) -> i64 {
+    return pci_config_read((bdf >> 16) & 0xFF, (bdf >> 8) & 0xFF, bdf & 0xFF, off);
+}
+
+pub fn kv_cfg_write(bdf: i64, off: i64, value: i64) -> void {
+    pci_config_write((bdf >> 16) & 0xFF, (bdf >> 8) & 0xFF, bdf & 0xFF, off, value);
+}
+
+fn kv_bar_raw(bdf: i64, n: i64) -> i64 {
+    if n < 0 || n > 5 { return 0; }
+    return kv_cfg_read(bdf, 0x10 + n * 4);
+}
+
+pub fn kv_bar_is_io(bdf: i64, n: i64) -> i64 {
+    return kv_bar_raw(bdf, n) & 1;
+}
+
+// Where BAR n is: the base of its ports, or its address in memory (64 bits
+// when it is that wide). 0: there is none
+pub fn kv_bar_addr(bdf: i64, n: i64) -> i64 {
+    var raw: i64 = kv_bar_raw(bdf, n);
+    if (raw & 1) != 0 { return raw & 0xFFFFFFFC; }
+    var addr: i64 = raw & 0xFFFFFFF0;
+    // Bits 2:1 of a BAR in memory: 0 is 32 bits, 1 is 64 (the next BAR holds
+    // the high word), 2 is below a megabyte
+    if ((raw >> 1) & 3) == 1 && n < 5 {
+        var high: i64 = kv_cfg_read(bdf, 0x14 + n * 4) & 0xFFFFFFFF;
+        if high != 0 { return -1; }
+    }
+    return addr;
+}
+
+// How many bytes BAR n is (a power of two). Found by writing all ones into it
+// and reading what it keeps, then putting back what was there: the device
+// must be still while this is done. 0: none; -1: 4 GB or more, or none to say
+pub fn kv_bar_size(bdf: i64, n: i64) -> i64 {
+    var reg: i64 = 0x10 + n * 4;
+    var raw: i64 = kv_bar_raw(bdf, n);
+    if raw == 0 { return 0; }
+    var wide: i64 = 0;
+    var keep: i64 = 0xFFFFFFF0;
+    if (raw & 1) != 0 { keep = 0xFFFFFFFC; }
+    if (raw & 1) == 0 && ((raw >> 1) & 3) == 1 && n < 5 { wide = 1; }
+    var raw2: i64 = 0;
+    if wide == 1 { raw2 = kv_cfg_read(bdf, reg + 4); }
+    kv_cfg_write(bdf, reg, -1);
+    if wide == 1 { kv_cfg_write(bdf, reg + 4, -1); }
+    var low: i64 = kv_cfg_read(bdf, reg) & keep;
+    var high: i64 = 0;
+    if wide == 1 { high = kv_cfg_read(bdf, reg + 4) & 0xFFFFFFFF; }
+    kv_cfg_write(bdf, reg, raw);
+    if wide == 1 { kv_cfg_write(bdf, reg + 4, raw2); }
+    if low == 0 { return 0; }
+    if high != 0 { return -1; }
+    return 0 - low;
+}
+
+// A BAR in memory, mapped at its own address with its cache off, in pages of
+// 2 MB: its address, or 0 (it is a window of ports, or it will not map)
+pub fn kv_bar_map(bdf: i64, n: i64) -> i64 {
+    if kv_bar_is_io(bdf, n) != 0 { return 0; }
+    var addr: i64 = kv_bar_addr(bdf, n);
+    if addr <= 0 { return 0; }
+    var size: i64 = kv_bar_size(bdf, n);
+    if size < 0 { return 0; }
+    if size == 0 { size = 0x1000; }
+    var at: i64 = addr - (addr & 0x1FFFFF);
+    while at < addr + size {
+        if vm_map(at, at, PTE_PCD) != 0 { return 0; }
+        at = at + 0x200000;
+    }
+    return addr;
+}
+
+// Bits of the command register set, and read back: the register as it is
+pub fn kv_cmd_set(bdf: i64, bits: i64) -> i64 {
+    var command: i64 = kv_cfg_read(bdf, 4);
+    kv_cfg_write(bdf, 4, command | bits);
+    return kv_cfg_read(bdf, 4) & 0xFFFF;
+}
+
+pub fn kv_cmd_clr(bdf: i64, bits: i64) -> i64 {
+    var command: i64 = kv_cfg_read(bdf, 4);
+    kv_cfg_write(bdf, 4, command & (0xFFFF ^ (bits & 0xFFFF)));
+    return kv_cfg_read(bdf, 4) & 0xFFFF;
+}
+
+// The interrupt line the firmware left the device (the byte at 0x3C), or -1:
+// 255, which says that it left none (the I/O APIC routes it by its own table)
+pub fn kv_irq(bdf: i64) -> i64 {
+    var line: i64 = (kv_cfg_read(bdf, 0x3C) >> 8) & 0xFF;
+    if line == 0xFF { return -1; }
+    return line;
+}
+
+pub fn kv_intr_enable(bdf: i64, vector: i64) -> i64 {
+    return intr_device_enable((bdf >> 16) & 0xFF, (bdf >> 8) & 0xFF, bdf & 0xFF, vector);
+}
+
+// ─── Memory for the device ────────────────────────────────────────────────
+
+// `bytes` of the page pool, zeroed and next to each other, below 4 GB (the
+// kernel's tables map the first 4 GB at their own addresses, and a card
+// addresses 32 bits): the address of the first, or 0. Given back with
+// kv_dma_free once the card is stopped
+pub fn kv_dma_alloc(bytes: i64) -> i64 {
+    if bytes <= 0 || bytes > 0x200000 { return 0; }
+    var pages: i64 = (bytes + 4095) / 4096;
+    var at: i64 = vm_alloc_pages(pages);
+    if at == 0 { return 0; }
+    if at >= 0x100000000 {
+        kv_dma_free(at, pages * 4096);
+        return 0;
+    }
+    return at;
+}
+
+pub fn kv_dma_free(at: i64, bytes: i64) -> void {
+    if at == 0 || bytes <= 0 { return; }
+    var pages: i64 = (bytes + 4095) / 4096;
+    var i: i64 = 0;
+    while i < pages {
+        vm_free_page(at + i * 4096);
+        i = i + 1;
+    }
+}
+
+// The card's address (6 bytes) made the stack's own: what frames are given
+// as their source
+pub fn kv_mac_give(mac: i64) -> void {
+    var i: i64 = 0;
+    while i < 6 {
+        p_mem_write8(LM_NET_MAC + i, p_mem_read8(mac + i));
+        i = i + 1;
+    }
+}
+
+// ─── A network card's driver ──────────────────────────────────────────────
+
+// The calls a card's driver gives, by number. Each takes nothing; each
+// returns what is said, or -1
+pub const KV_OP_START: i64 = 1;      // start the card for the stack
+pub const KV_OP_SEND: i64 = 2;       // (to, the type, the data, its length): the frame's length
+pub const KV_OP_POLL: i64 = 3;       // 0: a frame is waiting (the next two say which)
+pub const KV_OP_RX_BUF: i64 = 4;     // where the frame waiting is
+pub const KV_OP_RX_LEN: i64 = 5;     // how long it is
+pub const KV_OP_IRQ: i64 = 6;        // the interrupt let through: how it comes
+pub const KV_OP_ACK: i64 = 7;        // the interrupt taken (0)
+pub const KV_OP_SET_MAC: i64 = 8;    // (the six bytes) the address changed
+pub const KV_OP_STOP: i64 = 9;       // the kill-switch: stopped (0)
+pub const KV_OP_RESUME: i64 = 10;    // and started again (0)
+pub const KV_OP_STATUS: i64 = 11;    // the card's state, in text (0)
+pub const KV_OP_LAST: i64 = 11;
+
+// The stack needs the first five; the rest are asked for, and a driver that
+// gave none is answered -1 (or nothing done)
+const KV_NEED: i64 = 2 | 4 | 8 | 16 | 32;
+
+var kv_ready: i64 = 0;         // a driver is registered
+var kv_attached: i64 = 0;      // the stack started the card through it
+var kv_drv: i64 = 0;           // the driver's number, while it gives its calls
+var kv_from_file: i64 = 0;     // and whether a file gave it
+var kv_gave: i64 = 0;          // which calls were given (a bit per number)
+
+// The driver's name, and whose call it is
+const KV_CARD: i64 = LM_DEVIF + 0x100;   // 24 bytes: the name
+const KV_NAME_MAX: i64 = 23;
+
+// What a call the driver did not give does
+fn kv_none(a: i64) -> i64 { return -1; }
+fn kv_none2(a: i64, b: i64) -> i64 { return -1; }
+fn kv_none5(a: i64, b: i64, c: i64, d: i64, e: i64) -> i64 { return -1; }
+fn kv_quiet(a: i64) -> i64 { return 0; }
+
+// The driver's calls. Each is kept as a function value, made once from the
+// address the driver gave: a value made from an address takes memory from the
+// compiler each time it is made, which is why none is made per call
+var kv_f_start: fn(i64) -> i64 = kv_none;
+var kv_f_send: fn(i64, i64, i64, i64, i64) -> i64 = kv_none5;
+var kv_f_poll: fn(i64) -> i64 = kv_none;
+var kv_f_rx_buf: fn(i64) -> i64 = kv_none;
+var kv_f_rx_len: fn(i64) -> i64 = kv_none;
+var kv_f_irq: fn(i64) -> i64 = kv_none;
+var kv_f_ack: fn(i64) -> i64 = kv_quiet;
+var kv_f_mac: fn(i64, i64) -> i64 = kv_none2;
+var kv_f_stop: fn(i64) -> i64 = kv_quiet;
+var kv_f_resume: fn(i64) -> i64 = kv_quiet;
+var kv_f_status: fn(i64) -> i64 = kv_quiet;
+
+// A function value kept in a variable of the module cannot be called where it
+// stands: it is handed out by a function, and called there
+fn kv_g_start() -> fn(i64) -> i64 { return kv_f_start; }
+fn kv_g_send() -> fn(i64, i64, i64, i64, i64) -> i64 { return kv_f_send; }
+fn kv_g_poll() -> fn(i64) -> i64 { return kv_f_poll; }
+fn kv_g_rx_buf() -> fn(i64) -> i64 { return kv_f_rx_buf; }
+fn kv_g_rx_len() -> fn(i64) -> i64 { return kv_f_rx_len; }
+fn kv_g_irq() -> fn(i64) -> i64 { return kv_f_irq; }
+fn kv_g_ack() -> fn(i64) -> i64 { return kv_f_ack; }
+fn kv_g_mac() -> fn(i64, i64) -> i64 { return kv_f_mac; }
+fn kv_g_stop() -> fn(i64) -> i64 { return kv_f_stop; }
+fn kv_g_resume() -> fn(i64) -> i64 { return kv_f_resume; }
+fn kv_g_status() -> fn(i64) -> i64 { return kv_f_status; }
+
+// Is the driver's call registered: 1 or 0
+pub fn kv_nic_here() -> i64 {
+    return kv_ready;
+}
+
+// Is the stack sending through the card: 1 or 0
+pub fn kv_nic_in_use() -> i64 {
+    return kv_attached;
+}
+
+// The driver's name
+pub fn kv_nic_name() -> i64 {
+    return KV_CARD;
+}
+
+// A card's driver gives its calls. kv_nic_begin first: 0, or -2 when the
+// stack already sends through a card (nothing is changed: a driver cannot be
+// taken from under the card it drives). Then kv_nic_op for each call: its
+// number and the address of the driver's function. Then kv_nic_end: 0 when
+// the card can be driven, -1 when a call the stack needs was not given
+pub fn kv_nic_begin(drv: i64, name: i64, from_file: i64) -> i64 {
+    if kv_attached == 1 { return -2; }
+    kv_ready = 0;
+    kv_drv = drv;
+    kv_from_file = from_file;
+    kv_gave = 0;
+    var i: i64 = 0;
+    while i < KV_NAME_MAX && p_mem_read8(name + i) != 0 {
+        p_mem_write8(KV_CARD + i, p_mem_read8(name + i));
+        i = i + 1;
+    }
+    p_mem_write8(KV_CARD + i, 0);
+    kv_f_start = kv_none;
+    kv_f_send = kv_none5;
+    kv_f_poll = kv_none;
+    kv_f_rx_buf = kv_none;
+    kv_f_rx_len = kv_none;
+    kv_f_irq = kv_none;
+    kv_f_ack = kv_quiet;
+    kv_f_mac = kv_none2;
+    kv_f_stop = kv_quiet;
+    kv_f_resume = kv_quiet;
+    kv_f_status = kv_quiet;
+    return 0;
+}
+
+// One call of the driver: `op` (KV_OP_...) is its function at `code`
+pub fn kv_nic_op(op: i64, code: i64) -> i64 {
+    if kv_drv == 0 || kv_ready == 1 { return -1; }
+    if op < 1 || op > KV_OP_LAST { return -1; }
+    // An address this low is no function of a driver (0 above all)
+    if code < 0x1000 { return -1; }
+    unsafe {
+        if op == KV_OP_START { kv_f_start = code as fn(i64) -> i64; }
+        else if op == KV_OP_SEND { kv_f_send = code as fn(i64, i64, i64, i64, i64) -> i64; }
+        else if op == KV_OP_POLL { kv_f_poll = code as fn(i64) -> i64; }
+        else if op == KV_OP_RX_BUF { kv_f_rx_buf = code as fn(i64) -> i64; }
+        else if op == KV_OP_RX_LEN { kv_f_rx_len = code as fn(i64) -> i64; }
+        else if op == KV_OP_IRQ { kv_f_irq = code as fn(i64) -> i64; }
+        else if op == KV_OP_ACK { kv_f_ack = code as fn(i64) -> i64; }
+        else if op == KV_OP_SET_MAC { kv_f_mac = code as fn(i64, i64) -> i64; }
+        else if op == KV_OP_STOP { kv_f_stop = code as fn(i64) -> i64; }
+        else if op == KV_OP_RESUME { kv_f_resume = code as fn(i64) -> i64; }
+        else { kv_f_status = code as fn(i64) -> i64; }
+    }
+    kv_gave = kv_gave | (1 << op);
+    return 0;
+}
+
+pub fn kv_nic_end() -> i64 {
+    if kv_drv == 0 || kv_ready == 1 { return -1; }
+    if (kv_gave & KV_NEED) != KV_NEED {
+        kv_drv = 0;
+        return -1;
+    }
+    // Built in (1), or loaded from a file (2): the device table says which
+    dvt_driver_here(kv_drv, 1 + kv_from_file, KV_CARD);
+    kv_ready = 1;
+    return 0;
+}
+
+// ─── The card, as the stack reaches it ────────────────────────────────────
+
+// Started for the stack: 0, or -1
+pub fn kv_nic_start() -> i64 {
+    if kv_ready == 0 { return -1; }
+    var f: fn(i64) -> i64 = kv_g_start();
+    var r: i64 = f(0);
+    if r == 0 { kv_attached = 1; }
+    return r;
+}
+
+// Send a frame: to `dst_mac` (6 bytes), of type `ethertype`, with `data`
+// (data_len bytes) in it. Its length, or -1
+pub fn kv_nic_send(dst_mac: i64, ethertype: i64, data: i64, data_len: i64) -> i64 {
+    if kv_attached == 0 { return -1; }
+    var f: fn(i64, i64, i64, i64, i64) -> i64 = kv_g_send();
+    return f(0, dst_mac, ethertype, data, data_len);
+}
+
+// 0 if a frame is waiting (then kv_nic_rx_buffer, kv_nic_rx_length bytes of
+// it, until the next call), -1 if there is none
+pub fn kv_nic_poll_rx() -> i64 {
+    if kv_attached == 0 { return -1; }
+    var f: fn(i64) -> i64 = kv_g_poll();
+    return f(0);
+}
+
+pub fn kv_nic_rx_buffer() -> i64 {
+    if kv_attached == 0 { return 0; }
+    var f: fn(i64) -> i64 = kv_g_rx_buf();
+    return f(0);
+}
+
+pub fn kv_nic_rx_length() -> i64 {
+    if kv_attached == 0 { return 0; }
+    var f: fn(i64) -> i64 = kv_g_rx_len();
+    return f(0);
+}
+
+// The interrupt let through: how it comes (intr.fd's way of saying), or -1
+pub fn kv_nic_irq_start() -> i64 {
+    if kv_attached == 0 { return -1; }
+    var f: fn(i64) -> i64 = kv_g_irq();
+    return f(0);
+}
+
+// The interrupt taken
+pub fn kv_nic_ack() -> void {
+    if kv_attached == 0 { return; }
+    var f: fn(i64) -> i64 = kv_g_ack();
+    f(0);
+}
+
+// The card's address changed (six bytes at `mac`): 0, or -1
+pub fn kv_nic_set_mac(mac: i64) -> i64 {
+    if kv_attached == 0 { return -1; }
+    var f: fn(i64, i64) -> i64 = kv_g_mac();
+    return f(0, mac);
+}
+
+// The kill-switch at the card: stopped, and started again
+pub fn kv_nic_stop() -> void {
+    if kv_attached == 0 { return; }
+    var f: fn(i64) -> i64 = kv_g_stop();
+    f(0);
+}
+
+pub fn kv_nic_resume() -> void {
+    if kv_attached == 0 { return; }
+    var f: fn(i64) -> i64 = kv_g_resume();
+    f(0);
+}
+
+// ─── `rtl8139` ────────────────────────────────────────────────────────────
+
+// The card the driver drives, in text: who gives its calls, then what the
+// card says of itself (the line the card's own text begins is kept as it
+// was: the regression reads it)
+pub fn cmd_rtl8139() -> void {
+    con_putc(10);
+    con_puts("The card's driver: ");
+    if kv_ready == 1 {
+        var i: i64 = 0;
+        while p_mem_read8(KV_CARD + i) != 0 {
+            con_putc(p_mem_read8(KV_CARD + i));
+            i = i + 1;
+        }
+        if kv_from_file == 1 {
+            con_puts(", loaded from a file (devload says which)");
+        } else {
+            con_puts(", built in");
+        }
+        con_putc(10);
+        con_puts("Realtek RTL8139C+: ");
+        var f: fn(i64) -> i64 = kv_g_status();
+        f(0);
+    } else {
+        con_puts("none (no driver is built in for this card, and none was loaded: devload)\n");
+        con_puts("Realtek RTL8139C+: no driver\n");
+    }
+}

@@ -16,14 +16,21 @@
  *      draws into the one the firmware left.
  *   4. Read \kernel.bin, the image `fid emit --boot` makes, into memory,
  *      and take its load address and entry point from its Multiboot header.
- *      A loader that is itself signed (for a PC that keeps Secure Boot on)
- *      starts it only if the kernel is signed with the same key: the
- *      signature is after the kernel on the stick (boot/efi/verify.c).
- *   5. Ask, for four seconds, whether a part of the start is to be left out
+ *      It is not started larger than the place it goes (the kernel's image
+ *      ends where its screen's back buffer begins). A loader that is itself
+ *      signed (for a PC that keeps Secure Boot on) starts it only if the
+ *      kernel is signed with the same key: the signature is after the kernel
+ *      on the stick (boot/efi/verify.c).
+ *   5. Ask the firmware what memory it still holds. If any of it lies inside
+ *      the kernel's own memory (the kernel's table of it: kernel/boot.fd,
+ *      written for this program by scripts/kernel-map.py), the kernel is not
+ *      started: on a real machine that can hang it, or break its sleep and
+ *      restart. The menu says where and offers to start anyway (F).
+ *   6. Ask, for four seconds, whether a part of the start is to be left out
  *      this time (a machine that stops while starting is started again with
  *      less of it).
- *   6. Leave the firmware (ExitBootServices): from here the machine is ours.
- *   7. Put the image where it wants to be, write a Multiboot 2 information
+ *   7. Leave the firmware (ExitBootServices): from here the machine is ours.
+ *   8. Put the image where it wants to be, write a Multiboot 2 information
  *      structure holding the framebuffer (the kernel reads it: it is how
  *      GRUB would hand one over) and a block of what was asked and found,
  *      and take the processor down from long mode to plain 32-bit protected
@@ -36,15 +43,16 @@
  */
 #include "efi.h"
 #include "verify.h"
+/* The kernel's own memory, region by region, and where its image ends: from
+ * the kernel's table of it (scripts/kernel-map.py writes this file from
+ * kernel/boot.fd before the loader is compiled) */
+#include "kmap.h"
 
 /* Where the kernel image is loaded (its header says so too; this is the
  * default) and where the information structure is written: a free page of
  * conventional memory (kernel/layout.fd uses nothing from 0x9000 up) */
-#define KERNEL_LOAD_ADDRESS 0x1000000ULL
+#define KERNEL_LOAD_ADDRESS KERNEL_IMAGE_LOAD
 #define MBI_ADDRESS 0x9000ULL
-/* The kernel's own memory, as far as it uses any below its image: the loader
- * warns when the firmware keeps something in it */
-#define KERNEL_LOW_END 0x4000000ULL
 
 /* A block of 64 bytes for the kernel at this address, in the kernel's low
  * memory (nothing of kernel/layout.fd is there): the magic, where the
@@ -67,6 +75,7 @@
 #define OPT_SMALL_DISPLAY 0x020ULL /* a larger display mode: asked for unless this is set */
 #define OPT_NO_MOUSE 0x080ULL   /* the PS/2 mouse */
 #define OPT_TRACE 0x100ULL      /* the kernel says each step of the start on its screen */
+#define OPT_START_ANYWAY 0x200ULL /* the firmware keeps memory inside the kernel's own, and it was asked to start all the same */
 #define OPT_ALL (OPT_NO_SMP | OPT_NO_XHCI | OPT_NO_HDA | OPT_NO_DISKS | OPT_NO_MOUSE)
 
 static efi_system_table_t *st;
@@ -525,50 +534,90 @@ static void choose_display_mode(void)
 static efi_memory_descriptor_t *memory_map;
 static size_t memory_map_size, map_key, descriptor_size, descriptor_version;
 static size_t map_room;           /* what the buffer of the map holds */
+static int kept_count;            /* where the firmware keeps memory inside the kernel's own */
 
-/* What the firmware still holds inside the low 64 MB the kernel uses, and
- * inside what the loader writes itself; said on both outputs */
-static void warn_about_low_memory(void)
+/* The kinds of memory the firmware tells of in its map (its numbering). What
+ * was the loader's and its boot services' is the kernel's once the firmware is
+ * left, as conventional memory is. (Not efi.h's EFI_BOOT_SERVICES_DATA: that
+ * is the kind the loader asks pool memory for, and is 3 there.) */
+#define MAP_LOADER_CODE 1
+#define MAP_LOADER_DATA 2
+#define MAP_BOOT_SERVICES_CODE 3
+#define MAP_BOOT_SERVICES_DATA 4
+
+/* Whether a kind of memory stays the firmware's once it is left (the kernel's
+ * own rule, kernel/boot.fd: everything but conventional memory and what the
+ * loader and the boot services used) */
+static int type_is_kept(uint32_t type)
+{
+    return !(type == EFI_CONVENTIONAL_MEMORY || type == MAP_LOADER_CODE || type == MAP_LOADER_DATA ||
+             type == MAP_BOOT_SERVICES_CODE || type == MAP_BOOT_SERVICES_DATA);
+}
+
+/* Where the firmware keeps memory inside the kernel's own (kernel_regions):
+ * how many places, each one said when `show` is set. What the firmware keeps
+ * it may use at any time (its runtime services, its sleep and restart, what
+ * it keeps from the operating system altogether): inside the kernel's own it
+ * would be written over by the kernel at its start, or the kernel by it. */
+static int kept_inside(int show)
 {
     size_t at;
-    int warnings = 0;
-    for (at = 0; at + descriptor_size <= memory_map_size; at += descriptor_size) {
-        efi_memory_descriptor_t *d = (efi_memory_descriptor_t *)((char *)memory_map + at);
-        uint64_t start = d->physical_start;
-        uint64_t end = start + d->number_of_pages * 4096;
-        if (start >= KERNEL_LOW_END) {
-            continue;
-        }
-        if (d->type == EFI_RUNTIME_SERVICES_CODE || d->type == EFI_RUNTIME_SERVICES_DATA ||
-            d->type == EFI_ACPI_MEMORY_NVS || d->type == EFI_MEMORY_MAPPED_IO) {
-            warnings++;
-            say("Warning: the firmware keeps memory of type ");
-            say(dec(d->type));
-            say(" at ");
-            say(hex(start));
-            say("-");
-            say(hex(end));
-            if (start < 0x70000 && end > 0x9000) {
-                say(", where the loader writes: the kernel may not start\r\n");
-            } else {
-                say(", inside the kernel's low memory\r\n");
+    int r, kept = 0;
+    for (r = 0; r < KERNEL_REGIONS; r++) {
+        for (at = 0; at + descriptor_size <= memory_map_size; at += descriptor_size) {
+            efi_memory_descriptor_t *d = (efi_memory_descriptor_t *)((char *)memory_map + at);
+            uint64_t start = d->physical_start;
+            uint64_t end = start + d->number_of_pages * 4096;
+            if (kernel_regions[r].start < end && kernel_regions[r].end > start && type_is_kept(d->type)) {
+                kept++;
+                if (show) {
+                    say("  the firmware keeps ");
+                    say(hex(start < kernel_regions[r].start ? kernel_regions[r].start : start));
+                    say("-");
+                    say(hex(end > kernel_regions[r].end ? kernel_regions[r].end : end));
+                    say(" (of kind ");
+                    say(dec(d->type));
+                    say("): inside the ");
+                    say(kernel_regions[r].name);
+                    say("\r\n");
+                }
             }
         }
     }
-    if (warnings == 0) {
-        serial("The kernel's low memory is free.\r\n");
-    }
+    return kept;
 }
 
-/* Say what the map holds, while the firmware's screen is still there: the
- * firmware still holds inside the kernel's low memory, and (on the serial
- * port) every entry. Said before the map that matters is taken: a line on
- * the screen changes the map. */
+/* The firmware's memory map as it is now, into a buffer of the firmware's:
+ * how big it is, then room for 8 KB more (it grows as the firmware works),
+ * then the map itself */
+static efi_status_t take_map(void)
+{
+    efi_status_t status;
+    map_room = 0;
+    ((efi_status_t (*)(size_t *, void *, size_t *, size_t *, size_t *))bs[BS_GET_MEMORY_MAP])(
+        &map_room, NULL, &map_key, &descriptor_size, &descriptor_version);
+    if (map_room == 0) {
+        return EFI_LOAD_ERROR;
+    }
+    map_room += 8192;
+    status = ((efi_status_t (*)(uint32_t, size_t, void **))bs[BS_ALLOCATE_POOL])(
+        EFI_BOOT_SERVICES_DATA, map_room, (void **)&memory_map);
+    if (status != EFI_SUCCESS) {
+        memory_map = NULL;
+        return status;
+    }
+    memory_map_size = map_room;
+    return ((efi_status_t (*)(size_t *, void *, size_t *, size_t *, size_t *))bs[BS_GET_MEMORY_MAP])(
+        &memory_map_size, memory_map, &map_key, &descriptor_size, &descriptor_version);
+}
+
+/* Say what the map holds, on the serial port: every entry. Said before the
+ * firmware is left, from the map that matters (what the firmware still holds
+ * inside the kernel's own was said before the menu, which had to know). */
 static void describe_map(void)
 {
     size_t at;
     int n = 0;
-    warn_about_low_memory();
     serial("The firmware's memory map (");
     serial(dec(descriptor_size));
     serial(" bytes an entry):\r\n");
@@ -592,30 +641,28 @@ static void describe_map(void)
     serial(" bytes)\r\n");
 }
 
-/* The memory map, and the firmware left. From the last map to the leaving
- * nothing of the firmware is called but these two: the map changes with
- * anything the firmware does, and leaving is refused (the key is not the
- * latest) until it is taken again. */
+/* The memory map, and the firmware left. The map was taken before the menu;
+ * it is read again into the same buffer (the firmware has worked since, and
+ * the menu may have put a key into it), into a bigger one if it no longer
+ * fits. From the last map to the leaving nothing of the firmware is called
+ * but these two: the map changes with anything the firmware does, and leaving
+ * is refused (the key is not the latest) until it is taken again. */
 static efi_status_t leave_firmware(efi_handle_t image)
 {
     efi_status_t status;
     int tries;
 
-    /* How much the map is now, and room for 8 KB more: it grows as the
-     * firmware works. (A reading sets the size to what the map is; the room
-     * is given again at each one.) */
-    map_room = 0;
-    ((efi_status_t (*)(size_t *, void *, size_t *, size_t *, size_t *))bs[BS_GET_MEMORY_MAP])(
-        &map_room, NULL, &map_key, &descriptor_size, &descriptor_version);
-    map_room += 8192;
-    status = ((efi_status_t (*)(uint32_t, size_t, void **))bs[BS_ALLOCATE_POOL])(
-        EFI_BOOT_SERVICES_DATA, map_room, (void **)&memory_map);
-    if (status != EFI_SUCCESS) {
-        return status;
+    if (memory_map == NULL) {
+        return EFI_LOAD_ERROR;
     }
     memory_map_size = map_room;
     status = ((efi_status_t (*)(size_t *, void *, size_t *, size_t *, size_t *))bs[BS_GET_MEMORY_MAP])(
         &memory_map_size, memory_map, &map_key, &descriptor_size, &descriptor_version);
+    if (status == EFI_BUFFER_TOO_SMALL) {
+        ((efi_status_t (*)(void *))bs[BS_FREE_POOL])(memory_map);
+        memory_map = NULL;
+        status = take_map();
+    }
     if (status != EFI_SUCCESS) {
         return status;
     }
@@ -943,9 +990,24 @@ static void show_options(int seconds)
         say("\r\n     Windows or another, until their keys are put back in its");
         say("\r\n     setup.");
     }
+    if (kept_count > 0) {
+        say("\r\n\r\nWARNING: this machine's firmware keeps memory inside the kernel's own, in");
+        say("\r\n");
+        say(dec(kept_count));
+        say(" place");
+        say(kept_count == 1 ? "" : "s");
+        say(" (said before this menu). While it does, the kernel is not started:");
+        say("\r\non a real machine that can hang it, or break its sleep and restart.");
+        say("\r\n  F  start anyway. For a machine that is to be looked at, not to work on.");
+    }
     say("\r\n\r\nA key of 1 to 6 turns a part over, 0 all of them, Enter starts at\r\n");
-    say("once; with no key, everything starts.\r\n\r\n");
-    say("  Starting in ");
+    if (kept_count > 0) {
+        say("once only after F; without F, the machine goes back to the firmware.\r\n\r\n");
+        say("  Without F, not starting for ");
+    } else {
+        say("once; with no key, everything starts.\r\n\r\n");
+        say("  Starting in ");
+    }
     say(dec(seconds));
     say(" s");
 }
@@ -961,8 +1023,8 @@ static void show_options(int seconds)
  * keyboard's make codes come as the controller translates them (set 1) or as
  * the keyboard sends them (set 2); a break code is a make code with its
  * highest bit (set 1) or 0xF0 before it (set 2). What is answered: the
- * character of a key of the menu ('1' to '6', '0', 't' for T), 13 for Enter,
- * and 0 for anything else, a break code, or no key. */
+ * character of a key of the menu ('1' to '6', '0', 't' for T, 'f' for F), 13
+ * for Enter, and 0 for anything else, a break code, or no key. */
 static int key_skip;        /* the keyboard said a break code follows (its set 2) */
 
 static char key_read(void)
@@ -991,25 +1053,45 @@ static char key_read(void)
     case 0x0B: case 0x45: return '0';
     case 0x12: case 0x24: return 'e';
     case 0x14: case 0x2C: return 't';
+    case 0x21: case 0x2B: return 'f';
     case 0x1C: case 0x5A: return 13;
     default: return 0;
     }
 }
 
+/* After a refusal, before the firmware is given the machine back (it would
+ * go on to its next start-up choice, which may be another system): wait for
+ * Enter, as long as it takes. Without a screen there is no one to ask: five
+ * seconds. */
+static void wait_before_leaving(void)
+{
+    if (con_out == NULL) {
+        ((efi_status_t (*)(size_t))bs[BS_STALL])(5000000);
+        return;
+    }
+    say("\r\nPress Enter to give the machine back to the firmware.\r\n");
+    while (key_read() != 13) {
+        ((efi_status_t (*)(size_t))bs[BS_STALL])(1000);
+    }
+}
+
 /* The menu: what is to be left out this time. A key of 1 to 6 turns one part
  * over, 0 all of them, T the kernel's trace on the screen, Enter starts at
- * once; with no key in four seconds, everything starts. (Only the keyboard
- * on the machine's own controller: a keyboard on USB is the firmware's to
- * read, and is not asked.) */
+ * once; with no key in four seconds, everything starts. With the firmware
+ * keeping memory inside the kernel's own, nothing starts without F, which
+ * says to start all the same, and the wait is half a minute. (Only the
+ * keyboard on the machine's own controller: a keyboard on USB is the
+ * firmware's to read, and is not asked.) */
 static uint64_t ask_options(void)
 {
     int seconds, slice, i;
+    int wait = kept_count > 0 ? 30 : 4;
 
     if (con_out == NULL) {
-        return 0;
+        return options;
     }
-    show_options(4);
-    for (seconds = 4; seconds > 0; seconds--) {
+    show_options(wait);
+    for (seconds = wait; seconds > 0; seconds--) {
         /* A second: a thousand waits of a millisecond, the keys looked for
          * after each (the firmware's timer keeps running through a wait) */
         for (slice = 0; slice < 1000; slice++) {
@@ -1026,6 +1108,10 @@ static uint64_t ask_options(void)
                     options ^= OPT_TRACE;
                 } else if (c == 'e' && cert_buffer != NULL) {
                     enroll_key();
+                } else if (c == 'f' && kept_count > 0) {
+                    options |= OPT_START_ANYWAY;
+                    say("\r\n  Starting all the same, as asked.\r\n");
+                    return options;
                 } else if (c == 13) {
                     return options;
                 } else {
@@ -1041,7 +1127,7 @@ static uint64_t ask_options(void)
         }
         if (seconds > 1) {
             /* A line of its own each second: the number one less */
-            say("  Starting in ");
+            say(kept_count > 0 ? "  Without F, not starting for " : "  Starting in ");
             say(dec(seconds - 1));
             say(" s\r\n");
         }
@@ -1349,6 +1435,25 @@ efi_status_t efi_main(efi_handle_t image, efi_system_table_t *system_table)
      * magic, flags and checksum: where to load (24), and the entry (36) */
     load_address = read32(header + 24);
     entry = read32(header + 36);
+    /* Where it goes is the kernel's own memory, laid out before it runs
+     * (kernel/layout.fd): the image at KERNEL_IMAGE_LOAD, and past its end
+     * the screen's back buffer, which an image reaching it would be copied
+     * over. Every make of the kernel refuses a larger one
+     * (scripts/kernel-size.sh); this asks again, for an image made elsewhere
+     * or an old stick with a new loader. */
+    if (load_address != KERNEL_IMAGE_LOAD || (uint64_t)load_address + (uint64_t)image_size > KERNEL_IMAGE_END) {
+        say("\\kernel.bin does not fit where the kernel goes: ");
+        say(dec(image_size));
+        say(" bytes at ");
+        say(hex(load_address));
+        say(", and at most ");
+        say(dec(KERNEL_IMAGE_END - KERNEL_IMAGE_LOAD));
+        say(" bytes may be at ");
+        say(hex(KERNEL_IMAGE_LOAD));
+        say(". It is not started.\r\n");
+        wait_before_leaving();
+        return EFI_LOAD_ERROR;
+    }
 
     serial("Kernel: ");
     serial(dec(image_size));
@@ -1410,7 +1515,26 @@ efi_status_t efi_main(efi_handle_t image, efi_system_table_t *system_table)
         }
     }
 
+    /* What the firmware still holds, asked before the menu, which has to know
+     * it: the map of now (read once more before the firmware is left) */
+    status = take_map();
+    if (status != EFI_SUCCESS || memory_map == NULL) {
+        say("The firmware would not tell its memory map. Without it the kernel cannot know\r\n");
+        say("which memory is its own: it is not started.\r\n");
+        return EFI_LOAD_ERROR;
+    }
+    kept_count = kept_inside(1);
+    if (kept_count == 0) {
+        serial("The kernel's own memory is all its own.\r\n");
+    }
+
     ask_options();
+    if (kept_count > 0 && !(options & OPT_START_ANYWAY)) {
+        say("\r\nNot started: this machine's firmware keeps memory inside the kernel's own\r\n");
+        say("(above), and starting all the same was not asked for.\r\n");
+        wait_before_leaving();
+        return EFI_LOAD_ERROR;
+    }
     choose_display_mode();
     /* Asked again: the menu may have put the key into the firmware */
     secure_boot_state = secure_boot();

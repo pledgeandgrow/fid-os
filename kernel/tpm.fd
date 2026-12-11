@@ -1,0 +1,477 @@
+// kernel/tpm.fd — TPM 2.0 TIS (MMIO 0xFED40000) driver and boot measurement
+//
+// Implements TCG PC Client PTP / TIS Locality 0 FIFO transport:
+//   - ACCESS (0x0000), STS (0x0018), DATA_FIFO (0x0024), DID_VID (0x0F00)
+//   - TPM2_Startup(TPM_SU_CLEAR)
+//   - TPM2_GetCapability(TPM_CAP_TPM_PROPERTIES)
+//   - TPM2_PCR_Read (SHA-256 bank, 0x000B)
+//   - TPM2_PCR_Extend (SHA-256 bank, empty password session)
+//   - TPM2_GetRandom (mixed into crypt.fd's ChaCha20 CSPRNG via cr_mix_entropy)
+//   - Boot measurement: extends SHA-256 of kernel code prefix into PCR 8
+//
+// Commands:
+//   tpm [info]               probe 0xFED40000 & show TPM 2.0 vendor/family/fw
+//   tpm startup              send TPM2_Startup(CLEAR)
+//   tpm pcr [0..23]          read SHA-256 PCR (or PCRs 0, 7, 8, 9 if omitted)
+//   tpm extend <n> <text>    SHA-256(text) -> TPM2_PCR_Extend(n) and read back
+//   tpm rand [bytes]         fetch hardware random bytes from TPM & mix into RNG
+//   tpm measure              measure running kernel code into PCR 8
+
+module tpm;
+
+use layout;
+use console;
+use vm;
+use crypt;
+
+const TPM_BASE: i64 = 0xFED40000;
+const TPM_ACCESS: i64 = 0x0000;     // 8-bit
+const TPM_STS: i64 = 0x0018;        // 32-bit
+const TPM_FIFO: i64 = 0x0024;       // 8-bit
+const TPM_INTF: i64 = 0x0030;       // 32-bit
+const TPM_DIDVID: i64 = 0x0F00;     // 32-bit
+const TPM_RID: i64 = 0x0F04;        // 8-bit
+
+pub var tpm_present: i64 = 0;
+pub var tpm_measured: i64 = 0;
+var tpm_buf: i64 = 0;               // 1 pool page (allocated only if TPM answers):
+                                    //   0..1023 tx, 1024..2047 rx, 2048..2559 scratch
+
+fn tpm_be16(p: i64) -> i64 {
+    return (p_mem_read8(p) << 8) | p_mem_read8(p + 1);
+}
+
+fn tpm_be32(p: i64) -> i64 {
+    return (p_mem_read8(p) << 24) | (p_mem_read8(p + 1) << 16) |
+           (p_mem_read8(p + 2) << 8) | p_mem_read8(p + 3);
+}
+
+fn tpm_wbe16(p: i64, v: i64) -> void {
+    p_mem_write8(p, (v >> 8) & 0xFF);
+    p_mem_write8(p + 1, v & 0xFF);
+}
+
+fn tpm_wbe32(p: i64, v: i64) -> void {
+    p_mem_write8(p, (v >> 24) & 0xFF);
+    p_mem_write8(p + 1, (v >> 16) & 0xFF);
+    p_mem_write8(p + 2, (v >> 8) & 0xFF);
+    p_mem_write8(p + 3, v & 0xFF);
+}
+
+fn tpm_r8(off: i64) -> i64 { return p_mem_read8(TPM_BASE + off); }
+fn tpm_w8(off: i64, v: i64) -> void { p_mem_write8(TPM_BASE + off, v); }
+fn tpm_r32(off: i64) -> i64 { return p_mem_read32(TPM_BASE + off); }
+fn tpm_w32(off: i64, v: i64) -> void { p_mem_write32(TPM_BASE + off, v); }
+
+// Probe 0xFED40000 for a TPM TIS device. Does not allocate memory if absent.
+pub fn tpm_probe() -> i64 {
+    if vm_map_identity(TPM_BASE, 0x5000) != 0 { return 0; }
+    var dv: i64 = tpm_r32(TPM_DIDVID);
+    if dv == 0 || dv == 0xFFFFFFFF {
+        tpm_present = 0;
+        return 0;
+    }
+    tpm_present = 1;
+    if tpm_buf == 0 {
+        tpm_buf = vm_alloc_page();
+        if tpm_buf == 0 { return 0; }
+        cr_zero(tpm_buf, 4096);
+    }
+    return 1;
+}
+
+fn tpm_wait_burst() -> i64 {
+    var tries: i64 = 0;
+    while tries < 200000 {
+        var b: i64 = (tpm_r32(TPM_STS) >> 8) & 0xFFFF;
+        if b > 0 { return b; }
+        tries = tries + 1;
+    }
+    return 0;
+}
+
+// Execute one TPM 2.0 command over TIS Locality 0 FIFO.
+// Returns response byte length (>= 10), or -1 on transport timeout/error.
+fn tpm_transact(tx: i64, txlen: i64, rx: i64, rxmax: i64) -> i64 {
+    if tpm_probe() == 0 { return -1; }
+    // 1. Request Locality 0
+    tpm_w8(TPM_ACCESS, 0x02);
+    var tries: i64 = 0;
+    while tries < 200000 {
+        var acc: i64 = tpm_r8(TPM_ACCESS);
+        if (acc & 0xA0) == 0xA0 { break; }
+        tries = tries + 1;
+    }
+    if (tpm_r8(TPM_ACCESS) & 0xA0) != 0xA0 { return -1; }
+
+    // 2. Signal commandReady
+    tpm_w32(TPM_STS, 0x40);
+    tries = 0;
+    while tries < 200000 {
+        if (tpm_r32(TPM_STS) & 0x40) != 0 { break; }
+        tries = tries + 1;
+    }
+    if (tpm_r32(TPM_STS) & 0x40) == 0 {
+        tpm_w8(TPM_ACCESS, 0x20);
+        return -1;
+    }
+
+    // 3. Stream command bytes into DATA_FIFO
+    var at: i64 = 0;
+    while at < txlen {
+        var burst: i64 = tpm_wait_burst();
+        if burst <= 0 { tpm_w32(TPM_STS, 0x40); tpm_w8(TPM_ACCESS, 0x20); return -1; }
+        while burst > 0 && at < txlen {
+            tpm_w8(TPM_FIFO, p_mem_read8(tx + at));
+            at = at + 1;
+            burst = burst - 1;
+        }
+    }
+
+    // 4. Execute command (tpmGo)
+    tpm_w32(TPM_STS, 0x20);
+
+    // 5. Wait for stsValid | dataAvail (0x90)
+    tries = 0;
+    while tries < 500000 {
+        var st: i64 = tpm_r32(TPM_STS);
+        if (st & 0x90) == 0x90 { break; }
+        tries = tries + 1;
+    }
+    if (tpm_r32(TPM_STS) & 0x90) != 0x90 {
+        tpm_w32(TPM_STS, 0x40);
+        tpm_w8(TPM_ACCESS, 0x20);
+        return -1;
+    }
+
+    // 6. Read 10-byte response header
+    var got: i64 = 0;
+    while got < 10 {
+        var burst: i64 = tpm_wait_burst();
+        if burst <= 0 { tpm_w32(TPM_STS, 0x40); tpm_w8(TPM_ACCESS, 0x20); return -1; }
+        while burst > 0 && got < 10 {
+            p_mem_write8(rx + got, tpm_r8(TPM_FIFO));
+            got = got + 1;
+            burst = burst - 1;
+        }
+    }
+    var rlen: i64 = tpm_be32(rx + 2);
+    if rlen < 10 || rlen > rxmax {
+        tpm_w32(TPM_STS, 0x40);
+        tpm_w8(TPM_ACCESS, 0x20);
+        return -1;
+    }
+    while got < rlen {
+        var burst: i64 = tpm_wait_burst();
+        if burst <= 0 { tpm_w32(TPM_STS, 0x40); tpm_w8(TPM_ACCESS, 0x20); return -1; }
+        while burst > 0 && got < rlen {
+            p_mem_write8(rx + got, tpm_r8(TPM_FIFO));
+            got = got + 1;
+            burst = burst - 1;
+        }
+    }
+
+    // 7. Reset FIFO and relinquish Locality 0
+    tpm_w32(TPM_STS, 0x40);
+    tpm_w8(TPM_ACCESS, 0x20);
+    return rlen;
+}
+
+// TPM2_Startup(TPM_SU_CLEAR): returns 0 on success (or already initialized), -1 on error
+pub fn tpm_startup() -> i64 {
+    if tpm_probe() == 0 { return -1; }
+    var tx: i64 = tpm_buf;
+    var rx: i64 = tpm_buf + 1024;
+    tpm_wbe16(tx, 0x8001);       // TPM_ST_NO_SESSIONS
+    tpm_wbe32(tx + 2, 12);
+    tpm_wbe32(tx + 6, 0x00000144); // TPM2_CC_Startup
+    tpm_wbe16(tx + 10, 0x0000);  // TPM_SU_CLEAR
+    var n: i64 = tpm_transact(tx, 12, rx, 1024);
+    if n < 10 { return -1; }
+    var rc: i64 = tpm_be32(rx + 6);
+    if rc == 0 || rc == 0x100 { return 0; }
+    return -1;
+}
+
+// TPM2_GetCapability(TPM_CAP_TPM_PROPERTIES = 6, prop, 1) -> 32-bit value, or -1
+pub fn tpm_get_prop(prop: i64) -> i64 {
+    if tpm_probe() == 0 { return -1; }
+    var tx: i64 = tpm_buf;
+    var rx: i64 = tpm_buf + 1024;
+    tpm_wbe16(tx, 0x8001);
+    tpm_wbe32(tx + 2, 22);
+    tpm_wbe32(tx + 6, 0x0000017A); // TPM2_CC_GetCapability
+    tpm_wbe32(tx + 10, 6);         // TPM_CAP_TPM_PROPERTIES
+    tpm_wbe32(tx + 14, prop);
+    tpm_wbe32(tx + 18, 1);
+    var n: i64 = tpm_transact(tx, 22, rx, 1024);
+    if n < 27 || tpm_be32(rx + 6) != 0 { return -1; }
+    // rx[10]=moreData, rx[11..14]=cap, rx[15..18]=count, rx[19..22]=prop, rx[23..26]=value
+    if tpm_be32(rx + 15) < 1 { return -1; }
+    return tpm_be32(rx + 23);
+}
+
+// TPM2_GetRandom(want <= 32) into `out`: returns byte count got, or -1
+pub fn tpm_get_random(out: i64, want: i64) -> i64 {
+    if tpm_probe() == 0 { return -1; }
+    var w: i64 = want;
+    if w < 1 { w = 1; }
+    if w > 32 { w = 32; }
+    var tx: i64 = tpm_buf;
+    var rx: i64 = tpm_buf + 1024;
+    tpm_wbe16(tx, 0x8001);
+    tpm_wbe32(tx + 2, 12);
+    tpm_wbe32(tx + 6, 0x0000017B); // TPM2_CC_GetRandom
+    tpm_wbe16(tx + 10, w);
+    var n: i64 = tpm_transact(tx, 12, rx, 1024);
+    if n < 12 || tpm_be32(rx + 6) != 0 { return -1; }
+    var got: i64 = tpm_be16(rx + 10);
+    if got > w || 12 + got > n { return -1; }
+    cr_copy(rx + 12, out, got);
+    return got;
+}
+
+// TPM2_PCR_Read for SHA-256 bank (0x000B), single PCR index 0..23 -> 32 bytes at `out`
+pub fn tpm_pcr_read(pcr: i64, out: i64) -> i64 {
+    if pcr < 0 || pcr > 23 || tpm_probe() == 0 { return -1; }
+    var tx: i64 = tpm_buf;
+    var rx: i64 = tpm_buf + 1024;
+    tpm_wbe16(tx, 0x8001);
+    tpm_wbe32(tx + 2, 20);
+    tpm_wbe32(tx + 6, 0x0000017E); // TPM2_CC_PCR_Read
+    tpm_wbe32(tx + 10, 1);         // count = 1 selection
+    tpm_wbe16(tx + 14, 0x000B);    // TPM_ALG_SHA256
+    p_mem_write8(tx + 16, 3);      // sizeOfSelect = 3 bytes (24 PCRs)
+    p_mem_write8(tx + 17, 0);
+    p_mem_write8(tx + 18, 0);
+    p_mem_write8(tx + 19, 0);
+    p_mem_write8(tx + 17 + (pcr / 8), 1 << (pcr % 8));
+    var n: i64 = tpm_transact(tx, 20, rx, 1024);
+    if n < 30 || tpm_be32(rx + 6) != 0 { return -1; }
+    // rx[10..13]=updateCounter, rx[14..17]=selCount, then selections, then TPML_DIGEST
+    var scnt: i64 = tpm_be32(rx + 14);
+    var off: i64 = 18;
+    var i: i64 = 0;
+    while i < scnt {
+        if off + 3 > n { return -1; }
+        var ssz: i64 = p_mem_read8(rx + off + 2);
+        off = off + 3 + ssz;
+        i = i + 1;
+    }
+    if off + 6 > n { return -1; }
+    var dcnt: i64 = tpm_be32(rx + off); off = off + 4;
+    if dcnt < 1 { return -1; }
+    var dsz: i64 = tpm_be16(rx + off); off = off + 2;
+    if dsz != 32 || off + 32 > n { return -1; }
+    cr_copy(rx + off, out, 32);
+    return 0;
+}
+
+// TPM2_PCR_Extend for SHA-256 bank (0x000B), PCR 0..23, 32-byte digest at `dig`
+pub fn tpm_pcr_extend(pcr: i64, dig: i64) -> i64 {
+    if pcr < 0 || pcr > 23 || tpm_probe() == 0 { return -1; }
+    var tx: i64 = tpm_buf;
+    var rx: i64 = tpm_buf + 1024;
+    tpm_wbe16(tx, 0x8002);         // TPM_ST_SESSIONS
+    tpm_wbe32(tx + 2, 65);         // total length
+    tpm_wbe32(tx + 6, 0x00000182); // TPM2_CC_PCR_Extend
+    tpm_wbe32(tx + 10, pcr);       // pcrHandle
+    tpm_wbe32(tx + 14, 9);         // authorizationSize = 9
+    tpm_wbe32(tx + 18, 0x40000009);// TPM_RS_PW (empty password session)
+    tpm_wbe16(tx + 22, 0);         // nonceCaller len = 0
+    p_mem_write8(tx + 24, 0);      // sessionAttributes = 0
+    tpm_wbe16(tx + 25, 0);         // hmac len = 0
+    tpm_wbe32(tx + 27, 1);         // TPML_DIGEST_VALUES count = 1
+    tpm_wbe16(tx + 31, 0x000B);    // TPM_ALG_SHA256
+    cr_copy(dig, tx + 33, 32);
+    var n: i64 = tpm_transact(tx, 65, rx, 1024);
+    if n < 10 || tpm_be32(rx + 6) != 0 { return -1; }
+    return 0;
+}
+
+// Called at boot (and by `tpm measure`): starts TPM if present, mixes 32 B hardware
+// randomness into cr_random, and extends SHA-256 of kernel code prefix into PCR 8.
+pub fn tpm_measure_boot() -> i64 {
+    if tpm_probe() == 0 { return 0; }
+    if tpm_startup() != 0 { return -1; }
+    var rnd: i64 = tpm_buf + 2048;
+    var got: i64 = tpm_get_random(rnd, 32);
+    if got > 0 {
+        cr_mix_entropy(rnd, got);
+        cr_zero(rnd, 32);
+    }
+    var dig: i64 = tpm_buf + 2080;
+    cr_sha_buf(LM_KERNEL_LOAD, 65536, dig);
+    if tpm_pcr_extend(8, dig) == 0 {
+        tpm_measured = 1;
+        return 1;
+    }
+    return -1;
+}
+
+fn tpm_print_hex(p: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n { print_hex8(p_mem_read8(p + i)); i = i + 1; }
+}
+
+fn tpm_print_4cc(v: i64) -> void {
+    var i: i64 = 3;
+    while i >= 0 {
+        var c: i64 = (v >> (i * 8)) & 0xFF;
+        if c >= 32 && c < 127 { con_putc(c); }
+        i = i - 1;
+    }
+}
+
+fn tpm_wstart(at: i64, lim: i64) -> i64 {
+    while at < lim && p_mem_read8(INPUT_BUF_ADDR + at) == 32 { at = at + 1; }
+    return at;
+}
+
+fn tpm_wlen(at: i64, lim: i64) -> i64 {
+    var e: i64 = at;
+    while e < lim && p_mem_read8(INPUT_BUF_ADDR + e) != 32 { e = e + 1; }
+    return e - at;
+}
+
+fn tpm_eq(at: i64, len: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len {
+        if p_mem_read8(lit + i) == 0 { return 0; }
+        if p_mem_read8(INPUT_BUF_ADDR + at + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    if p_mem_read8(lit + i) != 0 { return 0; }
+    return 1;
+}
+
+fn tpm_num(at: i64, len: i64) -> i64 {
+    if len <= 0 || len > 4 { return -1; }
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(INPUT_BUF_ADDR + at + i);
+        if c < 48 || c > 57 { return -1; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn tpm_show_pcr(idx: i64) -> void {
+    var d: i64 = tpm_buf + 2112;
+    if tpm_pcr_read(idx, d) == 0 {
+        con_puts("  PCR[");
+        if idx < 10 { con_putc(32); }
+        print_dec(idx);
+        con_puts("] SHA-256: ");
+        tpm_print_hex(d, 32);
+        con_putc(10);
+    } else {
+        con_puts("  PCR["); print_dec(idx); con_puts("]: read failed\n");
+    }
+}
+
+pub fn cmd_tpm(input_len: i64) -> void {
+    con_putc(10);
+    if tpm_probe() == 0 {
+        con_puts("TPM at 0xFED40000: nothing answers\n");
+        return;
+    }
+    var s1: i64 = tpm_wstart(3, input_len); var l1: i64 = tpm_wlen(s1, input_len);
+    if l1 == 0 || (l1 == 4 && tpm_eq(s1, 4, "info" as i64) == 1) {
+        var dv: i64 = tpm_r32(TPM_DIDVID);
+        var rid: i64 = tpm_r8(TPM_RID);
+        con_puts("TPM 2.0 TIS at 0xFED40000: vendor "); print_hex(dv & 0xFFFF);
+        con_puts(", device "); print_hex((dv >> 16) & 0xFFFF);
+        con_puts(", rev "); print_dec(rid); con_putc(10);
+        tpm_startup();
+        var fam: i64 = tpm_get_prop(0x100);
+        var mfr: i64 = tpm_get_prop(0x105);
+        var fw: i64 = tpm_get_prop(0x10B);
+        if fam >= 0 {
+            con_puts("  Family       : "); tpm_print_4cc(fam); con_putc(10);
+        }
+        if mfr >= 0 {
+            con_puts("  Manufacturer : "); tpm_print_4cc(mfr); con_putc(10);
+        }
+        if fw >= 0 {
+            con_puts("  Firmware     : "); print_dec((fw >> 16) & 0xFFFF);
+            con_putc(46); print_dec(fw & 0xFFFF); con_putc(10);
+        }
+        con_puts("  Boot measure : ");
+        if tpm_measured == 1 { con_puts("recorded in PCR[8]\n"); }
+        else { con_puts("not yet recorded (run `tpm measure`)\n"); }
+        return;
+    }
+    if l1 == 7 && tpm_eq(s1, 7, "startup" as i64) == 1 {
+        if tpm_startup() == 0 { con_puts("tpm: TPM2_Startup(CLEAR) OK\n"); }
+        else { con_puts("tpm: TPM2_Startup failed\n"); }
+        return;
+    }
+    if l1 == 3 && tpm_eq(s1, 3, "pcr" as i64) == 1 {
+        tpm_startup();
+        var s2: i64 = tpm_wstart(s1 + l1, input_len); var l2: i64 = tpm_wlen(s2, input_len);
+        if l2 > 0 {
+            var idx: i64 = tpm_num(s2, l2);
+            if idx < 0 || idx > 23 { con_puts("usage: tpm pcr [0..23]\n"); return; }
+            tpm_show_pcr(idx);
+        } else {
+            tpm_show_pcr(0);
+            tpm_show_pcr(7);
+            tpm_show_pcr(8);
+            tpm_show_pcr(9);
+        }
+        return;
+    }
+    if l1 == 6 && tpm_eq(s1, 6, "extend" as i64) == 1 {
+        var s2: i64 = tpm_wstart(s1 + l1, input_len); var l2: i64 = tpm_wlen(s2, input_len);
+        var s3: i64 = tpm_wstart(s2 + l2, input_len);
+        var l3: i64 = input_len - s3;
+        var idx: i64 = tpm_num(s2, l2);
+        if idx < 0 || idx > 23 || l3 <= 0 {
+            con_puts("usage: tpm extend <0..23> <text>\n");
+            return;
+        }
+        tpm_startup();
+        var dig: i64 = tpm_buf + 2080;
+        cr_sha_buf(INPUT_BUF_ADDR + s3, l3, dig);
+        if tpm_pcr_extend(idx, dig) == 0 {
+            con_puts("tpm: extended PCR["); print_dec(idx); con_puts("] with SHA-256 of input\n");
+            tpm_show_pcr(idx);
+        } else {
+            con_puts("tpm: TPM2_PCR_Extend failed\n");
+        }
+        return;
+    }
+    if l1 == 4 && tpm_eq(s1, 4, "rand" as i64) == 1 {
+        tpm_startup();
+        var s2: i64 = tpm_wstart(s1 + l1, input_len); var l2: i64 = tpm_wlen(s2, input_len);
+        var want: i64 = 32;
+        if l2 > 0 {
+            var n: i64 = tpm_num(s2, l2);
+            if n >= 1 && n <= 32 { want = n; }
+        }
+        var out: i64 = tpm_buf + 2048;
+        var got: i64 = tpm_get_random(out, want);
+        if got > 0 {
+            cr_mix_entropy(out, got);
+            con_puts("tpm: "); print_dec(got); con_puts(" random bytes (mixed into kernel RNG): ");
+            tpm_print_hex(out, got); con_putc(10);
+            cr_zero(out, got);
+        } else {
+            con_puts("tpm: TPM2_GetRandom failed\n");
+        }
+        return;
+    }
+    if l1 == 7 && tpm_eq(s1, 7, "measure" as i64) == 1 {
+        if tpm_measure_boot() > 0 {
+            con_puts("tpm: kernel code measured into PCR[8] and TPM RNG mixed\n");
+            tpm_show_pcr(8);
+        } else {
+            con_puts("tpm: measurement failed\n");
+        }
+        return;
+    }
+    con_puts("usage: tpm [info | startup | pcr [0..23] | extend <n> <text> | rand [1..32] | measure]\n");
+}

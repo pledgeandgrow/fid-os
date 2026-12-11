@@ -108,6 +108,61 @@ pub fn cmd_vm() -> void {
         vm_map(alias, alias, 0);
         con_puts("identity mapping restored\n");
     }
+    vm_reserve_try();
+}
+
+// The reserve, tried: pages are taken as a program takes them until that is
+// refused (each one keeps the address of the one before it, at its start),
+// then one more is taken as the kernel does; all are given back. Not tried
+// when more than 16384 pages are free for programs: too long to take them all.
+fn vm_reserve_try() -> void {
+    var may: i64 = vm_for_programs();
+    var free: i64 = vm_free_pages();
+    con_puts("the kernel's reserve: ");
+    print_dec(VM_RESERVE_PAGES);
+    con_puts(" pages; free for programs: ");
+    print_dec(may);
+    con_puts(" of ");
+    print_dec(free);
+    con_putc(10);
+    if may < 0 || may > 16384 {
+        con_puts("the reserve is not tried here: ");
+        if may < 0 { con_puts("nothing is free for programs"); } else { con_puts("too many pages free to take them all"); }
+        con_putc(10);
+        return;
+    }
+    var last: i64 = 0;
+    var taken: i64 = 0;
+    var page: i64 = vm_alloc_page_user();
+    while page != 0 {
+        p_mem_write64(page, last);
+        last = page;
+        taken = taken + 1;
+        page = vm_alloc_page_user();
+    }
+    var mine: i64 = vm_alloc_page();
+    var extra: i64 = vm_alloc_page_user();
+    con_puts("taken as a program asks, until refused: ");
+    print_dec(taken);
+    con_puts(" pages; one more as a program asks: ");
+    if extra == 0 { con_puts("refused"); } else { con_puts("HAD: the reserve did not hold"); }
+    con_puts("; one more as the kernel asks: ");
+    if mine != 0 { con_puts("had"); } else { con_puts("REFUSED: the reserve did not hold"); }
+    con_putc(10);
+    if mine != 0 { vm_free_page(mine); }
+    if extra != 0 { vm_free_page(extra); }
+    while last != 0 {
+        var before: i64 = p_mem_read64(last);
+        vm_free_page(last);
+        last = before;
+    }
+    con_puts("all given back: free for programs ");
+    print_dec(vm_for_programs());
+    con_puts(" again; pages free by the bitmaps ");
+    print_dec(vm_free_pages());
+    con_puts(", by the count ");
+    print_dec(vm_free_counted());
+    con_putc(10);
 }
 
 // ─── Per-process address spaces ───────────────────────────────────────────
@@ -382,6 +437,29 @@ pub fn vm_unmap_page(pml4: i64, vaddr: i64) -> i64 {
     return 0;
 }
 
+// The pool's first extent in pages of 4 KB: a page table for each of its
+// pages of 2 MB, with the same mapping (16 pages of the pool are the
+// tables from then on). Called by the shell at the end of the kernel's
+// start, before any program beside the shell has tables of its own: the
+// directories of such a program are copies of the kernel's, so what is not
+// mapped in the kernel's tables from then on (the guard under a stack:
+// kstack.fd) is not mapped for the program either. Returns how many pages
+// of 2 MB were split, or -1 when a table could not be made (the pages of 2
+// MB that were not split stay as they are).
+pub fn vm_split_extent_a() -> i64 {
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < PAGE_POOL_COUNT / 512 {
+        var vaddr: i64 = PAGE_POOL_BASE + i * 0x200000;
+        var pdpt: i64 = p_mem_read64(KERNEL_PML4 + ((vaddr >> 39) & 0x1FF) * 8) & PTE_ADDR;
+        var pd: i64 = p_mem_read64(pdpt + ((vaddr >> 30) & 0x1FF) * 8) & PTE_ADDR;
+        if (p_mem_read64(pd + ((vaddr >> 21) & 0x1FF) * 8) & PTE_HUGE) != 0 { n = n + 1; }
+        if pt_for(KERNEL_PML4, vaddr) == 0 { return -1; }
+        i = i + 1;
+    }
+    return n;
+}
+
 // Whether vaddr's page is mapped in the tables whose PML4 is at pml4, and
 // for ring 3 if `user` is set
 pub fn vm_is_mapped(pml4: i64, vaddr: i64, user: i64) -> i64 {
@@ -449,6 +527,23 @@ pub var pool2_count: i64 = 0;                    // pages of extent B (0: none)
 pub var pool3_count: i64 = 0;                    // pages of extent C (0: none)
 pub var pool3_bitmap: i64 = 0;                   // where the bitmap of extent C lies (0: none)
 pub var pool_hint: i64 = 0;                      // the first page that may be free
+
+// ─── What is kept for the kernel ─────────────────────────────────────────
+//
+// The pool is there for the kernel's own work and for the programs, and a
+// program may ask for every page of it: its heap, its stack, what it maps,
+// a copy of itself, its files in the memory filesystem. Nothing was held
+// back, so once a program had taken the last page the kernel's next page
+// was refused too (a thread's stack, a page of tables, a disk's cache), and
+// what that broke was the kernel's, not the program's. So VM_RESERVE_PAGES
+// are the kernel's alone: once only they are free, what a program asks for
+// is refused, as it is without memory, and what the kernel asks for goes
+// on. A program's pages are asked for by vm_alloc_page_user and
+// vm_alloc_2m_user (user.fd, tmpfs.fd); every other allocation is the
+// kernel's.
+pub const VM_RESERVE_PAGES: i64 = 2048;         // 8 MB
+pub var vm_taken: i64 = 0;                      // pages given out and not given back
+var vm_pool_never: i64 = 0;                     // pages of the pool that were never anyone's to take (the firmware's, the bitmap's own)
 
 // Where extent C's numbers begin
 fn vm_pool_c_start() -> i64 {
@@ -635,6 +730,39 @@ pub fn vm_pool_init() -> void {
         i = i + 1;
     }
     pool_hint = 0;
+    // What can never be given out, counted once: the pages free are then
+    // known without walking the bitmaps (vm_for_programs). Not those the
+    // set-up itself took through the allocator, which vm_taken counts
+    // already: the page tables of the RAM above 4 GB (six pages on a
+    // machine of 8 GB, counted twice until December 9, 2026)
+    vm_pool_never = vm_pool_total() - vm_free_pages() - vm_taken;
+}
+
+// Pages a program may still take: what is free beyond the kernel's reserve
+// (VM_RESERVE_PAGES; 0 or less when only the reserve is left)
+pub fn vm_for_programs() -> i64 {
+    if page_pool_ready == 0 { vm_pool_init(); }
+    return vm_pool_total() - vm_pool_never - vm_taken - VM_RESERVE_PAGES;
+}
+
+// Pages free, by the count of those given out (vm_free_pages walks the
+// bitmaps: the two must say the same)
+pub fn vm_free_counted() -> i64 {
+    if page_pool_ready == 0 { vm_pool_init(); }
+    return vm_pool_total() - vm_pool_never - vm_taken;
+}
+
+// A page for a program: 0 once only the kernel's reserve would be left
+pub fn vm_alloc_page_user() -> i64 {
+    if vm_for_programs() < 1 { return 0; }
+    return vm_alloc_page();
+}
+
+// A page of 2 MB for a program: 0 once only the kernel's reserve would be
+// left beside it
+pub fn vm_alloc_2m_user() -> i64 {
+    if vm_for_programs() < 512 { return 0; }
+    return vm_alloc_2m();
 }
 
 // A zeroed page of memory: its physical address, or 0 when none is left
@@ -655,6 +783,7 @@ pub fn vm_alloc_page() -> i64 {
             }
             p_mem_write8(b, byte | (1 << (n % 8)));
             pool_hint = n + 1;
+            vm_taken = vm_taken + 1;
             var addr: i64 = vm_pool_page(n);
             vm_zero(addr, 0x1000);
             return addr;
@@ -670,6 +799,7 @@ pub fn vm_free_page(addr: i64) -> void {
     var b: i64 = vm_pool_bit(n);
     p_mem_write8(b, p_mem_read8(b) & ~(1 << (n % 8)));
     if n < pool_hint { pool_hint = n; }
+    vm_taken = vm_taken - 1;
 }
 
 // A zeroed page of 2 MB, or 0 when no extent has one whole
@@ -694,6 +824,7 @@ pub fn vm_alloc_2m() -> i64 {
                 k = k + 1;
             }
             if n <= pool_hint { pool_hint = n + 512; }
+            vm_taken = vm_taken + 512;
             var addr: i64 = vm_pool_page(n);
             vm_zero(addr, 0x200000);
             return addr;
@@ -715,6 +846,7 @@ pub fn vm_free_2m(addr: i64) -> void {
         k = k + 1;
     }
     if n < pool_hint { pool_hint = n; }
+    vm_taken = vm_taken - 512;
 }
 
 // Pages of the pool that are free
@@ -722,11 +854,19 @@ pub fn vm_free_pages() -> i64 {
     if page_pool_ready == 0 { vm_pool_init(); }
     var total: i64 = 0;
     var n: i64 = 0;
-    while n < vm_pool_total() {
+    var end: i64 = vm_pool_total();
+    while n < end {
         var byte: i64 = p_mem_read8(vm_pool_bit(n));
         if byte != 0xFF {
+            // The bits of pages there are, and no more: the last byte of an
+            // extent may hold fewer than eight (the pool's end was said six
+            // pages larger than it was, on a machine of 6 GB, until December
+            // 9, 2026)
+            var stop: i64 = end;
+            if n < PAGE_POOL_COUNT && n + 8 > PAGE_POOL_COUNT { stop = PAGE_POOL_COUNT; }
+            if n < vm_pool_c_start() && n + 8 > vm_pool_c_start() { stop = vm_pool_c_start(); }
             var k: i64 = 0;
-            while k < 8 {
+            while k < 8 && n + k < stop {
                 if (byte & (1 << k)) == 0 { total = total + 1; }
                 k = k + 1;
             }
@@ -930,6 +1070,7 @@ pub fn vm_alloc_pages(n: i64) -> i64 {
             // (The run begins no lower than the first page that may be
             // free, and nothing between the two is free)
             if i <= pool_hint { pool_hint = i + n; }
+            vm_taken = vm_taken + n;
             var addr: i64 = vm_pool_page(i);
             vm_zero(addr, n * 0x1000);
             return addr;

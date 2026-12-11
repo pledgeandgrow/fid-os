@@ -1,0 +1,367 @@
+// kernel/print.fd — Printing Subsystem (Raw TCP/9100 JetDirect, IPP RFC 8010/8011, USB Printer)
+//
+//   printer                         show configured printer & USB printer status
+//   printer set <ip> [port] [ipp|ps|raw]
+//                                   configure network printer (default 9100 raw, or 631 ipp)
+//   printer usb                     select attached USB Printer Class (0x07/0x01) device
+//   print <file>                    send a text/PostScript/raw file to the configured printer
+
+module print;
+
+use layout;
+use console;
+use fs;
+use vm;
+use user;
+use tcpstream;
+use xhci;
+
+// Mode: 0=none, 1=TCP raw (9100), 2=TCP PostScript wrapper (9100), 3=IPP Print-Job (631), 4=USB Printer
+var pr_mode: i64 = 0;
+var pr_ip: i64 = 0;
+var pr_port: i64 = 9100;
+
+fn pr_ws(at: i64, lim: i64) -> i64 {
+    while at < lim && input_get(at) == 32 { at = at + 1; }
+    return at;
+}
+
+fn pr_wl(at: i64, lim: i64) -> i64 {
+    var e: i64 = at;
+    while e < lim && input_get(e) != 32 { e = e + 1; }
+    return e - at;
+}
+
+fn pr_num(at: i64, len: i64) -> i64 {
+    if len <= 0 || len > 5 { return -1; }
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = input_get(at + i);
+        if c < 48 || c > 57 { return -1; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn pr_put_s(dst: i64, p: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while p_mem_read8(lit + i) != 0 {
+        p_mem_write8(dst + p, p_mem_read8(lit + i));
+        p = p + 1;
+        i = i + 1;
+    }
+    return p;
+}
+
+fn pr_put_dec(dst: i64, p: i64, v: i64) -> i64 {
+    if v <= 0 { p_mem_write8(dst + p, 48); return p + 1; }
+    var tmp: i64 = LM_GAME_SCRATCH + 29200;
+    var n: i64 = 0;
+    var x: i64 = v;
+    while x > 0 { p_mem_write8(tmp + n, 48 + (x % 10)); x = x / 10; n = n + 1; }
+    var i: i64 = 0;
+    while i < n { p_mem_write8(dst + p, p_mem_read8(tmp + n - 1 - i)); p = p + 1; i = i + 1; }
+    return p;
+}
+
+fn pr_put_ip(dst: i64, p: i64, ip: i64) -> i64 {
+    p = pr_put_dec(dst, p, (ip >> 24) & 0xFF); p_mem_write8(dst + p, 46); p = p + 1;
+    p = pr_put_dec(dst, p, (ip >> 16) & 0xFF); p_mem_write8(dst + p, 46); p = p + 1;
+    p = pr_put_dec(dst, p, (ip >> 8) & 0xFF); p_mem_write8(dst + p, 46); p = p + 1;
+    p = pr_put_dec(dst, p, ip & 0xFF);
+    return p;
+}
+
+fn pr_put_be16(dst: i64, p: i64, v: i64) -> i64 {
+    p_mem_write8(dst + p, (v >> 8) & 0xFF);
+    p_mem_write8(dst + p + 1, v & 0xFF);
+    return p + 2;
+}
+
+fn pr_put_be32(dst: i64, p: i64, v: i64) -> i64 {
+    p_mem_write8(dst + p, (v >> 24) & 0xFF);
+    p_mem_write8(dst + p + 1, (v >> 16) & 0xFF);
+    p_mem_write8(dst + p + 2, (v >> 8) & 0xFF);
+    p_mem_write8(dst + p + 3, v & 0xFF);
+    return p + 4;
+}
+
+// Append one RFC 8010 IPP attribute: tag(1) + name_len(2) + name + val_len(2) + val
+fn pr_ipp_attr(dst: i64, p: i64, tag: i64, name: i64, val: i64, vlen: i64) -> i64 {
+    var nl: i64 = 0;
+    while p_mem_read8(name + nl) != 0 { nl = nl + 1; }
+    p_mem_write8(dst + p, tag); p = p + 1;
+    p = pr_put_be16(dst, p, nl);
+    var i: i64 = 0;
+    while i < nl { p_mem_write8(dst + p, p_mem_read8(name + i)); p = p + 1; i = i + 1; }
+    p = pr_put_be16(dst, p, vlen);
+    i = 0;
+    while i < vlen { p_mem_write8(dst + p, p_mem_read8(val + i)); p = p + 1; i = i + 1; }
+    return p;
+}
+
+// Wrap plain text into clean PostScript Level 1 pages (Courier 10pt, 60 lines/page)
+fn pr_wrap_ps(src: i64, slen: i64, dst: i64, max: i64) -> i64 {
+    var p: i64 = 0;
+    p = pr_put_s(dst, p, "%!PS-Adobe-3.0\n/Courier findfont 10 scalefont setfont\n" as i64);
+    var y: i64 = 740;
+    var i: i64 = 0;
+    while i < slen && p + 200 < max {
+        p = pr_put_s(dst, p, "54 " as i64);
+        p = pr_put_dec(dst, p, y);
+        p = pr_put_s(dst, p, " moveto (" as i64);
+        var cols: i64 = 0;
+        while i < slen && cols < 80 && p + 64 < max {
+            var c: i64 = p_mem_read8(src + i);
+            i = i + 1;
+            if c == 10 { break; }
+            if c == 13 { continue; }
+            if c == 40 || c == 41 || c == 92 { p_mem_write8(dst + p, 92); p = p + 1; }
+            if c >= 32 && c <= 126 { p_mem_write8(dst + p, c); p = p + 1; }
+            cols = cols + 1;
+        }
+        p = pr_put_s(dst, p, ") show\n" as i64);
+        y = y - 12;
+        if y < 60 && i < slen {
+            p = pr_put_s(dst, p, "showpage\n" as i64);
+            y = 740;
+        }
+    }
+    p = pr_put_s(dst, p, "showpage\n%%EOF\n" as i64);
+    return p;
+}
+
+pub fn cmd_printer(input_len: i64) -> void {
+    con_putc(10);
+    var s1: i64 = pr_ws(7, input_len); var l1: i64 = pr_wl(s1, input_len);
+    if l1 == 3 && input_eq_lit(s1, 3, "usb" as i64) == 1 {
+        if usb_printer_ready() == 1 {
+            pr_mode = 4;
+            con_puts("printer: selected USB Printer (class 0x07/0x01, slot ");
+            print_dec(xhci_prn_slot); con_puts(")\n");
+        } else {
+            con_puts("printer: no USB Printer Class (0x07/0x01) device detected\n");
+        }
+        return;
+    }
+    if l1 == 3 && input_eq_lit(s1, 3, "set" as i64) == 1 {
+        var s2: i64 = pr_ws(s1 + l1, input_len); var l2: i64 = pr_wl(s2, input_len);
+        var ip: i64 = ts_parse_ip(INPUT_BUF_ADDR + s2, l2);
+        if ip < 0 {
+            con_puts("usage: printer set <ip> [port] [raw|ps|ipp]\n");
+            return;
+        }
+        var port: i64 = 9100;
+        var mode: i64 = 1;
+        var s3: i64 = pr_ws(s2 + l2, input_len); var l3: i64 = pr_wl(s3, input_len);
+        if l3 > 0 {
+            var pn: i64 = pr_num(s3, l3);
+            if pn > 0 && pn <= 65535 {
+                port = pn;
+                if port == 631 { mode = 3; }
+                var s4: i64 = pr_ws(s3 + l3, input_len); var l4: i64 = pr_wl(s4, input_len);
+                if l4 == 3 && input_eq_lit(s4, 3, "ipp" as i64) == 1 { mode = 3; }
+                else if l4 == 2 && input_eq_lit(s4, 2, "ps" as i64) == 1 { mode = 2; }
+                else if l4 == 3 && input_eq_lit(s4, 3, "raw" as i64) == 1 { mode = 1; }
+            } else if l3 == 3 && input_eq_lit(s3, 3, "ipp" as i64) == 1 {
+                mode = 3; port = 631;
+            } else if l3 == 2 && input_eq_lit(s3, 2, "ps" as i64) == 1 {
+                mode = 2; port = 9100;
+            } else if l3 == 3 && input_eq_lit(s3, 3, "raw" as i64) == 1 {
+                mode = 1; port = 9100;
+            }
+        }
+        pr_ip = ip;
+        pr_port = port;
+        pr_mode = mode;
+        con_puts("printer: configured ");
+        if mode == 1 { con_puts("Raw TCP (JetDirect)"); }
+        else if mode == 2 { con_puts("PostScript/TCP"); }
+        else if mode == 3 { con_puts("IPP (RFC 8010)"); }
+        con_puts(" at ");
+        print_dec((ip >> 24) & 0xFF); con_putc(46); print_dec((ip >> 16) & 0xFF); con_putc(46);
+        print_dec((ip >> 8) & 0xFF); con_putc(46); print_dec(ip & 0xFF);
+        con_putc(58); print_dec(port); con_putc(10);
+        return;
+    }
+    con_puts("=== Fides OS Printer Status ===\n");
+    con_puts("  Configured : ");
+    if pr_mode == 0 { con_puts("none (use `printer set <ip> [port] [raw|ps|ipp]` or `printer usb`)\n"); }
+    else if pr_mode == 4 { con_puts("USB Printer (slot "); print_dec(xhci_prn_slot); con_puts(")\n"); }
+    else {
+        if pr_mode == 1 { con_puts("Raw TCP "); }
+        else if pr_mode == 2 { con_puts("PostScript/TCP "); }
+        else { con_puts("IPP "); }
+        print_dec((pr_ip >> 24) & 0xFF); con_putc(46); print_dec((pr_ip >> 16) & 0xFF); con_putc(46);
+        print_dec((pr_ip >> 8) & 0xFF); con_putc(46); print_dec(pr_ip & 0xFF);
+        con_putc(58); print_dec(pr_port); con_putc(10);
+    }
+    con_puts("  USB device : ");
+    if usb_printer_ready() == 1 { con_puts("present (slot "); print_dec(xhci_prn_slot); con_puts(")\n"); }
+    else { con_puts("none detected\n"); }
+}
+
+pub fn cmd_print(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = pr_ws(5, input_len); var l: i64 = pr_wl(s, input_len);
+    if l == 0 { con_puts("usage: print <file>\n"); return; }
+    if pr_mode == 0 {
+        if usb_printer_ready() == 1 { pr_mode = 4; }
+        else { con_puts("print: no printer configured (`printer set <ip> [port] [raw|ps|ipp]`)\n"); return; }
+    }
+    user_lock = 1;
+    var k: i64 = fs_lookup(INPUT_BUF_ADDR + s, l);
+    user_lock = 0;
+    if k == FS_NONE { con_puts("print: file not found\n"); return; }
+    var ref: i64 = fs_last_ref();
+    var sz: i64 = fs_last_size();
+    if sz <= 0 || sz > 262144 { con_puts("print: file empty or exceeds 256 KB limit\n"); return; }
+    var fpages: i64 = (sz + 4095) / 4096;
+    var fbuf: i64 = vm_alloc_pages(fpages);
+    if fbuf == 0 { con_puts("print: out of memory\n"); return; }
+    user_lock = 1;
+    var got: i64 = fs_read_at(k, ref, sz, 0, fbuf, sz);
+    user_lock = 0;
+    if got <= 0 {
+        var fp: i64 = 0; while fp < fpages { vm_free_page(fbuf + fp * 4096); fp = fp + 1; }
+        con_puts("print: read failed\n");
+        return;
+    }
+
+    if pr_mode == 4 {
+        var ur: i64 = usb_printer_write(fbuf, got);
+        var fp2: i64 = 0; while fp2 < fpages { vm_free_page(fbuf + fp2 * 4096); fp2 = fp2 + 1; }
+        if ur == 0 { con_puts("print: sent "); print_dec(got); con_puts(" bytes to USB printer\n"); }
+        else { con_puts("print: USB transfer failed\n"); }
+        return;
+    }
+
+    // Network printer (TCP/9100 Raw, PostScript, or IPP/631)
+    var sid: i64 = ts_connect(pr_ip, pr_port);
+    if sid < 0 {
+        var fp3: i64 = 0; while fp3 < fpages { vm_free_page(fbuf + fp3 * 4096); fp3 = fp3 + 1; }
+        con_puts("print: could not connect to printer\n");
+        return;
+    }
+
+    if pr_mode == 1 {
+        // Raw TCP (AppSocket / JetDirect)
+        var sent: i64 = 0;
+        var ok: i64 = 1;
+        while sent < got {
+            var ch: i64 = got - sent;
+            if ch > 1024 { ch = 1024; }
+            if ts_send(sid, fbuf + sent, ch) <= 0 { ok = 0; break; }
+            sent = sent + ch;
+        }
+        ts_close(sid);
+        var fp4: i64 = 0; while fp4 < fpages { vm_free_page(fbuf + fp4 * 4096); fp4 = fp4 + 1; }
+        if ok == 1 { con_puts("print: sent "); print_dec(got); con_puts(" raw bytes to printer\n"); }
+        else { con_puts("print: send failed\n"); }
+        return;
+    }
+
+    if pr_mode == 2 {
+        // Wrap plain text as PostScript Level 1
+        var ppages: i64 = (got * 2 + 8192) / 4096;
+        if ppages > 128 { ppages = 128; }
+        var pbuf: i64 = vm_alloc_pages(ppages);
+        var ok2: i64 = 0;
+        var plen: i64 = 0;
+        if pbuf != 0 {
+            plen = pr_wrap_ps(fbuf, got, pbuf, ppages * 4096);
+            var sent2: i64 = 0;
+            ok2 = 1;
+            while sent2 < plen {
+                var ch2: i64 = plen - sent2;
+                if ch2 > 1024 { ch2 = 1024; }
+                if ts_send(sid, pbuf + sent2, ch2) <= 0 { ok2 = 0; break; }
+                sent2 = sent2 + ch2;
+            }
+            var pp: i64 = 0; while pp < ppages { vm_free_page(pbuf + pp * 4096); pp = pp + 1; }
+        }
+        ts_close(sid);
+        var fp5: i64 = 0; while fp5 < fpages { vm_free_page(fbuf + fp5 * 4096); fp5 = fp5 + 1; }
+        if ok2 == 1 { con_puts("print: sent "); print_dec(plen); con_puts(" bytes (PostScript) to printer\n"); }
+        else { con_puts("print: PostScript send failed\n"); }
+        return;
+    }
+
+    // Mode 3: IPP 1.1 Print-Job (RFC 8010/8011) over HTTP POST
+    var hpage: i64 = vm_alloc_pages(1);
+    var ipp: i64 = vm_alloc_pages(1);
+    var resp: i64 = vm_alloc_pages(1);
+    if hpage == 0 || ipp == 0 || resp == 0 {
+        if hpage != 0 { vm_free_page(hpage); }
+        if ipp != 0 { vm_free_page(ipp); }
+        if resp != 0 { vm_free_page(resp); }
+        ts_close(sid);
+        var fp6: i64 = 0; while fp6 < fpages { vm_free_page(fbuf + fp6 * 4096); fp6 = fp6 + 1; }
+        con_puts("print: out of memory\n");
+        return;
+    }
+    // Build printer-uri: "ipp://<ip>:<port>/ipp/print"
+    var uri: i64 = resp + 2048;
+    var ul: i64 = 0;
+    ul = pr_put_s(uri, ul, "ipp://" as i64);
+    ul = pr_put_ip(uri, ul, pr_ip);
+    p_mem_write8(uri + ul, 58); ul = ul + 1;
+    ul = pr_put_dec(uri, ul, pr_port);
+    ul = pr_put_s(uri, ul, "/ipp/print" as i64);
+
+    // Build binary IPP Print-Job (version 1.1, op 0x0002, request-id 1)
+    var il: i64 = 0;
+    p_mem_write8(ipp + il, 1); p_mem_write8(ipp + il + 1, 1); il = il + 2;
+    il = pr_put_be16(ipp, il, 0x0002); // Print-Job
+    il = pr_put_be32(ipp, il, 1);      // request-id
+    p_mem_write8(ipp + il, 0x01); il = il + 1; // operation-attributes-tag
+    il = pr_ipp_attr(ipp, il, 0x47, "attributes-charset" as i64, "utf-8" as i64, 5);
+    il = pr_ipp_attr(ipp, il, 0x48, "attributes-natural-language" as i64, "en" as i64, 2);
+    il = pr_ipp_attr(ipp, il, 0x45, "printer-uri" as i64, uri, ul);
+    il = pr_ipp_attr(ipp, il, 0x42, "requesting-user-name" as i64, "fides" as i64, 5);
+    il = pr_ipp_attr(ipp, il, 0x42, "job-name" as i64, INPUT_BUF_ADDR + s, l);
+    il = pr_ipp_attr(ipp, il, 0x49, "document-format" as i64, "text/plain" as i64, 10);
+    p_mem_write8(ipp + il, 0x03); il = il + 1; // end-of-attributes-tag
+
+    var body_len: i64 = il + got;
+    var hl: i64 = 0;
+    hl = pr_put_s(hpage, hl, "POST /ipp/print HTTP/1.1\r\nHost: " as i64);
+    hl = pr_put_ip(hpage, hl, pr_ip);
+    hl = pr_put_s(hpage, hl, "\r\nContent-Type: application/ipp\r\nContent-Length: " as i64);
+    hl = pr_put_dec(hpage, hl, body_len);
+    hl = pr_put_s(hpage, hl, "\r\nConnection: close\r\n\r\n" as i64);
+
+    var ok3: i64 = 1;
+    if ts_send(sid, hpage, hl) <= 0 { ok3 = 0; }
+    if ok3 == 1 && ts_send(sid, ipp, il) <= 0 { ok3 = 0; }
+    var sent3: i64 = 0;
+    while ok3 == 1 && sent3 < got {
+        var ch3: i64 = got - sent3;
+        if ch3 > 1024 { ch3 = 1024; }
+        if ts_send(sid, fbuf + sent3, ch3) <= 0 { ok3 = 0; break; }
+        sent3 = sent3 + ch3;
+    }
+    var rlen: i64 = 0;
+    if ok3 == 1 {
+        rlen = ts_read(sid, resp, 1024, 4000);
+    }
+    ts_close(sid);
+
+    if ok3 == 1 && rlen > 12 {
+        // Print HTTP status line + IPP status code if present
+        var eol: i64 = 0;
+        while eol < rlen && p_mem_read8(resp + eol) != 13 && p_mem_read8(resp + eol) != 10 { eol = eol + 1; }
+        con_puts("print (IPP): "); con_putn(resp, eol); con_puts(" (");
+        print_dec(got); con_puts(" bytes sent)\n");
+    } else if ok3 == 1 {
+        con_puts("print (IPP): sent "); print_dec(got); con_puts(" bytes (no response)\n");
+    } else {
+        con_puts("print (IPP): send failed\n");
+    }
+    vm_free_page(hpage);
+    vm_free_page(ipp);
+    vm_free_page(resp);
+    var fp7: i64 = 0; while fp7 < fpages { vm_free_page(fbuf + fp7 * 4096); fp7 = fp7 + 1; }
+}

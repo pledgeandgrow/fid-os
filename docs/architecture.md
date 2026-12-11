@@ -173,15 +173,23 @@ content, lowest address first (that file is the source of truth;
 | `0x3E1000` | `LM_SMPP_CFG` | 192 bytes: the system id, the password, the system type |
 | `0x400000` | `LM_BUDDY_BASE` | the buddy allocator's 1024 pages of 4 KB, to 0x7FFFFF |
 | `0x810000` | `LM_PT_POOL_BASE` | 960 KB of pages for page tables, to `LM_PT_POOL_END` (0x900000, exclusive) |
-| `0x1000000` | `LM_KERNEL_LOAD` | the kernel image |
+| `0x1000000` | `LM_KERNEL_LOAD` | the kernel image: 12 MB at most, to `LM_GFX_BACKBUF`. A larger one is refused as it is built (`scripts/kernel-size.sh`, by every script that builds a kernel or makes a stick) and by the USB stick's loader, which has the same map (`scripts/kernel-map.py`); nothing checked before December 9, 2026 |
+| `0x1C00000` | `LM_GFX_BACKBUF` | 4 MB: the screen's back buffer (`framebuffer.fd`), to 0x1FFFFFFF. It was at `0x1800000`, which left the image 8 MB; from `0x2000000` up is the page pool's, so this is the highest place it could go |
 | `0x2000000` | `LM_PAGE_POOL` | 8192 pages of 4 KB (32 MB), to 0x3FFFFFF: `vm_alloc_page` |
+| `0x2A4000` | `LM_KSTACK_TABLE` | 272 bytes: the stacks taken from the page pool, the shell's and the 16 threads' (`kstack.fd`): 17 records of 16 bytes |
+| `0x2A0000` | `LM_DEVTAB` | 8 KB: the device table, what each driver serves and which device it took (`devtab.fd`). `0x2A2000` `LM_DEVIF`, 4 KB: the driver interface (`kv.fd`); `0x2A3000` `LM_DEVLOAD`, 4 KB: what the loader of driver files knows (`devload.fd`) |
+| `0x4000000` | `LM_DRV0` | 16 MB, to 0x4FFFFFF: where a driver file is loaded (`devload.fd`); its last page (`0x4FFF000`) is the driver's records |
+| `0x6000000` | `LM_TENSOR_ARENA` | 32 MB: the tensors of `ttest` (`tensor.fd`), made afresh by each run of the command, to 0x7FFFFFFF |
 
 Below `0x600` is the boot code's (`0x500` the IDT descriptor, `0x510` the
 exception error code, `0x520/0x528` the loader's magic and info pointer),
 `0x1000` the IDT, `0x4000` the TSS, `0x70000-0x79FFF` the kernel's page
-tables and the user tables, and the kernel stack grows down from `0x90000`.
-Everything the shell keeps between `0x10000` and `0x84000` is at least 44 KB
-below the stack top.
+tables and the user tables, and the boot loader's stack grows down from
+`0x90000`. The kernel's start runs on it; at the end of that start the shell
+takes a stack of its own from the page pool (`kstack.fd`), and the boot
+loader's stack is then what the page fault and the double fault are taken
+on (stacks of their own: IST). Everything the shell keeps between `0x10000`
+and `0x84000` is at least 44 KB below the top of it.
 
 The four drivers of November 28 (NVMe, USB, sound, the Realtek chip) keep
 their rings, contexts and buffers in pages of the page pool, not in the
@@ -219,6 +227,10 @@ a fixed region would spare.
   when the kernel is at fault. A fault in a user program ends the program
   and tells the shell. The handlers for vectors with an error code store
   it at `0x510` first, so page 0 is mapped supervisor in the user tables.
+  The page fault (14) and the double fault (8) are taken on stacks of their
+  own (IST 1 and 2, in what was the boot loader's stack) once the shell has
+  changed over to a stack of its own (`kstack.fd`): a handler is never
+  short of room because the stack it was called on is full.
 - **The controller** (`intr.fd`): when ACPI's MADT gives an I/O APIC, the
   local APIC is enabled and the timer, keyboard and mouse interrupts are
   routed through it; otherwise the 8259 pair stays the way in. The first
@@ -237,10 +249,41 @@ a fixed region would spare.
   switching. While a user program runs, it also takes what a USB keyboard
   has sent (the program may never ask itself) and looks for Esc, which ends
   the program.
-- **Kernel threads** (`sched.fd`): 16 threads of 4 KB stacks, created with
+- **Kernel threads** (`sched.fd`): 16 threads, created with
   an entry function and one argument, scheduled round-robin with the shell
   (`kthread_create`, `kthread_yield`, `kthread_sleep`, `kthread_join`,
   `kthread_exit`). `kt` runs two threads that print and sleep.
+- **Stacks** (`kstack.fd`): the shell's commands run on a stack of 1 MB
+  taken from the page pool at the end of the kernel's start, and every
+  thread on one of 128 KB taken when the thread is made; below each lie
+  16 KB that nothing maps. (Half a stack, and half again, down to 32 KB
+  for a thread, when the pool has no run of pages that long; a thread
+  with no run at all keeps to the fixed 4 KB stack of its slot.) A call
+  chain that goes past its stack is a page fault in that guard: said as
+  an overflow, with where the code was called from, and it ends the
+  thread or the command as any fault does. Before December 9, 2026, it
+  wrote over what lay below a stack of 44 KB (the shell) or 4 KB (a
+  thread), and nothing said so. A thread's stack is given back when its
+  slot is joined or used again, or when the shell next waits for a key
+  (`kthread_stacks_sweep`: a program beside the shell is never joined);
+  at power-off the stacks are wiped with the rest (`ramwipe.fd`).
+  `fault stack`, `fault stackthread` and `fault stackprobe N` show it;
+  `fault df` puts the stack pointer where nothing is mapped and raises an
+  exception whose frame cannot be pushed: in the emulator that comes as a
+  page fault at the push, taken on the page fault's own stack, and the
+  command is dropped (the machine used to reset); the double fault's own
+  handler is still not exercised, the emulator raising none.
+  What a *program's* calls into the kernel run on has a guard too: a
+  program beside the shell has a kernel stack of 64 KB with 16 KB of
+  guard below it, taken with the process and given back with it
+  (`user.fd`: `pr_kstack`; `jobs` says where while it runs), and a
+  program in the foreground has the fixed one, 55 KB since that day
+  (8 KB before), with a guard below it in the foreground program's own
+  table (`LM_USER_INT_STACK_GUARD`). The pool's first extent is in pages
+  of 4 KB from the kernel's start on (`vm_split_extent_a`: 16 pages of
+  the pool are its tables), because the directories of a program beside
+  the shell are copies of the kernel's made after that: a page not
+  mapped in the kernel's tables is not mapped in a program's either.
 - **Other processors** (`smp.fd`): the ACPI MADT names them; each is
   started with an INIT and two SIPIs at `LM_AP_TRAMPOLINE`, where
   `ap_trampoline.asm` takes it from real mode to long mode and into
@@ -324,6 +367,25 @@ memory the firmware keeps, and so does the kernel once, when it starts
 address (0x810000-0x8FFFFF); it is gone — a UEFI firmware (OVMF's) keeps
 its ACPI storage there, and the tables taken from the general pool instead
 were never given back.
+
+Since December 9, 2026, the kernel does not start on a machine whose
+firmware keeps memory inside its own regions. The USB stick's loader
+refuses first, listing what is kept and where, and its menu's `F` starts
+all the same; the kernel asks the same of its own note of the map and
+stops the machine (`boot_kept_gate` in `boot.fd`) unless starting all the
+same was asked for there. One table of the regions serves both, the
+kernel's (`boot.fd`), made into the loader's header by
+`scripts/kernel-map.py`. The emulator's Secure Boot firmware keeps two of
+the regions (the tools and the image) and the plain one none; what a real
+machine's firmware keeps has not been seen.
+
+The pool keeps a reserve for the kernel (`VM_RESERVE_PAGES`: 2048 pages,
+8 MB). What a program asks for — its heap, its stack, what it maps, a copy
+of itself, its files in the memory filesystem — is asked for by
+`vm_alloc_page_user` and `vm_alloc_2m_user`, which give nothing once only
+the reserve would be left; every other allocation is the kernel's own and
+goes on. Until December 9, 2026, a program could take the last page, and
+the kernel's next one was refused with it.
 
 Why the pool takes nothing between 64 MB and 2 GB: the kernel reaches its
 memory at the address where it is, and a program's pages are mapped in the
@@ -772,6 +834,18 @@ unmuted and pointed at the converter; one output stream carries 16-bit
 stereo at 48 kHz from a list of page buffers. `sound hz ms` plays a tone;
 `hda` says what was found and plays four notes.
 
+**The device table, the driver interface and driver files**
+(`docs/drivers.md`). `devtab.fd` states what each driver serves (PCI ids,
+or a class) and, after `pci_scan()`, matches every device on the bus once:
+`devices` lists them and names the ones without a driver. `kv.fd` is the
+fixed set of calls a driver makes on the kernel (its device's PCI space and
+BARs, memory below 4 GB for the device to write, text, time) and the calls
+a network card's driver gives back; `net.fd` reaches the 8139 through it.
+`devload.fd` loads a driver built on its own and signed as a kernel update
+is (`scripts/mkdrv.py`), checks it in five steps, and calls its entry once.
+The 8139 is the one driver on the interface; the others reach into the
+kernel as before, and a loaded driver runs as the kernel does.
+
 `audio.fd` is the PC speaker (`beep`, `audio`, `music`).
 
 ## 12. The fractal kernel tables
@@ -792,7 +866,7 @@ in `fractal-vision.md`.
   `shell` under QEMU and checks COM1; `shell-input` types at the shell,
   `shell-user` runs three ring-3 programs there, `shell-spawn` one beside
   it. The compiler repository runs the same script as its own test.
-- `scripts/qemu-regress.sh`: the regression, thirty-three cases, each one boot
+- `scripts/qemu-regress.sh`: the regression, thirty-seven cases, each one boot
   in QEMU with its own devices (a FAT32 disk or an ext4 one; a network
   card, with the local test servers or with ports forwarded to the host;
   a USB controller with and without a hub; `-cpu max` for SMEP and SMAP;
@@ -801,10 +875,20 @@ in `fractal-vision.md`.
   serial log must hold what the case says (`has:`, `line:`, `nore:`,
   `qemu:`); a failing case lists every check it failed. `fuzz` runs the
   fuzzer in both memory layouts, `smap` the file, mail and SMS calls with
-  SMAP on, S3 sleep woken from the monitor. About 45 minutes for all
-  thirty-two on an idle machine (the
+  SMAP on, S3 sleep woken from the monitor, a soak of half an hour. About
+  an hour and a quarter for all thirty-seven on an idle machine (the
   emulator's serial port is the limit), more on a busy one; `-l` lists
   the cases, and names run only those.
+- `scripts/stable-check.sh`: what *stable* means, as a script. A tree is
+  stable when the whole regression has passed twice in a row on one and
+  the same copy of it, with nothing changed in that copy between the two
+  runs or since. One clean run says the tree passed once; a fault fixed
+  after a run leaves a tree that has not run yet. `freeze DIR` copies
+  the tree outside the repository and says its digest; `run DIR 1` and
+  `run DIR 2` run every case in that copy, keeping each run's logs;
+  `verdict DIR` says `stable` only for two clean runs on an unchanged
+  copy; `same DIR` says whether the working tree still is that content,
+  which is what may be committed as a checkpoint.
 - `make check`: the sources in `extras/` type-check against the kernel.
 - The build itself: `fid emit kernel/shell.fd --boot --load 0x1000000`.
 - By hand, repeatable: `scripts/qemu-try.sh` boots the kernel, types the
@@ -862,11 +946,15 @@ Two habits came out of that day and are worth keeping:
   `intr.fd`), the processor halting meanwhile, and every wait is bounded in
   time (`wait.fd`: a deadline in milliseconds and a pause between two reads
   of a register); a driver not named here may still count reads.
+  The shell's stack, the threads' and the programs' kernel stacks have
+  guards (section 4); the other processors' stacks (16 KB each) have
+  none, and a double fault on one of them is still a reset.
 - Four programs beside the shell, a forked copy included, no keyboard for
   any of them. A process's heap is as long as the memory allows (from
   64 MB to the `mmap` area, mapped as `brk` needs it: 16 MB in pages of
-  4 KB, then pages of 2 MB), and so takes what the pool has — all of it,
-  if nothing stops the program; nothing is reserved for the kernel.
+  4 KB, then pages of 2 MB), and so takes what the pool has for programs:
+  all of it but the kernel's reserve of 8 MB (`VM_RESERVE_PAGES`), which
+  only the kernel's own allocations use.
   `fork` copies every page (nothing is
   shared, nothing is copied on write); `exec` reads its file into the
   one buffer every program is loaded from, 64 KB at most. No demand

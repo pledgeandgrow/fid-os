@@ -12,6 +12,7 @@ module sched;
 use layout;
 use console;
 use syscall;
+use kstack;
 
 pub const SIGKILL: i64 = 9;
 
@@ -117,9 +118,34 @@ pub const KTHREAD_RUNNING: i64 = 2;
 pub const KTHREAD_DONE: i64 = 3;
 pub const KTHREAD_BLOCKED: i64 = 4;
 
-// Thread stacks: 16 × 4 KB at LM_KTHREAD_STACKS
+// Thread stacks. A thread's stack is pages of the page pool with a guard
+// below it (kstack.fd), taken when the thread is made and given back when
+// its slot is joined or made into another thread's. The 16 fixed stacks of
+// 4 KB at LM_KTHREAD_STACKS are what a thread has when the pool had no
+// run of pages for one: as every thread had until December 9, 2026.
 pub const KTHREAD_STACKS: i64 = LM_KTHREAD_STACKS;
 pub const KTHREAD_STACK_SIZE: i64 = 4096;
+
+// Where a thread that is being ended from another stack (user.fd: a fault
+// of its, its ending) is to run kthread_exit: the top of its own stack.
+// Set by who rewrites that frame before the frame is made to come to
+// kthread_exit_on_own.
+pub var kthread_exit_top: i64 = 0;
+
+// The frame of a thread that ended is made to come here (user.fd): a page
+// fault is taken on a stack of its own (kstack.fd), so the thread's stack
+// is put back first; kthread_exit never returns. After `mov rsp` nothing
+// of the frame changed over from is read.
+pub fn kthread_exit_on_own() -> void {
+    unsafe { asm!("mov rsp, rcx", in("rcx") kthread_exit_top); }
+    kthread_exit();
+}
+
+// Where the stack pointer of thread `tid` starts (the top of its stack)
+pub fn kthread_stack_top(tid: i64) -> i64 {
+    if tid < 0 || tid >= KTHREAD_MAX { return 0; }
+    return p_mem_read64(KTHREAD_TABLE + tid * KTHREAD_ENTRY_SIZE + KTHREAD_OFF_STACK_TOP);
+}
 
 pub fn kthread_init() -> void {
     var i: i64 = 0;
@@ -152,7 +178,13 @@ pub fn kthread_create(entry: i64, arg: i64) -> i64 {
             //   SS, RSP, RFLAGS, CS, RIP (iret frame)
             //   RAX, RBX, RCX, RDX, RSI, RDI, R8-R15 (saved regs)
             //   RBP (saved frame pointer) <- RBP points here
-            var stack_top: i64 = KTHREAD_STACKS + i * KTHREAD_STACK_SIZE + KTHREAD_STACK_SIZE;
+            // Its stack: pages of the pool with a guard below them, or the
+            // fixed one when the pool had no run of pages for one (what the
+            // thread before it in this slot left is given back in there)
+            var stack_top: i64 = kstack_take(i + 1, KSTACK_THREAD_PAGES, KSTACK_LEAST_PAGES);
+            if stack_top == 0 {
+                stack_top = KTHREAD_STACKS + i * KTHREAD_STACK_SIZE + KTHREAD_STACK_SIZE;
+            }
             // A thread entry that returns lands on kthread_exit: [stack_top]
             // is the first word above the thread's initial rsp, which its
             // epilogue's `ret` pops. `f as i64` is a boxed fn record; its
@@ -236,7 +268,28 @@ pub fn kthread_join(tid: i64) -> i64 {
         kthread_yield();
     }
     p_mem_write32(base, KTHREAD_FREE);
+    // The thread is not on its stack any more: the pages are the pool's again
+    kstack_give(tid + 1);
     return 0;
+}
+
+// The stacks of the threads that ended and were not joined (a program beside
+// the shell: nobody joins its thread), given back while the shell waits for
+// a key. A thread that is DONE never runs again, and is not on its stack
+// once another context does: the timer's switch left it before. (Its slot
+// is reused with its stack given back in kstack_take; this gives the pages
+// back sooner, so that what the pool holds does not grow with the threads
+// there were.) Called with interrupts off by the shell: the bitmaps of the
+// pool are not written by two contexts at once.
+pub fn kthread_stacks_sweep() -> void {
+    var tid: i64 = 0;
+    while tid < KTHREAD_MAX {
+        var state: i64 = p_mem_read32(KTHREAD_TABLE + tid * KTHREAD_ENTRY_SIZE + KTHREAD_OFF_STATE);
+        if state == KTHREAD_DONE || state == KTHREAD_FREE {
+            kstack_give(tid + 1);
+        }
+        tid = tid + 1;
+    }
 }
 
 // Exit: mark the current thread as done and switch away. The `int 0x20`
@@ -489,4 +542,24 @@ pub fn cmd_fork() -> void {
         con_putc(69); con_putc(114); con_putc(114); // "Err"
     }
     con_putc(10);
+}
+
+pub fn proc_slot_pid(slot: i64) -> i64 {
+    if slot < 0 || slot >= 64 { return 0; }
+    return p_mem_read64(LM_PROC_TABLE + slot * 64);
+}
+
+pub fn proc_slot_state(slot: i64) -> i64 {
+    if slot < 0 || slot >= 64 { return 0; }
+    return p_mem_read64(LM_PROC_TABLE + slot * 64 + 8);
+}
+
+pub fn proc_slot_entry(slot: i64) -> i64 {
+    if slot < 0 || slot >= 64 { return 0; }
+    return p_mem_read64(LM_PROC_TABLE + slot * 64 + 16);
+}
+
+pub fn proc_slot_kill(slot: i64) -> void {
+    if slot < 0 || slot >= 64 { return; }
+    p_mem_write64(LM_PROC_TABLE + slot * 64 + 8, 0);
 }

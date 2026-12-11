@@ -88,6 +88,8 @@ $(ISO): $(BASE_ISO) $(KERNEL)
 $(KERNEL): $(KERNEL_SRCS) | $(BUILD_DIR)
 	@echo "[build] Compiling kernel (fid emit --boot)..."
 	@$(FIDES) emit $(KERNEL_DIR)/shell.fd --boot --load $(LOAD) -o $(KERNEL)
+	@# The image fits where it goes: between its load address and the screen's back buffer
+	@bash $(SCRIPTS)/kernel-size.sh $(KERNEL)
 	@echo "[build] Kernel: $(KERNEL) ($$(wc -c < $(KERNEL)) bytes)"
 
 # ─── Base ISO: built once with grub-mkrescue, then cached ─────────────────

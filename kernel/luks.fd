@@ -1,0 +1,619 @@
+// kernel/luks.fd — LUKS1 standard disk encryption (aes-xts-plain64 + sha256)
+//
+// Interoperable with Linux cryptsetup LUKS1 format (v1.2.1):
+//   - Cipher: aes-xts-plain64, 256-bit (key_bytes=32) or 512-bit (key_bytes=64)
+//   - Hash:   sha256 (PBKDF2-HMAC-SHA256 for keyslots & master-key digest,
+//             SHA-256 anti-forensic splitter AFsplit/AFmerge)
+//   - Maps decrypted payload as a transparent BLK_CRYPT disk ("crypt<n>") in
+//     block.fd, which can then be mounted (`mount <n> 0 ro|rw`), formatted
+//     (`format <n> 0 ...`), read, and written just like any other disk.
+//   - Also detects BitLocker (`-FVE-FS-`) volumes in `luks dump` (decryption
+//     not implemented: no Windows BitLocker test volume available here).
+//
+// Commands:
+//   luks dump <disk> <part>                     inspect LUKS1 / BitLocker header
+//   luks format <disk> <part> [pass] YES        format partition/disk as LUKS1 (AES-256-XTS)
+//   luks open <disk> <part> [pass]              unlock LUKS1 volume -> BLK_CRYPT disk
+//   luks close [disk]                           unmount & detach BLK_CRYPT disk (wipes keys)
+//   luks status                                 list active mapped encrypted disks
+
+module luks;
+
+use layout;
+use console;
+use block;
+use aesgcm;
+use crypt;
+use secstore;
+use vm;
+use vfs;
+use rofs;
+use mkfs;
+
+const LK_ACTIVE: i64 = 0x00AC71F3;
+const LK_DEAD: i64 = 0x0000DEAD;
+
+// Scratch page for headers, keys, AF buffer, etc. (1 page = 4 KB):
+//   0..1023    LUKS1 header sectors (LBA 0..1, 1024 B)
+//   1024..1279 passphrase (256 B)
+//   1280..1343 derived slot key (64 B)
+//   1344..1407 candidate master key (64 B)
+//   1408..1439 computed mk_digest (32 B)
+//   1440..1679 rk1 (240 B)
+//   1696..1935 rk2 (240 B)
+//   1952..2015 AF diffuse work (64 B)
+//   2016..2079 AF hash input (64 B)
+//   2080..2591 512 B sector buffer
+var lk_m: i64 = 0;
+
+fn lk_ready() -> i64 {
+    if lk_m != 0 { return 0; }
+    lk_m = vm_alloc_page();
+    if lk_m == 0 { return -1; }
+    cr_zero(lk_m, 4096);
+    return 0;
+}
+
+fn lk_wipe() -> void {
+    if lk_m != 0 { cr_zero(lk_m, 4096); }
+}
+
+fn lk_wstart(at: i64, lim: i64) -> i64 {
+    while at < lim && p_mem_read8(INPUT_BUF_ADDR + at) == 32 { at = at + 1; }
+    return at;
+}
+
+fn lk_wlen(at: i64, lim: i64) -> i64 {
+    var e: i64 = at;
+    while e < lim && p_mem_read8(INPUT_BUF_ADDR + e) != 32 { e = e + 1; }
+    return e - at;
+}
+
+fn lk_eq(at: i64, len: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len {
+        if p_mem_read8(lit + i) == 0 { return 0; }
+        if p_mem_read8(INPUT_BUF_ADDR + at + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    if p_mem_read8(lit + i) != 0 { return 0; }
+    return 1;
+}
+
+fn lk_num(at: i64, len: i64) -> i64 {
+    if len <= 0 || len > 8 { return -1; }
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(INPUT_BUF_ADDR + at + i);
+        if c < 48 || c > 57 { return -1; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn lk_be16(p: i64) -> i64 {
+    return (p_mem_read8(p) << 8) | p_mem_read8(p + 1);
+}
+
+fn lk_be32(p: i64) -> i64 {
+    return (p_mem_read8(p) << 24) | (p_mem_read8(p + 1) << 16) |
+           (p_mem_read8(p + 2) << 8) | p_mem_read8(p + 3);
+}
+
+fn lk_wbe16(p: i64, v: i64) -> void {
+    p_mem_write8(p, (v >> 8) & 0xFF);
+    p_mem_write8(p + 1, v & 0xFF);
+}
+
+fn lk_wbe32(p: i64, v: i64) -> void {
+    p_mem_write8(p, (v >> 24) & 0xFF);
+    p_mem_write8(p + 1, (v >> 16) & 0xFF);
+    p_mem_write8(p + 2, (v >> 8) & 0xFF);
+    p_mem_write8(p + 3, v & 0xFF);
+}
+
+fn lk_str_eq(p: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while i < 32 {
+        var a: i64 = p_mem_read8(p + i);
+        var b: i64 = p_mem_read8(lit + i);
+        if a != b { return 0; }
+        if a == 0 { return 1; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn lk_is_luks(hdr: i64) -> i64 {
+    if p_mem_read8(hdr) == 0x4C && p_mem_read8(hdr + 1) == 0x55 &&
+       p_mem_read8(hdr + 2) == 0x4B && p_mem_read8(hdr + 3) == 0x53 &&
+       p_mem_read8(hdr + 4) == 0xBA && p_mem_read8(hdr + 5) == 0xBE {
+        return 1;
+    }
+    return 0;
+}
+
+fn lk_is_bitlocker(hdr: i64) -> i64 {
+    if p_mem_read8(hdr + 3) == 0x2D && p_mem_read8(hdr + 4) == 0x46 &&
+       p_mem_read8(hdr + 5) == 0x56 && p_mem_read8(hdr + 6) == 0x45 &&
+       p_mem_read8(hdr + 7) == 0x2D && p_mem_read8(hdr + 8) == 0x46 &&
+       p_mem_read8(hdr + 9) == 0x53 && p_mem_read8(hdr + 10) == 0x2D {
+        return 1;
+    }
+    return 0;
+}
+
+// Resolve disk + partition number -> base_lba, total_blocks (into lk_m+2600, lk_m+2608). 0 or -1.
+fn lk_resolve_target(disk: i64, part: i64) -> i64 {
+    if disk < 0 || disk >= blk_count() || blk_kind(disk) == 0 { return -1; }
+    var idx: i64 = blk_part_index(disk, part);
+    if idx < 0 {
+        // Also allow raw whole disk when part == 0 even if unformatted/unscanned
+        if part == 0 {
+            p_mem_write64(lk_m + 2600, 0);
+            p_mem_write64(lk_m + 2608, blk_blocks(disk));
+            return 0;
+        }
+        return -1;
+    }
+    p_mem_write64(lk_m + 2600, blk_part_start(disk, idx));
+    p_mem_write64(lk_m + 2608, blk_part_blocks(disk, idx));
+    return 0;
+}
+
+// LUKS1 AF diffuse H(d, blocksize) using SHA-256 (blocksize is 32 or 64)
+fn lk_af_diffuse(d: i64, blocksize: i64) -> void {
+    var inp: i64 = lk_m + 2016;
+    var chunks: i64 = (blocksize + 31) / 32;
+    var i: i64 = 0;
+    while i < chunks {
+        lk_wbe32(inp, i);
+        var clen: i64 = blocksize - i * 32;
+        if clen > 32 { clen = 32; }
+        cr_copy(d + i * 32, inp + 4, clen);
+        cr_sha_buf(inp, 4 + clen, d + i * 32);
+        i = i + 1;
+    }
+}
+
+// AFmerge: `stripes` stripes of `blocksize` bytes at `src` -> `dst` (blocksize bytes)
+fn lk_af_merge(src: i64, dst: i64, blocksize: i64, stripes: i64) -> void {
+    var d: i64 = lk_m + 1952;
+    cr_zero(d, blocksize);
+    var i: i64 = 0;
+    while i < stripes - 1 {
+        var j: i64 = 0;
+        while j < blocksize {
+            p_mem_write8(d + j, p_mem_read8(d + j) ^ p_mem_read8(src + i * blocksize + j));
+            j = j + 1;
+        }
+        lk_af_diffuse(d, blocksize);
+        i = i + 1;
+    }
+    var last: i64 = (stripes - 1) * blocksize;
+    var j: i64 = 0;
+    while j < blocksize {
+        p_mem_write8(dst + j, p_mem_read8(d + j) ^ p_mem_read8(src + last + j));
+        j = j + 1;
+    }
+    cr_zero(d, blocksize);
+}
+
+// AFsplit: `src` (blocksize bytes) -> `stripes` stripes at `dst`
+fn lk_af_split(src: i64, dst: i64, blocksize: i64, stripes: i64) -> void {
+    var d: i64 = lk_m + 1952;
+    cr_zero(d, blocksize);
+    var i: i64 = 0;
+    while i < stripes - 1 {
+        var at: i64 = dst + i * blocksize;
+        cr_random(at, blocksize);
+        var j: i64 = 0;
+        while j < blocksize {
+            p_mem_write8(d + j, p_mem_read8(d + j) ^ p_mem_read8(at + j));
+            j = j + 1;
+        }
+        lk_af_diffuse(d, blocksize);
+        i = i + 1;
+    }
+    var last: i64 = dst + (stripes - 1) * blocksize;
+    var j: i64 = 0;
+    while j < blocksize {
+        p_mem_write8(last + j, p_mem_read8(d + j) ^ p_mem_read8(src + j));
+        j = j + 1;
+    }
+    cr_zero(d, blocksize);
+}
+
+fn lk_put_hex_byte(dst: i64, b: i64) -> void {
+    var hex: i64 = "0123456789abcdef" as i64;
+    p_mem_write8(dst, p_mem_read8(hex + ((b >> 4) & 0xF)));
+    p_mem_write8(dst + 1, p_mem_read8(hex + (b & 0xF)));
+}
+
+// Write a random 36-char UUID v4 string + NUL at `dst`
+fn lk_make_uuid(dst: i64) -> void {
+    var rnd: i64 = lk_m + 2016;
+    cr_random(rnd, 16);
+    p_mem_write8(rnd + 6, (p_mem_read8(rnd + 6) & 0x0F) | 0x40);
+    p_mem_write8(rnd + 8, (p_mem_read8(rnd + 8) & 0x3F) | 0x80);
+    var p: i64 = 0;
+    var i: i64 = 0;
+    while i < 16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            p_mem_write8(dst + p, 45);
+            p = p + 1;
+        }
+        lk_put_hex_byte(dst + p, p_mem_read8(rnd + i));
+        p = p + 2;
+        i = i + 1;
+    }
+    p_mem_write8(dst + p, 0);
+}
+
+fn lk_dump(disk: i64, part: i64) -> void {
+    if lk_resolve_target(disk, part) != 0 { con_puts("luks: invalid disk or partition\n"); return; }
+    var base: i64 = p_mem_read64(lk_m + 2600);
+    if blk_read(disk, base, lk_m) != 0 || blk_read(disk, base + 1, lk_m + 512) != 0 {
+        con_puts("luks: read failed\n");
+        return;
+    }
+    if lk_is_bitlocker(lk_m) == 1 {
+        con_puts("Volume: BitLocker (-FVE-FS-) detected on disk "); print_dec(disk);
+        con_puts(" part "); print_dec(part); con_putc(10);
+        con_puts("  (BitLocker decryption is not implemented here; LUKS1 aes-xts-plain64 is supported)\n");
+        return;
+    }
+    if lk_is_luks(lk_m) == 0 {
+        con_puts("luks: no LUKS header found on disk "); print_dec(disk);
+        con_puts(" part "); print_dec(part); con_putc(10);
+        return;
+    }
+    var ver: i64 = lk_be16(lk_m + 6);
+    con_puts("LUKS header version "); print_dec(ver); con_putc(10);
+    if ver != 1 {
+        con_puts("  (only LUKS version 1 is supported; LUKS2 JSON headers are not parsed)\n");
+        return;
+    }
+    con_puts("  Cipher name    : "); con_putz(lk_m + 8); con_putc(10);
+    con_puts("  Cipher mode    : "); con_putz(lk_m + 40); con_putc(10);
+    con_puts("  Hash spec      : "); con_putz(lk_m + 72); con_putc(10);
+    con_puts("  Payload offset : "); print_dec(lk_be32(lk_m + 104)); con_puts(" sectors\n");
+    con_puts("  MK bits        : "); print_dec(lk_be32(lk_m + 108) * 8); con_putc(10);
+    con_puts("  MK iterations  : "); print_dec(lk_be32(lk_m + 164)); con_putc(10);
+    con_puts("  UUID           : "); con_putz(lk_m + 168); con_putc(10);
+    var s: i64 = 0;
+    while s < 8 {
+        var ko: i64 = lk_m + 208 + s * 48;
+        var st: i64 = lk_be32(ko);
+        if st == LK_ACTIVE {
+            con_puts("  Key Slot "); print_dec(s);
+            con_puts(": ENABLED  iter="); print_dec(lk_be32(ko + 4));
+            con_puts("  offset="); print_dec(lk_be32(ko + 40));
+            con_puts("  stripes="); print_dec(lk_be32(ko + 44));
+            con_putc(10);
+        }
+        s = s + 1;
+    }
+}
+
+fn lk_format(disk: i64, part: i64, pass: i64, plen: i64) -> void {
+    if lk_resolve_target(disk, part) != 0 { con_puts("luks: invalid disk or partition\n"); return; }
+    var base: i64 = p_mem_read64(lk_m + 2600);
+    var blocks: i64 = p_mem_read64(lk_m + 2608);
+    if blk_writable(disk) != 1 { con_puts("luks: target disk is not writable\n"); return; }
+    // Payload offset: 4096 sectors (2 MB, standard cryptsetup) for disks >= 8 MB; 1024 for smaller
+    var pay_off: i64 = 4096;
+    if blocks < 16384 { pay_off = 1024; }
+    if blocks <= pay_off + 64 { con_puts("luks: target too small for LUKS1\n"); return; }
+
+    var key_bytes: i64 = 64;          // AES-256-XTS (512-bit XTS key)
+    var stripes: i64 = 4000;          // standard LUKS1 stripes -> 256000 B = 500 sectors
+    var af_bytes: i64 = key_bytes * stripes;
+    var af_secs: i64 = (af_bytes + 511) / 512;
+    var af_pages: i64 = (af_secs * 512 + 4095) / 4096;
+    var af_buf: i64 = vm_alloc_pages(af_pages);
+    if af_buf == 0 { con_puts("luks: out of memory for AF key material\n"); return; }
+    cr_zero(af_buf, af_pages * 4096);
+
+    var hdr: i64 = lk_m;
+    cr_zero(hdr, 1024);
+    // Magic + version 1
+    p_mem_write8(hdr, 0x4C); p_mem_write8(hdr + 1, 0x55); p_mem_write8(hdr + 2, 0x4B);
+    p_mem_write8(hdr + 3, 0x53); p_mem_write8(hdr + 4, 0xBA); p_mem_write8(hdr + 5, 0xBE);
+    lk_wbe16(hdr + 6, 1);
+    cr_copy("aes" as i64, hdr + 8, 3);
+    cr_copy("xts-plain64" as i64, hdr + 40, 11);
+    cr_copy("sha256" as i64, hdr + 72, 6);
+    lk_wbe32(hdr + 104, pay_off);
+    lk_wbe32(hdr + 108, key_bytes);
+
+    // Master key (64 random bytes) + MK digest (PBKDF2-HMAC-SHA256, 1000 rounds, 20 bytes)
+    var mk: i64 = lk_m + 1344;
+    cr_random(mk, key_bytes);
+    cr_random(hdr + 132, 32);         // mk_digest_salt
+    var mk_iter: i64 = 1000;
+    lk_wbe32(hdr + 164, mk_iter);
+    cr_pbkdf2_len(mk, key_bytes, hdr + 132, 32, mk_iter, hdr + 112, 20);
+    lk_make_uuid(hdr + 168);
+
+    // Initialize all 8 keyslots disabled, then set slot 0 active
+    var s: i64 = 0;
+    while s < 8 {
+        var ko: i64 = hdr + 208 + s * 48;
+        lk_wbe32(ko, LK_DEAD);
+        lk_wbe32(ko + 40, 8 + s * 512);
+        lk_wbe32(ko + 44, stripes);
+        s = s + 1;
+    }
+    var k0: i64 = hdr + 208;
+    var slot_iter: i64 = 4096;
+    lk_wbe32(k0, LK_ACTIVE);
+    lk_wbe32(k0 + 4, slot_iter);
+    cr_random(k0 + 8, 32);            // slot 0 salt
+    lk_wbe32(k0 + 40, 8);             // key material starts at sector 8 (byte 4096)
+    lk_wbe32(k0 + 44, stripes);
+
+    // Derive slot 0 key (64 bytes) from passphrase
+    var skey: i64 = lk_m + 1280;
+    cr_pbkdf2_len(pass, plen, k0 + 8, 32, slot_iter, skey, key_bytes);
+
+    // AFsplit master key into af_buf, then encrypt sector-by-sector with AES-256-XTS-PLAIN64 (IV from 0)
+    lk_af_split(mk, af_buf, key_bytes, stripes);
+    var rk1: i64 = lk_m + 1440;
+    var rk2: i64 = lk_m + 1696;
+    ag_expand256(skey, rk1);
+    ag_expand256(skey + 32, rk2);
+    var sec: i64 = 0;
+    while sec < af_secs {
+        blk_xts_sector(rk1, rk2, 14, sec, af_buf + sec * 512, af_buf + sec * 512, 1);
+        sec = sec + 1;
+    }
+
+    // Write header (LBA 0..1) and encrypted keyslot 0 material (LBA 8..8+af_secs-1)
+    var err: i64 = 0;
+    if blk_write(disk, base, hdr) != 0 || blk_write(disk, base + 1, hdr + 512) != 0 { err = 1; }
+    sec = 0;
+    while sec < af_secs && err == 0 {
+        if blk_write(disk, base + 8 + sec, af_buf + sec * 512) != 0 { err = 1; }
+        sec = sec + 1;
+    }
+
+    cr_zero(af_buf, af_pages * 4096);
+    var f: i64 = 0;
+    while f < af_pages { vm_free_page(af_buf + f * 4096); f = f + 1; }
+
+    if err == 0 {
+        con_puts("luks: formatted LUKS1 volume (aes-xts-plain64, 512-bit key, payload offset ");
+        print_dec(pay_off); con_puts(" sectors, usable ");
+        mk_bytes((blocks - pay_off) * 512); con_puts(")\n");
+    } else {
+        con_puts("luks: write failed\n");
+    }
+}
+
+fn lk_open(disk: i64, part: i64, pass: i64, plen: i64) -> void {
+    if lk_resolve_target(disk, part) != 0 { con_puts("luks: invalid disk or partition\n"); return; }
+    var base: i64 = p_mem_read64(lk_m + 2600);
+    var blocks: i64 = p_mem_read64(lk_m + 2608);
+    if blk_read(disk, base, lk_m) != 0 || blk_read(disk, base + 1, lk_m + 512) != 0 {
+        con_puts("luks: read header failed\n");
+        return;
+    }
+    if lk_is_luks(lk_m) == 0 || lk_be16(lk_m + 6) != 1 {
+        con_puts("luks: not a LUKS1 volume\n");
+        return;
+    }
+    if lk_str_eq(lk_m + 8, "aes" as i64) == 0 ||
+       lk_str_eq(lk_m + 40, "xts-plain64" as i64) == 0 ||
+       lk_str_eq(lk_m + 72, "sha256" as i64) == 0 {
+        con_puts("luks: unsupported cipher/mode/hash (expected aes / xts-plain64 / sha256)\n");
+        return;
+    }
+    var pay_off: i64 = lk_be32(lk_m + 104);
+    var key_bytes: i64 = lk_be32(lk_m + 108);
+    var mk_iter: i64 = lk_be32(lk_m + 164);
+    if (key_bytes != 32 && key_bytes != 64) || pay_off < 8 || pay_off >= blocks - 8 || mk_iter < 1 {
+        con_puts("luks: invalid header parameters\n");
+        return;
+    }
+    var nr: i64 = 10;
+    if key_bytes == 64 { nr = 14; }
+
+    var found: i64 = 0;
+    var s: i64 = 0;
+    while s < 8 && found == 0 {
+        var ko: i64 = lk_m + 208 + s * 48;
+        if lk_be32(ko) == LK_ACTIVE {
+            var siter: i64 = lk_be32(ko + 4);
+            var km_off: i64 = lk_be32(ko + 40);
+            var stripes: i64 = lk_be32(ko + 44);
+            if siter >= 1 && stripes >= 1 && stripes <= 8000 && km_off >= 2 {
+                var af_bytes: i64 = key_bytes * stripes;
+                var af_secs: i64 = (af_bytes + 511) / 512;
+                if km_off + af_secs <= blocks {
+                    var af_pages: i64 = (af_secs * 512 + 4095) / 4096;
+                    var af_buf: i64 = vm_alloc_pages(af_pages);
+                    if af_buf != 0 {
+                        var ok_r: i64 = 1;
+                        var sec: i64 = 0;
+                        while sec < af_secs {
+                            if blk_read(disk, base + km_off + sec, af_buf + sec * 512) != 0 { ok_r = 0; break; }
+                            sec = sec + 1;
+                        }
+                        if ok_r == 1 {
+                            var skey: i64 = lk_m + 1280;
+                            cr_pbkdf2_len(pass, plen, ko + 8, 32, siter, skey, key_bytes);
+                            var rk1: i64 = lk_m + 1440;
+                            var rk2: i64 = lk_m + 1696;
+                            if nr == 14 {
+                                ag_expand256(skey, rk1);
+                                ag_expand256(skey + 32, rk2);
+                            } else {
+                                ag_expand(skey, rk1);
+                                ag_expand(skey + 16, rk2);
+                            }
+                            sec = 0;
+                            while sec < af_secs {
+                                blk_xts_sector(rk1, rk2, nr, sec, af_buf + sec * 512, af_buf + sec * 512, 0);
+                                sec = sec + 1;
+                            }
+                            var mk: i64 = lk_m + 1344;
+                            lk_af_merge(af_buf, mk, key_bytes, stripes);
+                            var dig: i64 = lk_m + 1408;
+                            cr_pbkdf2_len(mk, key_bytes, lk_m + 132, 32, mk_iter, dig, 20);
+                            if cr_eq_n(dig, lk_m + 112, 20) == 1 {
+                                found = 1;
+                            }
+                        }
+                        cr_zero(af_buf, af_pages * 4096);
+                        var f: i64 = 0;
+                        while f < af_pages { vm_free_page(af_buf + f * 4096); f = f + 1; }
+                    }
+                }
+            }
+        }
+        s = s + 1;
+    }
+
+    if found == 0 {
+        con_puts("luks: wrong passphrase (no keyslot unlocked master key)\n");
+        return;
+    }
+
+    var mapped: i64 = blk_attach_crypt(disk, base + pay_off, blocks - pay_off, lk_m + 1344, key_bytes, blk_writable(disk));
+    if mapped < 0 {
+        con_puts("luks: could not attach encrypted block device\n");
+        return;
+    }
+    con_puts("luks: unlocked! Mapped as disk "); print_dec(mapped);
+    con_puts(" ("); con_putz(blk_name(mapped));
+    con_puts(", "); mk_bytes((blocks - pay_off) * 512);
+    con_puts(", AES-"); print_dec(key_bytes * 4); con_puts("-XTS-PLAIN64)\n");
+    con_puts("  Use `mount "); print_dec(mapped); con_puts(" 0 ro` or `rw` (or `format ");
+    print_dec(mapped); con_puts(" 0 fat32 YES` if new).\n");
+}
+
+fn lk_close(target: i64) -> void {
+    var d: i64 = target;
+    if d < 0 {
+        // Close the last active BLK_CRYPT disk
+        var i: i64 = blk_count() - 1;
+        while i >= 0 {
+            if blk_kind(i) == BLK_CRYPT { d = i; break; }
+            i = i - 1;
+        }
+    }
+    if d < 0 || d >= blk_count() || blk_kind(d) != BLK_CRYPT {
+        con_puts("luks: no active encrypted device to close\n");
+        return;
+    }
+    if blk_mounted() == d {
+        vfs_put_away();
+        rofs_forget();
+        p_mem_write8(FAT_INITIALIZED, 0);
+        blk_unmount();
+    }
+    blk_detach(d);
+    con_puts("luks: closed disk "); print_dec(d); con_puts(" (key material wiped from RAM).\n");
+}
+
+fn lk_status() -> void {
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < blk_count() {
+        if blk_kind(i) == BLK_CRYPT {
+            con_puts("  disk "); print_dec(i); con_puts(" ("); con_putz(blk_name(i));
+            con_puts("): "); mk_bytes(blk_blocks(i) * 512);
+            con_puts(", AES-"); print_dec(blk_crypt_keybits(i) / 2);
+            con_puts("-XTS-PLAIN64 on disk "); print_dec(blk_crypt_backing(i));
+            if blk_mounted() == i { con_puts(" [mounted]"); }
+            con_putc(10);
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    if n == 0 { con_puts("luks: no active encrypted volumes\n"); }
+}
+
+pub fn cmd_luks(input_len: i64) -> void {
+    con_putc(10);
+    if lk_ready() != 0 { con_puts("luks: out of memory\n"); return; }
+    var s1: i64 = lk_wstart(4, input_len); var l1: i64 = lk_wlen(s1, input_len);
+    if l1 == 0 || (l1 == 6 && lk_eq(s1, 6, "status" as i64) == 1) {
+        lk_status();
+        return;
+    }
+    if l1 == 4 && lk_eq(s1, 4, "dump" as i64) == 1 {
+        var s2: i64 = lk_wstart(s1 + l1, input_len); var l2: i64 = lk_wlen(s2, input_len);
+        var s3: i64 = lk_wstart(s2 + l2, input_len); var l3: i64 = lk_wlen(s3, input_len);
+        var d: i64 = lk_num(s2, l2);
+        var p: i64 = 0;
+        if l3 > 0 { p = lk_num(s3, l3); }
+        if d < 0 || p < 0 { con_puts("usage: luks dump <disk> [part]\n"); return; }
+        lk_dump(d, p);
+        lk_wipe();
+        return;
+    }
+    if l1 == 6 && lk_eq(s1, 6, "format" as i64) == 1 {
+        var s2: i64 = lk_wstart(s1 + l1, input_len); var l2: i64 = lk_wlen(s2, input_len);
+        var s3: i64 = lk_wstart(s2 + l2, input_len); var l3: i64 = lk_wlen(s3, input_len);
+        var s4: i64 = lk_wstart(s3 + l3, input_len); var l4: i64 = lk_wlen(s4, input_len);
+        var s5: i64 = lk_wstart(s4 + l4, input_len); var l5: i64 = lk_wlen(s5, input_len);
+        var d: i64 = lk_num(s2, l2);
+        var p: i64 = lk_num(s3, l3);
+        var has_pass: i64 = 0;
+        var yes_ok: i64 = 0;
+        if l5 > 0 && lk_eq(s5, l5, "YES" as i64) == 1 { has_pass = 1; yes_ok = 1; }
+        else if l5 == 0 && l4 > 0 && lk_eq(s4, l4, "YES" as i64) == 1 { yes_ok = 1; }
+        if d < 0 || p < 0 || yes_ok == 0 {
+            con_puts("usage: luks format <disk> <part> [passphrase] YES\n");
+            return;
+        }
+        var pbuf: i64 = lk_m + 1024;
+        var plen: i64 = 0;
+        if has_pass == 1 {
+            plen = l4;
+            if plen > 250 { plen = 250; }
+            cr_copy(INPUT_BUF_ADDR + s4, pbuf, plen);
+        } else {
+            con_puts("New LUKS1 passphrase (hidden): "); con_flush();
+            plen = ss_read_hidden(pbuf, 250);
+            if plen <= 0 { con_puts("luks: cancelled\n"); lk_wipe(); return; }
+        }
+        lk_format(d, p, pbuf, plen);
+        lk_wipe();
+        return;
+    }
+    if l1 == 4 && lk_eq(s1, 4, "open" as i64) == 1 {
+        var s2: i64 = lk_wstart(s1 + l1, input_len); var l2: i64 = lk_wlen(s2, input_len);
+        var s3: i64 = lk_wstart(s2 + l2, input_len); var l3: i64 = lk_wlen(s3, input_len);
+        var s4: i64 = lk_wstart(s3 + l3, input_len); var l4: i64 = lk_wlen(s4, input_len);
+        var d: i64 = lk_num(s2, l2);
+        var p: i64 = lk_num(s3, l3);
+        if d < 0 || p < 0 { con_puts("usage: luks open <disk> <part> [passphrase]\n"); return; }
+        var pbuf: i64 = lk_m + 1024;
+        var plen: i64 = 0;
+        if l4 > 0 {
+            plen = l4;
+            if plen > 250 { plen = 250; }
+            cr_copy(INPUT_BUF_ADDR + s4, pbuf, plen);
+        } else {
+            con_puts("LUKS1 passphrase (hidden): "); con_flush();
+            plen = ss_read_hidden(pbuf, 250);
+            if plen <= 0 { con_puts("luks: cancelled\n"); lk_wipe(); return; }
+        }
+        lk_open(d, p, pbuf, plen);
+        lk_wipe();
+        return;
+    }
+    if l1 == 5 && lk_eq(s1, 5, "close" as i64) == 1 {
+        var s2: i64 = lk_wstart(s1 + l1, input_len); var l2: i64 = lk_wlen(s2, input_len);
+        var d: i64 = -1;
+        if l2 > 0 { d = lk_num(s2, l2); }
+        lk_close(d);
+        return;
+    }
+    con_puts("usage: luks <dump <disk> [part] | format <disk> <part> [pass] YES | open <disk> <part> [pass] | close [disk] | status>\n");
+}

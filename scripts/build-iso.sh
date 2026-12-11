@@ -39,6 +39,9 @@ mkdir -p "$BUILD_DIR"
 # 1. Build the kernel (kernel/shell.fd is the entry point)
 echo "[build] Compiling kernel/shell.fd..."
 "$FIDES" emit "$ROOT_DIR/kernel/shell.fd" --boot --load "$LOAD" -o "$KERNEL"
+# The image fits where it goes, between its load address and the screen's
+# back buffer (scripts/kernel-size.sh)
+bash "$ROOT_DIR/scripts/kernel-size.sh" "$KERNEL"
 echo "[build] Kernel: $KERNEL ($(wc -c < "$KERNEL") bytes)"
 
 if [ "${1:-}" = "--kernel-only" ]; then

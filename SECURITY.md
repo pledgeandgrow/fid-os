@@ -1,6 +1,6 @@
 # Security policy
 
-State on December 7, 2026.
+State on December 8, 2026.
 
 ## Supported versions
 
@@ -27,7 +27,7 @@ These are known and written down, not faults to report:
 
 - the names that promise more than the code (the threat model's list, and the
   command reference's);
-- kernel modules not isolated from one another;
+- kernel modules not fully isolated from one another (19 modules now have zero hardware capabilities via `fid.exe`, while 137 remain in one ring-0 address space with `PhysMem`);
 - Secure Boot on an unsigned stick, or `STARTUP.TXT` on a signed stick (with
   `EFISIGN`, the loader and `kernel.bin` are signed and verified in QEMU, not
   yet tried on real hardware);

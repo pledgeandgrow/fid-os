@@ -64,18 +64,19 @@ program's network and file access is checked by the gate, not confined after.
 - The **network stack runs in kernel space and was never fuzzed**: its
   parsers for ARP, IP, TCP, UDP and ICMP take what the card brings. This is
   the kernel's most exposed surface, and the one that was hardened least.
-- DNS goes in the clear to the name server DHCP named, except with `proxy <gateway> <port> only`: then `fetch` and
-  `browse` give the proxy the site's name (nothing here looks it up), and the firewall refuses every other
-  question. `only` lets TCP to the proxy's port alone leave, asks for no other address on the wire (ARP), and lets
-  the broadcast question for an address of one's own (DHCP) through; a line of STARTUP.TXT sets it at boot. This
-  was shown by the capture of the emulator's wire on December 7, 2026: with `only`, 57 packets left the card after the first connection and every one was TCP to the proxy's port (pages fetched by address and by a name the proxy looked up itself), while `resolve`, `ping`, `ntp` and IPv6 were refused; with the kill-switch on, nothing left; without `only` the same commands put a DNS question, pings, NTP datagrams and IPv6 on the wire. At start-up two frames of IPv6 (asking whether the
-  link-local address is taken) leave, on the local wire. Only the commands tried were tried: no mail, torrent,
-  WireGuard or SSH client was, and the proxy was a SOCKS5 server of the test, not a Tor gateway.
-- No Tor, no VPN, no DNS over TLS.
-- The **browser's readers run in kernel space and were never fuzzed**: the page
-  (`webdoc.fd`), its style sheets since December 7, the HTTP answer and the TLS
-  1.3 handshake take what a site sends. Every table of them is bounded and a page
-  is cut where they are full; that is a limit, not a proof.
+- DNS goes in the clear by default, except in two verified modes:
+  - **DNS over HTTPS (`doh`)**: since December 8, 2026, `doh on <ip> <host> [path] [port]` (and `doh` in `STARTUP.TXT`) sends RFC 8484 `POST` queries over TLS 1.3 and sets `np_doh_only` fail-closed so plaintext UDP/53 queries are refused (verified in QEMU against a local OpenSSL DoH server with a packet capture confirming 0 UDP/53 packets).
+  - **SOCKS5 / Tor gateway (`proxy <gateway> <port> only`)**: `fetch` and `browse` give the proxy the site's name (nothing here looks it up), and the firewall refuses every other packet including IPv6 (verified in QEMU by wire capture on December 7, 2026).
+- **TLS 1.3**: since December 8, 2026, supports X25519, `TLS_CHACHA20_POLY1305_SHA256`, `TLS_AES_128_GCM_SHA256`, and `TLS_AES_256_GCM_SHA384`, with certificate chain verification for RSA (SHA-256 / SHA-384, PKCS#1 v1.5 and PSS) and ECDSA (P-256 and P-384) against `ROOTS.PEM` (verified against live OpenSSL servers in QEMU).
+- No built-in Tor client (only an external SOCKS5/Tor gateway via `proxy`), no DNS over TLS (853).
+- The **browser's readers and JavaScript engine run in kernel space**: the page
+  (`webdoc.fd`), its CSS layout (Flexbox/Grid/boxes), HTTP/cookie/redirect handling,
+  WebSocket framing (`websocket.fd`), media decoders (`mediaplay.fd`), the TLS 1.3
+  handshake, and the bounded ECMAScript-subset interpreter (`js.fd`: 80,000-step
+  limit, 512 KB stack floor guard, 20-deep call limit, fixed arena tables) all
+  process untrusted network input in ring 0. Every table is bounded and `fuzzread`
+  has exercised `html`, `css`, `jpeg`, `png`, `inflate`, `http`, `wav`, and
+  `tlsrec`; those are bounds and sample fuzzing, not a sandbox or proof.
 - **The time comes from unsigned sources** (`ntp`, the Date line of a site; `timesync.fd`, December 7): whoever
   answers is believed. It can make a certificate that was valid on another day pass; it cannot make one. A clock
   that says nothing now fails a certificate's dates (until December 7 it let every one through).
@@ -92,17 +93,14 @@ program's network and file access is checked by the gate, not confined after.
 and at `panic` (`ramwipe.fd`): the card stopped; the memory files deleted;
 every free page of the pool taken (and so zeroed); the clipboard; 63 named
 buffers (7.3 MB) that hold what was read, what was typed, the vault, the keys,
-the screen.
+the screen. Since December 9, 2026 the stacks taken from the page pool are
+wiped too (`kstack.fd`: a thread's whole, the shell's below the frames in
+use); read back from the emulator's monitor that day.
 
 **Not there, and known:**
 
-- The wipe does not reach pages still in use, the two heaps, kernel threads'
-  stacks, the other processors' stacks, or memory the firmware used.
-- Zeroed is not gone: memory keeps a remnant after the power goes.
-- No disk encryption: the vault is one file; a disk left with the machine can
-  be read.
-- What the user wrote to a disk is there.
-- No LUKS, no BitLocker, no encrypted system disk: the vault and `encrypt` are formats of Fides OS's own, and the processor's random instruction is not used.
+- **LUKS1 disk encryption & encrypted RAM disk (`luks`, `toram crypt`)** (December 8, 2026; verified in QEMU against Python `cryptography`): standard LUKS1 (`aes-xts-plain64`, `sha256`, PBKDF2-HMAC-SHA256, 4000-stripe SHA-256 AFsplit/AFmerge) mounts transparent encrypted block devices (`BLK_CRYPT`), and `toram crypt` encrypts the Live RAM disk with an ephemeral 512-bit AES-256-XTS key from `cr_random` (which now properly reads CPU `RDRAND`, and `RDSEED` only when CPUID leaf 7 reports it, plus mixes 32 B of TPM 2.0 RNG at boot when a TPM is present).
+- **Still not there**: LUKS2 JSON headers, BitLocker decryption (BitLocker `-FVE-FS-` is detected only), and an installer that provisions an encrypted boot/system disk automatically. The RAM wipe does not reach pages still in use, the two heaps, the frames in use on the stack it runs on, the fixed stacks of threads that had no pages for one, the other processors' stacks, or memory the firmware used; zeroing does not erase cold-boot remnants.
 
 ### D. A fault in a kernel module, or a module replaced
 
@@ -110,31 +108,38 @@ the screen.
 (`compiler-patch/`): a module cannot use a port, physical memory, paging or
 interrupt instructions it was not granted at the entry module's `use` line.
 
-**What does not stand:** anything between modules. They share one address
-space and call each other directly. Measured on December 1
-(`python3 scripts/capability-audit.py`):
+**What does not stand:** anything between modules that still share one address space and call each other directly. Measured on December 8, 2026 (`python -I -B scripts/capability-audit.py`):
 
 | | |
 |---|---|
-| Modules holding a hardware grant | 124 of the kernel's modules |
-| of which may touch physical memory | 123 |
-| may use I/O ports | 17 |
-| may control interrupts | 4 |
-| may change address spaces | 2 |
-| Direct memory accesses in the kernel | 7,169 |
-| in the 47 command modules alone | 1,206: 461 of the typed line, 49 of the file reference, 87 of the shared scratch area, 609 others |
-| Modules granted what they never call | 0 (62 such grants were taken back on December 1) |
+| Modules with zero hardware capabilities (`nothing`) | 20 (including 13 pure/utility modules stripped of `PhysMem` on December 8, 2026 and `bigstack.fd`) |
+| Modules holding a hardware grant | 144 of the kernel's modules |
+| Modules granted what they never call | 0 |
 
-Almost every module needs `PhysMem` because the kernel's own interfaces hand
-out raw addresses: the typed line at `INPUT_BUF_ADDR`, the file's reference at
-`LM_FS_REF`, 32 KB of shared scratch at `LM_GAME_SCRATCH`. A module allowed to
-read the typed line may rewrite the kernel. The entry module may use whatever
-it grants. On December 1 every module held only what it calls; that is as far
-as this mechanism goes without a change of the interfaces.
+Most remaining kernel subsystems still require `PhysMem` because shared buffers and drivers operate on physical addresses in one ring-0 address space; moving drivers into isolated domains reached by messages remains future work (`docs/fractal-vision.md`).
 
-**The readers under changed bytes** (`fuzzread`): run in QEMU on December 7 and 8, 2026, each to its end or its time: frames 60,000 rounds, TCP segments 60,000, certificates 58,816, a program's segments 11,520 and 51,072, pages, style sheets and deflated streams 20,000 each, PNG images 5,000, JPEG images 968. Three faults were found and repaired (the PNG chunk count never reset; an ELF header whose addition overflowed and stopped the machine; a JPEG block asking for more bits than a JPEG has, which did the same). The class is worth saying: an overflow in a reader stops the whole machine, since nothing isolates it. Not yet under changed bytes: the TLS handshake, HTTP headers, the sound decoders.
+**Kernel stack headroom** (measured December 8, 2026 via timer-tick RSP sampling): the boot stub places the kernel stack at `0x85000..0x90000` (44 KB), with shell buffers (`LM_REDIR_NAME_BUF` at `0x84000`, `LM_CHAIN_BUF` at `0x83000`, `LM_VAR_EXPAND_BUF` at `0x81000`, `LM_INPUT_BUF` at `0x80000`) immediately below `0x85000`. Because Fid compiler frames can be large (up to ~4.6 KB per function), a shell command enters with only ~4.4 KB free above `0x85000`. `browse`, `browse -l`, `ws`, and `js` now switch onto a shared 512 KB pool stack (`kernel/bigstack.fd`, verified with 0 dips below `0x85000`); however, other deep shell commands (such as `fetch` / TLS paths) still run on the 44 KB kernel stack and can dip below `0x85000` into shell buffers until the whole shell is moved to a larger stack.
+
+**Since December 9, 2026** the whole shell runs on a stack of 1 MB from the
+page pool and every thread on one of 128 KB, each with 16 KB below it that
+nothing maps (`kstack.fd`): a call chain that goes past its stack is a page
+fault in that guard, said as an overflow with where the code was called
+from, and ends the command or the thread there. The page fault and the
+double fault are taken on stacks of their own. Verified in QEMU that day:
+the overflow of the shell's stack and of a thread's (`fault stack`,
+`fault stackthread`, `fault stackprobe N`), and a power-off after it. The
+kernel stacks of the programs got guards the same day (64 KB for a
+program beside the shell, 55 KB in the foreground, which had 8 KB). Made
+to happen in QEMU the same day, in a private build with one page for a
+program's kernel stack (the tree's keeps 64 KB): each program's first call
+into the kernel went past it, was said as an overflow, and the program was
+ended with the kernel up. Not yet: the other processors' stacks.
+
+**The readers under changed bytes** (`fuzzread`): run in QEMU on December 7 and 8, 2026, each to its end or its time: frames 60,000 rounds, TCP segments 60,000, certificates 58,816, a program's segments 11,520 and 51,072, pages, style sheets and deflated streams 20,000 each, PNG images 5,000, JPEG images 968, and `http`, `wav`, and `tlsrec` 100 rounds each (December 8). Three faults were found and repaired (the PNG chunk count never reset; an ELF header whose addition overflowed and stopped the machine; a JPEG block asking for more bits than a JPEG has, which did the same). The class is worth saying: an overflow in a reader stops the whole machine, since nothing isolates it. Not yet heavily fuzzed: full TLS handshakes, WebSocket/JS parsers, and MP3/AVI decoders.
 
 **Devices and memory above 4 GB** (found December 8, 2026, with `toram`): the USB storage driver gave the device 32-bit addresses, so a page of the pool above 4 GB was written at its low half, in the kernel's own tables. It is repaired, and so are the ring bases AHCI, the sound controller and the RTL8168 were given with their upper half as 0; those repairs have not been exercised above 4 GB.
+
+**Drivers as files** (December 8, 2026; `docs/drivers.md`): a driver built on its own and signed with the kernel's own key (the key that signs updates) is loaded by `devload`, after its signature, its trailer and the place it goes to are checked; run in QEMU on December 8. The signature says who made the file, and nothing more: a loaded driver runs in the kernel's ring with the kernel's whole memory in its reach, the interface (`kv.fd`) being what it is given and not a fence around it, and its fault is the machine's. Three modules more hold `PhysMem` for this (`devtab`, `kv`, `devload`, each used; the audit counted 141 modules with a grant at 18:20 that day). Not there: a key of drivers' own, a list of revoked files, a version check, and a driver as a program of its own.
 
 **What would change it** (`docs/fractal-vision.md`): interfaces that hand a
 module what it asked for instead of its address, so that `PhysMem` can be
@@ -156,9 +161,9 @@ the signed loader verifies `kernel.bin` and refuses a changed or unsigned
 kernel. Both were verified in QEMU under OVMF only; never on real hardware.
 `STARTUP.TXT` (if present on the stick) is still not signed or measured.
 
-A kernel signed with the running kernel's key can be written over `kernel.bin` from the system itself (`update check`, `update apply`; run in QEMU on December 8, 2026): the kernel keeps the digest of its key under its own signature, and checks the new file as the loader checks a kernel. Not there: a version number, a rollback from the loader, a measurement by a TPM.
+A kernel signed with the running kernel's key can be written over `kernel.bin` from the system itself (`update check`, `update apply`; run in QEMU on December 8, 2026): the kernel keeps the digest of its key under its own signature, and checks the new file as the loader checks a kernel. Since December 8, 2026, when a TPM 2.0 TIS device is present at `0xFED40000`, `tpm.fd` extends the running kernel prefix SHA-256 into PCR 8 at boot and mixes 32 B of TPM RNG into `crypt.fd` (verified in QEMU `-device tpm-tis` with a local swtpm-protocol peer; not tested on real TPM hardware). Not there yet: rollback version counters, EFI loader measurement into PCR 0–7, or TPM-sealed LUKS keys.
 
-Under a firmware with SMM (OVMF's Secure Boot firmware in the emulator, and every PC that has Secure Boot) the memory map reserves 0x30000-0x50000: until December 8, 2026 the FAT32 file system's tables stood there and the system's own stick was not mounted. They are pages of the page pool now. Other fixed places of the kernel (0x810000-0x1a10000 under that firmware) still lie in memory its map says the firmware keeps: the emulator left them alone, and real hardware may not.
+Under a firmware with SMM (OVMF's Secure Boot firmware in the emulator, and every PC that has Secure Boot) the memory map reserves 0x30000-0x50000: until December 8, 2026 the FAT32 file system's tables stood there and the system's own stick was not mounted. They are pages of the page pool now. Other fixed places of the kernel (0x810000-0x1a10000 under that firmware) lie in memory its map says the firmware keeps: the emulator left them alone, and real hardware may not. Since December 9, 2026 the kernel does not start there: the USB stick's loader refuses first and lists what is kept and where (its menu's `F` starts all the same), and the kernel asks the same of its own note of the map and stops the machine (`boot_kept_gate`). Run in QEMU on both the emulator's firmwares that day; what a real machine keeps has not been seen.
 
 ## The compiler and the build
 
@@ -171,14 +176,11 @@ frozen. What runs on a machine still cannot be tied to what was reviewed.
 
 ## Weaknesses, in the order of what they expose
 
-1. The network stack and the browser's readers in kernel space: under changed bytes since December 7, 2026, three faults found and repaired; the TLS handshake, HTTP headers and the sound decoders not yet (B, D).
-2. Every module may write any memory (D).
-3. Boot is unsigned and unmeasured (E).
-4. The RAM wipe is partial, and disks are not encrypted (C).
-5. Names that still promise more than the code: the desktop's lock is the
-   desktop's (a restart is not stopped); `contacts` is plain text; `pass` is not authenticated and
-   prints every password; `usbnet` is a stub; `wifi` finds its device and no
-   more. Each is in `docs/command-reference.md`.
+1. The network stack, browser readers, and bounded JS interpreter run in kernel space: under changed bytes since December 7, 2026 (`http`, `wav`, `tlsrec` added December 8), three faults found and repaired; JS/WebSocket/MP3/AVI parsers and full TLS handshakes are not yet deeply fuzzed, and other deep shell commands outside `bigstack.fd` still share the 44 KB kernel stack (B, D).
+2. Most kernel modules still share one ring-0 address space with `PhysMem` (20 modules isolated to `nothing` so far) (D).
+3. Boot security and TPM measurement have been verified in QEMU only, never on real hardware; `STARTUP.TXT` is not signed or measured (E).
+4. The RAM wipe is partial; LUKS1 and `toram crypt` exist, but there is no LUKS2/BitLocker decryption or automated encrypted system-disk installer (C).
+5. Remaining stubs and limits: the desktop's lock is the desktop's (a restart is not stopped); `usbnet` is a stub; `wifi` finds its device and no more; USB Bluetooth and USB printer drivers have not been tested on real hardware; the browser has a unique handmade fingerprint; nothing has had an outside security audit. Each is in `docs/command-reference.md`.
 6. No review from outside; reproducible builds shown on one machine only, and
    the compiler that builds the kernel has changes that are not committed.
 

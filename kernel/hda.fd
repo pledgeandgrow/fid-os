@@ -97,6 +97,9 @@ var h_rirb_rp: i64 = 0;
 var h_cad: i64 = 0;                 // the codec spoken to
 var h_dac: i64 = 0;
 var h_pin: i64 = 0;
+pub var h_adc: i64 = 0;             // input ADC widget (0 if codec has no capture)
+pub var h_in_pin: i64 = 0;          // input pin widget (mic / line-in)
+var h_inputs: i64 = 0;              // number of controller input streams (SD[0]..SD[h_inputs-1])
 var h_sd: i64 = 0;                  // the output stream's registers
 var h_number: i64 = 0;              // and its number
 var h_bit: i64 = 0;                 // its bit in the two interrupt registers
@@ -331,6 +334,69 @@ fn hda_codec(cad: i64) -> i64 {
     // format the buffers are written in
     hda_cmd(cad, node, 0x706, h_number << 4);
     hda_cmd(cad, node, 0x200, HDA_FORMAT);
+
+    // Input capture path (microphone / line-in): find an ADC (kind == 1) and an input pin (kind == 4, cap bit 5)
+    h_adc = 0;
+    h_in_pin = 0;
+    n = 0;
+    while n < count && h_adc == 0 {
+        var nid2: i64 = first + n;
+        if hda_kind(cad, nid2) == 1 {
+            h_adc = nid2;
+        }
+        n = n + 1;
+    }
+    if h_adc != 0 {
+        hda_wake(cad, h_adc);
+        hda_amp(cad, h_adc, hda_param(cad, h_adc, 0xD), 1, 0, 0);
+        hda_amp(cad, h_adc, hda_param(cad, h_adc, 0x12), 0, 0, 0);
+        // Walk from ADC's source to an input-capable pin (up to 4 hops)
+        var in_node: i64 = h_adc;
+        var d2: i64 = 0;
+        while d2 < 4 && h_in_pin == 0 {
+            var icaps: i64 = hda_param(cad, in_node, 9);
+            var ikind: i64 = (icaps >> 20) & 0xF;
+            if ikind == 4 && (hda_param(cad, in_node, 0xC) & 0x20) != 0 {
+                h_in_pin = in_node;
+                hda_wake(cad, in_node);
+                hda_cmd(cad, in_node, 0x707, 0x20); // IN_EN
+                hda_amp(cad, in_node, hda_param(cad, in_node, 0xD), 1, 0, 0);
+                hda_amp(cad, in_node, hda_param(cad, in_node, 0x12), 0, 0, 0);
+            } else {
+                if ikind == 2 || ikind == 3 {
+                    hda_wake(cad, in_node);
+                    hda_cmd(cad, in_node, 0x701, 0);
+                    hda_amp(cad, in_node, hda_param(cad, in_node, 0xD), 1, 0, 0);
+                    hda_amp(cad, in_node, hda_param(cad, in_node, 0x12), 0, 0, 0);
+                }
+                if (icaps & 0x100) != 0 {
+                    var nxt2: i64 = hda_source(cad, in_node);
+                    if nxt2 == 0 { break; }
+                    in_node = nxt2;
+                } else {
+                    break;
+                }
+            }
+            d2 = d2 + 1;
+        }
+        // Fallback: enable any input-capable pin in the audio function group
+        if h_in_pin == 0 {
+            n = 0;
+            while n < count && h_in_pin == 0 {
+                var nid3: i64 = first + n;
+                if hda_kind(cad, nid3) == 4 && (hda_param(cad, nid3, 0xC) & 0x20) != 0 {
+                    h_in_pin = nid3;
+                    hda_wake(cad, nid3);
+                    hda_cmd(cad, nid3, 0x707, 0x20);
+                    hda_amp(cad, nid3, hda_param(cad, nid3, 0xD), 1, 0, 0);
+                }
+                n = n + 1;
+            }
+        }
+        // Program ADC stream tag 1 (distinct from output h_number >= 2) and 48kHz 16-bit stereo format
+        hda_cmd(cad, h_adc, 0x706, 1 << 4);
+        hda_cmd(cad, h_adc, 0x200, HDA_FORMAT);
+    }
     return 0;
 }
 
@@ -385,6 +451,7 @@ pub fn hda_init() -> i64 {
     // as the controller has (its number, to the codecs, is one more)
     var gcap: i64 = h_r32(HDA_GCAP);
     var inputs: i64 = (gcap >> 12) & 0xF;
+    h_inputs = inputs;
     h_sd = HDA_STREAMS + inputs * 32;
     h_number = inputs + 1;
     h_bit = inputs;
@@ -740,4 +807,116 @@ pub fn hda_stream_end() -> void {
     h_w8(h_sd + SD_CTL, 0);
     h_w8(h_sd + 2, h_r8(h_sd + 2) & 0xFB);
     h_w8(h_sd + SD_STS, 0x1C);
+}
+
+// ─── Sound capture (HD Audio Input Stream SD[0], 48 kHz 16-bit stereo) ────
+
+pub fn hda_has_input() -> i64 {
+    if hda_ready == 1 && h_inputs > 0 && h_adc != 0 { return 1; }
+    return 0;
+}
+
+// Capture `want_bytes` of 48 kHz 16-bit stereo PCM from SD[0] into `dst`.
+// Returns actual bytes captured (0..want_bytes), or -1 if no input stream/OOM.
+pub fn hda_record(dst: i64, want_bytes: i64) -> i64 {
+    if hda_has_input() == 0 || want_bytes <= 0 { return -1; }
+    var bdl: i64 = vm_alloc_page();
+    if bdl == 0 { return -1; }
+    var ring_pages: i64 = 8;
+    var ring_bytes: i64 = ring_pages * 4096;
+    var p: i64 = 0;
+    var ok: i64 = 1;
+    while p < ring_pages {
+        var pg: i64 = vm_alloc_page();
+        p_mem_write64(bdl + 2048 + p * 8, pg);
+        if pg == 0 { ok = 0; }
+        else {
+            var z: i64 = 0;
+            while z < 4096 { p_mem_write64(pg + z, 0); z = z + 8; }
+            p_mem_write64(bdl + p * 16, pg);
+            p_mem_write32(bdl + p * 16 + 8, 4096);
+            p_mem_write32(bdl + p * 16 + 12, 0);
+        }
+        p = p + 1;
+    }
+    if ok == 0 {
+        p = 0;
+        while p < ring_pages {
+            var pg2: i64 = p_mem_read64(bdl + 2048 + p * 8);
+            if pg2 != 0 { vm_free_page(pg2); }
+            p = p + 1;
+        }
+        vm_free_page(bdl);
+        return -1;
+    }
+
+    var isd: i64 = HDA_STREAMS; // SD[0] is the first input stream descriptor
+    h_w8(isd + SD_CTL, 0);
+    h_w8(isd + SD_CTL, 1);
+    var t: i64 = 0;
+    while t < 100000 { if (h_r8(isd + SD_CTL) & 1) != 0 { break; } t = t + 1; }
+    h_w8(isd + SD_CTL, 0);
+    t = 0;
+    while t < 100000 { if (h_r8(isd + SD_CTL) & 1) == 0 { break; } t = t + 1; }
+    h_w8(isd + SD_STS, 0x1C);
+    h_w8(isd + SD_NUMBER, 1 << 4);
+    h_w32(isd + SD_CBL, ring_bytes);
+    h_w8(isd + SD_LVI, ring_pages - 1);
+    h_w8(isd + SD_FORMAT, HDA_FORMAT & 0xFF);
+    h_w8(isd + SD_FORMAT + 1, HDA_FORMAT >> 8);
+    h_w32(isd + SD_BDLPL, bdl);
+    h_w32(isd + SD_BDLPU, bdl >> 32);
+
+    // Re-bind ADC stream tag 1 + format right before starting capture
+    hda_cmd(h_cad, h_adc, 0x706, 1 << 4);
+    hda_cmd(h_cad, h_adc, 0x200, HDA_FORMAT);
+    h_w8(isd + SD_CTL, 0x02); // RUN
+
+    var got: i64 = 0;
+    var rpos: i64 = 0;
+    var start_ms: i64 = timer_ticks32();
+    var limit_ms: i64 = (want_bytes / 192) + 1500;
+    while got < want_bytes {
+        var now: i64 = timer_ticks32();
+        if now - start_ms >= limit_ms { break; }
+        var wpos: i64 = h_r32(isd + SD_LPIB) & 0xFFFFFFFF;
+        if wpos >= ring_bytes { wpos = wpos % ring_bytes; }
+        var avail: i64 = wpos - rpos;
+        if avail < 0 { avail = avail + ring_bytes; }
+        if avail >= 64 {
+            while avail > 0 && got < want_bytes {
+                var pgi: i64 = rpos / 4096;
+                var pgo: i64 = rpos % 4096;
+                var pg_addr: i64 = p_mem_read64(bdl + 2048 + pgi * 8);
+                var chunk: i64 = 4096 - pgo;
+                if chunk > avail { chunk = avail; }
+                if chunk > want_bytes - got { chunk = want_bytes - got; }
+                var j: i64 = 0;
+                while j + 4 <= chunk {
+                    p_mem_write32(dst + got + j, p_mem_read32(pg_addr + pgo + j));
+                    j = j + 4;
+                }
+                while j < chunk {
+                    p_mem_write8(dst + got + j, p_mem_read8(pg_addr + pgo + j));
+                    j = j + 1;
+                }
+                got = got + chunk;
+                rpos = rpos + chunk;
+                if rpos >= ring_bytes { rpos = rpos - ring_bytes; }
+                avail = avail - chunk;
+            }
+        } else {
+            p_hlt();
+        }
+    }
+
+    h_w8(isd + SD_CTL, 0);
+    h_w8(isd + SD_STS, 0x1C);
+    p = 0;
+    while p < ring_pages {
+        vm_free_page(p_mem_read64(bdl + 2048 + p * 8));
+        p = p + 1;
+    }
+    vm_free_page(bdl);
+    return got;
 }

@@ -94,6 +94,18 @@ State on November 29, 2026.
   keyboard layouts are in the key translation. The regression, whole for the first time on one tree: 33 of 33 cases, 392 of 392 checks. A case for a power cut in the middle of a write and a soak were added and pass on the same kernel: after a cut the volume mounts again, is read and written to, and what was not being written is intact; the clusters the cut file had taken are lost until something reclaims them, and nothing does yet. Eight rounds of a soak leave the free pages as they were. One tree built twice in two
   directories gave the same kernel (`docs/reproducible-builds.md`; one machine
   only).
+- **December 8, afternoon: drivers.** A device table says what each driver
+  serves (the PCI ids of Linux's `e1000` and `r8169` drivers, or a class);
+  every device on the bus is matched once at the start, and `devices` lists
+  them, the ones left without a driver among them. A driver interface
+  (`kv.fd`) is the fixed set of calls a driver makes on the kernel, and the
+  calls a network card's driver gives back. The 8139 is driven through it,
+  from one file built two ways: into the kernel, and as a driver file
+  (`scripts/mkdrv.py`) that `devload` loads on a signed stick after checking
+  its signature against the kernel's own key (`docs/drivers.md`). Run in
+  QEMU on December 8, 2026: three bad files refused by name, the right one
+  carrying DHCP, a name resolved and a ping. The other drivers do not use
+  the interface yet, and a loaded driver runs as the kernel does.
 
 | Area | In QEMU |
 |------|---------|
@@ -126,6 +138,7 @@ State on November 29, 2026.
 | The browser over `https` (TLS 1.3) on a screen of 1920 by 1200, and a part of style sheets | verified on December 7, 2026: against a TLS server of the test, and on five written pages read back with `browse -l` |
 | The reader of ACPI's language (`amlload`, `amldump`, `aml`): the emulator's whole table, and 25 methods written for it | verified on December 7, 2026 |
 | `sysreport FILE.TXT`, `acpidump FILE.BIN` | verified under OVMF on December 7, 2026 |
+| The device table (`devices`), the 8139 through the driver interface, and a driver file loaded by `devload` on a signed stick (not signed, another key, a byte changed after signing: each refused; the right one carrying the network; the load at the start from STARTUP.TXT) | verified in QEMU on December 8, 2026, on the emulator's model of the 8139; on no other machine |
 | The clock (`clock`, `ntp`): the time set from SNTP and from a site's Date line, through a proxy too; a certificate's dates never read against a clock that says nothing | verified on December 7, 2026, against a time server of the test and a clock chip started at 2000-01-01 |
 | With `proxy ... only`: nothing leaves the card but TCP to the proxy's port, from boot when STARTUP.TXT says so | verified on December 7, 2026 by a capture of the emulator's wire: 57 packets, every one to the proxy; `resolve`, `ping`, `ntp` and IPv6 refused; with the kill-switch on, nothing |
 
@@ -213,7 +226,7 @@ pieces of it are repeatable:
 - `python scripts/layout-check.py` checks that the memory map's regions
   do not overlap.
 
-Most of it is now one script, `scripts/qemu-regress.sh`: thirty-six cases,
+Most of it is now one script, `scripts/qemu-regress.sh`: thirty-seven cases,
 each one boot in QEMU with its own devices, the commands typed at the
 shell and what the serial log must hold.
 
@@ -252,6 +265,18 @@ commands, and the checks (`has:`, `line:`, `nore:`, `qemu:`) — so adding
 one is a few lines. `WORK` is where the kernel, the images and one log per
 case go (`build/regress` by default).
 
+**What stable means.** A tree is stable when the whole regression has passed
+twice in a row on one and the same copy of it, with nothing changed in that
+copy between the two runs or since. One clean run says the tree passed once;
+a fault fixed after a run leaves a tree that has not run yet.
+`scripts/stable-check.sh` holds the definition: `freeze DIR` copies the tree
+outside the repository and says its digest, `run DIR 1` and `run DIR 2` run
+every case in that copy, `verdict DIR` says `stable` only for two clean
+runs on an unchanged copy, and `same DIR` says whether the working tree
+still is that content — which is what may be committed as a checkpoint.
+Nothing has ever run on hardware other than QEMU: stable here means stable
+in the emulator, on the cases the suite has.
+
 ## The shell
 
 102 commands; `help` lists them and Tab completes a name that begins with
@@ -259,7 +284,7 @@ what was typed.
 
 | Area | Commands |
 |------|----------|
-| General | `help` `clear` `echo` `info` `mem` `time` `date` `ticks` `vars` `random` `fault` `hwreport` `reboot` `poweroff` `halt` |
+| General | `help` `clear` `echo` `info` `mem` `time` `date` `ticks` `vars` `random` `fault` `hwreport` `devices` `devload` `reboot` `poweroff` `halt` |
 | Memory | `malloc` `free` `heap` `buddy` `slab` `vm` `vmproc` `mmap` |
 | Threads and processes | `threads` `kt` `sched` `ps` `procs` `nice` `kill` `fork` |
 | Programs | `run` `programs` `elf` `grant` `spawn` `jobs` `end` |
@@ -606,7 +631,10 @@ machine.** Two things are known about the first such try:
 | `block.fd` | the machine's disks | every disk the same from here up: a number of 512-byte blocks; partition tables (MBR, EFI) read; one volume mounted at a time, read-only unless `mount` says `rw` |
 | `hda.fd` | HD audio | a ring of commands to the codec and one of answers, the codec walked from the speaker's pin back to a converter, one output stream; each command ended by the codec's interrupt; `sound hz ms`, `hda` |
 | `rtl.fd` | Realtek RTL8168 | polled send and receive rings; used by the network stack when there is no E1000 and no 8139C+. **Untested** |
-| `rtl8139.fd` | Realtek RTL8139C+ | the C+ mode of the card: polled transmit and receive rings in the kernel's own memory; used by the network stack when there is no E1000. The emulator has the chip, so the whole IPv4 stack was exercised over it; `rtl8139` says what the driver found |
+| `rtl8139.fd` | Realtek RTL8139C+ | the C+ mode of the card: polled transmit and receive rings, in memory the kernel gives the device through the driver interface (`kv.fd`); the stack reaches the card through that interface only. The same file is built into the kernel and as a driver file (`drivers/rtl8139`, `scripts/mkdrv.py`). The emulator has the chip, so the whole IPv4 stack was exercised over it both ways; `rtl8139` says what the driver found |
+| `devtab.fd` | the device table | what each driver serves (PCI ids, or a class) and, after the bus is scanned, which device it took; `devices` lists them and names the ones without a driver (`docs/drivers.md`) |
+| `kv.fd` | the driver interface | the calls a driver makes on the kernel (its device, its registers, memory below 4 GB, text, time) and the calls a network card's driver gives back; a driver file has the same interface through a table of addresses (`drivers/kv.fd`) |
+| `devload.fd` | driver files | a driver built on its own and signed as a kernel update is: read to its place, checked in five steps (the signature against the kernel's key among them), its entry called once; `devload`, or a line of STARTUP.TXT |
 | `ipv6.fd` | IPv6 | the link-local address (watched for a duplicate), the global address from a router's advertisement, a neighbor cache with solicitations and advertisements, ICMPv6 echo (`ping6`), UDP (`udp6`, `udpecho6`) and a TCP client of one connection (`tcp6`); frames of type 0x86DD come in through `net.fd`'s dispatcher |
 | `wait.fd` | waiting for a device | a deadline in milliseconds and a pause between two reads of a register, never a count of reads; `wait_ms` |
 | `ata.fd` | the ATA disk, by interrupt | the disk's own interrupt (IRQ14, routed by `intr.fd`) ends each wait: the processor halts while the disk works; every wait is bounded in time |
@@ -640,6 +668,15 @@ Two rules keep a program's pages and the kernel's own memory apart
   the 32 MB. On a machine of 2.6 GB in the emulator it is 584 MB; on one
   of 5 GB, 3.1 GB, of which 2 GB lie above 4 GB (`bigheap5g`: a heap of
   1.7 GB, the whole window a program has).
+- The kernel keeps 8 MB of the pool for itself (`VM_RESERVE_PAGES`). What
+  a program asks for goes through `vm_alloc_page_user` and
+  `vm_alloc_2m_user`, which give nothing once only the reserve would be
+  left; the kernel's own allocations go on. And the kernel does not
+  start on a machine whose firmware keeps memory inside its own regions:
+  the USB stick's loader refuses first and lists what is kept (its menu's
+  `F` starts all the same, for a machine that is to be looked at), and
+  the kernel asks the same of its own note of the map and stops the
+  machine. One table of the regions serves both (`scripts/kernel-map.py`).
 
 A program beside the shell has a heap as long as the memory allows, not
 16 MB: `brk` maps what the break needs, in pages of 4 KB for the first
@@ -653,12 +690,23 @@ firmware might keep its own memory (a UEFI firmware kept its ACPI storage
 where a fixed pool of page tables used to be, and every table taken from
 the general pool instead was never given back).
 
+The shell's commands run on a stack of 1 MB taken from the page pool, and
+every thread on one of 128 KB, each with 16 KB below it that nothing maps
+(`kstack.fd`), and what a program's calls into the kernel run on (64 KB
+beside the shell, 55 KB in the foreground) has the same: a call chain
+that goes past its stack is a page fault in that guard, said as an
+overflow with where the code was called from, and it ends the command
+or the thread as any fault does. `fault stack` shows it. The stacks are given back when they are not used, and wiped at
+power-off with the rest of what the kernel used.
+
 ## Memory map
 
 Every address the kernel keeps state at is named once, in
 [kernel/layout.fd](kernel/layout.fd), with its size. The modules define
 their constants from those names. `docs/architecture.md` explains the
-layout.
+layout. The kernel's image may be 12 MB (it is loaded at `0x1000000` and
+the screen's back buffer lies at `0x1C00000`): a larger one is refused as
+it is built (`scripts/kernel-size.sh`) and by the USB stick's loader.
 
 ## Hardware capabilities
 
@@ -694,7 +742,7 @@ boot/efi/         the USB stick's boot loader (C)
 user/             the ring-3 programs (assembly)
 extras/           sources outside the build (see extras/README.md)
 compiler-patch/  a compiler change the kernel's `use` lines rely on
-docs/             architecture, roadmap, editions, feature roadmap, long roadmap, command reference, fractal kernel vision
+docs/             architecture, user guide, roadmap, editions, feature roadmap, long roadmap, command reference, fractal kernel vision
 initrd/           mkinitrd.c: a RAM-disk packer (its binary is not kept)
 iso/              the grub.cfg template
 scripts/          build, boot test and QEMU scripts; mkusb, mkdisk, mkext4, mkexfat, mkntfs, netlab

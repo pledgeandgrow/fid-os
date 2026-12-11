@@ -1,0 +1,443 @@
+// kernel/devload.fd — driver files: loaded, checked, started
+//
+//   devload               whether a driver file is loaded, and whether this
+//                         kernel can load one
+//   devload <file>        the driver file loaded and started (the
+//                         administrator alone)
+//
+// A driver file is a driver built on its own (scripts/mkdrv.py): its image,
+// made for the one address this loads it at (kernel/layout.fd: LM_DRV0);
+// after it a trailer of 64 bytes that says which driver it is, where its
+// entry is and which version of the driver interface it was built against;
+// after that the signature of both, made as a kernel update's is
+// (scripts/sign-efi.py sign-kernel).
+//
+// What loading does, in this order. Nothing of the driver runs before all
+// of it has held:
+//   1  this kernel holds a key (it was started from a signed stick), and no
+//      driver file is loaded already;
+//   2  the file is on a volume (not made when read) and no larger than the
+//      place it goes to;
+//   3  its bytes are signed with this kernel's key (update.fd's check, the
+//      one an update is given);
+//   4  its trailer says: a driver file, in a form this kernel knows; the
+//      interface's version this kernel has; the address it was built for;
+//      an image as long as the signed bytes; an entry inside that image;
+//   5  the place it goes to is this machine's RAM, and neither the kernel
+//      nor the firmware keeps anything there.
+// Then the page the driver keeps its records on is made empty, and its
+// entry is called once, with the table of the kernel's calls (kv.fd). Through
+// that table the driver gives the kernel its own calls: that is how the
+// kernel learns what it drives. A driver built in that gives the same calls
+// is replaced by it; the card itself is not touched here.
+//
+// One driver file in a start. A second is refused, and a file that is not
+// loaded takes nothing: the file is read straight into the place it goes to.
+//
+// At the start: a line `devload <file>` of STARTUP.TXT does the same, before
+// anything asks for the device (the network starts when it is first needed,
+// so a driver loaded then is the one the stack goes through). The line is
+// read here, not by the start-up file's own reader: unknown lines there are
+// passed over.
+//
+// What this is not. The driver runs as the kernel does, with all the
+// kernel's memory in its reach: the interface (kv.fd) is what it is given,
+// not a fence around it, and its fault is the machine's. A driver as a
+// program of its own, with its device alone in its reach, is not made: it
+// needs a way to hand a program a device's ports and memory, and messages
+// between programs and the kernel, and neither is.
+
+module devload;
+
+use layout;
+use console;
+use fs;
+use vm;
+use boot;
+use perm;
+use update;
+use kv;
+use devtab;
+
+// Where a driver file goes, and what it may take
+const DL_SLOT: i64 = LM_DRV0;
+const DL_SLOT_BYTES: i64 = 16777216;
+// The last page of that place: the driver's records (scripts/mkdrv.py moves
+// the compiler's heap of the driver's image there). Said in terms of the
+// place, not as a figure: a figure was written short here once (0x4FF000),
+// and every file was refused as too large
+const DL_HEAP_BYTES: i64 = 4096;
+const DL_HEAP: i64 = LM_DRV0 + DL_SLOT_BYTES - DL_HEAP_BYTES;
+const DL_TRAILER: i64 = 64;
+const DL_FORMAT: i64 = 1;
+// The file's name, as it was given (31 letters at most, the rest cut)
+const DL_FILE: i64 = LM_DEVLOAD;
+const DL_FILE_MAX: i64 = 31;
+
+var dl_loaded: i64 = 0;       // a driver file is in the place, and was started
+var dl_drv: i64 = 0;          // its driver's number
+var dl_entry: i64 = 0;
+var dl_image: i64 = 0;        // the bytes of its image
+var dl_version: i64 = 0;      // the interface's version it was built against
+var dl_result: i64 = 0;       // what its entry returned
+
+// ─── The place a driver file goes to ──────────────────────────────────────
+
+// Whether the whole of the place is RAM this machine has, and neither the
+// kernel nor the firmware keeps anything in it
+fn dl_slot_free() -> i64 {
+    var at: i64 = DL_SLOT;
+    while at < DL_SLOT + DL_SLOT_BYTES {
+        if boot_ram_free(at) == 0 { return 0; }
+        if boot_keeps(at, 0x200000) != 0 { return 0; }
+        at = at + 0x200000;
+    }
+    return 1;
+}
+
+// ─── Loading one file ─────────────────────────────────────────────────────
+
+fn dl_four(at: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
+    if p_mem_read8(at) != a { return 0; }
+    if p_mem_read8(at + 1) != b { return 0; }
+    if p_mem_read8(at + 2) != c { return 0; }
+    if p_mem_read8(at + 3) != d { return 0; }
+    return 1;
+}
+
+// Why update.fd refused the signature, in this command's words (the line
+// has begun: "devload: <file>: read, N bytes; ")
+fn dl_say_why() -> void {
+    var why: i64 = up_why_code();
+    if why == 4 { con_puts("the file is too short to hold a driver and a signature\n"); return; }
+    if why == 5 { con_puts("it is not signed as this system's files are (no FSG1 at its end): nothing is loaded\n"); return; }
+    if why == 6 { con_puts("the length said for its signature is not one the file can hold\n"); return; }
+    if why == 7 { con_puts("what is signed is too short to be a driver\n"); return; }
+    if why == 10 || why == 12 || why == 13 || why == 22 { con_puts("its signature is not one whole element\n"); return; }
+    if why == 11 { con_puts("its signature is not signed data\n"); return; }
+    if why == 17 { con_puts("its signature's content is not beside it\n"); return; }
+    if why == 18 || why == 19 || why == 20 { con_puts("its signature has no certificate whole, or no signers\n"); return; }
+    if why == 21 { con_puts("it is signed with another key than this kernel's\n"); return; }
+    if why == 33 || why == 34 { con_puts("what it signed of itself is not formed as ours is\n"); return; }
+    if why == 35 { con_puts("its bytes were changed after it was signed\n"); return; }
+    if why == 36 || why == 37 { con_puts("the certificate's key is not one this reads\n"); return; }
+    if why == 38 { con_puts("its signature is not the certificate's\n"); return; }
+    con_puts("its signature is refused (at step ");
+    print_dec(why);
+    con_puts(")\n");
+}
+
+// The page of the driver's records, made empty
+fn dl_heap_clear() -> void {
+    var i: i64 = 0;
+    while i < DL_HEAP_BYTES {
+        p_mem_write8(DL_HEAP + i, 0);
+        i = i + 1;
+    }
+}
+
+fn dl_nothing(a: i64, b: i64) -> i64 {
+    return -9;
+}
+
+// The driver's entry, called once with the table of the kernel's calls
+fn dl_call(entry: i64) -> i64 {
+    var f: fn(i64, i64) -> i64 = dl_nothing;
+    unsafe { f = entry as fn(i64, i64) -> i64; }
+    return f(0, kv_table());
+}
+
+fn dl_keep_file(name: i64, nlen: i64) -> void {
+    var i: i64 = 0;
+    while i < nlen && i < DL_FILE_MAX {
+        p_mem_write8(DL_FILE + i, p_mem_read8(name + i));
+        i = i + 1;
+    }
+    p_mem_write8(DL_FILE + i, 0);
+}
+
+// The text at `at`, up to its end or `max` bytes
+fn dl_say(at: i64, max: i64) -> void {
+    var i: i64 = 0;
+    while i < max && p_mem_read8(at + i) != 0 {
+        con_putc(p_mem_read8(at + i));
+        i = i + 1;
+    }
+}
+
+// The driver file `name` (`nlen`): loaded and started, each step said when
+// it fails. 0 when the driver gave its calls, -1 when nothing is loaded
+fn dl_load(name: i64, nlen: i64) -> i64 {
+    if nlen <= 0 {
+        con_puts("devload: a driver file (devload alone says how)\n");
+        return -1;
+    }
+    if up_has_key() == 0 {
+        con_puts("devload: this kernel holds no key, so no driver file can be checked against\n");
+        con_puts("        anything: it was not started from a signed stick (update says more)\n");
+        return -1;
+    }
+    if dl_loaded == 1 {
+        con_puts("devload: a driver file is loaded already (devload alone says which): one in a start\n");
+        return -1;
+    }
+    con_puts("devload: ");
+    con_putn(name, nlen);
+    con_puts(": ");
+    var kind: i64 = fs_lookup(name, nlen);
+    if kind == FS_NONE {
+        con_puts("no such file\n");
+        return -1;
+    }
+    if kind == FS_PROC {
+        con_puts("that is not a file on a volume\n");
+        return -1;
+    }
+    var size: i64 = p_mem_read64(LM_FS_SIZE);
+    if size <= 0 {
+        con_puts("the file is empty\n");
+        return -1;
+    }
+    if size > DL_HEAP - DL_SLOT {
+        con_puts("the file is ");
+        print_dec(size);
+        con_puts(" bytes, and the place a driver goes to has room for ");
+        print_dec(DL_HEAP - DL_SLOT);
+        con_puts(" at 0x");
+        print_hex(DL_SLOT);
+        con_putc(10);
+        return -1;
+    }
+    // From here the place is written to: it must be this machine's to write
+    if dl_slot_free() == 0 {
+        con_puts("the place a driver goes to is not free RAM here (0x4000000: boot says what lies there)\n");
+        return -1;
+    }
+    var len: i64 = fs_read(name, nlen, DL_SLOT, DL_HEAP - DL_SLOT);
+    if len != size {
+        con_puts("the file could not be read whole (the disk failed)\n");
+        return -1;
+    }
+    con_puts("read, ");
+    print_dec(len);
+    con_puts(" bytes; ");
+    var signed: i64 = up_signed_part(DL_SLOT, len);
+    if signed < 0 {
+        dl_say_why();
+        return -1;
+    }
+    con_puts("signed with this kernel's key; ");
+    // The trailer: the last 64 of the signed bytes
+    var t: i64 = DL_SLOT + signed - DL_TRAILER;
+    if dl_four(t, 70, 68, 82, 86) == 0 {
+        con_puts("no trailer of a driver before its signature (FDRV): not a driver file\n");
+        return -1;
+    }
+    if p_mem_read32(t + 4) != DL_FORMAT {
+        con_puts("a trailer in a form this kernel does not know (");
+        print_dec(p_mem_read32(t + 4));
+        con_puts(")\n");
+        return -1;
+    }
+    var version: i64 = p_mem_read32(t + 8);
+    if version != KV_VERSION {
+        con_puts("built for version ");
+        print_dec(version);
+        con_puts(" of the driver interface, and this kernel has ");
+        print_dec(KV_VERSION);
+        con_puts("\n");
+        return -1;
+    }
+    var drv: i64 = p_mem_read32(t + 12);
+    if drv <= 0 || drv >= DVT_DRIVERS {
+        con_puts("it names a driver this kernel does not know (number ");
+        print_dec(drv);
+        con_puts(")\n");
+        return -1;
+    }
+    if p_mem_read64(t + 16) != DL_SLOT {
+        con_puts("built for another address than the one it is loaded at\n");
+        return -1;
+    }
+    var image: i64 = p_mem_read64(t + 24);
+    if image != signed - DL_TRAILER || image < 0x1010 {
+        con_puts("the size it gives its image is not the size of what was signed\n");
+        return -1;
+    }
+    var entry: i64 = p_mem_read64(t + 32);
+    if entry < DL_SLOT + 0x1010 || entry >= DL_SLOT + image {
+        con_puts("its entry ");
+        print_hex(entry);
+        con_puts(" is outside its image (");
+        print_hex(DL_SLOT + 0x1010);
+        con_puts(" to ");
+        print_hex(DL_SLOT + image);
+        con_puts(")\n");
+        return -1;
+    }
+    if p_mem_read32(t + 40) != DL_HEAP || p_mem_read32(t + 44) != DL_HEAP_BYTES {
+        con_puts("its records are not kept where the kernel makes room for them\n");
+        return -1;
+    }
+    con_puts("the driver ");
+    dl_say(t + 48, 16);
+    con_putc(10);
+    con_flush();
+    // The driver's own, from here
+    dl_heap_clear();
+    var r: i64 = dl_call(entry);
+    dl_loaded = 1;
+    dl_drv = drv;
+    dl_entry = entry;
+    dl_image = image;
+    dl_version = version;
+    dl_result = r;
+    dl_keep_file(name, nlen);
+    con_puts("devload: ");
+    if r == 0 {
+        con_puts("the driver gave its calls: the stack drives its card through it (devices, rtl8139)\n");
+        return 0;
+    }
+    if r == -1 { con_puts("the driver gave no call the stack needs: it is not used\n"); }
+    else if r == -2 { con_puts("the stack already sends through a card: the driver was not taken (load it before the network is first used)\n"); }
+    else if r == -3 { con_puts("the driver was built against another table of the kernel's calls: it is not used\n"); }
+    else {
+        con_puts("its entry returned ");
+        print_dec(r);
+        con_puts(": it is not used\n");
+    }
+    return -1;
+}
+
+// ─── The start ────────────────────────────────────────────────────────────
+
+fn dl_lower(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; }
+    return c;
+}
+
+// What ends a word in the start-up file (a carriage return too: the file
+// may have been written on a system that ends its lines with both)
+fn dl_space(c: i64) -> i64 {
+    if c == 32 || c == 9 || c == 13 { return 1; }
+    return 0;
+}
+
+// Is the `len` bytes at `at` the word `word` (either case)?
+fn dl_word_is(at: i64, len: i64, word: i64) -> i64 {
+    var n: i64 = 0;
+    while p_mem_read8(word + n) != 0 { n = n + 1; }
+    if n != len { return 0; }
+    var i: i64 = 0;
+    while i < n {
+        if dl_lower(p_mem_read8(at + i)) != p_mem_read8(word + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// The lines `devload <file>` of STARTUP.TXT, in the root of the volume
+// mounted at boot: each one loaded, in their order
+pub fn dl_boot() -> void {
+    var kind: i64 = fs_lookup("STARTUP.TXT" as i64, 11);
+    if kind == FS_NONE || kind == FS_PROC { return; }
+    var size: i64 = p_mem_read64(LM_FS_SIZE);
+    if size <= 0 { return; }
+    var pages: i64 = (size + 4095) / 4096;
+    if pages > 16 { pages = 16; }
+    var buf: i64 = vm_alloc_pages(pages);
+    if buf == 0 { return; }
+    var len: i64 = fs_read("STARTUP.TXT" as i64, 11, buf, pages * 4096);
+    if len > 0 {
+        var at: i64 = 0;
+        while at < len {
+            var end: i64 = at;
+            while end < len && p_mem_read8(buf + end) != 10 { end = end + 1; }
+            var s: i64 = at;
+            var e: i64 = end;
+            while s < e && dl_space(p_mem_read8(buf + s)) == 1 { s = s + 1; }
+            while e > s && dl_space(p_mem_read8(buf + e - 1)) == 1 { e = e - 1; }
+            if e > s && p_mem_read8(buf + s) != 35 && p_mem_read8(buf + s) != 59 {
+                var w: i64 = s;
+                while w < e && dl_space(p_mem_read8(buf + w)) == 0 { w = w + 1; }
+                if dl_word_is(buf + s, w - s, "devload" as i64) == 1 {
+                    var rest: i64 = w;
+                    while rest < e && dl_space(p_mem_read8(buf + rest)) == 1 { rest = rest + 1; }
+                    if rest < e {
+                        con_puts("startup: ");
+                        dl_load(buf + rest, e - rest);
+                    }
+                }
+            }
+            at = end + 1;
+        }
+    }
+    var i: i64 = 0;
+    while i < pages {
+        vm_free_page(buf + i * 4096);
+        i = i + 1;
+    }
+}
+
+// ─── The command ──────────────────────────────────────────────────────────
+
+fn dl_word_start(at: i64, input_len: i64) -> i64 {
+    while at < input_len && input_get(at) == 32 { at = at + 1; }
+    return at;
+}
+
+fn dl_word_len(at: i64, input_len: i64) -> i64 {
+    var e: i64 = at;
+    while e < input_len && input_get(e) != 32 { e = e + 1; }
+    return e - at;
+}
+
+fn dl_show() -> void {
+    if dl_loaded == 1 {
+        con_puts("A driver file is loaded: ");
+        dl_say(DL_FILE, 32);
+        con_putc(10);
+        con_puts("  the driver ");
+        dvt_say_name(dl_drv);
+        con_puts(" (number ");
+        print_dec(dl_drv);
+        con_puts("): ");
+        if dl_result == 0 {
+            con_puts("it gave its calls, and the stack drives its card through it\n");
+        } else {
+            con_puts("it is not used (its entry returned ");
+            print_dec(dl_result);
+            con_puts(")\n");
+        }
+        con_puts("  image ");
+        print_dec(dl_image);
+        con_puts(" bytes at ");
+        print_hex(DL_SLOT);
+        con_puts(", entry ");
+        print_hex(dl_entry);
+        con_puts(", built for version ");
+        print_dec(dl_version);
+        con_puts(" of the driver interface\n");
+    } else {
+        con_puts("No driver file is loaded (the drivers built in need none: devices lists them).\n");
+    }
+    if up_has_key() == 1 {
+        con_puts("This kernel holds the digest of its key: a driver file is checked against it.\n");
+    } else {
+        con_puts("This kernel holds no key (it was not started from a signed stick): no driver file can be checked, and none is loaded.\n");
+    }
+    con_puts("devload <file>: the driver file loaded and started (the administrator alone).\n");
+    con_puts("A line `devload <file>` of STARTUP.TXT does the same at the start.\n");
+}
+
+pub fn cmd_devload(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = dl_word_start(dl_word_len(0, input_len), input_len);
+    var l: i64 = dl_word_len(s, input_len);
+    if l == 0 {
+        dl_show();
+        return;
+    }
+    if perm_is_admin(1) == 0 { return; }
+    dl_load(INPUT_BUF_ADDR + s, l);
+}

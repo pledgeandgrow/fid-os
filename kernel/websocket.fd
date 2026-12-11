@@ -1,0 +1,624 @@
+// kernel/websocket.fd — RFC 6455 WebSocket Client (ws:// and wss://)
+//
+//   ws <ws://...|wss://...> [message]   connect, send message (if given), read reply, close
+//
+// Exported API for browser/JS:
+//   ws_connect(url, ulen) -> handle (0..3) or -1
+//   ws_send(h, data, len, is_bin) -> 0 or -1
+//   ws_recv(h, out, max, timeout_ms) -> bytes (>=0), -1 timeout, -2 closed
+//   ws_close(h) -> void
+//   ws_is_open(h) -> 1 or 0
+
+module websocket;
+
+use layout;
+use console;
+use vm;
+use bigstack;
+use rng;
+use tcpstream;
+use tlsclient;
+use socksproxy;
+
+const WS_MAX: i64 = 4;
+const WS_REC: i64 = 64;   // [0] used [8] is_tls [16] sid [24] state (1=open)
+
+var ws_tab: i64 = 0;      // 1 page: socket table + scratch buffers
+var ws_last_err: i64 = 0; // 0 ok, 1 bad url, 2 dns, 3 connect, 4 handshake, 5 accept mismatch
+
+fn ws_init() -> i64 {
+    if ws_tab != 0 { return 0; }
+    ws_tab = vm_alloc_pages(2);
+    if ws_tab == 0 { return -1; }
+    var i: i64 = 0;
+    while i < 8192 { p_mem_write64(ws_tab + i, 0); i = i + 8; }
+    return 0;
+}
+
+fn ws_c(p: i64) -> i64 { return p_mem_read8(p); }
+
+fn ws_low(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; }
+    return c;
+}
+
+fn ws_starts_ci(buf: i64, len: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while p_mem_read8(lit + i) != 0 {
+        if i >= len { return 0; }
+        if ws_low(ws_c(buf + i)) != ws_low(p_mem_read8(lit + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn ws_put_s(dst: i64, p: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while p_mem_read8(lit + i) != 0 {
+        p_mem_write8(dst + p, p_mem_read8(lit + i));
+        p = p + 1; i = i + 1;
+    }
+    return p;
+}
+
+fn ws_put_dec(dst: i64, p: i64, v: i64) -> i64 {
+    if v <= 0 { p_mem_write8(dst + p, 48); return p + 1; }
+    var tmp: i64 = ws_tab + 7900;
+    var n: i64 = 0;
+    var x: i64 = v;
+    while x > 0 { p_mem_write8(tmp + n, 48 + (x % 10)); x = x / 10; n = n + 1; }
+    var i: i64 = 0;
+    while i < n { p_mem_write8(dst + p, ws_c(tmp + n - 1 - i)); p = p + 1; i = i + 1; }
+    return p;
+}
+
+// ─── Self-contained SHA-1 (FIPS 180-4) for RFC 6455 Sec-WebSocket-Accept ───
+
+fn ws_rol32(x: i64, n: i64) -> i64 {
+    var u: i64 = x & 0xFFFFFFFF;
+    return ((u << n) | (u >> (32 - n))) & 0xFFFFFFFF;
+}
+
+fn ws_sha1(msg: i64, mlen: i64, out20: i64) -> void {
+    // Work buffer inside ws_tab + 6144 (1024 B): padded blocks + W[80] at +512
+    var blk: i64 = ws_tab + 6144;
+    var w: i64 = ws_tab + 6656;
+    var i: i64 = 0;
+    while i < 128 { p_mem_write8(blk + i, 0); i = i + 1; }
+    var n: i64 = mlen;
+    if n > 110 { n = 110; }
+    i = 0;
+    while i < n { p_mem_write8(blk + i, ws_c(msg + i)); i = i + 1; }
+    p_mem_write8(blk + n, 0x80);
+    var total_blocks: i64 = 1;
+    if n >= 56 { total_blocks = 2; }
+    var end_off: i64 = total_blocks * 64;
+    var bits: i64 = n * 8;
+    p_mem_write8(blk + end_off - 4, (bits >> 24) & 0xFF);
+    p_mem_write8(blk + end_off - 3, (bits >> 16) & 0xFF);
+    p_mem_write8(blk + end_off - 2, (bits >> 8) & 0xFF);
+    p_mem_write8(blk + end_off - 1, bits & 0xFF);
+
+    var h0: i64 = 0x67452301;
+    var h1: i64 = 0xEFCDAB89;
+    var h2: i64 = 0x98BADCFE;
+    var h3: i64 = 0x10325476;
+    var h4: i64 = 0xC3D2E1F0;
+
+    var bi: i64 = 0;
+    while bi < total_blocks {
+        var b: i64 = blk + bi * 64;
+        var t: i64 = 0;
+        while t < 16 {
+            var v: i64 = (ws_c(b + t * 4) << 24) | (ws_c(b + t * 4 + 1) << 16) | (ws_c(b + t * 4 + 2) << 8) | ws_c(b + t * 4 + 3);
+            p_mem_write64(w + t * 8, v & 0xFFFFFFFF);
+            t = t + 1;
+        }
+        while t < 80 {
+            var xv: i64 = p_mem_read64(w + (t - 3) * 8) ^ p_mem_read64(w + (t - 8) * 8) ^ p_mem_read64(w + (t - 14) * 8) ^ p_mem_read64(w + (t - 16) * 8);
+            p_mem_write64(w + t * 8, ws_rol32(xv, 1));
+            t = t + 1;
+        }
+        var a: i64 = h0; var bb: i64 = h1; var c: i64 = h2; var d: i64 = h3; var e: i64 = h4;
+        t = 0;
+        while t < 80 {
+            var f: i64 = 0;
+            var k: i64 = 0;
+            if t < 20 {
+                f = ((bb & c) | ((~bb & 0xFFFFFFFF) & d)) & 0xFFFFFFFF;
+                k = 0x5A827999;
+            } else if t < 40 {
+                f = (bb ^ c ^ d) & 0xFFFFFFFF;
+                k = 0x6ED9EBA1;
+            } else if t < 60 {
+                f = ((bb & c) | (bb & d) | (c & d)) & 0xFFFFFFFF;
+                k = 0x8F1BBCDC;
+            } else {
+                f = (bb ^ c ^ d) & 0xFFFFFFFF;
+                k = 0xCA62C1D6;
+            }
+            var temp: i64 = (ws_rol32(a, 5) + f + e + k + p_mem_read64(w + t * 8)) & 0xFFFFFFFF;
+            e = d; d = c; c = ws_rol32(bb, 30); bb = a; a = temp;
+            t = t + 1;
+        }
+        h0 = (h0 + a) & 0xFFFFFFFF;
+        h1 = (h1 + bb) & 0xFFFFFFFF;
+        h2 = (h2 + c) & 0xFFFFFFFF;
+        h3 = (h3 + d) & 0xFFFFFFFF;
+        h4 = (h4 + e) & 0xFFFFFFFF;
+        bi = bi + 1;
+    }
+
+    p_mem_write8(out20 + 0, (h0 >> 24) & 0xFF); p_mem_write8(out20 + 1, (h0 >> 16) & 0xFF); p_mem_write8(out20 + 2, (h0 >> 8) & 0xFF); p_mem_write8(out20 + 3, h0 & 0xFF);
+    p_mem_write8(out20 + 4, (h1 >> 24) & 0xFF); p_mem_write8(out20 + 5, (h1 >> 16) & 0xFF); p_mem_write8(out20 + 6, (h1 >> 8) & 0xFF); p_mem_write8(out20 + 7, h1 & 0xFF);
+    p_mem_write8(out20 + 8, (h2 >> 24) & 0xFF); p_mem_write8(out20 + 9, (h2 >> 16) & 0xFF); p_mem_write8(out20 + 10, (h2 >> 8) & 0xFF); p_mem_write8(out20 + 11, h2 & 0xFF);
+    p_mem_write8(out20 + 12, (h3 >> 24) & 0xFF); p_mem_write8(out20 + 13, (h3 >> 16) & 0xFF); p_mem_write8(out20 + 14, (h3 >> 8) & 0xFF); p_mem_write8(out20 + 15, h3 & 0xFF);
+    p_mem_write8(out20 + 16, (h4 >> 24) & 0xFF); p_mem_write8(out20 + 17, (h4 >> 16) & 0xFF); p_mem_write8(out20 + 18, (h4 >> 8) & 0xFF); p_mem_write8(out20 + 19, h4 & 0xFF);
+}
+
+fn ws_b64_ch(v: i64) -> i64 {
+    var tab: i64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" as i64;
+    return p_mem_read8(tab + (v & 63));
+}
+
+fn ws_b64_enc(src: i64, slen: i64, dst: i64) -> i64 {
+    var i: i64 = 0;
+    var o: i64 = 0;
+    while i < slen {
+        var b0: i64 = ws_c(src + i);
+        var b1: i64 = 0;
+        var b2: i64 = 0;
+        if i + 1 < slen { b1 = ws_c(src + i + 1); }
+        if i + 2 < slen { b2 = ws_c(src + i + 2); }
+        var trip: i64 = (b0 << 16) | (b1 << 8) | b2;
+        p_mem_write8(dst + o, ws_b64_ch(trip >> 18));
+        p_mem_write8(dst + o + 1, ws_b64_ch(trip >> 12));
+        if i + 1 < slen { p_mem_write8(dst + o + 2, ws_b64_ch(trip >> 6)); } else { p_mem_write8(dst + o + 2, 61); }
+        if i + 2 < slen { p_mem_write8(dst + o + 3, ws_b64_ch(trip)); } else { p_mem_write8(dst + o + 3, 61); }
+        o = o + 4;
+        i = i + 3;
+    }
+    p_mem_write8(dst + o, 0);
+    return o;
+}
+
+// ─── Transport wrappers ───────────────────────────────────────────────────
+
+fn ws_tr_send(is_tls: i64, sid: i64, buf: i64, len: i64) -> i64 {
+    if is_tls == 1 { return tls_send(buf, len); }
+    var off: i64 = 0;
+    while off < len {
+        var ch: i64 = len - off;
+        if ch > 1024 { ch = 1024; }
+        if ts_send(sid, buf + off, ch) <= 0 { return -1; }
+        off = off + ch;
+    }
+    return 0;
+}
+
+fn ws_tr_read_exact(is_tls: i64, sid: i64, dst: i64, want: i64, timeout_ms: i64) -> i64 {
+    var got: i64 = 0;
+    while got < want {
+        var n: i64 = 0;
+        if is_tls == 1 {
+            n = tls_read(dst + got, want - got);
+        } else {
+            // Drain any carried-over bytes left in ts_read_line buffer first
+            var take: i64 = ts_take(sid, dst + got, want - got);
+            if take > 0 {
+                n = take;
+            } else {
+                n = ts_read(sid, dst + got, want - got, timeout_ms);
+            }
+        }
+        if n <= 0 {
+            if got == 0 { return -1; }
+            return -2;
+        }
+        got = got + n;
+    }
+    return got;
+}
+
+fn ws_tr_readline(is_tls: i64, sid: i64, dst: i64, max: i64) -> i64 {
+    if is_tls == 1 { return tls_read_line(dst, max); }
+    return ts_read_line(sid, dst, max, 6000);
+}
+
+fn ws_tr_close(is_tls: i64, sid: i64) -> void {
+    if is_tls == 1 { tls_close_session(); } else if sid >= 0 { ts_close(sid); }
+}
+
+// ─── RFC 6455 Connect / Send / Recv / Close ───────────────────────────────
+
+pub fn ws_is_open(h: i64) -> i64 {
+    if ws_tab == 0 || h < 0 || h >= WS_MAX { return 0; }
+    var r: i64 = ws_tab + h * WS_REC;
+    if p_mem_read64(r) == 1 && p_mem_read64(r + 24) == 1 { return 1; }
+    return 0;
+}
+
+pub fn ws_connect(url: i64, ulen: i64) -> i64 {
+    ws_last_err = 0;
+    if ws_init() != 0 { return -1; }
+    var is_tls: i64 = 0;
+    var at: i64 = 0;
+    if ulen > 5 && ws_starts_ci(url, ulen, "ws://" as i64) == 1 {
+        is_tls = 0; at = 5;
+    } else if ulen > 6 && ws_starts_ci(url, ulen, "wss://" as i64) == 1 {
+        is_tls = 1; at = 6;
+    } else {
+        ws_last_err = 1;
+        return -1;
+    }
+
+    // Parse host[:port][/path]
+    var h0: i64 = at;
+    while at < ulen && ws_c(url + at) != 58 && ws_c(url + at) != 47 && ws_c(url + at) != 63 { at = at + 1; }
+    var hlen: i64 = at - h0;
+    if hlen <= 0 || hlen > 128 { ws_last_err = 1; return -1; }
+    var port: i64 = 80;
+    if is_tls == 1 { port = 443; }
+    if at < ulen && ws_c(url + at) == 58 {
+        at = at + 1;
+        port = 0;
+        while at < ulen && ws_c(url + at) >= 48 && ws_c(url + at) <= 57 {
+            port = port * 10 + (ws_c(url + at) - 48);
+            at = at + 1;
+        }
+        if port <= 0 || port > 65535 { ws_last_err = 1; return -1; }
+    }
+    var path_ptr: i64 = "/" as i64;
+    var path_len: i64 = 1;
+    if at < ulen {
+        path_ptr = url + at;
+        path_len = ulen - at;
+    }
+
+    // Find free slot
+    var slot: i64 = -1;
+    var si: i64 = 0;
+    while si < WS_MAX {
+        if p_mem_read64(ws_tab + si * WS_REC) == 0 { slot = si; break; }
+        si = si + 1;
+    }
+    if slot < 0 { return -1; }
+
+    var sid: i64 = -1;
+    if is_tls == 1 {
+        if tls_open(url + h0, hlen, 0, port) != 0 {
+            ws_last_err = 3;
+            return -1;
+        }
+    } else {
+        var ip: i64 = ts_parse_ip(url + h0, hlen);
+        if ip < 0 {
+            if sp_on() != 0 {
+                ip = 0;
+            } else {
+                ip = tls_resolve(url + h0, hlen);
+                if ip < 0 { ws_last_err = 2; return -1; }
+            }
+        }
+        sid = sp_connect(url + h0, hlen, ip, port);
+        if sid < 0 { ws_last_err = 3; return -1; }
+    }
+
+    // Generate 16 random bytes -> 24-byte Base64 Sec-WebSocket-Key
+    var rnd: i64 = ws_tab + 512;
+    var key_b64: i64 = ws_tab + 544;
+    var r1: i64 = random64();
+    var r2: i64 = random64();
+    p_mem_write64(rnd, r1);
+    p_mem_write64(rnd + 8, r2);
+    var klen: i64 = ws_b64_enc(rnd, 16, key_b64);
+
+    // Compute expected Sec-WebSocket-Accept = Base64(SHA1(key + GUID))
+    var cat: i64 = ws_tab + 600;
+    var cp: i64 = 0;
+    var ki: i64 = 0;
+    while ki < klen { p_mem_write8(cat + cp, ws_c(key_b64 + ki)); cp = cp + 1; ki = ki + 1; }
+    cp = ws_put_s(cat, cp, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11" as i64);
+    var sha: i64 = ws_tab + 700;
+    var exp_acc: i64 = ws_tab + 732;
+    ws_sha1(cat, cp, sha);
+    var exp_len: i64 = ws_b64_enc(sha, 20, exp_acc);
+
+    // Build RFC 6455 HTTP Upgrade request at ws_tab + 1024
+    var req: i64 = ws_tab + 1024;
+    var p: i64 = 0;
+    p = ws_put_s(req, p, "GET " as i64);
+    var pi: i64 = 0;
+    while pi < path_len && p < 1500 { p_mem_write8(req + p, ws_c(path_ptr + pi)); p = p + 1; pi = pi + 1; }
+    p = ws_put_s(req, p, " HTTP/1.1\r\nHost: " as i64);
+    pi = 0;
+    while pi < hlen { p_mem_write8(req + p, ws_c(url + h0 + pi)); p = p + 1; pi = pi + 1; }
+    var def_p: i64 = 80;
+    if is_tls == 1 { def_p = 443; }
+    if port != def_p {
+        p_mem_write8(req + p, 58); p = p + 1;
+        p = ws_put_dec(req, p, port);
+    }
+    p = ws_put_s(req, p, "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " as i64);
+    pi = 0;
+    while pi < klen { p_mem_write8(req + p, ws_c(key_b64 + pi)); p = p + 1; pi = pi + 1; }
+    p = ws_put_s(req, p, "\r\nSec-WebSocket-Version: 13\r\nUser-Agent: FidesOS/1.0\r\n\r\n" as i64);
+
+    if ws_tr_send(is_tls, sid, req, p) != 0 {
+        ws_tr_close(is_tls, sid);
+        ws_last_err = 4;
+        return -1;
+    }
+
+    // Read HTTP 101 response & verify Sec-WebSocket-Accept
+    var line: i64 = ws_tab + 2048;
+    var n: i64 = ws_tr_readline(is_tls, sid, line, 1024);
+    if n < 12 || ws_c(line + 9) != 49 || ws_c(line + 10) != 48 || ws_c(line + 11) != 49 {
+        ws_tr_close(is_tls, sid);
+        ws_last_err = 4;
+        return -1;
+    }
+
+    var acc_ok: i64 = 0;
+    while 1 == 1 {
+        n = ws_tr_readline(is_tls, sid, line, 1024);
+        if n <= 0 { break; }
+        if n > 21 && ws_starts_ci(line, n, "sec-websocket-accept:" as i64) == 1 {
+            var v0: i64 = 21;
+            while v0 < n && ws_c(line + v0) == 32 { v0 = v0 + 1; }
+            var vl: i64 = n - v0;
+            while vl > 0 && ws_c(line + v0 + vl - 1) == 32 { vl = vl - 1; }
+            if vl == exp_len {
+                var same: i64 = 1;
+                var j: i64 = 0;
+                while j < exp_len {
+                    if ws_c(line + v0 + j) != ws_c(exp_acc + j) { same = 0; break; }
+                    j = j + 1;
+                }
+                if same == 1 { acc_ok = 1; }
+            }
+        }
+    }
+
+    if acc_ok == 0 {
+        ws_tr_close(is_tls, sid);
+        ws_last_err = 5;
+        return -1;
+    }
+
+    var rec: i64 = ws_tab + slot * WS_REC;
+    p_mem_write64(rec, 1);
+    p_mem_write64(rec + 8, is_tls);
+    p_mem_write64(rec + 16, sid);
+    p_mem_write64(rec + 24, 1);
+    return slot;
+}
+
+// Send a masked RFC 6455 frame with `opcode` (1=text, 2=binary, 8=close, 10=pong)
+fn ws_send_op(h: i64, data: i64, len: i64, opcode: i64) -> i64 {
+    if ws_is_open(h) == 0 { return -1; }
+    var rec: i64 = ws_tab + h * WS_REC;
+    var is_tls: i64 = p_mem_read64(rec + 8);
+    var sid: i64 = p_mem_read64(rec + 16);
+    var hdr: i64 = ws_tab + 3072;
+    var hl: i64 = 0;
+    p_mem_write8(hdr, 0x80 | (opcode & 0x0F));
+    if len < 126 {
+        p_mem_write8(hdr + 1, 0x80 | len);
+        hl = 2;
+    } else if len <= 65535 {
+        p_mem_write8(hdr + 1, 0x80 | 126);
+        p_mem_write8(hdr + 2, (len >> 8) & 0xFF);
+        p_mem_write8(hdr + 3, len & 0xFF);
+        hl = 4;
+    } else {
+        return -1;
+    }
+    var mk: i64 = random64();
+    var m0: i64 = mk & 0xFF;
+    var m1: i64 = (mk >> 8) & 0xFF;
+    var m2: i64 = (mk >> 16) & 0xFF;
+    var m3: i64 = (mk >> 24) & 0xFF;
+    p_mem_write8(hdr + hl, m0);
+    p_mem_write8(hdr + hl + 1, m1);
+    p_mem_write8(hdr + hl + 2, m2);
+    p_mem_write8(hdr + hl + 3, m3);
+    hl = hl + 4;
+
+    if ws_tr_send(is_tls, sid, hdr, hl) != 0 { return -1; }
+    if len <= 0 { return 0; }
+
+    // Mask and send payload in 1024-byte chunks at ws_tab + 4096
+    var chunk: i64 = ws_tab + 4096;
+    var off: i64 = 0;
+    while off < len {
+        var n: i64 = len - off;
+        if n > 1024 { n = 1024; }
+        var i: i64 = 0;
+        while i < n {
+            var b: i64 = ws_c(data + off + i);
+            var idx: i64 = (off + i) & 3;
+            var mb: i64 = m0;
+            if idx == 1 { mb = m1; }
+            else if idx == 2 { mb = m2; }
+            else if idx == 3 { mb = m3; }
+            p_mem_write8(chunk + i, b ^ mb);
+            i = i + 1;
+        }
+        if ws_tr_send(is_tls, sid, chunk, n) != 0 { return -1; }
+        off = off + n;
+    }
+    return 0;
+}
+
+pub fn ws_send(h: i64, data: i64, len: i64, is_bin: i64) -> i64 {
+    var op: i64 = 1;
+    if is_bin == 1 { op = 2; }
+    return ws_send_op(h, data, len, op);
+}
+
+pub fn ws_close(h: i64) -> void {
+    if ws_tab == 0 || h < 0 || h >= WS_MAX { return; }
+    var rec: i64 = ws_tab + h * WS_REC;
+    if p_mem_read64(rec) == 0 { return; }
+    if p_mem_read64(rec + 24) == 1 {
+        ws_send_op(h, 0, 0, 8);
+    }
+    ws_tr_close(p_mem_read64(rec + 8), p_mem_read64(rec + 16));
+    p_mem_write64(rec, 0);
+    p_mem_write64(rec + 24, 0);
+}
+
+// Receive one text/binary message into `out` (max `max` bytes).
+// Auto-replies to Ping frames with Pong; handles Close frames and fragmented messages.
+// Returns payload length (>=0), -1 on timeout, -2 on closed/error.
+pub fn ws_recv(h: i64, out: i64, max: i64, timeout_ms: i64) -> i64 {
+    if ws_is_open(h) == 0 { return -2; }
+    var rec: i64 = ws_tab + h * WS_REC;
+    var is_tls: i64 = p_mem_read64(rec + 8);
+    var sid: i64 = p_mem_read64(rec + 16);
+    var hdr: i64 = ws_tab + 3200;
+    var total: i64 = 0;
+
+    while 1 == 1 {
+        var r: i64 = ws_tr_read_exact(is_tls, sid, hdr, 2, timeout_ms);
+        if r < 0 { return r; }
+        var b0: i64 = ws_c(hdr);
+        var b1: i64 = ws_c(hdr + 1);
+        var fin: i64 = (b0 >> 7) & 1;
+        var op: i64 = b0 & 0x0F;
+        var masked: i64 = (b1 >> 7) & 1;
+        var plen: i64 = b1 & 0x7F;
+        if plen == 126 {
+            if ws_tr_read_exact(is_tls, sid, hdr + 2, 2, 3000) < 0 { return -2; }
+            plen = (ws_c(hdr + 2) << 8) | ws_c(hdr + 3);
+        } else if plen == 127 {
+            if ws_tr_read_exact(is_tls, sid, hdr + 2, 8, 3000) < 0 { return -2; }
+            plen = (ws_c(hdr + 6) << 24) | (ws_c(hdr + 7) << 16) | (ws_c(hdr + 8) << 8) | ws_c(hdr + 9);
+        }
+        var mkey: i64 = hdr + 16;
+        if masked == 1 {
+            if ws_tr_read_exact(is_tls, sid, mkey, 4, 3000) < 0 { return -2; }
+        }
+        if plen > 65536 { ws_close(h); return -2; }
+
+        if op == 8 {
+            // Close frame
+            ws_close(h);
+            return -2;
+        }
+        if op == 9 {
+            // Ping -> read payload & reply with Pong
+            var pbuf: i64 = ws_tab + 3300;
+            var pn: i64 = plen;
+            if pn > 125 { pn = 125; }
+            if pn > 0 { ws_tr_read_exact(is_tls, sid, pbuf, pn, 3000); }
+            ws_send_op(h, pbuf, pn, 10);
+            continue;
+        }
+        if op == 10 {
+            // Pong: drain & continue
+            var pbuf2: i64 = ws_tab + 3300;
+            var pn2: i64 = plen;
+            if pn2 > 125 { pn2 = 125; }
+            if pn2 > 0 { ws_tr_read_exact(is_tls, sid, pbuf2, pn2, 3000); }
+            continue;
+        }
+
+        // Data frame (text=1, binary=2, continuation=0)
+        var left: i64 = plen;
+        var pos: i64 = 0;
+        var tmp: i64 = ws_tab + 5120;
+        while left > 0 {
+            var ch: i64 = left;
+            if ch > 512 { ch = 512; }
+            if ws_tr_read_exact(is_tls, sid, tmp, ch, 4000) < 0 { return -2; }
+            var i: i64 = 0;
+            while i < ch {
+                var byte: i64 = ws_c(tmp + i);
+                if masked == 1 { byte = byte ^ ws_c(mkey + ((pos + i) & 3)); }
+                if total < max {
+                    p_mem_write8(out + total, byte);
+                    total = total + 1;
+                }
+                i = i + 1;
+            }
+            pos = pos + ch;
+            left = left - ch;
+        }
+        if fin == 1 {
+            if total < max { p_mem_write8(out + total, 0); }
+            return total;
+        }
+    }
+    return -2;
+}
+
+// ─── CLI command: `ws <ws://...|wss://...> [message]` ─────────────────────
+
+var ws_arg_len: i64 = 0;
+
+fn ws_cmd_body() -> void {
+    var input_len: i64 = ws_arg_len;
+    con_putc(10);
+    var s: i64 = 2;
+    while s < input_len && input_get(s) == 32 { s = s + 1; }
+    var e: i64 = s;
+    while e < input_len && input_get(e) != 32 { e = e + 1; }
+    if e <= s {
+        con_puts("usage: ws <ws://host[:port]/path | wss://...> [message]\n");
+        return;
+    }
+    var h: i64 = ws_connect(INPUT_BUF_ADDR + s, e - s);
+    if h < 0 {
+        con_puts("ws: connect failed (err "); print_dec(ws_last_err); con_puts(")\n");
+        return;
+    }
+    con_puts("ws: connected (RFC 6455 101 Switching Protocols)\n");
+    var m0: i64 = e;
+    while m0 < input_len && input_get(m0) == 32 { m0 = m0 + 1; }
+    if m0 < input_len {
+        var mlen: i64 = input_len - m0;
+        if ws_send(h, INPUT_BUF_ADDR + m0, mlen, 0) != 0 {
+            con_puts("ws: send failed\n");
+            ws_close(h);
+            return;
+        }
+        con_puts("ws: sent "); print_dec(mlen); con_puts(" B\n");
+    }
+    var rbuf: i64 = vm_alloc_page();
+    if rbuf != 0 {
+        var got: i64 = ws_recv(h, rbuf, 4095, 4000);
+        if got >= 0 {
+            con_puts("ws: recv ("); print_dec(got); con_puts(" B): ");
+            con_putn(rbuf, got); con_putc(10);
+        } else if got == -1 {
+            con_puts("ws: no message received (timeout)\n");
+        } else {
+            con_puts("ws: peer closed\n");
+        }
+        vm_free_page(rbuf);
+    }
+    ws_close(h);
+}
+
+pub fn cmd_ws(input_len: i64) -> void {
+    ws_arg_len = input_len;
+    var top: i64 = big_top();
+    if big_depth == 0 && top != 0 {
+        var old_rsp: i64 = 0;
+        unsafe { old_rsp = asm!("mov rax, rsp", out("rax") old_rsp); }
+        big_old_rsp = old_rsp;
+        unsafe { asm!("mov rsp, rcx", in("rcx") top); }
+        big_depth = 1;
+        ws_cmd_body();
+        unsafe { asm!("mov rsp, rcx", in("rcx") big_old_rsp); }
+        big_depth = 0;
+    } else if big_depth > 0 {
+        big_depth = big_depth + 1;
+        ws_cmd_body();
+        big_depth = big_depth - 1;
+    } else {
+        ws_cmd_body();
+    }
+}

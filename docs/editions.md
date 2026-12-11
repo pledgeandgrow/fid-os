@@ -21,7 +21,7 @@ One code base, two editions, two ways of running.
 | Way of running | Like | What is left when the machine stops |
 |---|---|---|
 | **Installed** on a disk | Windows | Everything: the system and the user's files |
-| **Live** from a USB stick, on any PC | Tails | Nothing: all in memory, the disks untouched unless the user says otherwise. Run in QEMU on December 8, 2026: `toram` copies the stick into memory at boot (a line of STARTUP.TXT) or at a command, and leaves it removable; what is written afterwards is in the copy and gone with the power. Not yet: a stick of many gigabytes takes as much memory as it is big, the copy is not encrypted, and the user's files are not put back on a stick of their own |
+| **Live** from a USB stick, on any PC | Tails | Nothing: all in memory, the disks untouched unless the user says otherwise. Run in QEMU on December 8, 2026: `toram` (and `toram crypt`, which wraps the RAM disk in an ephemeral AES-256-XTS-PLAIN64 key) copies the stick into memory at boot (via `STARTUP.TXT`) or at a command, and leaves the stick removable; what is written afterwards is in RAM and gone with power-off. Not yet: sticks larger than available RAM, or an automated persistent encrypted volume wizard. |
 
 The names of the two editions and of the Live way of running are not chosen.
 
@@ -60,12 +60,10 @@ long names of FAT32, `encrypt`/`decrypt` (ChaCha20-Poly1305, the key by
 PBKDF2), `splitkey`/`joinkey` (arithmetic checked in Python), `stripmeta`,
 `shred`.
 
-**A name without the thing.** Read these before relying on them:
-- The desktop's lock screen opens with any Enter press.
-- `contacts` is a plain text file; `pass` is a keystream without
-  authentication, and `pass list` prints every password.
-- `usbnet` is a stub; `wifi` finds its device and does no more; `sniff` writes
-  a file header and captures nothing; `ssh2` stops after the first exchange.
+**A name without the thing (remaining stubs on December 8, 2026).** Read these before relying on them:
+- `usbnet` is a stub; `wifi` finds its PCIe device and does no more (no firmware/802.11 stack); `record` writes 1 second of silence.
+- BitLocker (`-FVE-FS-`) is detected by `luks dump` / `parted` only (no BitLocker decryption); LUKS2 JSON headers are not implemented (LUKS1 `aes-xts-plain64` is verified).
+- (Fixed and verified in QEMU on December 6–8, 2026: desktop lock uses a real salted passphrase digest, `contacts` uses ChaCha20-Poly1305 AEAD `FDB2`, `pass` uses ChaCha20-Poly1305 AEAD `FPW2` with hidden prompts and `pass list` no longer prints passwords, `sniff` captures real Ethernet frames, and `ssh2`/`sftp` speak SSH-2.0.)
 
 ## Transparency
 

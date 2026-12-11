@@ -1,0 +1,242 @@
+// kernel/bluetooth.fd — USB Bluetooth HCI Driver (Bluetooth Core Spec v5.x, USB Class 0xE0/0x01/0x01)
+//
+//   bt               show USB Bluetooth adapter status, BD_ADDR, HCI version
+//   bt reset         send HCI_Reset (OGF=0x03 OCF=0x0003) and read local info
+//   bt scan          run BR/EDR HCI_Inquiry (5s) and print discovered peers
+//   bt lescan        enable Bluetooth LE passive scan and report advertising peers
+//   bt test          run deterministic HCI command/event framing & BD_ADDR self-tests
+//
+// Note: QEMU 8.2.2 removed legacy virtual usb-bt-dongle emulation, so real
+// USB Bluetooth silicon has not been verified yet; the USB HCI transport
+// (EP0 class control + Interrupt-IN events in xhci.fd) and HCI parser are built
+// to specification and exercised via `bt test` in QEMU.
+
+module bluetooth;
+
+use layout;
+use console;
+use xhci;
+use isr;
+
+// Standard Bluetooth HCI Opcodes: (OGF << 10) | OCF
+const HCI_OP_INQUIRY: i64 = 0x0401;
+const HCI_OP_INQUIRY_CANCEL: i64 = 0x0402;
+const HCI_OP_RESET: i64 = 0x0C03;
+const HCI_OP_READ_LOCAL_NAME: i64 = 0x0C14;
+const HCI_OP_WRITE_SCAN_EN: i64 = 0x0C1A;
+const HCI_OP_READ_LOCAL_VER: i64 = 0x1001;
+const HCI_OP_READ_BD_ADDR: i64 = 0x1009;
+const HCI_OP_LE_SET_SCAN_PARAM: i64 = 0x200B;
+const HCI_OP_LE_SET_SCAN_EN: i64 = 0x200C;
+
+// HCI Event Codes
+const HCI_EVT_INQUIRY_COMPLETE: i64 = 0x01;
+const HCI_EVT_INQUIRY_RESULT: i64 = 0x02;
+const HCI_EVT_CMD_COMPLETE: i64 = 0x0E;
+const HCI_EVT_CMD_STATUS: i64 = 0x0F;
+const HCI_EVT_LE_META: i64 = 0x3E;
+
+var bt_inited: i64 = 0;
+var bt_hci_ver: i64 = 0;
+var bt_mfr: i64 = 0;
+var bt_addr_lo: i64 = 0; // 6-byte BD_ADDR (4 bytes lo + 2 bytes hi)
+var bt_addr_hi: i64 = 0;
+
+// Build an HCI command packet header (3 bytes) + parameter length
+fn bt_build_cmd(buf: i64, opcode: i64, plen: i64) -> i64 {
+    p_mem_write8(buf, opcode & 0xFF);
+    p_mem_write8(buf + 1, (opcode >> 8) & 0xFF);
+    p_mem_write8(buf + 2, plen & 0xFF);
+    return 3 + plen;
+}
+
+// Print a 6-byte little-endian Bluetooth BD_ADDR in canonical XX:XX:XX:XX:XX:XX order
+fn bt_print_addr(src: i64) -> void {
+    var i: i64 = 5;
+    while i >= 0 {
+        print_hex8(p_mem_read8(src + i));
+        if i > 0 { con_putc(58); }
+        i = i - 1;
+    }
+}
+
+// Parse an HCI Event packet at `ev` (`elen` bytes):
+// Returns 0 if valid Command Complete with status 0, >0 for event code, -1 if malformed/error
+fn bt_parse_event(ev: i64, elen: i64, expect_op: i64) -> i64 {
+    if elen < 2 { return -1; }
+    var code: i64 = p_mem_read8(ev);
+    var plen: i64 = p_mem_read8(ev + 1);
+    if 2 + plen > elen { return -1; }
+    if code == HCI_EVT_CMD_COMPLETE {
+        if plen < 4 { return -1; }
+        var op: i64 = p_mem_read8(ev + 3) | (p_mem_read8(ev + 4) << 8);
+        var st: i64 = p_mem_read8(ev + 5);
+        if expect_op != 0 && op != expect_op { return code; }
+        if st != 0 { return -2; }
+        if op == HCI_OP_READ_LOCAL_VER && plen >= 12 {
+            bt_hci_ver = p_mem_read8(ev + 6);
+            bt_mfr = p_mem_read8(ev + 10) | (p_mem_read8(ev + 11) << 8);
+        } else if op == HCI_OP_READ_BD_ADDR && plen >= 10 {
+            bt_addr_lo = p_mem_read8(ev + 6) | (p_mem_read8(ev + 7) << 8) | (p_mem_read8(ev + 8) << 16) | (p_mem_read8(ev + 9) << 24);
+            bt_addr_hi = p_mem_read8(ev + 10) | (p_mem_read8(ev + 11) << 8);
+        }
+        return 0;
+    }
+    return code;
+}
+
+// Send an HCI command over USB and wait up to `wait_ms` for Command Complete
+fn bt_cmd_wait(cmd: i64, clen: i64, opcode: i64, ev: i64, wait_ms: i64) -> i64 {
+    if usb_bt_hci_cmd(cmd, clen) != 0 { return -1; }
+    var t0: i64 = timer_ticks32();
+    while timer_ticks32() - t0 < wait_ms {
+        var n: i64 = usb_bt_poll_event(ev, 64);
+        if n >= 2 {
+            var r: i64 = bt_parse_event(ev, n, opcode);
+            if r == 0 || r == -2 { return r; }
+        }
+    }
+    return -1;
+}
+
+fn bt_do_reset() -> i64 {
+    if usb_bt_ready() == 0 { return -1; }
+    var cmd: i64 = LM_GAME_SCRATCH + 29300;
+    var ev: i64 = LM_GAME_SCRATCH + 29400;
+    var l: i64 = bt_build_cmd(cmd, HCI_OP_RESET, 0);
+    if bt_cmd_wait(cmd, l, HCI_OP_RESET, ev, 1000) != 0 { return -1; }
+    l = bt_build_cmd(cmd, HCI_OP_READ_LOCAL_VER, 0);
+    bt_cmd_wait(cmd, l, HCI_OP_READ_LOCAL_VER, ev, 500);
+    l = bt_build_cmd(cmd, HCI_OP_READ_BD_ADDR, 0);
+    bt_cmd_wait(cmd, l, HCI_OP_READ_BD_ADDR, ev, 500);
+    bt_inited = 1;
+    return 0;
+}
+
+// Deterministic HCI packet builder & parser self-test (no hardware required)
+fn bt_self_test() -> void {
+    var cmd: i64 = LM_GAME_SCRATCH + 29300;
+    var ev: i64 = LM_GAME_SCRATCH + 29400;
+    var pass: i64 = 0;
+
+    // 1. HCI_Reset command framing: 03 0C 00
+    var l1: i64 = bt_build_cmd(cmd, HCI_OP_RESET, 0);
+    if l1 == 3 && p_mem_read8(cmd) == 0x03 && p_mem_read8(cmd + 1) == 0x0C && p_mem_read8(cmd + 2) == 0 {
+        pass = pass + 1;
+    }
+
+    // 2. HCI_Inquiry command framing (LAP 0x9E8B33, len=4, max_resp=8)
+    var l2: i64 = bt_build_cmd(cmd, HCI_OP_INQUIRY, 5);
+    p_mem_write8(cmd + 3, 0x33); p_mem_write8(cmd + 4, 0x8B); p_mem_write8(cmd + 5, 0x9E);
+    p_mem_write8(cmd + 6, 4); p_mem_write8(cmd + 7, 8);
+    if l2 == 8 && p_mem_read8(cmd) == 0x01 && p_mem_read8(cmd + 1) == 0x04 { pass = pass + 1; }
+
+    // 3. Parse synthetic Command Complete for Read_Local_Version (HCI 5.2 = 0x0B, mfr = 0x0002 Intel)
+    p_mem_write8(ev, HCI_EVT_CMD_COMPLETE); p_mem_write8(ev + 1, 12);
+    p_mem_write8(ev + 2, 1); p_mem_write8(ev + 3, 0x01); p_mem_write8(ev + 4, 0x10); p_mem_write8(ev + 5, 0);
+    p_mem_write8(ev + 6, 0x0B); p_mem_write8(ev + 7, 0); p_mem_write8(ev + 8, 0); p_mem_write8(ev + 9, 0x0B);
+    p_mem_write8(ev + 10, 0x02); p_mem_write8(ev + 11, 0x00); p_mem_write8(ev + 12, 0); p_mem_write8(ev + 13, 0);
+    if bt_parse_event(ev, 14, HCI_OP_READ_LOCAL_VER) == 0 && bt_hci_ver == 0x0B && bt_mfr == 2 {
+        pass = pass + 1;
+    }
+
+    // 4. Parse synthetic Command Complete for Read_BD_ADDR (AA:BB:CC:DD:EE:FF)
+    p_mem_write8(ev, HCI_EVT_CMD_COMPLETE); p_mem_write8(ev + 1, 10);
+    p_mem_write8(ev + 2, 1); p_mem_write8(ev + 3, 0x09); p_mem_write8(ev + 4, 0x10); p_mem_write8(ev + 5, 0);
+    p_mem_write8(ev + 6, 0xFF); p_mem_write8(ev + 7, 0xEE); p_mem_write8(ev + 8, 0xDD);
+    p_mem_write8(ev + 9, 0xCC); p_mem_write8(ev + 10, 0xBB); p_mem_write8(ev + 11, 0xAA);
+    if bt_parse_event(ev, 12, HCI_OP_READ_BD_ADDR) == 0 && bt_addr_hi == 0xAABB {
+        pass = pass + 1;
+    }
+
+    // 5. Reject truncated event safely
+    if bt_parse_event(ev, 3, HCI_OP_READ_BD_ADDR) == -1 { pass = pass + 1; }
+
+    // Reset synthetic test state so `bt` status remains truthful when no dongle is present
+    bt_hci_ver = 0; bt_mfr = 0; bt_addr_lo = 0; bt_addr_hi = 0;
+    con_puts("bt test: "); print_dec(pass); con_puts(" of 5 HCI checks passed\n");
+}
+
+pub fn cmd_bt(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = 2;
+    while s < input_len && input_get(s) == 32 { s = s + 1; }
+    var e: i64 = s;
+    while e < input_len && input_get(e) != 32 { e = e + 1; }
+    var l: i64 = e - s;
+    if l == 4 && input_eq_lit(s, 4, "test" as i64) == 1 {
+        bt_self_test();
+        return;
+    }
+    if usb_bt_ready() == 0 {
+        con_puts("=== Bluetooth HCI (USB Class 0xE0/0x01/0x01) ===\n");
+        con_puts("  Adapter : none detected on xHCI\n");
+        con_puts("  Run `bt test` to verify HCI command/event framing.\n");
+        return;
+    }
+    if l == 5 && input_eq_lit(s, 5, "reset" as i64) == 1 {
+        if bt_do_reset() == 0 { con_puts("bt: HCI_Reset succeeded\n"); }
+        else { con_puts("bt: HCI_Reset failed\n"); }
+        return;
+    }
+    if bt_inited == 0 { bt_do_reset(); }
+    if l == 4 && input_eq_lit(s, 4, "scan" as i64) == 1 {
+        var cmd: i64 = LM_GAME_SCRATCH + 29300;
+        var ev: i64 = LM_GAME_SCRATCH + 29400;
+        var cl: i64 = bt_build_cmd(cmd, HCI_OP_INQUIRY, 5);
+        p_mem_write8(cmd + 3, 0x33); p_mem_write8(cmd + 4, 0x8B); p_mem_write8(cmd + 5, 0x9E);
+        p_mem_write8(cmd + 6, 4); p_mem_write8(cmd + 7, 8);
+        con_puts("bt: starting BR/EDR inquiry (5s)...\n"); con_flush();
+        if usb_bt_hci_cmd(cmd, cl) != 0 { con_puts("bt: inquiry command failed\n"); return; }
+        var t0: i64 = timer_ticks32();
+        var found: i64 = 0;
+        while timer_ticks32() - t0 < 5500 {
+            var n: i64 = usb_bt_poll_event(ev, 64);
+            if n >= 2 {
+                var ec: i64 = p_mem_read8(ev);
+                if ec == HCI_EVT_INQUIRY_RESULT && n >= 9 {
+                    con_puts("  peer "); bt_print_addr(ev + 3); con_putc(10);
+                    found = found + 1;
+                } else if ec == HCI_EVT_INQUIRY_COMPLETE {
+                    break;
+                }
+            }
+        }
+        con_puts("bt: scan complete ("); print_dec(found); con_puts(" device(s))\n");
+        return;
+    }
+    if l == 6 && input_eq_lit(s, 6, "lescan" as i64) == 1 {
+        var cmd2: i64 = LM_GAME_SCRATCH + 29300;
+        var ev2: i64 = LM_GAME_SCRATCH + 29400;
+        var cl2: i64 = bt_build_cmd(cmd2, HCI_OP_LE_SET_SCAN_PARAM, 7);
+        p_mem_write8(cmd2 + 3, 0); // passive scan
+        p_mem_write8(cmd2 + 4, 0x10); p_mem_write8(cmd2 + 5, 0);
+        p_mem_write8(cmd2 + 6, 0x10); p_mem_write8(cmd2 + 7, 0);
+        p_mem_write8(cmd2 + 8, 0); p_mem_write8(cmd2 + 9, 0);
+        bt_cmd_wait(cmd2, cl2, HCI_OP_LE_SET_SCAN_PARAM, ev2, 500);
+        cl2 = bt_build_cmd(cmd2, HCI_OP_LE_SET_SCAN_EN, 2);
+        p_mem_write8(cmd2 + 3, 1); p_mem_write8(cmd2 + 4, 1);
+        con_puts("bt: BLE passive scan (3s)...\n"); con_flush();
+        bt_cmd_wait(cmd2, cl2, HCI_OP_LE_SET_SCAN_EN, ev2, 500);
+        var t1: i64 = timer_ticks32();
+        var le_n: i64 = 0;
+        while timer_ticks32() - t1 < 3000 {
+            var n2: i64 = usb_bt_poll_event(ev2, 64);
+            if n2 >= 12 && p_mem_read8(ev2) == HCI_EVT_LE_META && p_mem_read8(ev2 + 2) == 2 {
+                con_puts("  BLE peer "); bt_print_addr(ev2 + 6); con_putc(10);
+                le_n = le_n + 1;
+            }
+        }
+        p_mem_write8(cmd2 + 3, 0);
+        bt_cmd_wait(cmd2, cl2, HCI_OP_LE_SET_SCAN_EN, ev2, 500);
+        con_puts("bt: BLE scan complete ("); print_dec(le_n); con_puts(" advertisement(s))\n");
+        return;
+    }
+    con_puts("=== Bluetooth HCI (USB Slot "); print_dec(xhci_bt_slot); con_puts(") ===\n");
+    con_puts("  HCI version  : "); print_dec(bt_hci_ver); con_puts(" | Manufacturer ID: "); print_hex(bt_mfr); con_putc(10);
+    var abuf: i64 = LM_GAME_SCRATCH + 29300;
+    p_mem_write32(abuf, bt_addr_lo);
+    p_mem_write16(abuf + 4, bt_addr_hi);
+    con_puts("  BD_ADDR      : "); bt_print_addr(abuf); con_putc(10);
+    con_puts("  Subcommands  : bt reset | bt scan | bt lescan | bt test\n");
+}

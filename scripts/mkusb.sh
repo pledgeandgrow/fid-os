@@ -43,6 +43,10 @@ if [ -z "$KERNEL" ]; then
     || { grep -v '^\[' "$OUT/shell.build.log" | head -20; exit 1; }
   echo "[usb] kernel.bin: $(wc -c < "$KERNEL") bytes"
 fi
+# The image fits where it goes, between its load address and the screen's
+# back buffer (scripts/kernel-size.sh); the loader asks again before it
+# starts the kernel
+bash scripts/kernel-size.sh "$KERNEL"
 mkdir -p "$OUT"
 OUT="$OUT" bash scripts/build-efi.sh
 

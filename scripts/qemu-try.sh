@@ -43,6 +43,8 @@ if [ "$BUILD" = 1 ]; then
   mkdir -p "$WORK"
   "$FID" emit kernel/shell.fd --boot --load 0x1000000 -o "$WORK/kernel.bin" > "$WORK/shell.build.log" 2>&1 \
     || { grep -v '^\[' "$WORK/shell.build.log" | head -20; exit 1; }
+  # The image fits where it goes (scripts/kernel-size.sh)
+  bash scripts/kernel-size.sh "$WORK/kernel.bin"
   echo "built $WORK/kernel.bin ($(wc -c < "$WORK/kernel.bin") bytes)"
 fi
 

@@ -1,0 +1,2050 @@
+// kernel/js.fd — Bounded JavaScript (ECMAScript-subset) Interpreter + Live DOM Bridge
+//
+//   js <code>            evaluate JS expression/program in the shell and print result/log
+//   js -f <file.js>      load and run a JS file from the mounted volume
+//
+// Browser API:
+//   js_reset(url, ulen)          initialize a fresh JS environment for a page
+//   js_exec(code, clen)          append script to page arena and execute
+//   js_exec_inline(code, clen)   execute onclick/event snippet in current page scope
+//   js_dirty                     set to 1 when DOM/style/value was mutated (trigger re-layout)
+//   js_log_ptr() / js_log_len()  captured console.log() output
+//   js_alert_ptr() / js_alert_len() / js_alert_clear()
+//
+// Bounds (a script that passes one is stopped, with a line in the console log):
+//   80000 steps; the shared 512 KB command stack (bigstack.fd), on which
+//   js_step looks at the stack pointer at every recursion; 20 calls deep;
+//   256 variables, 64 functions, 32 arrays of 32, 32 objects of 16, a 16 KB
+//   string arena (strings are never given back: a long-running script that
+//   builds strings gets empty ones when it is full)
+
+module js;
+
+use layout;
+use console;
+use vm;
+use bigstack;
+use fs;
+use user;
+use rng;
+use webget;
+use webdoc;
+use websocket;
+
+const JS_MEM_PAGES: i64 = 36;      // 144 KB arena
+const JS_STR_BASE: i64 = 0;        // 16 KB string pool
+const JS_STR_CAP: i64 = 16384;
+const JS_VAR_BASE: i64 = 16384;    // 256 vars x 64 B = 16 KB
+const JS_VAR_MAX: i64 = 256;
+const JS_VAR_REC: i64 = 64;        // [0..30] name [31] nlen [32] scope [40] tag [48] pay [56] is_const
+const JS_FN_BASE: i64 = 32768;     // 64 funcs x 128 B = 8 KB
+const JS_FN_MAX: i64 = 64;
+const JS_FN_REC: i64 = 128;        // [0..30] name [31] nlen [32] body [40] blen [48] np [56..119] 4x16 params
+const JS_ARR_BASE: i64 = 40960;    // 32 arrays x 768 B = 24 KB
+const JS_ARR_MAX: i64 = 32;
+const JS_ARR_REC: i64 = 768;       // [0] len [8..519] 32x16 (tag, pay)
+const JS_OBJ_BASE: i64 = 65536;    // 32 objs x 1024 B = 32 KB
+const JS_OBJ_MAX: i64 = 32;
+const JS_OBJ_REC: i64 = 1024;      // [0] cnt [8..775] 16x48 ([0..22] key [23] kl [24] tag [32] pay)
+const JS_SRC_BASE: i64 = 98304;    // 16 KB persistent page script buffer
+const JS_SRC_CAP: i64 = 16384;
+const JS_LOG_BASE: i64 = 114688;   // 4 KB console.log buffer
+const JS_LOG_CAP: i64 = 4090;
+const JS_ALERT_BASE: i64 = 118784; // 512 B alert buffer
+const JS_URL_BASE: i64 = 119296;   // 512 B page URL buffer
+const JS_TMP_BASE: i64 = 119808;   // 3072 B scratch
+const JS_FETCH_BASE: i64 = 122880; // 8 KB fetch() scratch
+const JS_ARG_BASE: i64 = 131072;   // 16 KB nested call-arg stack (32 frames x 128 B)
+const JS_ARG_MAX: i64 = 32;
+
+// Value tags
+const JT_UNDEF: i64 = 0;
+const JT_NULL: i64 = 1;
+const JT_BOOL: i64 = 2;
+const JT_NUM: i64 = 3;
+const JT_STR: i64 = 4;
+const JT_ARR: i64 = 5;
+const JT_OBJ: i64 = 6;
+const JT_FN: i64 = 7;
+const JT_DOM: i64 = 8;
+const JT_WS: i64 = 9;
+
+const JS_MAX_STEPS: i64 = 80000;
+const JS_MAX_DEPTH: i64 = 20;
+
+var js_m: i64 = 0;
+var js_str_len: i64 = 0;
+var js_nvars: i64 = 0;
+var js_nfuncs: i64 = 0;
+var js_narrs: i64 = 0;
+var js_nobjs: i64 = 0;
+var js_src_used: i64 = 0;
+var js_log_n: i64 = 0;
+var js_alert_n: i64 = 0;
+var js_url_n: i64 = 0;
+var js_ws_cb0: i64 = -1;
+var js_ws_cb1: i64 = -1;
+var js_ws_cb2: i64 = -1;
+var js_ws_cb3: i64 = -1;
+
+// Active execution state
+var js_src: i64 = 0;
+var js_slen: i64 = 0;
+var js_pos: i64 = 0;
+var js_steps: i64 = 0;
+var js_depth: i64 = 0;
+var js_scope: i64 = 0;
+var js_aborted: i64 = 0;
+var js_returning: i64 = 0;
+var js_breaking: i64 = 0;
+var js_continuing: i64 = 0;
+var js_ret_t: i64 = 0;
+var js_ret_p: i64 = 0;
+var js_arg_sp: i64 = 0;
+
+// Why a script runs on bigstack.fd's pages: a shell command is entered with
+// about 4 KB left of the kernel's stack (0x85000..0x90000), and one level of
+// a script's expression nesting takes 13 KB here. js_run_buf changes over
+// when not already on those pages (browse and cmd_js already are), and
+// js_step refuses a level that would pass their floor.
+var js_fail: i64 = 0;                 // 1: step limit, 2: stack full, 3: no stack
+var js_arg_len: i64 = 0;
+
+// Expression evaluation result registers
+var js_rv_t: i64 = 0;
+var js_rv_p: i64 = 0;
+
+// Last l-value target (for assignment =, +=, -=, ++, --)
+// kind: 0=none, 1=var(idx), 2=obj(oi, key_str_pay), 3=arr(ai, idx), 4=dom(di, prop_pay),
+//       5=dom_style(di, prop_pay), 6=doc_cookie, 7=ws_onmessage(wh)
+var js_lv_kind: i64 = 0;
+var js_lv_a: i64 = 0;
+var js_lv_b: i64 = 0;
+
+pub var js_dirty: i64 = 0;
+
+fn js_alloc() -> i64 {
+    if js_m != 0 { return 0; }
+    js_m = vm_alloc_pages(JS_MEM_PAGES);
+    if js_m == 0 { return -1; }
+    return 0;
+}
+
+pub fn js_log_ptr() -> i64 { if js_m == 0 { return 0; } return js_m + JS_LOG_BASE; }
+pub fn js_log_len() -> i64 { return js_log_n; }
+pub fn js_alert_ptr() -> i64 { if js_m == 0 { return 0; } return js_m + JS_ALERT_BASE; }
+pub fn js_alert_len() -> i64 { return js_alert_n; }
+pub fn js_alert_clear() -> void { js_alert_n = 0; }
+
+fn js_c(p: i64) -> i64 { return p_mem_read8(p); }
+fn js_peek() -> i64 { if js_pos >= js_slen { return 0; } return js_c(js_src + js_pos); }
+fn js_peek2() -> i64 { if js_pos + 1 >= js_slen { return 0; } return js_c(js_src + js_pos + 1); }
+
+fn js_is_ws(c: i64) -> i64 {
+    if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 { return 1; }
+    return 0;
+}
+
+fn js_is_alpha(c: i64) -> i64 {
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36 { return 1; }
+    return 0;
+}
+
+fn js_is_alnum(c: i64) -> i64 {
+    if js_is_alpha(c) == 1 || (c >= 48 && c <= 57) { return 1; }
+    return 0;
+}
+
+fn js_eq_lit(p: i64, len: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while p_mem_read8(lit + i) != 0 {
+        if i >= len || js_c(p + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    if i != len { return 0; }
+    return 1;
+}
+
+fn js_eq_mem(a: i64, al: i64, b: i64, bl: i64) -> i64 {
+    if al != bl { return 0; }
+    var i: i64 = 0;
+    while i < al {
+        if js_c(a + i) != js_c(b + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Whether the character at `js_pos` begins a unary operator of its own: the
+// two signs of ++ and -- (which are never a binary + or - followed by a sign)
+fn js_is_doubled(c: i64) -> i64 {
+    if (c == 43 || c == 45) && js_peek2() == c { return 1; }
+    return 0;
+}
+
+// One step of a script, and whether there is room for it. Every recursion of
+// the interpreter comes through here (js_primary, js_stmt, each loop turn),
+// so the stack pointer is looked at, not a depth guessed at
+fn js_step() -> i64 {
+    if js_aborted != 0 { return 0; }
+    js_steps = js_steps + 1;
+    if js_steps > JS_MAX_STEPS {
+        js_aborted = 1; js_fail = 1;
+        return 0;
+    }
+    var floor: i64 = big_floor();
+    if big_depth > 0 && floor != 0 && p_get_rsp() < floor {
+        js_aborted = 1; js_fail = 2;
+        return 0;
+    }
+    return 1;
+}
+
+fn js_skip() -> void {
+    while js_pos < js_slen {
+        var c: i64 = js_peek();
+        if js_is_ws(c) == 1 {
+            js_pos = js_pos + 1;
+            continue;
+        }
+        if c == 47 && js_peek2() == 47 {
+            js_pos = js_pos + 2;
+            while js_pos < js_slen && js_peek() != 10 { js_pos = js_pos + 1; }
+            continue;
+        }
+        if c == 47 && js_peek2() == 42 {
+            js_pos = js_pos + 2;
+            while js_pos + 1 < js_slen && !(js_peek() == 42 && js_peek2() == 47) { js_pos = js_pos + 1; }
+            if js_pos + 1 < js_slen { js_pos = js_pos + 2; } else { js_pos = js_slen; }
+            continue;
+        }
+        break;
+    }
+}
+
+fn js_match_kw(lit: i64) -> i64 {
+    js_skip();
+    var i: i64 = 0;
+    while p_mem_read8(lit + i) != 0 {
+        if js_pos + i >= js_slen || js_c(js_src + js_pos + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    if js_pos + i < js_slen && js_is_alnum(js_c(js_src + js_pos + i)) == 1 { return 0; }
+    js_pos = js_pos + i;
+    return 1;
+}
+
+// ─── String Arena & Conversions ───────────────────────────────────────────
+
+fn js_str_new(src: i64, len: i64) -> i64 {
+    var n: i64 = len;
+    if n < 0 { n = 0; }
+    if n > 2048 { n = 2048; }
+    if js_str_len + n + 1 >= JS_STR_CAP {
+        // Full: the rest of the string is dropped. (The arena is not started
+        // over: the strings made before are still in use)
+        n = JS_STR_CAP - js_str_len - 1;
+        if n < 0 { n = 0; }
+    }
+    var off: i64 = js_str_len;
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(js_m + JS_STR_BASE + off + i, js_c(src + i));
+        i = i + 1;
+    }
+    p_mem_write8(js_m + JS_STR_BASE + off + n, 0);
+    js_str_len = off + n + 1;
+    return (off & 0xFFFFFFFF) | ((n & 0xFFFFFFFF) << 32);
+}
+
+fn js_str_lit(lit: i64) -> i64 {
+    var l: i64 = 0;
+    while p_mem_read8(lit + l) != 0 { l = l + 1; }
+    return js_str_new(lit, l);
+}
+
+fn js_str_ptr(pay: i64) -> i64 { return js_m + JS_STR_BASE + (pay & 0xFFFFFFFF); }
+fn js_str_sz(pay: i64) -> i64 { return (pay >> 32) & 0xFFFFFFFF; }
+
+fn js_int_to_buf(v: i64, dst: i64) -> i64 {
+    if v == 0 { p_mem_write8(dst, 48); return 1; }
+    var p: i64 = 0;
+    var x: i64 = v;
+    if x < 0 { p_mem_write8(dst, 45); p = 1; x = 0 - x; }
+    var tmp: i64 = js_m + JS_TMP_BASE + 2800;
+    var n: i64 = 0;
+    while x > 0 && n < 24 { p_mem_write8(tmp + n, 48 + (x % 10)); x = x / 10; n = n + 1; }
+    var i: i64 = 0;
+    while i < n { p_mem_write8(dst + p, js_c(tmp + n - 1 - i)); p = p + 1; i = i + 1; }
+    return p;
+}
+
+fn js_to_bool(t: i64, p: i64) -> i64 {
+    if t == JT_UNDEF || t == JT_NULL { return 0; }
+    if t == JT_BOOL || t == JT_NUM { if p != 0 { return 1; } return 0; }
+    if t == JT_STR { if js_str_sz(p) > 0 { return 1; } return 0; }
+    return 1;
+}
+
+fn js_parse_int_buf(src: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len && js_is_ws(js_c(src + i)) == 1 { i = i + 1; }
+    var neg: i64 = 0;
+    if i < len && js_c(src + i) == 45 { neg = 1; i = i + 1; }
+    else if i < len && js_c(src + i) == 43 { i = i + 1; }
+    var v: i64 = 0;
+    if i + 1 < len && js_c(src + i) == 48 && (js_c(src + i + 1) == 120 || js_c(src + i + 1) == 88) {
+        i = i + 2;
+        while i < len {
+            var c: i64 = js_c(src + i);
+            var d: i64 = -1;
+            if c >= 48 && c <= 57 { d = c - 48; }
+            else if c >= 97 && c <= 102 { d = c - 87; }
+            else if c >= 65 && c <= 70 { d = c - 55; }
+            if d < 0 { break; }
+            v = v * 16 + d;
+            i = i + 1;
+        }
+    } else {
+        while i < len && js_c(src + i) >= 48 && js_c(src + i) <= 57 {
+            v = v * 10 + (js_c(src + i) - 48);
+            i = i + 1;
+        }
+    }
+    if neg == 1 { return 0 - v; }
+    return v;
+}
+
+fn js_to_num(t: i64, p: i64) -> i64 {
+    if t == JT_NUM || t == JT_BOOL { return p; }
+    if t == JT_STR { return js_parse_int_buf(js_str_ptr(p), js_str_sz(p)); }
+    return 0;
+}
+
+// Convert any JS value to a string payload in the string arena
+fn js_to_str(t: i64, p: i64) -> i64 {
+    if t == JT_STR { return p; }
+    if t == JT_UNDEF { return js_str_lit("undefined" as i64); }
+    if t == JT_NULL { return js_str_lit("null" as i64); }
+    if t == JT_BOOL {
+        if p != 0 { return js_str_lit("true" as i64); }
+        return js_str_lit("false" as i64);
+    }
+    if t == JT_NUM {
+        var b: i64 = js_m + JS_TMP_BASE + 2600;
+        var l: i64 = js_int_to_buf(p, b);
+        return js_str_new(b, l);
+    }
+    if t == JT_ARR { return js_arr_join(p, "," as i64, 1); }
+    if t == JT_OBJ { return js_str_lit("[object Object]" as i64); }
+    if t == JT_FN { return js_str_lit("[function]" as i64); }
+    if t == JT_DOM { return js_str_lit("[DOMElement]" as i64); }
+    if t == JT_WS { return js_str_lit("[WebSocket]" as i64); }
+    return js_str_lit("" as i64);
+}
+
+fn js_str_concat(p1: i64, p2: i64) -> i64 {
+    var s1: i64 = js_str_ptr(p1); var l1: i64 = js_str_sz(p1);
+    var s2: i64 = js_str_ptr(p2); var l2: i64 = js_str_sz(p2);
+    var dst: i64 = js_m + JS_TMP_BASE;
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < l1 && n < 2000 { p_mem_write8(dst + n, js_c(s1 + i)); n = n + 1; i = i + 1; }
+    i = 0;
+    while i < l2 && n < 2000 { p_mem_write8(dst + n, js_c(s2 + i)); n = n + 1; i = i + 1; }
+    return js_str_new(dst, n);
+}
+
+fn js_log_append(ptr: i64, len: i64) -> void {
+    var i: i64 = 0;
+    while i < len && js_log_n < JS_LOG_CAP {
+        p_mem_write8(js_m + JS_LOG_BASE + js_log_n, js_c(ptr + i));
+        js_log_n = js_log_n + 1;
+        i = i + 1;
+    }
+}
+
+// ─── Variables, Arrays, Objects, Functions ────────────────────────────────
+
+fn js_var_find(name: i64, nlen: i64) -> i64 {
+    var i: i64 = js_nvars - 1;
+    while i >= 0 {
+        var vr: i64 = js_m + JS_VAR_BASE + i * JS_VAR_REC;
+        if js_c(vr + 31) == nlen && js_eq_mem(vr, nlen, name, nlen) == 1 { return i; }
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn js_var_def(name: i64, nlen: i64, t: i64, p: i64, sc: i64) -> i64 {
+    var nl: i64 = nlen;
+    if nl > 30 { nl = 30; }
+    // Reuse if already declared at this scope
+    var i: i64 = js_nvars - 1;
+    while i >= 0 {
+        var vr0: i64 = js_m + JS_VAR_BASE + i * JS_VAR_REC;
+        if p_mem_read64(vr0 + 32) < sc { break; }
+        if js_c(vr0 + 31) == nl && js_eq_mem(vr0, nl, name, nl) == 1 {
+            p_mem_write64(vr0 + 40, t);
+            p_mem_write64(vr0 + 48, p);
+            return i;
+        }
+        i = i - 1;
+    }
+    if js_nvars >= JS_VAR_MAX { return -1; }
+    var idx: i64 = js_nvars;
+    js_nvars = js_nvars + 1;
+    var vr: i64 = js_m + JS_VAR_BASE + idx * JS_VAR_REC;
+    var j: i64 = 0;
+    while j < nl { p_mem_write8(vr + j, js_c(name + j)); j = j + 1; }
+    p_mem_write8(vr + 31, nl);
+    p_mem_write64(vr + 32, sc);
+    p_mem_write64(vr + 40, t);
+    p_mem_write64(vr + 48, p);
+    p_mem_write64(vr + 56, 0);
+    return idx;
+}
+
+fn js_var_set(name: i64, nlen: i64, t: i64, p: i64) -> i64 {
+    var idx: i64 = js_var_find(name, nlen);
+    if idx >= 0 {
+        var vr: i64 = js_m + JS_VAR_BASE + idx * JS_VAR_REC;
+        p_mem_write64(vr + 40, t);
+        p_mem_write64(vr + 48, p);
+        return idx;
+    }
+    return js_var_def(name, nlen, t, p, 0);
+}
+
+fn js_arr_new() -> i64 {
+    if js_narrs >= JS_ARR_MAX { return -1; }
+    var idx: i64 = js_narrs;
+    js_narrs = js_narrs + 1;
+    p_mem_write64(js_m + JS_ARR_BASE + idx * JS_ARR_REC, 0);
+    return idx;
+}
+
+fn js_arr_push(ai: i64, t: i64, p: i64) -> i64 {
+    if ai < 0 || ai >= js_narrs { return 0; }
+    var ar: i64 = js_m + JS_ARR_BASE + ai * JS_ARR_REC;
+    var n: i64 = p_mem_read64(ar);
+    if n < 32 {
+        p_mem_write64(ar + 8 + n * 16, t);
+        p_mem_write64(ar + 8 + n * 16 + 8, p);
+        n = n + 1;
+        p_mem_write64(ar, n);
+    }
+    return n;
+}
+
+fn js_arr_join(ai: i64, sep: i64, slen: i64) -> i64 {
+    if ai < 0 || ai >= js_narrs { return js_str_lit("" as i64); }
+    var ar: i64 = js_m + JS_ARR_BASE + ai * JS_ARR_REC;
+    var n: i64 = p_mem_read64(ar);
+    var dst: i64 = js_m + JS_TMP_BASE;
+    var out_n: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        if i > 0 {
+            var j: i64 = 0;
+            while j < slen && out_n < 2000 { p_mem_write8(dst + out_n, js_c(sep + j)); out_n = out_n + 1; j = j + 1; }
+        }
+        var sp: i64 = js_to_str(p_mem_read64(ar + 8 + i * 16), p_mem_read64(ar + 8 + i * 16 + 8));
+        var ptr: i64 = js_str_ptr(sp); var sz: i64 = js_str_sz(sp);
+        var k: i64 = 0;
+        while k < sz && out_n < 2000 { p_mem_write8(dst + out_n, js_c(ptr + k)); out_n = out_n + 1; k = k + 1; }
+        i = i + 1;
+    }
+    return js_str_new(dst, out_n);
+}
+
+fn js_obj_new() -> i64 {
+    if js_nobjs >= JS_OBJ_MAX { return -1; }
+    var idx: i64 = js_nobjs;
+    js_nobjs = js_nobjs + 1;
+    p_mem_write64(js_m + JS_OBJ_BASE + idx * JS_OBJ_REC, 0);
+    return idx;
+}
+
+fn js_obj_set(oi: i64, key: i64, klen: i64, t: i64, p: i64) -> void {
+    if oi < 0 || oi >= js_nobjs { return; }
+    var kl: i64 = klen;
+    if kl > 22 { kl = 22; }
+    var ob: i64 = js_m + JS_OBJ_BASE + oi * JS_OBJ_REC;
+    var cnt: i64 = p_mem_read64(ob);
+    var i: i64 = 0;
+    while i < cnt {
+        var pr: i64 = ob + 8 + i * 48;
+        if js_c(pr + 23) == kl && js_eq_mem(pr, kl, key, kl) == 1 {
+            p_mem_write64(pr + 24, t);
+            p_mem_write64(pr + 32, p);
+            return;
+        }
+        i = i + 1;
+    }
+    if cnt < 16 {
+        var pr2: i64 = ob + 8 + cnt * 48;
+        var j: i64 = 0;
+        while j < kl { p_mem_write8(pr2 + j, js_c(key + j)); j = j + 1; }
+        p_mem_write8(pr2 + 23, kl);
+        p_mem_write64(pr2 + 24, t);
+        p_mem_write64(pr2 + 32, p);
+        p_mem_write64(ob, cnt + 1);
+    }
+}
+
+fn js_obj_get(oi: i64, key: i64, klen: i64) -> i64 {
+    js_rv_t = JT_UNDEF; js_rv_p = 0;
+    if oi < 0 || oi >= js_nobjs { return 0; }
+    var kl: i64 = klen; if kl > 22 { kl = 22; }
+    var ob: i64 = js_m + JS_OBJ_BASE + oi * JS_OBJ_REC;
+    var cnt: i64 = p_mem_read64(ob);
+    var i: i64 = 0;
+    while i < cnt {
+        var pr: i64 = ob + 8 + i * 48;
+        if js_c(pr + 23) == kl && js_eq_mem(pr, kl, key, kl) == 1 {
+            js_rv_t = p_mem_read64(pr + 24);
+            js_rv_p = p_mem_read64(pr + 32);
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ─── JSON.stringify & JSON.parse ──────────────────────────────────────────
+
+fn js_json_write_val(t: i64, p: i64, dst: i64, pos: i64, max: i64, dep: i64) -> i64 {
+    if dep > 6 || pos + 16 >= max { return pos; }
+    if t == JT_NULL || t == JT_UNDEF {
+        var lit: i64 = "null" as i64;
+        var i: i64 = 0; while i < 4 { p_mem_write8(dst + pos + i, p_mem_read8(lit + i)); i = i + 1; }
+        return pos + 4;
+    }
+    if t == JT_BOOL {
+        var lit2: i64 = "false" as i64; var l2: i64 = 5;
+        if p != 0 { lit2 = "true" as i64; l2 = 4; }
+        var i2: i64 = 0; while i2 < l2 { p_mem_write8(dst + pos + i2, p_mem_read8(lit2 + i2)); i2 = i2 + 1; }
+        return pos + l2;
+    }
+    if t == JT_NUM {
+        return pos + js_int_to_buf(p, dst + pos);
+    }
+    if t == JT_STR {
+        p_mem_write8(dst + pos, 34); pos = pos + 1;
+        var ptr: i64 = js_str_ptr(p); var sz: i64 = js_str_sz(p);
+        var i3: i64 = 0;
+        while i3 < sz && pos + 4 < max {
+            var ch: i64 = js_c(ptr + i3);
+            if ch == 34 || ch == 92 { p_mem_write8(dst + pos, 92); pos = pos + 1; }
+            p_mem_write8(dst + pos, ch); pos = pos + 1;
+            i3 = i3 + 1;
+        }
+        p_mem_write8(dst + pos, 34); pos = pos + 1;
+        return pos;
+    }
+    if t == JT_ARR {
+        p_mem_write8(dst + pos, 91); pos = pos + 1;
+        var ar: i64 = js_m + JS_ARR_BASE + p * JS_ARR_REC;
+        var n: i64 = p_mem_read64(ar);
+        var i4: i64 = 0;
+        while i4 < n && pos + 8 < max {
+            if i4 > 0 { p_mem_write8(dst + pos, 44); pos = pos + 1; }
+            pos = js_json_write_val(p_mem_read64(ar + 8 + i4 * 16), p_mem_read64(ar + 8 + i4 * 16 + 8), dst, pos, max, dep + 1);
+            i4 = i4 + 1;
+        }
+        p_mem_write8(dst + pos, 93); pos = pos + 1;
+        return pos;
+    }
+    if t == JT_OBJ {
+        p_mem_write8(dst + pos, 123); pos = pos + 1;
+        var ob: i64 = js_m + JS_OBJ_BASE + p * JS_OBJ_REC;
+        var cnt: i64 = p_mem_read64(ob);
+        var i5: i64 = 0;
+        while i5 < cnt && pos + 16 < max {
+            if i5 > 0 { p_mem_write8(dst + pos, 44); pos = pos + 1; }
+            var pr: i64 = ob + 8 + i5 * 48;
+            var kl: i64 = js_c(pr + 23);
+            p_mem_write8(dst + pos, 34); pos = pos + 1;
+            var j: i64 = 0; while j < kl && pos + 4 < max { p_mem_write8(dst + pos, js_c(pr + j)); pos = pos + 1; j = j + 1; }
+            p_mem_write8(dst + pos, 34); p_mem_write8(dst + pos + 1, 58); pos = pos + 2;
+            pos = js_json_write_val(p_mem_read64(pr + 24), p_mem_read64(pr + 32), dst, pos, max, dep + 1);
+            i5 = i5 + 1;
+        }
+        p_mem_write8(dst + pos, 125); pos = pos + 1;
+        return pos;
+    }
+    return pos;
+}
+
+fn js_json_parse_str(src: i64, slen: i64) -> void {
+    var s_src: i64 = js_src; var s_len: i64 = js_slen; var s_pos: i64 = js_pos;
+    js_src = src; js_slen = slen; js_pos = 0;
+    js_expr();
+    js_src = s_src; js_slen = s_len; js_pos = s_pos;
+}
+
+// ─── Function Calls & Skipping Blocks ─────────────────────────────────────
+
+fn js_skip_balanced(open_c: i64, close_c: i64) -> void {
+    if js_peek() != open_c { return; }
+    var dep: i64 = 0;
+    while js_pos < js_slen {
+        var c: i64 = js_peek();
+        if c == 34 || c == 39 || c == 96 {
+            js_pos = js_pos + 1;
+            while js_pos < js_slen && js_peek() != c {
+                if js_peek() == 92 { js_pos = js_pos + 1; }
+                js_pos = js_pos + 1;
+            }
+            if js_pos < js_slen { js_pos = js_pos + 1; }
+            continue;
+        }
+        if c == 47 && js_peek2() == 47 {
+            while js_pos < js_slen && js_peek() != 10 { js_pos = js_pos + 1; }
+            continue;
+        }
+        if c == open_c { dep = dep + 1; }
+        else if c == close_c {
+            dep = dep - 1;
+            js_pos = js_pos + 1;
+            if dep <= 0 { return; }
+            continue;
+        }
+        js_pos = js_pos + 1;
+    }
+}
+
+fn js_skip_stmt() -> void {
+    js_skip();
+    if js_pos >= js_slen { return; }
+    if js_peek() == 123 { js_skip_balanced(123, 125); return; }
+    if js_match_kw("if" as i64) == 1 {
+        js_skip(); js_skip_balanced(40, 41);
+        js_skip_stmt();
+        if js_match_kw("else" as i64) == 1 { js_skip_stmt(); }
+        return;
+    }
+    if js_match_kw("while" as i64) == 1 || js_match_kw("for" as i64) == 1 {
+        js_skip(); js_skip_balanced(40, 41);
+        js_skip_stmt();
+        return;
+    }
+    while js_pos < js_slen {
+        var c: i64 = js_peek();
+        if c == 59 { js_pos = js_pos + 1; return; }
+        if c == 125 { return; }
+        if c == 40 { js_skip_balanced(40, 41); continue; }
+        if c == 123 { js_skip_balanced(123, 125); return; }
+        if c == 34 || c == 39 || c == 96 {
+            js_pos = js_pos + 1;
+            while js_pos < js_slen && js_peek() != c {
+                if js_peek() == 92 { js_pos = js_pos + 1; }
+                js_pos = js_pos + 1;
+            }
+            if js_pos < js_slen { js_pos = js_pos + 1; }
+            continue;
+        }
+        js_pos = js_pos + 1;
+    }
+}
+
+fn js_parse_func_lit(name: i64, nlen: i64) -> i64 {
+    if js_nfuncs >= JS_FN_MAX {
+        js_skip(); js_skip_balanced(40, 41); js_skip(); js_skip_balanced(123, 125);
+        return -1;
+    }
+    var fi: i64 = js_nfuncs;
+    js_nfuncs = js_nfuncs + 1;
+    var fr: i64 = js_m + JS_FN_BASE + fi * JS_FN_REC;
+    var nl: i64 = nlen; if nl > 30 { nl = 30; }
+    var i: i64 = 0; while i < nl { p_mem_write8(fr + i, js_c(name + i)); i = i + 1; }
+    p_mem_write8(fr + 31, nl);
+    p_mem_write64(fr + 48, 0);
+
+    // Parameter list `(a, b, ...)`
+    js_skip();
+    var np: i64 = 0;
+    if js_peek() == 40 {
+        js_pos = js_pos + 1;
+        while js_pos < js_slen {
+            js_skip();
+            if js_peek() == 41 { js_pos = js_pos + 1; break; }
+            var p0: i64 = js_pos;
+            while js_pos < js_slen && js_is_alnum(js_peek()) == 1 { js_pos = js_pos + 1; }
+            var pl: i64 = js_pos - p0;
+            if pl > 0 && np < 4 {
+                if pl > 14 { pl = 14; }
+                var j: i64 = 0; while j < pl { p_mem_write8(fr + 56 + np * 16 + j, js_c(js_src + p0 + j)); j = j + 1; }
+                p_mem_write8(fr + 56 + np * 16 + 15, pl);
+                np = np + 1;
+            }
+            js_skip();
+            if js_peek() == 44 { js_pos = js_pos + 1; }
+        }
+    }
+    p_mem_write64(fr + 48, np);
+    js_skip();
+    // Optional `=>` for arrow functions
+    if js_peek() == 61 && js_peek2() == 62 { js_pos = js_pos + 2; js_skip(); }
+    var b0: i64 = js_pos;
+    if js_peek() == 123 {
+        js_skip_balanced(123, 125);
+        p_mem_write64(fr + 32, js_src + b0 + 1);
+        p_mem_write64(fr + 40, js_pos - b0 - 2);
+    } else {
+        p_mem_write64(fr + 32, js_src + b0);
+        p_mem_write64(fr + 40, 0);
+    }
+    if nl > 0 { js_var_def(name, nl, JT_FN, fi, js_scope); }
+    return fi;
+}
+
+fn js_call_fn(fi: i64, arg_t: i64, arg_p: i64, argc: i64) -> void {
+    js_rv_t = JT_UNDEF; js_rv_p = 0;
+    if fi < 0 || fi >= js_nfuncs || js_depth >= JS_MAX_DEPTH { return; }
+    var fr: i64 = js_m + JS_FN_BASE + fi * JS_FN_REC;
+    var s_src: i64 = js_src; var s_len: i64 = js_slen; var s_pos: i64 = js_pos;
+    var s_nvars: i64 = js_nvars; var s_scope: i64 = js_scope;
+    var s_ret: i64 = js_returning; var s_brk: i64 = js_breaking; var s_cnt: i64 = js_continuing;
+
+    js_depth = js_depth + 1;
+    js_scope = js_scope + 1;
+    js_returning = 0; js_breaking = 0; js_continuing = 0;
+    js_ret_t = JT_UNDEF; js_ret_p = 0;
+
+    var np: i64 = p_mem_read64(fr + 48);
+    var i: i64 = 0;
+    while i < np {
+        var pn: i64 = fr + 56 + i * 16;
+        var pl: i64 = js_c(pn + 15);
+        var at: i64 = JT_UNDEF; var ap: i64 = 0;
+        if i < argc {
+            at = p_mem_read64(arg_t + i * 8);
+            ap = p_mem_read64(arg_p + i * 8);
+        }
+        js_var_def(pn, pl, at, ap, js_scope);
+        i = i + 1;
+    }
+
+    js_src = p_mem_read64(fr + 32);
+    js_slen = p_mem_read64(fr + 40);
+    js_pos = 0;
+    while js_pos < js_slen && js_aborted == 0 && js_returning == 0 {
+        js_skip();
+        if js_pos >= js_slen { break; }
+        js_stmt();
+    }
+
+    var rt: i64 = js_ret_t; var rp: i64 = js_ret_p;
+    js_nvars = s_nvars;
+    js_scope = s_scope;
+    js_depth = js_depth - 1;
+    js_src = s_src; js_slen = s_len; js_pos = s_pos;
+    js_returning = s_ret; js_breaking = s_brk; js_continuing = s_cnt;
+    js_rv_t = rt; js_rv_p = rp;
+}
+
+// ─── Built-in Method Dispatch (String, Array, Math, JSON, DOM, fetch, WS) ──
+
+fn js_arg_frame() -> i64 {
+    var sp: i64 = js_arg_sp;
+    if sp < 0 { sp = 0; }
+    if sp >= JS_ARG_MAX { sp = JS_ARG_MAX - 1; }
+    return js_m + JS_ARG_BASE + sp * 128;
+}
+
+fn js_eval_args(arg_t: i64, arg_p: i64) -> i64 {
+    var argc: i64 = 0;
+    if js_peek() != 40 { return 0; }
+    js_pos = js_pos + 1;
+    while js_pos < js_slen && js_aborted == 0 {
+        js_skip();
+        if js_peek() == 41 { js_pos = js_pos + 1; break; }
+        var before: i64 = js_pos;
+        js_expr();
+        if argc < 6 {
+            p_mem_write64(arg_t + argc * 8, js_rv_t);
+            p_mem_write64(arg_p + argc * 8, js_rv_p);
+            argc = argc + 1;
+        }
+        js_skip();
+        if js_peek() == 44 { js_pos = js_pos + 1; }
+        else if js_pos == before { js_pos = js_pos + 1; }
+    }
+    return argc;
+}
+
+fn js_set_ws_cb(wh: i64, fi: i64) -> void {
+    if wh == 0 { js_ws_cb0 = fi; }
+    else if wh == 1 { js_ws_cb1 = fi; }
+    else if wh == 2 { js_ws_cb2 = fi; }
+    else if wh == 3 { js_ws_cb3 = fi; }
+}
+
+fn js_get_ws_cb(wh: i64) -> i64 {
+    if wh == 0 { return js_ws_cb0; }
+    if wh == 1 { return js_ws_cb1; }
+    if wh == 2 { return js_ws_cb2; }
+    if wh == 3 { return js_ws_cb3; }
+    return -1;
+}
+
+// Built-in `fetch(url, [opts])` returning a resolved response object { ok, status, _body }
+fn js_builtin_fetch(arg_t: i64, arg_p: i64, argc: i64) -> void {
+    js_rv_t = JT_UNDEF; js_rv_p = 0;
+    if argc < 1 { return; }
+    var ustr: i64 = js_to_str(p_mem_read64(arg_t), p_mem_read64(arg_p));
+    var uptr: i64 = js_str_ptr(ustr); var ulen: i64 = js_str_sz(ustr);
+    var abs: i64 = js_m + JS_TMP_BASE + 1500;
+    var alen: i64 = ulen;
+    if js_url_n > 0 {
+        var r0: i64 = wg_resolve(js_m + JS_URL_BASE, js_url_n, uptr, ulen, abs);
+        if r0 > 0 { uptr = abs; alen = r0; }
+    }
+    var is_post: i64 = 0;
+    var body_p: i64 = 0; var body_l: i64 = 0;
+    if argc >= 2 && p_mem_read64(arg_t + 8) == JT_OBJ {
+        var oi: i64 = p_mem_read64(arg_p + 8);
+        if js_obj_get(oi, "method" as i64, 6) == 1 && js_rv_t == JT_STR {
+            var mp: i64 = js_str_ptr(js_rv_p); var ml: i64 = js_str_sz(js_rv_p);
+            if ml == 4 && (js_c(mp) == 80 || js_c(mp) == 112) { is_post = 1; }
+        }
+        if js_obj_get(oi, "body" as i64, 4) == 1 {
+            var bs: i64 = js_to_str(js_rv_t, js_rv_p);
+            body_p = js_str_ptr(bs); body_l = js_str_sz(bs);
+        }
+    }
+    var fbuf: i64 = js_m + JS_FETCH_BASE;
+    var res: i64 = -1;
+    if is_post == 1 {
+        res = wg_post_into(uptr, alen, body_p, body_l, 0, 0, fbuf, 8000);
+    } else {
+        res = wg_get_into(uptr, alen, fbuf, 8000);
+    }
+    var ro: i64 = js_obj_new();
+    if ro < 0 { return; }
+    var ok: i64 = 0;
+    if res == 0 && wg_get_last_status >= 200 && wg_get_last_status < 300 { ok = 1; }
+    js_obj_set(ro, "ok" as i64, 2, JT_BOOL, ok);
+    js_obj_set(ro, "status" as i64, 6, JT_NUM, wg_get_last_status);
+    var bl: i64 = wg_get_last_len;
+    if bl > 2000 { bl = 2000; }
+    var bstr: i64 = js_str_new(fbuf, bl);
+    js_obj_set(ro, "_body" as i64, 5, JT_STR, bstr);
+    js_rv_t = JT_OBJ; js_rv_p = ro;
+}
+
+fn js_call_method(ot: i64, op: i64, mptr: i64, mlen: i64, arg_t: i64, arg_p: i64, argc: i64) -> i64 {
+    // 1. console.log(...)
+    if ot == JT_DOM && op == -2 {
+        if js_eq_lit(mptr, mlen, "log" as i64) == 1 || js_eq_lit(mptr, mlen, "warn" as i64) == 1 || js_eq_lit(mptr, mlen, "error" as i64) == 1 {
+            var i: i64 = 0;
+            while i < argc {
+                if i > 0 { js_log_append(" " as i64, 1); }
+                var sp: i64 = js_to_str(p_mem_read64(arg_t + i * 8), p_mem_read64(arg_p + i * 8));
+                js_log_append(js_str_ptr(sp), js_str_sz(sp));
+                i = i + 1;
+            }
+            js_log_append("\n" as i64, 1);
+            js_rv_t = JT_UNDEF; js_rv_p = 0;
+            return 1;
+        }
+    }
+    // 2. document.*
+    if ot == JT_DOM && op == -1 {
+        if js_eq_lit(mptr, mlen, "getElementById" as i64) == 1 && argc >= 1 {
+            var s: i64 = js_to_str(p_mem_read64(arg_t), p_mem_read64(arg_p));
+            var di: i64 = wd_dom_find_id(js_str_ptr(s), js_str_sz(s));
+            if di >= 0 { js_rv_t = JT_DOM; js_rv_p = di; } else { js_rv_t = JT_NULL; js_rv_p = 0; }
+            return 1;
+        }
+        if js_eq_lit(mptr, mlen, "querySelector" as i64) == 1 && argc >= 1 {
+            var s2: i64 = js_to_str(p_mem_read64(arg_t), p_mem_read64(arg_p));
+            var di2: i64 = wd_dom_query(js_str_ptr(s2), js_str_sz(s2));
+            if di2 >= 0 { js_rv_t = JT_DOM; js_rv_p = di2; } else { js_rv_t = JT_NULL; js_rv_p = 0; }
+            return 1;
+        }
+    }
+    // 3. DOM element methods (addEventListener)
+    if ot == JT_DOM && op >= 0 && op < 1000 {
+        if js_eq_lit(mptr, mlen, "addEventListener" as i64) == 1 && argc >= 2 {
+            var ev: i64 = js_to_str(p_mem_read64(arg_t), p_mem_read64(arg_p));
+            if js_eq_lit(js_str_ptr(ev), js_str_sz(ev), "click" as i64) == 1 && p_mem_read64(arg_t + 8) == JT_FN {
+                var fi: i64 = p_mem_read64(arg_p + 8);
+                var fr: i64 = js_m + JS_FN_BASE + fi * JS_FN_REC;
+                var fnl: i64 = js_c(fr + 31);
+                var cb: i64 = js_m + JS_TMP_BASE + 2200;
+                if fnl > 0 {
+                    var j: i64 = 0; while j < fnl { p_mem_write8(cb + j, js_c(fr + j)); j = j + 1; }
+                    p_mem_write8(cb + fnl, 40); p_mem_write8(cb + fnl + 1, 41);
+                    wd_dom_set_onclick(op, cb, fnl + 2);
+                } else {
+                    wd_dom_set_onclick(op, p_mem_read64(fr + 32), p_mem_read64(fr + 40));
+                }
+                js_dirty = 1;
+            }
+            js_rv_t = JT_UNDEF; js_rv_p = 0;
+            return 1;
+        }
+    }
+    // 4. Math.*
+    if ot == JT_DOM && op == -3 {
+        var a0: i64 = 0; var a1: i64 = 0;
+        if argc >= 1 { a0 = js_to_num(p_mem_read64(arg_t), p_mem_read64(arg_p)); }
+        if argc >= 2 { a1 = js_to_num(p_mem_read64(arg_t + 8), p_mem_read64(arg_p + 8)); }
+        js_rv_t = JT_NUM;
+        if js_eq_lit(mptr, mlen, "abs" as i64) == 1 { if a0 < 0 { js_rv_p = 0 - a0; } else { js_rv_p = a0; } return 1; }
+        if js_eq_lit(mptr, mlen, "min" as i64) == 1 { if a0 < a1 { js_rv_p = a0; } else { js_rv_p = a1; } return 1; }
+        if js_eq_lit(mptr, mlen, "max" as i64) == 1 { if a0 > a1 { js_rv_p = a0; } else { js_rv_p = a1; } return 1; }
+        if js_eq_lit(mptr, mlen, "floor" as i64) == 1 || js_eq_lit(mptr, mlen, "ceil" as i64) == 1 || js_eq_lit(mptr, mlen, "round" as i64) == 1 { js_rv_p = a0; return 1; }
+        if js_eq_lit(mptr, mlen, "pow" as i64) == 1 {
+            var res: i64 = 1; var k: i64 = 0;
+            while k < a1 && k < 30 { res = res * a0; k = k + 1; }
+            js_rv_p = res; return 1;
+        }
+        if js_eq_lit(mptr, mlen, "random" as i64) == 1 { js_rv_p = random64() & 0x7FFF; return 1; }
+    }
+    // 5. JSON.*
+    if ot == JT_DOM && op == -4 {
+        if js_eq_lit(mptr, mlen, "stringify" as i64) == 1 && argc >= 1 {
+            var jb: i64 = js_m + JS_TMP_BASE;
+            var jl: i64 = js_json_write_val(p_mem_read64(arg_t), p_mem_read64(arg_p), jb, 0, 2000, 0);
+            js_rv_t = JT_STR; js_rv_p = js_str_new(jb, jl);
+            return 1;
+        }
+        if js_eq_lit(mptr, mlen, "parse" as i64) == 1 && argc >= 1 {
+            var js_s: i64 = js_to_str(p_mem_read64(arg_t), p_mem_read64(arg_p));
+            js_json_parse_str(js_str_ptr(js_s), js_str_sz(js_s));
+            return 1;
+        }
+    }
+    // 6. String methods
+    if ot == JT_STR {
+        var sp0: i64 = js_str_ptr(op); var sl0: i64 = js_str_sz(op);
+        if js_eq_lit(mptr, mlen, "toUpperCase" as i64) == 1 {
+            var d: i64 = js_m + JS_TMP_BASE; var i: i64 = 0;
+            while i < sl0 && i < 2000 {
+                var c: i64 = js_c(sp0 + i);
+                if c >= 97 && c <= 122 { c = c - 32; }
+                p_mem_write8(d + i, c); i = i + 1;
+            }
+            js_rv_t = JT_STR; js_rv_p = js_str_new(d, i); return 1;
+        }
+        if js_eq_lit(mptr, mlen, "toLowerCase" as i64) == 1 {
+            var d2: i64 = js_m + JS_TMP_BASE; var i2: i64 = 0;
+            while i2 < sl0 && i2 < 2000 {
+                var c2: i64 = js_c(sp0 + i2);
+                if c2 >= 65 && c2 <= 90 { c2 = c2 + 32; }
+                p_mem_write8(d2 + i2, c2); i2 = i2 + 1;
+            }
+            js_rv_t = JT_STR; js_rv_p = js_str_new(d2, i2); return 1;
+        }
+        if js_eq_lit(mptr, mlen, "trim" as i64) == 1 {
+            var a: i64 = 0; var b: i64 = sl0;
+            while a < b && js_is_ws(js_c(sp0 + a)) == 1 { a = a + 1; }
+            while b > a && js_is_ws(js_c(sp0 + b - 1)) == 1 { b = b - 1; }
+            js_rv_t = JT_STR; js_rv_p = js_str_new(sp0 + a, b - a); return 1;
+        }
+        if (js_eq_lit(mptr, mlen, "indexOf" as i64) == 1 || js_eq_lit(mptr, mlen, "includes" as i64) == 1) && argc >= 1 {
+            var ns: i64 = js_to_str(p_mem_read64(arg_t), p_mem_read64(arg_p));
+            var np: i64 = js_str_ptr(ns); var nl: i64 = js_str_sz(ns);
+            var found: i64 = -1;
+            var i3: i64 = 0;
+            while i3 + nl <= sl0 {
+                if js_eq_mem(sp0 + i3, nl, np, nl) == 1 { found = i3; break; }
+                i3 = i3 + 1;
+            }
+            if js_eq_lit(mptr, mlen, "includes" as i64) == 1 {
+                js_rv_t = JT_BOOL; if found >= 0 { js_rv_p = 1; } else { js_rv_p = 0; }
+            } else {
+                js_rv_t = JT_NUM; js_rv_p = found;
+            }
+            return 1;
+        }
+        if (js_eq_lit(mptr, mlen, "slice" as i64) == 1 || js_eq_lit(mptr, mlen, "substring" as i64) == 1) && argc >= 1 {
+            var a2: i64 = js_to_num(p_mem_read64(arg_t), p_mem_read64(arg_p));
+            var b2: i64 = sl0;
+            if argc >= 2 { b2 = js_to_num(p_mem_read64(arg_t + 8), p_mem_read64(arg_p + 8)); }
+            if a2 < 0 { a2 = sl0 + a2; } if b2 < 0 { b2 = sl0 + b2; }
+            if a2 < 0 { a2 = 0; } if b2 > sl0 { b2 = sl0; }
+            if b2 < a2 { b2 = a2; }
+            js_rv_t = JT_STR; js_rv_p = js_str_new(sp0 + a2, b2 - a2); return 1;
+        }
+        if js_eq_lit(mptr, mlen, "split" as i64) == 1 && argc >= 1 {
+            var ds: i64 = js_to_str(p_mem_read64(arg_t), p_mem_read64(arg_p));
+            var dp: i64 = js_str_ptr(ds); var dl: i64 = js_str_sz(ds);
+            var ai: i64 = js_arr_new();
+            var i4: i64 = 0; var seg: i64 = 0;
+            while i4 <= sl0 && ai >= 0 {
+                if dl == 0 {
+                    if i4 < sl0 { js_arr_push(ai, JT_STR, js_str_new(sp0 + i4, 1)); }
+                    i4 = i4 + 1;
+                } else if i4 == sl0 || (i4 + dl <= sl0 && js_eq_mem(sp0 + i4, dl, dp, dl) == 1) {
+                    js_arr_push(ai, JT_STR, js_str_new(sp0 + seg, i4 - seg));
+                    i4 = i4 + dl; seg = i4;
+                    if i4 == sl0 { break; }
+                } else {
+                    i4 = i4 + 1;
+                }
+            }
+            js_rv_t = JT_ARR; js_rv_p = ai; return 1;
+        }
+    }
+    // 7. Array methods
+    if ot == JT_ARR {
+        var ar: i64 = js_m + JS_ARR_BASE + op * JS_ARR_REC;
+        if js_eq_lit(mptr, mlen, "push" as i64) == 1 && argc >= 1 {
+            var n: i64 = js_arr_push(op, p_mem_read64(arg_t), p_mem_read64(arg_p));
+            js_rv_t = JT_NUM; js_rv_p = n; return 1;
+        }
+        if js_eq_lit(mptr, mlen, "pop" as i64) == 1 {
+            var n2: i64 = p_mem_read64(ar);
+            if n2 > 0 {
+                n2 = n2 - 1;
+                p_mem_write64(ar, n2);
+                js_rv_t = p_mem_read64(ar + 8 + n2 * 16);
+                js_rv_p = p_mem_read64(ar + 8 + n2 * 16 + 8);
+            } else { js_rv_t = JT_UNDEF; js_rv_p = 0; }
+            return 1;
+        }
+        if js_eq_lit(mptr, mlen, "join" as i64) == 1 {
+            var sep_p: i64 = "," as i64; var sep_l: i64 = 1;
+            if argc >= 1 {
+                var ss: i64 = js_to_str(p_mem_read64(arg_t), p_mem_read64(arg_p));
+                sep_p = js_str_ptr(ss); sep_l = js_str_sz(ss);
+            }
+            js_rv_t = JT_STR; js_rv_p = js_arr_join(op, sep_p, sep_l); return 1;
+        }
+    }
+    // 8. Fetch Response / Promise-like methods (`text()`, `json()`, `then(fn)`)
+    if ot == JT_OBJ {
+        if js_eq_lit(mptr, mlen, "text" as i64) == 1 {
+            if js_obj_get(op, "_body" as i64, 5) == 1 { return 1; }
+        }
+        if js_eq_lit(mptr, mlen, "json" as i64) == 1 {
+            if js_obj_get(op, "_body" as i64, 5) == 1 && js_rv_t == JT_STR {
+                js_json_parse_str(js_str_ptr(js_rv_p), js_str_sz(js_rv_p));
+                return 1;
+            }
+        }
+        if js_eq_lit(mptr, mlen, "then" as i64) == 1 && argc >= 1 && p_mem_read64(arg_t) == JT_FN {
+            var cb_fi: i64 = p_mem_read64(arg_p);
+            var ct: i64 = js_m + JS_TMP_BASE + 2400;
+            var cp: i64 = js_m + JS_TMP_BASE + 2448;
+            p_mem_write64(ct, JT_OBJ); p_mem_write64(cp, op);
+            js_call_fn(cb_fi, ct, cp, 1);
+            return 1;
+        }
+    }
+    // 9. WebSocket methods (`send(msg)`, `recv()`, `close()`)
+    if ot == JT_WS {
+        if js_eq_lit(mptr, mlen, "send" as i64) == 1 && argc >= 1 {
+            var ms: i64 = js_to_str(p_mem_read64(arg_t), p_mem_read64(arg_p));
+            ws_send(op, js_str_ptr(ms), js_str_sz(ms), 0);
+            js_rv_t = JT_UNDEF; js_rv_p = 0; return 1;
+        }
+        if js_eq_lit(mptr, mlen, "recv" as i64) == 1 || js_eq_lit(mptr, mlen, "poll" as i64) == 1 {
+            var rb: i64 = js_m + JS_TMP_BASE;
+            var got: i64 = ws_recv(op, rb, 2000, 2000);
+            if got >= 0 {
+                var rstr: i64 = js_str_new(rb, got);
+                var cbf: i64 = js_get_ws_cb(op);
+                if cbf >= 0 {
+                    var ev_o: i64 = js_obj_new();
+                    if ev_o >= 0 {
+                        js_obj_set(ev_o, "data" as i64, 4, JT_STR, rstr);
+                        var ct2: i64 = js_m + JS_TMP_BASE + 2400;
+                        var cp2: i64 = js_m + JS_TMP_BASE + 2448;
+                        p_mem_write64(ct2, JT_OBJ); p_mem_write64(cp2, ev_o);
+                        js_call_fn(cbf, ct2, cp2, 1);
+                    }
+                }
+                js_rv_t = JT_STR; js_rv_p = rstr;
+            } else {
+                js_rv_t = JT_NULL; js_rv_p = 0;
+            }
+            return 1;
+        }
+        if js_eq_lit(mptr, mlen, "close" as i64) == 1 {
+            ws_close(op);
+            js_rv_t = JT_UNDEF; js_rv_p = 0; return 1;
+        }
+    }
+    return 0;
+}
+
+// ─── L-Value Store ────────────────────────────────────────────────────────
+
+fn js_lv_store(kind: i64, a: i64, b: i64, t: i64, p: i64) -> void {
+    if kind == 1 {
+        if a >= 0 && a < js_nvars {
+            var vr: i64 = js_m + JS_VAR_BASE + a * JS_VAR_REC;
+            p_mem_write64(vr + 40, t);
+            p_mem_write64(vr + 48, p);
+        }
+        return;
+    }
+    if kind == 2 {
+        js_obj_set(a, js_str_ptr(b), js_str_sz(b), t, p);
+        return;
+    }
+    if kind == 3 {
+        if a >= 0 && a < js_narrs && b >= 0 && b < 32 {
+            var ar: i64 = js_m + JS_ARR_BASE + a * JS_ARR_REC;
+            p_mem_write64(ar + 8 + b * 16, t);
+            p_mem_write64(ar + 8 + b * 16 + 8, p);
+            if b + 1 > p_mem_read64(ar) { p_mem_write64(ar, b + 1); }
+        }
+        return;
+    }
+    if kind == 4 {
+        // DOM element property assignment (.innerText / .textContent / .innerHTML / .value)
+        var sp: i64 = js_to_str(t, p);
+        var ptr: i64 = js_str_ptr(sp); var sz: i64 = js_str_sz(sp);
+        var kp: i64 = js_str_ptr(b); var kl: i64 = js_str_sz(b);
+        if js_eq_lit(kp, kl, "innerText" as i64) == 1 || js_eq_lit(kp, kl, "textContent" as i64) == 1 {
+            wd_dom_set_text(a, ptr, sz);
+            js_dirty = 1;
+        } else if js_eq_lit(kp, kl, "innerHTML" as i64) == 1 {
+            wd_dom_set_html(a, ptr, sz);
+            js_dirty = 1;
+        } else if js_eq_lit(kp, kl, "value" as i64) == 1 {
+            var fi: i64 = wd_dom_field_idx(a);
+            if fi >= 0 { wd_field_set(fi, ptr, sz); js_dirty = 1; }
+        }
+        return;
+    }
+    if kind == 5 {
+        // DOM element.style.* assignment
+        var sp2: i64 = js_to_str(t, p);
+        wd_dom_set_style(a, js_str_ptr(b), js_str_sz(b), js_str_ptr(sp2), js_str_sz(sp2));
+        js_dirty = 1;
+        return;
+    }
+    if kind == 6 {
+        // document.cookie = "k=v; ..."
+        var sp3: i64 = js_to_str(t, p);
+        if js_url_n > 0 {
+            wg_cookie_set_url(js_m + JS_URL_BASE, js_url_n, js_str_ptr(sp3), js_str_sz(sp3));
+        }
+        return;
+    }
+    if kind == 7 {
+        if t == JT_FN { js_set_ws_cb(a, p); }
+    }
+}
+
+// ─── Expression Parser & Evaluator ────────────────────────────────────────
+
+fn js_primary() -> void {
+    js_lv_kind = 0;
+    js_rv_t = JT_UNDEF; js_rv_p = 0;
+    if js_step() == 0 { return; }
+    js_skip();
+    var c: i64 = js_peek();
+
+    // Parenthesized expression
+    if c == 40 {
+        js_pos = js_pos + 1;
+        js_expr();
+        js_skip();
+        if js_peek() == 41 { js_pos = js_pos + 1; }
+        return;
+    }
+    // String literal ("...", '...', `...`)
+    if c == 34 || c == 39 || c == 96 {
+        js_pos = js_pos + 1;
+        var dst: i64 = js_m + JS_TMP_BASE;
+        var n: i64 = 0;
+        while js_pos < js_slen && js_peek() != c {
+            var ch: i64 = js_peek();
+            js_pos = js_pos + 1;
+            if ch == 92 && js_pos < js_slen {
+                var e: i64 = js_peek(); js_pos = js_pos + 1;
+                if e == 110 { ch = 10; }
+                else if e == 116 { ch = 9; }
+                else if e == 114 { ch = 13; }
+                else { ch = e; }
+            }
+            if n < 2000 { p_mem_write8(dst + n, ch); n = n + 1; }
+        }
+        if js_pos < js_slen { js_pos = js_pos + 1; }
+        js_rv_t = JT_STR; js_rv_p = js_str_new(dst, n);
+        return;
+    }
+    // Number literal
+    if c >= 48 && c <= 57 {
+        var n0: i64 = js_pos;
+        if c == 48 && (js_peek2() == 120 || js_peek2() == 88) {
+            js_pos = js_pos + 2;
+            while js_pos < js_slen && js_is_alnum(js_peek()) == 1 { js_pos = js_pos + 1; }
+        } else {
+            while js_pos < js_slen && ((js_peek() >= 48 && js_peek() <= 57) || js_peek() == 46) { js_pos = js_pos + 1; }
+        }
+        js_rv_t = JT_NUM; js_rv_p = js_parse_int_buf(js_src + n0, js_pos - n0);
+        return;
+    }
+    // Array literal `[e1, e2, ...]`
+    if c == 91 {
+        js_pos = js_pos + 1;
+        var ai: i64 = js_arr_new();
+        while js_pos < js_slen && js_aborted == 0 {
+            js_skip();
+            if js_peek() == 93 { js_pos = js_pos + 1; break; }
+            var b0: i64 = js_pos;
+            js_expr();
+            if ai >= 0 { js_arr_push(ai, js_rv_t, js_rv_p); }
+            js_skip();
+            if js_peek() == 44 { js_pos = js_pos + 1; }
+            else if js_pos == b0 { js_pos = js_pos + 1; }
+        }
+        js_rv_t = JT_ARR; js_rv_p = ai;
+        return;
+    }
+    // Object literal `{ k: v, ... }`
+    if c == 123 {
+        js_pos = js_pos + 1;
+        var oi: i64 = js_obj_new();
+        while js_pos < js_slen && js_aborted == 0 {
+            js_skip();
+            if js_peek() == 125 { js_pos = js_pos + 1; break; }
+            var b1: i64 = js_pos;
+            var kp: i64 = 0; var kl: i64 = 0;
+            if js_peek() == 34 || js_peek() == 39 {
+                var q: i64 = js_peek(); js_pos = js_pos + 1;
+                kp = js_src + js_pos;
+                while js_pos < js_slen && js_peek() != q { js_pos = js_pos + 1; }
+                kl = js_src + js_pos - kp;
+                if js_pos < js_slen { js_pos = js_pos + 1; }
+            } else {
+                kp = js_src + js_pos;
+                while js_pos < js_slen && js_is_alnum(js_peek()) == 1 { js_pos = js_pos + 1; }
+                kl = js_src + js_pos - kp;
+            }
+            js_skip();
+            if js_peek() == 58 { js_pos = js_pos + 1; }
+            js_expr();
+            if oi >= 0 && kl > 0 { js_obj_set(oi, kp, kl, js_rv_t, js_rv_p); }
+            js_skip();
+            if js_peek() == 44 { js_pos = js_pos + 1; }
+            else if js_pos == b1 { js_pos = js_pos + 1; }
+        }
+        js_rv_t = JT_OBJ; js_rv_p = oi;
+        return;
+    }
+    // Identifier / keyword / anonymous function
+    if js_is_alpha(c) == 1 {
+        var i0: i64 = js_pos;
+        while js_pos < js_slen && js_is_alnum(js_peek()) == 1 { js_pos = js_pos + 1; }
+        var ip: i64 = js_src + i0; var il: i64 = js_pos - i0;
+        if js_eq_lit(ip, il, "true" as i64) == 1 { js_rv_t = JT_BOOL; js_rv_p = 1; return; }
+        if js_eq_lit(ip, il, "false" as i64) == 1 { js_rv_t = JT_BOOL; js_rv_p = 0; return; }
+        if js_eq_lit(ip, il, "null" as i64) == 1 { js_rv_t = JT_NULL; js_rv_p = 0; return; }
+        if js_eq_lit(ip, il, "undefined" as i64) == 1 { js_rv_t = JT_UNDEF; js_rv_p = 0; return; }
+        if js_eq_lit(ip, il, "function" as i64) == 1 {
+            js_skip();
+            var fn_p: i64 = 0; var fn_l: i64 = 0;
+            if js_is_alpha(js_peek()) == 1 {
+                var f0: i64 = js_pos;
+                while js_pos < js_slen && js_is_alnum(js_peek()) == 1 { js_pos = js_pos + 1; }
+                fn_p = js_src + f0; fn_l = js_pos - f0;
+            }
+            var fi: i64 = js_parse_func_lit(fn_p, fn_l);
+            js_rv_t = JT_FN; js_rv_p = fi;
+            return;
+        }
+        // Built-in global objects
+        if js_eq_lit(ip, il, "document" as i64) == 1 { js_rv_t = JT_DOM; js_rv_p = -1; return; }
+        if js_eq_lit(ip, il, "console" as i64) == 1 { js_rv_t = JT_DOM; js_rv_p = -2; return; }
+        if js_eq_lit(ip, il, "Math" as i64) == 1 { js_rv_t = JT_DOM; js_rv_p = -3; return; }
+        if js_eq_lit(ip, il, "JSON" as i64) == 1 { js_rv_t = JT_DOM; js_rv_p = -4; return; }
+        if js_eq_lit(ip, il, "window" as i64) == 1 { js_rv_t = JT_DOM; js_rv_p = -5; return; }
+
+        // Global built-in function calls (`alert`, `fetch`, `parseInt`, `String`, `Number`, `Boolean`)
+        var save_p: i64 = js_pos;
+        js_skip();
+        if js_peek() == 40 {
+            var is_bi: i64 = 0;
+            if js_eq_lit(ip, il, "alert" as i64) == 1 { is_bi = 1; }
+            else if js_eq_lit(ip, il, "fetch" as i64) == 1 { is_bi = 2; }
+            else if js_eq_lit(ip, il, "parseInt" as i64) == 1 || js_eq_lit(ip, il, "Number" as i64) == 1 { is_bi = 3; }
+            else if js_eq_lit(ip, il, "String" as i64) == 1 { is_bi = 4; }
+            else if js_eq_lit(ip, il, "Boolean" as i64) == 1 { is_bi = 5; }
+            else if js_eq_lit(ip, il, "WebSocket" as i64) == 1 { is_bi = 6; }
+            if is_bi > 0 {
+                var af: i64 = js_arg_frame();
+                js_arg_sp = js_arg_sp + 1;
+                var at: i64 = af;
+                var ap: i64 = af + 48;
+                var argc: i64 = js_eval_args(at, ap);
+                if is_bi == 1 && argc >= 1 {
+                    var sp: i64 = js_to_str(p_mem_read64(at), p_mem_read64(ap));
+                    var sl: i64 = js_str_sz(sp); if sl > 500 { sl = 500; }
+                    var k: i64 = 0; while k < sl { p_mem_write8(js_m + JS_ALERT_BASE + k, js_c(js_str_ptr(sp) + k)); k = k + 1; }
+                    js_alert_n = sl;
+                    js_rv_t = JT_UNDEF; js_rv_p = 0;
+                } else if is_bi == 2 {
+                    js_builtin_fetch(at, ap, argc);
+                } else if is_bi == 3 && argc >= 1 {
+                    js_rv_t = JT_NUM; js_rv_p = js_to_num(p_mem_read64(at), p_mem_read64(ap));
+                } else if is_bi == 4 && argc >= 1 {
+                    js_rv_t = JT_STR; js_rv_p = js_to_str(p_mem_read64(at), p_mem_read64(ap));
+                } else if is_bi == 5 && argc >= 1 {
+                    js_rv_t = JT_BOOL; js_rv_p = js_to_bool(p_mem_read64(at), p_mem_read64(ap));
+                } else if is_bi == 6 && argc >= 1 {
+                    var us: i64 = js_to_str(p_mem_read64(at), p_mem_read64(ap));
+                    var wh: i64 = ws_connect(js_str_ptr(us), js_str_sz(us));
+                    if wh >= 0 { js_rv_t = JT_WS; js_rv_p = wh; } else { js_rv_t = JT_NULL; js_rv_p = 0; }
+                }
+                js_arg_sp = js_arg_sp - 1;
+                return;
+            }
+        }
+        js_pos = save_p;
+
+        // Variable lookup (auto-create slot on miss for lvalue assignment)
+        var vi: i64 = js_var_find(ip, il);
+        if vi >= 0 {
+            var vr: i64 = js_m + JS_VAR_BASE + vi * JS_VAR_REC;
+            js_rv_t = p_mem_read64(vr + 40);
+            js_rv_p = p_mem_read64(vr + 48);
+            js_lv_kind = 1; js_lv_a = vi; js_lv_b = 0;
+        } else {
+            var nv: i64 = js_var_def(ip, il, JT_UNDEF, 0, 0);
+            js_rv_t = JT_UNDEF; js_rv_p = 0;
+            js_lv_kind = 1; js_lv_a = nv; js_lv_b = 0;
+        }
+    }
+}
+
+fn js_postfix() -> void {
+    js_primary();
+    while js_pos < js_slen && js_aborted == 0 {
+        js_skip();
+        var c: i64 = js_peek();
+        if js_is_doubled(c) == 1 {
+            // Postfix ++ / --: the old value, and one more (or less) stored
+            var delta: i64 = 1; if c == 45 { delta = -1; }
+            js_pos = js_pos + 2;
+            var old_n: i64 = js_to_num(js_rv_t, js_rv_p);
+            if js_lv_kind != 0 { js_lv_store(js_lv_kind, js_lv_a, js_lv_b, JT_NUM, old_n + delta); }
+            js_rv_t = JT_NUM; js_rv_p = old_n; js_lv_kind = 0;
+            continue;
+        }
+        if c == 46 {
+            // Member access `.prop` or `.method(...)`
+            js_pos = js_pos + 1;
+            js_skip();
+            var m0: i64 = js_pos;
+            while js_pos < js_slen && js_is_alnum(js_peek()) == 1 { js_pos = js_pos + 1; }
+            var mp: i64 = js_src + m0; var ml: i64 = js_pos - m0;
+            var ot: i64 = js_rv_t; var op: i64 = js_rv_p;
+            js_skip();
+            if js_peek() == 40 {
+                var af2: i64 = js_arg_frame();
+                js_arg_sp = js_arg_sp + 1;
+                var at: i64 = af2;
+                var ap: i64 = af2 + 48;
+                var argc: i64 = js_eval_args(at, ap);
+                js_lv_kind = 0;
+                if js_call_method(ot, op, mp, ml, at, ap, argc) == 0 {
+                    if ot == JT_OBJ && js_obj_get(op, mp, ml) == 1 && js_rv_t == JT_FN {
+                        js_call_fn(js_rv_p, at, ap, argc);
+                    } else {
+                        js_rv_t = JT_UNDEF; js_rv_p = 0;
+                    }
+                }
+                js_arg_sp = js_arg_sp - 1;
+                continue;
+            }
+            // Property read + lvalue setup
+            js_lv_kind = 0;
+            if ot == JT_STR && js_eq_lit(mp, ml, "length" as i64) == 1 {
+                js_rv_t = JT_NUM; js_rv_p = js_str_sz(op);
+            } else if ot == JT_ARR && js_eq_lit(mp, ml, "length" as i64) == 1 {
+                js_rv_t = JT_NUM; js_rv_p = p_mem_read64(js_m + JS_ARR_BASE + op * JS_ARR_REC);
+            } else if ot == JT_OBJ {
+                js_obj_get(op, mp, ml);
+                js_lv_kind = 2; js_lv_a = op; js_lv_b = js_str_new(mp, ml);
+            } else if ot == JT_DOM && op == -1 {
+                // document.cookie / document.title
+                if js_eq_lit(mp, ml, "cookie" as i64) == 1 {
+                    var cb: i64 = js_m + JS_TMP_BASE;
+                    var cl: i64 = 0;
+                    if js_url_n > 0 { cl = wg_cookie_for_url(js_m + JS_URL_BASE, js_url_n, 1, cb, 1000); }
+                    js_rv_t = JT_STR; js_rv_p = js_str_new(cb, cl);
+                    js_lv_kind = 6; js_lv_a = 0; js_lv_b = 0;
+                } else if js_eq_lit(mp, ml, "title" as i64) == 1 {
+                    js_rv_t = JT_STR; js_rv_p = js_str_new(wd_s, wd_title_len);
+                } else { js_rv_t = JT_UNDEF; js_rv_p = 0; }
+            } else if ot == JT_DOM && op >= 0 && op < 1000 {
+                // Element properties: .style, .innerText, .textContent, .innerHTML, .value, .checked
+                if js_eq_lit(mp, ml, "style" as i64) == 1 {
+                    js_rv_t = JT_DOM; js_rv_p = 1000 + op;
+                } else if js_eq_lit(mp, ml, "value" as i64) == 1 {
+                    var fi: i64 = wd_dom_field_idx(op);
+                    if fi >= 0 { js_rv_t = JT_STR; js_rv_p = js_str_new(wd_field_value(fi), wd_field_vlen(fi)); }
+                    else { js_rv_t = JT_STR; js_rv_p = js_str_lit("" as i64); }
+                    js_lv_kind = 4; js_lv_a = op; js_lv_b = js_str_new(mp, ml);
+                } else if js_eq_lit(mp, ml, "checked" as i64) == 1 {
+                    var fi2: i64 = wd_dom_field_idx(op);
+                    js_rv_t = JT_BOOL; if fi2 >= 0 { js_rv_p = wd_field_checked(fi2); } else { js_rv_p = 0; }
+                } else {
+                    var tb: i64 = js_m + JS_TMP_BASE;
+                    var tl: i64 = wd_dom_get_text(op, tb, 250);
+                    js_rv_t = JT_STR; js_rv_p = js_str_new(tb, tl);
+                    js_lv_kind = 4; js_lv_a = op; js_lv_b = js_str_new(mp, ml);
+                }
+            } else if ot == JT_DOM && op >= 1000 {
+                js_rv_t = JT_STR; js_rv_p = js_str_lit("" as i64);
+                js_lv_kind = 5; js_lv_a = op - 1000; js_lv_b = js_str_new(mp, ml);
+            } else if ot == JT_WS && js_eq_lit(mp, ml, "onmessage" as i64) == 1 {
+                js_rv_t = JT_UNDEF; js_rv_p = 0;
+                js_lv_kind = 7; js_lv_a = op; js_lv_b = 0;
+            } else {
+                js_rv_t = JT_UNDEF; js_rv_p = 0;
+            }
+            continue;
+        }
+        if c == 91 {
+            // Index access `x[expr]`
+            var ot2: i64 = js_rv_t; var op2: i64 = js_rv_p;
+            js_pos = js_pos + 1;
+            js_expr();
+            var it: i64 = js_rv_t; var ip: i64 = js_rv_p;
+            js_skip();
+            if js_peek() == 93 { js_pos = js_pos + 1; }
+            js_lv_kind = 0;
+            if ot2 == JT_ARR {
+                var idx: i64 = js_to_num(it, ip);
+                var ar: i64 = js_m + JS_ARR_BASE + op2 * JS_ARR_REC;
+                if idx >= 0 && idx < p_mem_read64(ar) {
+                    js_rv_t = p_mem_read64(ar + 8 + idx * 16);
+                    js_rv_p = p_mem_read64(ar + 8 + idx * 16 + 8);
+                } else { js_rv_t = JT_UNDEF; js_rv_p = 0; }
+                js_lv_kind = 3; js_lv_a = op2; js_lv_b = idx;
+            } else if ot2 == JT_OBJ {
+                var ks: i64 = js_to_str(it, ip);
+                js_obj_get(op2, js_str_ptr(ks), js_str_sz(ks));
+                js_lv_kind = 2; js_lv_a = op2; js_lv_b = ks;
+            } else if ot2 == JT_STR {
+                var idx2: i64 = js_to_num(it, ip);
+                if idx2 >= 0 && idx2 < js_str_sz(op2) {
+                    js_rv_t = JT_STR; js_rv_p = js_str_new(js_str_ptr(op2) + idx2, 1);
+                } else { js_rv_t = JT_UNDEF; js_rv_p = 0; }
+            } else { js_rv_t = JT_UNDEF; js_rv_p = 0; }
+            continue;
+        }
+        if c == 40 {
+            // Direct function call `fn(args...)`
+            var ot3: i64 = js_rv_t; var op3: i64 = js_rv_p;
+            var af3: i64 = js_arg_frame();
+            js_arg_sp = js_arg_sp + 1;
+            var at2: i64 = af3;
+            var ap2: i64 = af3 + 48;
+            var argc2: i64 = js_eval_args(at2, ap2);
+            js_lv_kind = 0;
+            if ot3 == JT_FN { js_call_fn(op3, at2, ap2, argc2); }
+            else { js_rv_t = JT_UNDEF; js_rv_p = 0; }
+            js_arg_sp = js_arg_sp - 1;
+            continue;
+        }
+        break;
+    }
+}
+
+fn js_unary() -> void {
+    js_skip();
+    var c: i64 = js_peek();
+    if js_match_kw("new" as i64) == 1 {
+        js_postfix();
+        return;
+    }
+    if js_match_kw("typeof" as i64) == 1 {
+        js_unary();
+        js_lv_kind = 0;
+        if js_rv_t == JT_NUM { js_rv_p = js_str_lit("number" as i64); }
+        else if js_rv_t == JT_STR { js_rv_p = js_str_lit("string" as i64); }
+        else if js_rv_t == JT_BOOL { js_rv_p = js_str_lit("boolean" as i64); }
+        else if js_rv_t == JT_FN { js_rv_p = js_str_lit("function" as i64); }
+        else if js_rv_t == JT_UNDEF { js_rv_p = js_str_lit("undefined" as i64); }
+        else { js_rv_p = js_str_lit("object" as i64); }
+        js_rv_t = JT_STR;
+        return;
+    }
+    if c == 33 {
+        js_pos = js_pos + 1;
+        js_unary();
+        js_rv_p = 1 - js_to_bool(js_rv_t, js_rv_p);
+        js_rv_t = JT_BOOL; js_lv_kind = 0;
+        return;
+    }
+    if c == 45 && js_peek2() != 45 {
+        js_pos = js_pos + 1;
+        js_unary();
+        js_rv_p = 0 - js_to_num(js_rv_t, js_rv_p);
+        js_rv_t = JT_NUM; js_lv_kind = 0;
+        return;
+    }
+    if c == 43 && js_peek2() != 43 {
+        js_pos = js_pos + 1;
+        js_unary();
+        js_rv_p = js_to_num(js_rv_t, js_rv_p);
+        js_rv_t = JT_NUM; js_lv_kind = 0;
+        return;
+    }
+    if js_is_doubled(c) == 1 {
+        var d: i64 = 1; if c == 45 { d = -1; }
+        js_pos = js_pos + 2;
+        js_skip();
+        js_postfix();
+        var nv: i64 = js_to_num(js_rv_t, js_rv_p) + d;
+        if js_lv_kind != 0 { js_lv_store(js_lv_kind, js_lv_a, js_lv_b, JT_NUM, nv); }
+        js_rv_t = JT_NUM; js_rv_p = nv; js_lv_kind = 0;
+        return;
+    }
+    js_postfix();
+}
+
+fn js_mul() -> void {
+    js_unary();
+    while js_pos < js_slen && js_aborted == 0 {
+        js_skip();
+        var c: i64 = js_peek();
+        if (c == 42 || c == 47 || c == 37) && js_peek2() != 61 && js_is_doubled(c) == 0 {
+            js_pos = js_pos + 1;
+            var lt: i64 = js_rv_t; var lp: i64 = js_rv_p;
+            js_unary();
+            var a: i64 = js_to_num(lt, lp); var b: i64 = js_to_num(js_rv_t, js_rv_p);
+            js_rv_t = JT_NUM; js_lv_kind = 0;
+            if c == 42 { js_rv_p = a * b; }
+            else if c == 47 { if b != 0 { js_rv_p = a / b; } else { js_rv_p = 0; } }
+            else { if b != 0 { js_rv_p = a % b; } else { js_rv_p = 0; } }
+            continue;
+        }
+        break;
+    }
+}
+
+fn js_add() -> void {
+    js_mul();
+    while js_pos < js_slen && js_aborted == 0 {
+        js_skip();
+        var c: i64 = js_peek();
+        if (c == 43 || c == 45) && js_peek2() != 61 && js_is_doubled(c) == 0 {
+            js_pos = js_pos + 1;
+            var lt: i64 = js_rv_t; var lp: i64 = js_rv_p;
+            js_mul();
+            js_lv_kind = 0;
+            if c == 43 && (lt == JT_STR || js_rv_t == JT_STR) {
+                var s1: i64 = js_to_str(lt, lp);
+                var s2: i64 = js_to_str(js_rv_t, js_rv_p);
+                js_rv_t = JT_STR; js_rv_p = js_str_concat(s1, s2);
+            } else {
+                var a: i64 = js_to_num(lt, lp); var b: i64 = js_to_num(js_rv_t, js_rv_p);
+                js_rv_t = JT_NUM;
+                if c == 43 { js_rv_p = a + b; } else { js_rv_p = a - b; }
+            }
+            continue;
+        }
+        break;
+    }
+}
+
+fn js_rel() -> void {
+    js_add();
+    while js_pos < js_slen && js_aborted == 0 {
+        js_skip();
+        var c: i64 = js_peek();
+        if (c == 60 || c == 62) && js_peek2() != c {
+            var eq: i64 = 0;
+            js_pos = js_pos + 1;
+            if js_peek() == 61 { eq = 1; js_pos = js_pos + 1; }
+            var lt: i64 = js_rv_t; var lp: i64 = js_rv_p;
+            js_add();
+            var a: i64 = js_to_num(lt, lp); var b: i64 = js_to_num(js_rv_t, js_rv_p);
+            var res: i64 = 0;
+            if c == 60 && eq == 0 && a < b { res = 1; }
+            else if c == 60 && eq == 1 && a <= b { res = 1; }
+            else if c == 62 && eq == 0 && a > b { res = 1; }
+            else if c == 62 && eq == 1 && a >= b { res = 1; }
+            js_rv_t = JT_BOOL; js_rv_p = res; js_lv_kind = 0;
+            continue;
+        }
+        break;
+    }
+}
+
+fn js_val_eq(t1: i64, p1: i64, t2: i64, p2: i64) -> i64 {
+    if t1 == JT_STR && t2 == JT_STR {
+        return js_eq_mem(js_str_ptr(p1), js_str_sz(p1), js_str_ptr(p2), js_str_sz(p2));
+    }
+    if (t1 == JT_NULL || t1 == JT_UNDEF) && (t2 == JT_NULL || t2 == JT_UNDEF) { return 1; }
+    if t1 == JT_NUM || t2 == JT_NUM {
+        if js_to_num(t1, p1) == js_to_num(t2, p2) { return 1; }
+        return 0;
+    }
+    if t1 == t2 && p1 == p2 { return 1; }
+    return 0;
+}
+
+fn js_eq() -> void {
+    js_rel();
+    while js_pos < js_slen && js_aborted == 0 {
+        js_skip();
+        var c: i64 = js_peek();
+        if (c == 61 || c == 33) && js_peek2() == 61 {
+            js_pos = js_pos + 2;
+            if js_peek() == 61 { js_pos = js_pos + 1; }
+            var lt: i64 = js_rv_t; var lp: i64 = js_rv_p;
+            js_rel();
+            var eq: i64 = js_val_eq(lt, lp, js_rv_t, js_rv_p);
+            if c == 33 { eq = 1 - eq; }
+            js_rv_t = JT_BOOL; js_rv_p = eq; js_lv_kind = 0;
+            continue;
+        }
+        break;
+    }
+}
+
+fn js_and() -> void {
+    js_eq();
+    while js_pos < js_slen && js_aborted == 0 {
+        js_skip();
+        if js_peek() == 38 && js_peek2() == 38 {
+            js_pos = js_pos + 2;
+            var lt: i64 = js_rv_t; var lp: i64 = js_rv_p;
+            js_eq();
+            js_lv_kind = 0;
+            if js_to_bool(lt, lp) == 0 { js_rv_t = lt; js_rv_p = lp; }
+            continue;
+        }
+        break;
+    }
+}
+
+fn js_or() -> void {
+    js_and();
+    while js_pos < js_slen && js_aborted == 0 {
+        js_skip();
+        if js_peek() == 124 && js_peek2() == 124 {
+            js_pos = js_pos + 2;
+            var lt: i64 = js_rv_t; var lp: i64 = js_rv_p;
+            js_and();
+            js_lv_kind = 0;
+            if js_to_bool(lt, lp) == 1 { js_rv_t = lt; js_rv_p = lp; }
+            continue;
+        }
+        break;
+    }
+}
+
+fn js_expr() -> void {
+    js_or();
+    js_skip();
+    var c: i64 = js_peek();
+    // Ternary `cond ? a : b`
+    if c == 63 {
+        var cond: i64 = js_to_bool(js_rv_t, js_rv_p);
+        js_pos = js_pos + 1;
+        js_expr();
+        var t1: i64 = js_rv_t; var p1: i64 = js_rv_p;
+        js_skip();
+        if js_peek() == 58 { js_pos = js_pos + 1; }
+        js_expr();
+        if cond == 1 { js_rv_t = t1; js_rv_p = p1; }
+        js_lv_kind = 0;
+        return;
+    }
+    // Assignment: `=`, `+=`, `-=`, `*=`, `/=`
+    if (c == 61 && js_peek2() != 61) || ((c == 43 || c == 45 || c == 42 || c == 47) && js_peek2() == 61) {
+        var lvk: i64 = js_lv_kind; var lva: i64 = js_lv_a; var lvb: i64 = js_lv_b;
+        var lt: i64 = js_rv_t; var lp: i64 = js_rv_p;
+        if c == 61 { js_pos = js_pos + 1; } else { js_pos = js_pos + 2; }
+        js_expr();
+        if c == 43 {
+            if lt == JT_STR || js_rv_t == JT_STR {
+                js_rv_p = js_str_concat(js_to_str(lt, lp), js_to_str(js_rv_t, js_rv_p));
+                js_rv_t = JT_STR;
+            } else {
+                js_rv_p = js_to_num(lt, lp) + js_to_num(js_rv_t, js_rv_p);
+                js_rv_t = JT_NUM;
+            }
+        } else if c == 45 {
+            js_rv_p = js_to_num(lt, lp) - js_to_num(js_rv_t, js_rv_p); js_rv_t = JT_NUM;
+        } else if c == 42 {
+            js_rv_p = js_to_num(lt, lp) * js_to_num(js_rv_t, js_rv_p); js_rv_t = JT_NUM;
+        } else if c == 47 {
+            var d: i64 = js_to_num(js_rv_t, js_rv_p);
+            if d != 0 { js_rv_p = js_to_num(lt, lp) / d; } else { js_rv_p = 0; }
+            js_rv_t = JT_NUM;
+        }
+        if lvk != 0 { js_lv_store(lvk, lva, lvb, js_rv_t, js_rv_p); }
+        js_lv_kind = 0;
+    }
+}
+
+// ─── Statement Parser & Executor ──────────────────────────────────────────
+
+fn js_block() -> void {
+    if js_peek() != 123 { return; }
+    js_pos = js_pos + 1;
+    while js_pos < js_slen && js_aborted == 0 && js_returning == 0 && js_breaking == 0 && js_continuing == 0 {
+        js_skip();
+        if js_peek() == 125 { js_pos = js_pos + 1; return; }
+        js_stmt();
+    }
+    if js_returning == 1 || js_breaking == 1 || js_continuing == 1 {
+        // Advance past closing '}' of this block cleanly
+        var dep: i64 = 1;
+        while js_pos < js_slen && dep > 0 {
+            var c: i64 = js_peek();
+            if c == 123 { dep = dep + 1; } else if c == 125 { dep = dep - 1; }
+            js_pos = js_pos + 1;
+        }
+    }
+}
+
+fn js_stmt() -> void {
+    if js_step() == 0 { return; }
+    js_skip();
+    if js_pos >= js_slen { return; }
+    var c: i64 = js_peek();
+    if c == 59 { js_pos = js_pos + 1; return; }
+    if c == 123 { js_block(); return; }
+    if c == 125 { return; }
+
+    // var / let / const
+    if js_match_kw("var" as i64) == 1 || js_match_kw("let" as i64) == 1 || js_match_kw("const" as i64) == 1 {
+        while js_pos < js_slen {
+            js_skip();
+            var i0: i64 = js_pos;
+            while js_pos < js_slen && js_is_alnum(js_peek()) == 1 { js_pos = js_pos + 1; }
+            var nl: i64 = js_pos - i0;
+            if nl <= 0 { break; }
+            var vt: i64 = JT_UNDEF; var vp: i64 = 0;
+            js_skip();
+            if js_peek() == 61 {
+                js_pos = js_pos + 1;
+                js_expr();
+                vt = js_rv_t; vp = js_rv_p;
+            }
+            js_var_def(js_src + i0, nl, vt, vp, js_scope);
+            js_skip();
+            if js_peek() == 44 { js_pos = js_pos + 1; continue; }
+            if js_peek() == 59 { js_pos = js_pos + 1; }
+            break;
+        }
+        return;
+    }
+
+    // function decl
+    if js_match_kw("function" as i64) == 1 {
+        js_skip();
+        var n0: i64 = js_pos;
+        while js_pos < js_slen && js_is_alnum(js_peek()) == 1 { js_pos = js_pos + 1; }
+        js_parse_func_lit(js_src + n0, js_pos - n0);
+        return;
+    }
+
+    // return
+    if js_match_kw("return" as i64) == 1 {
+        js_skip();
+        if js_peek() != 59 && js_peek() != 125 && js_pos < js_slen {
+            js_expr();
+            js_ret_t = js_rv_t; js_ret_p = js_rv_p;
+        } else {
+            js_ret_t = JT_UNDEF; js_ret_p = 0;
+        }
+        js_skip(); if js_peek() == 59 { js_pos = js_pos + 1; }
+        js_returning = 1;
+        return;
+    }
+
+    if js_match_kw("break" as i64) == 1 {
+        js_skip(); if js_peek() == 59 { js_pos = js_pos + 1; }
+        js_breaking = 1;
+        return;
+    }
+    if js_match_kw("continue" as i64) == 1 {
+        js_skip(); if js_peek() == 59 { js_pos = js_pos + 1; }
+        js_continuing = 1;
+        return;
+    }
+
+    // if (cond) stmt [else stmt]
+    if js_match_kw("if" as i64) == 1 {
+        js_skip();
+        if js_peek() == 40 { js_pos = js_pos + 1; }
+        js_expr();
+        var cond: i64 = js_to_bool(js_rv_t, js_rv_p);
+        js_skip(); if js_peek() == 41 { js_pos = js_pos + 1; }
+        if cond == 1 {
+            js_stmt();
+            if js_match_kw("else" as i64) == 1 { js_skip_stmt(); }
+        } else {
+            js_skip_stmt();
+            if js_match_kw("else" as i64) == 1 { js_stmt(); }
+        }
+        return;
+    }
+
+    // while (cond) stmt
+    if js_match_kw("while" as i64) == 1 {
+        js_skip();
+        var cond_pos: i64 = js_pos;
+        js_skip_balanced(40, 41);
+        var body_pos: i64 = js_pos;
+        js_skip_stmt();
+        var end_pos: i64 = js_pos;
+        while js_aborted == 0 && js_returning == 0 {
+            if js_step() == 0 { break; }
+            js_pos = cond_pos + 1;
+            js_expr();
+            if js_to_bool(js_rv_t, js_rv_p) == 0 { break; }
+            js_pos = body_pos;
+            js_stmt();
+            if js_breaking == 1 { js_breaking = 0; break; }
+            if js_continuing == 1 { js_continuing = 0; }
+        }
+        js_pos = end_pos;
+        return;
+    }
+
+    // for (init; cond; step) stmt
+    if js_match_kw("for" as i64) == 1 {
+        js_skip();
+        if js_peek() == 40 { js_pos = js_pos + 1; }
+        js_skip();
+        if js_peek() != 59 { js_stmt(); } else { js_pos = js_pos + 1; }
+        js_skip();
+        var cond_pos2: i64 = js_pos;
+        while js_pos < js_slen && js_peek() != 59 { js_pos = js_pos + 1; }
+        var has_cond: i64 = 0;
+        if js_pos > cond_pos2 { has_cond = 1; }
+        if js_peek() == 59 { js_pos = js_pos + 1; }
+        js_skip();
+        var step_pos: i64 = js_pos;
+        var pdep: i64 = 0;
+        while js_pos < js_slen {
+            if js_peek() == 40 { pdep = pdep + 1; }
+            else if js_peek() == 41 {
+                if pdep == 0 { break; }
+                pdep = pdep - 1;
+            }
+            js_pos = js_pos + 1;
+        }
+        var has_step: i64 = 0;
+        if js_pos > step_pos { has_step = 1; }
+        if js_peek() == 41 { js_pos = js_pos + 1; }
+        var body_pos2: i64 = js_pos;
+        js_skip_stmt();
+        var end_pos2: i64 = js_pos;
+
+        while js_aborted == 0 && js_returning == 0 {
+            if js_step() == 0 { break; }
+            if has_cond == 1 {
+                js_pos = cond_pos2;
+                js_expr();
+                if js_to_bool(js_rv_t, js_rv_p) == 0 { break; }
+            }
+            js_pos = body_pos2;
+            js_stmt();
+            if js_breaking == 1 { js_breaking = 0; break; }
+            if js_continuing == 1 { js_continuing = 0; }
+            if has_step == 1 {
+                js_pos = step_pos;
+                js_expr();
+            }
+        }
+        js_pos = end_pos2;
+        return;
+    }
+
+    // try { ... } catch (e) { ... }
+    if js_match_kw("try" as i64) == 1 {
+        js_stmt();
+        if js_match_kw("catch" as i64) == 1 {
+            js_skip(); if js_peek() == 40 { js_skip_balanced(40, 41); }
+            js_skip_stmt();
+        }
+        if js_match_kw("finally" as i64) == 1 { js_stmt(); }
+        return;
+    }
+
+    // Expression statement
+    var before: i64 = js_pos;
+    js_expr();
+    js_skip();
+    if js_peek() == 59 { js_pos = js_pos + 1; }
+    if js_pos == before && js_pos < js_slen { js_pos = js_pos + 1; }
+}
+
+// ─── Public Browser & Shell Entry Points ──────────────────────────────────
+
+pub fn js_reset(url: i64, ulen: i64) -> void {
+    if js_alloc() != 0 { return; }
+    js_str_len = 0;
+    js_nvars = 0;
+    js_nfuncs = 0;
+    js_narrs = 0;
+    js_nobjs = 0;
+    js_src_used = 0;
+    js_log_n = 0;
+    js_alert_n = 0;
+    js_dirty = 0;
+    js_ws_cb0 = -1; js_ws_cb1 = -1; js_ws_cb2 = -1; js_ws_cb3 = -1;
+    var n: i64 = ulen;
+    if n > 500 { n = 500; }
+    var i: i64 = 0;
+    while i < n { p_mem_write8(js_m + JS_URL_BASE + i, js_c(url + i)); i = i + 1; }
+    p_mem_write8(js_m + JS_URL_BASE + n, 0);
+    js_url_n = n;
+}
+
+// The statements of the buffer in `js_src`: this runs on bigstack.fd's pages
+fn js_interpret() -> void {
+    while js_pos < js_slen && js_aborted == 0 && js_returning == 0 {
+        js_skip();
+        if js_pos >= js_slen { break; }
+        js_stmt();
+    }
+}
+
+fn js_run_buf(buf: i64, len: i64) -> i64 {
+    if js_alloc() != 0 || len <= 0 { return -1; }
+    var top: i64 = big_top();
+    js_fail = 0;
+    if top == 0 { js_fail = 3; return -1; }
+    js_src = buf;
+    js_slen = len;
+    js_pos = 0;
+    js_steps = 0;
+    js_depth = 0;
+    js_scope = 0;
+    js_arg_sp = 0;
+    js_aborted = 0;
+    js_returning = 0;
+    js_breaking = 0;
+    js_continuing = 0;
+    js_rv_t = JT_UNDEF; js_rv_p = 0;
+    // Change over to bigstack.fd's pages unless a caller (browse, cmd_js) is
+    // already on them. The old stack pointer is kept in big_old_rsp, not a local
+    if big_depth == 0 {
+        var old_rsp: i64 = 0;
+        unsafe { old_rsp = asm!("mov rax, rsp", out("rax") old_rsp); }
+        big_old_rsp = old_rsp;
+        unsafe { asm!("mov rsp, rcx", in("rcx") top); }
+        big_depth = 1;
+        js_interpret();
+        unsafe { asm!("mov rsp, rcx", in("rcx") big_old_rsp); }
+        big_depth = 0;
+    } else {
+        big_depth = big_depth + 1;
+        js_interpret();
+        big_depth = big_depth - 1;
+    }
+    if js_aborted != 0 { return -1; }
+    return 0;
+}
+
+// What stopped a script goes into the page's console log, where the browser
+// shows it
+fn js_note_fail() -> void {
+    if js_fail == 1 { js_log_append("js: stopped: the step limit (80000) was reached\n" as i64, 48); }
+    else if js_fail == 2 { js_log_append("js: stopped: nested too deeply for its stack\n" as i64, 45); }
+    else if js_fail == 3 { js_log_append("js: not run: no memory for its stack\n" as i64, 37); }
+}
+
+// Append script source into persistent page arena and execute
+pub fn js_exec(code: i64, clen: i64) -> i64 {
+    if js_alloc() != 0 || clen <= 0 { return -1; }
+    js_fail = 0;
+    var n: i64 = clen;
+    if js_src_used + n + 2 > JS_SRC_CAP {
+        n = JS_SRC_CAP - js_src_used - 2;
+        if n <= 0 { return -1; }
+    }
+    var dst: i64 = js_m + JS_SRC_BASE + js_src_used;
+    var i: i64 = 0;
+    while i < n { p_mem_write8(dst + i, js_c(code + i)); i = i + 1; }
+    p_mem_write8(dst + n, 10);
+    p_mem_write8(dst + n + 1, 0);
+    js_src_used = js_src_used + n + 1;
+    var rc: i64 = js_run_buf(dst, n);
+    if rc != 0 { js_note_fail(); }
+    return rc;
+}
+
+// Execute inline onclick / event handler code in current page global scope
+pub fn js_exec_inline(code: i64, clen: i64) -> i64 {
+    if js_alloc() != 0 || clen <= 0 { return -1; }
+    js_fail = 0;
+    var rc: i64 = js_run_buf(code, clen);
+    if rc != 0 { js_note_fail(); }
+    return rc;
+}
+
+fn js_cmd_body() -> void {
+    var input_len: i64 = js_arg_len;
+    con_putc(10);
+    var s: i64 = 2;
+    while s < input_len && input_get(s) == 32 { s = s + 1; }
+    if s >= input_len {
+        con_puts("usage: js <code>  or  js -f <file.js>\n");
+        return;
+    }
+    js_reset(0, 0);
+    if input_len - s > 3 && input_get(s) == 45 && input_get(s + 1) == 102 && input_get(s + 2) == 32 {
+        var f0: i64 = s + 3;
+        while f0 < input_len && input_get(f0) == 32 { f0 = f0 + 1; }
+        var fl: i64 = input_len - f0;
+        while fl > 0 && input_get(f0 + fl - 1) == 32 { fl = fl - 1; }
+        var fbuf: i64 = vm_alloc_pages(4);
+        if fbuf == 0 { con_puts("js: out of memory\n"); return; }
+        user_lock = 1;
+        var got: i64 = fs_read(INPUT_BUF_ADDR + f0, fl, fbuf, 16384);
+        user_lock = 0;
+        if got < 0 {
+            var p: i64 = 0; while p < 4 { vm_free_page(fbuf + p * 4096); p = p + 1; }
+            con_puts("js: file not found\n");
+            return;
+        }
+        js_exec(fbuf, got);
+        var p2: i64 = 0; while p2 < 4 { vm_free_page(fbuf + p2 * 4096); p2 = p2 + 1; }
+    } else {
+        js_exec(INPUT_BUF_ADDR + s, input_len - s);
+    }
+    if js_fail == 1 { con_puts("js: stopped: the step limit (80000) was reached\n"); return; }
+    if js_fail == 2 { con_puts("js: stopped: nested too deeply for its stack\n"); return; }
+    if js_fail == 3 { con_puts("js: not run: no memory for its stack\n"); return; }
+    if js_log_n > 0 {
+        con_putn(js_m + JS_LOG_BASE, js_log_n);
+    }
+    if js_rv_t != JT_UNDEF {
+        var rs: i64 = js_to_str(js_rv_t, js_rv_p);
+        con_puts("=> "); con_putn(js_str_ptr(rs), js_str_sz(rs)); con_putc(10);
+    }
+}
+
+pub fn cmd_js(input_len: i64) -> void {
+    js_arg_len = input_len;
+    var top: i64 = big_top();
+    if big_depth == 0 && top != 0 {
+        var old_rsp: i64 = 0;
+        unsafe { old_rsp = asm!("mov rax, rsp", out("rax") old_rsp); }
+        big_old_rsp = old_rsp;
+        unsafe { asm!("mov rsp, rcx", in("rcx") top); }
+        big_depth = 1;
+        js_cmd_body();
+        unsafe { asm!("mov rsp, rcx", in("rcx") big_old_rsp); }
+        big_depth = 0;
+    } else if big_depth > 0 {
+        big_depth = big_depth + 1;
+        js_cmd_body();
+        big_depth = big_depth - 1;
+    } else {
+        js_cmd_body();
+    }
+}

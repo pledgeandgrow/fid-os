@@ -57,6 +57,9 @@ build_kernel() {
   [ -n "$FID" ] || { echo "error: no fid (set FID)"; exit 2; }
   "$FID" emit kernel/shell.fd --boot --load 0x1000000 -o "$WORK/kernel.bin" > "$WORK/shell.build.log" 2>&1 \
     || { grep -v '^\[' "$WORK/shell.build.log" | head -20; exit 1; }
+  # The image fits where it goes: between its load address and the screen's
+  # back buffer (scripts/kernel-size.sh)
+  bash scripts/kernel-size.sh "$WORK/kernel.bin"
   echo "built $WORK/kernel.bin ($(wc -c < "$WORK/kernel.bin") bytes)"
 }
 
@@ -690,6 +693,71 @@ has:pages of the pool free:
 EOF
 }
 
+# A driver file (kernel/devload.fd): the 8139 driver built as a file and
+# signed as a kernel update is, on a signed stick (a key of the test's own,
+# made in WORK: it stays out of the tree), next to three that must be refused
+# before anything of them runs: one not signed, one signed with another key,
+# one with a byte changed after it was signed. Then the whole stack goes over
+# the card through the file's driver.
+devload_prep() {
+  disk_prep || return 1
+  local d="$WORK/drv" k="$WORK/drvkey"
+  local src="--name rtl8139 --drv 3 --main drivers/rtl8139/main.fd --with drivers/kv.fd --with kernel/rtl8139.fd"
+  mkdir -p "$d" "$k"
+  [ -f "$k/a.key" ] || "$PY" -I scripts/sign-efi.py keygen "$k/a.key" "$k/a.pem" > "$WORK/keygen.log" 2>&1 || { tail -3 "$WORK/keygen.log"; return 1; }
+  [ -f "$k/b.key" ] || "$PY" -I scripts/sign-efi.py keygen "$k/b.key" "$k/b.pem" >> "$WORK/keygen.log" 2>&1 || return 1
+  "$PY" -I scripts/mkdrv.py build "$d/RTL8139.FDV" $src --key "$k/a.key" --cert "$k/a.pem" > "$WORK/mkdrv.log" 2>&1 || { tail -3 "$WORK/mkdrv.log"; return 1; }
+  "$PY" -I scripts/mkdrv.py build "$d/WRONG.FDV" $src --key "$k/b.key" --cert "$k/b.pem" >> "$WORK/mkdrv.log" 2>&1 || return 1
+  "$PY" -I scripts/mkdrv.py build "$d/UNSIGNED.FDV" $src >> "$WORK/mkdrv.log" 2>&1 || return 1
+  # CHANGED.FDV: one byte of the signed image, changed after it was signed
+  cp "$d/RTL8139.FDV" "$d/CHANGED.FDV" || return 1
+  "$PY" -I -c "import sys; p=sys.argv[1]; f=open(p,'r+b'); f.seek(0x2000); b=f.read(1); f.seek(0x2000); f.write(bytes([b[0]^1])); f.close()" "$d/CHANGED.FDV" || return 1
+  # The stick, signed with the first key (as the driver file is)
+  EFISIGN="$k/a.key $k/a.pem" KERNEL="$WORK/kernel.bin" OUT="$WORK/usb" bash scripts/mkusb.sh \
+      "$d/RTL8139.FDV=RTL8139.FDV" "$d/WRONG.FDV=WRONG.FDV" "$d/UNSIGNED.FDV=UNSIGNED.FDV" "$d/CHANGED.FDV=CHANGED.FDV" \
+      > "$WORK/mkusb-drv.log" 2>&1 || { tail -5 "$WORK/mkusb-drv.log"; return 1; }
+}
+devload_args() { echo "-drive file=usb/fides-os-usb.img,format=raw,if=none,id=stick -device usb-storage,drive=stick -netdev user,id=n0 -device rtl8139,netdev=n0"; }
+devload_cmds() { cat <<'EOF'
+devload
+devload UNSIGNED.FDV
+devload WRONG.FDV
+devload CHANGED.FDV
+devload NOPE.FDV
+devload
+devload RTL8139.FDV
+devload
+devices
+rtl8139
+dhcp
+resolve example.com
+ping
+devload RTL8139.FDV
+EOF
+}
+devload_want() { cat <<'EOF'
+has:This kernel holds the digest of its key: a driver file is checked against it
+has:UNSIGNED.FDV: read,
+has:it is not signed as this system's files are (no FSG1 at its end): nothing is loaded
+has:WRONG.FDV: read,
+has:it is signed with another key than this kernel's
+has:CHANGED.FDV: read,
+has:its bytes were changed after it was signed
+has:NOPE.FDV: no such file
+has:No driver file is loaded
+has:RTL8139.FDV: read
+has:signed with this kernel's key; the driver rtl8139
+has:the driver gave its calls
+has:A driver file is loaded: RTL8139.FDV
+has:driver rtl8139, a driver file (devload says which)
+has:The card's driver: rtl8139, loaded from a file (devload says which)
+has:RTL8139C+: up at
+has:DHCP ACK 10.0.2.15
+has:Reply from 10.0.2.2
+has:a driver file is loaded already
+EOF
+}
+
 # ─── the tools: the cipher's tests, a digest, the memory test, the disks ──
 tools_prep() { disk_prep; }
 tools_args() { echo "-drive file=progdisk.img,format=raw,if=ide"; }
@@ -704,7 +772,7 @@ EOF
 tools_want() { cat <<'EOF'
 line:cipher: every test passed
 line:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  text:abc
-has:memtest: 191 MB,
+has:memtest: 175 MB,
 has:: no error
 has:model:    QEMU HARDDISK
 has:the disk's verdict: no threshold is exceeded
@@ -1433,7 +1501,7 @@ soak_after() {
   return 0
 }
 
-CASES=(core fuzz files smap netclients netservers rtl8139 ipv6 keys socks bigheap bigheapram bigheap5g usb hub ext4 sata slowdisk power reset sleep uefi tools ntfs exfat rescue startup vault jpeg wav users tls apps cutwrite cutboot soak)
+CASES=(core fuzz files smap netclients netservers rtl8139 ipv6 keys socks bigheap bigheapram bigheap5g usb hub ext4 sata slowdisk power reset sleep uefi devload tools ntfs exfat rescue startup vault jpeg wav users tls apps cutwrite cutboot soak)
 [ "${1:-}" = "-l" ] && { printf '%s\n' "${CASES[@]}"; exit 0; }
 if [ $# -gt 0 ]; then CASES=("$@"); fi
 
@@ -1484,7 +1552,7 @@ for c in "${CASES[@]}"; do
   fi
   want=$("${c}"_want)
   uefi=0
-  [ "$c" = uefi ] && uefi=1
+  case "$c" in uefi|devload) uefi=1 ;; esac
   lab=0
   case "$c" in netclients|smap|rtl8139|tls) lab=1 ;; esac
   # One directory per case, holding what the boot names: the kernel, the
@@ -1511,7 +1579,7 @@ for c in "${CASES[@]}"; do
     netclients) total=170 ;; netservers) total=180 ;; rtl8139) total=170 ;; ipv6) total=220 ;; keys) total=100 ;; socks) total=170 ;; bigheap) total=90 ;; bigheapram) total=200 ;; bigheap5g) total=290 ;; usb|hub) total=140 ;; ext4) total=330 ;; sata) total=100 ;;
     slowdisk) total=200 ;;
     tools) total=200 ;; ntfs) total=220 ;; exfat) total=160 ;; rescue) total=260 ;; startup) total=170 ;; vault) total=340 ;; jpeg) total=260 ;; wav) total=200 ;; users) total=240 ;; tls) total=220 ;; apps) total=360 ;;
-    power|reset) total=70 ;; uefi) total=200 ;; cutwrite|cutboot) total=150 ;; soak) total=200 ;; *) total=180 ;;
+    power|reset) total=70 ;; uefi|devload) total=240 ;; cutwrite|cutboot) total=150 ;; soak) total=200 ;; *) total=180 ;;
   esac
   # shellcheck disable=SC2086
   # What the guest leaves in its images goes back only where a case keeps it

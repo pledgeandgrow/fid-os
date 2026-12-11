@@ -1,0 +1,313 @@
+// kernel/mediaplay.fd — Browser <audio> (WAV/MP3 over HDA) & <video> (MJPEG/AVI) playback
+//
+//   mp_fetch_and_play(url, ulen, is_video) -> 0 on played, -1 on error/unsupported
+
+module mediaplay;
+
+use layout;
+use console;
+use vm;
+use isr;
+use keyboard;
+use mouse;
+use framebuffer;
+use jpeg;
+use hda;
+use mp3;
+use webget;
+
+const MP_BUF_PAGES: i64 = 1024; // 4 MB max media download
+
+fn mp_u16(p: i64) -> i64 {
+    return p_mem_read8(p) | (p_mem_read8(p + 1) << 8);
+}
+
+fn mp_u32(p: i64) -> i64 {
+    return p_mem_read8(p) | (p_mem_read8(p + 1) << 8) | (p_mem_read8(p + 2) << 16) | (p_mem_read8(p + 3) << 24);
+}
+
+fn mp_four(p: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
+    if p_mem_read8(p) == a && p_mem_read8(p + 1) == b && p_mem_read8(p + 2) == c && p_mem_read8(p + 3) == d { return 1; }
+    return 0;
+}
+
+fn mp_poll_stop() -> i64 {
+    var sc: i64 = kbd_poll_scancode();
+    while sc >= 0 {
+        sc = kbd_process_modifiers(sc);
+        if sc == 1 || sc == 16 || sc == 57 { return 1; }
+        sc = kbd_poll_scancode();
+    }
+    return 0;
+}
+
+// Stream an in-memory PCM WAV buffer (`RIFF....WAVE`) to HD Audio at 48 kHz stereo
+pub fn mp_play_wav_buf(buf: i64, len: i64) -> i64 {
+    if len < 44 || mp_four(buf, 82, 73, 70, 70) == 0 || mp_four(buf + 8, 87, 65, 86, 69) == 0 { return -1; }
+    var at: i64 = 12;
+    var fmt: i64 = 0;
+    var d_at: i64 = -1;
+    var d_sz: i64 = 0;
+    while at + 8 <= len {
+        var sz: i64 = mp_u32(buf + at + 4);
+        if mp_four(buf + at, 102, 109, 116, 32) == 1 && sz >= 16 { fmt = buf + at + 8; }
+        if mp_four(buf + at, 100, 97, 116, 97) == 1 {
+            d_at = at + 8;
+            d_sz = sz;
+            if d_sz > len - d_at { d_sz = len - d_at; }
+            break;
+        }
+        var step: i64 = 8 + sz + (sz & 1);
+        if step <= 0 || step > len - at { break; }
+        at = at + step;
+    }
+    if fmt == 0 || d_at < 0 || d_sz <= 0 { return -1; }
+    var tag: i64 = mp_u16(fmt);
+    var ch: i64 = mp_u16(fmt + 2);
+    var rate: i64 = mp_u32(fmt + 4);
+    var bits: i64 = mp_u16(fmt + 14);
+    if tag != 1 || ch < 1 || ch > 2 || rate < 4000 || rate > 96000 || (bits != 8 && bits != 16) { return -1; }
+    if hda_ready == 0 || hda_stream_begin() != 0 { return -1; }
+
+    var out: i64 = vm_alloc_page();
+    if out == 0 { hda_stream_end(); return -1; }
+
+    var frame_sz: i64 = ch * (bits / 8);
+    var total_in: i64 = d_sz / frame_sz;
+    var pos_q16: i64 = 0;
+    var step_q16: i64 = (rate << 16) / 48000;
+    var stop: i64 = 0;
+    // 0: the sound; 1: the ring filled with silence after it; 2: waiting for
+    // the stream to come past the last page with sound
+    var mode: i64 = 0;
+    var last: i64 = 0;
+    var silent: i64 = 0;
+
+    // As the kernel's own player does (wav.fd): the stream reads the ring
+    // ahead of what is heard, so the stream is stopped only once it has come
+    // past the last page with sound and the codec has had time to play out.
+    // (Until December 8, 2026 it was stopped four pages after the sound, and
+    // 0.07 of 0.35 seconds came out of a tone.)
+    while stop == 0 {
+        if mp_poll_stop() == 1 {
+            stop = 1;
+        }
+        // Every page that may be, filled
+        var page: i64 = hda_stream_free();
+        while page >= 0 {
+            if mode == 0 {
+                var o: i64 = 0;
+                var active: i64 = 0;
+                while o < 1024 {
+                    var idx: i64 = pos_q16 >> 16;
+                    if idx >= total_in {
+                        p_mem_write32(out + o * 4, 0);
+                    } else {
+                        active = 1;
+                        var sp: i64 = buf + d_at + idx * frame_sz;
+                        var l: i64 = 0;
+                        var r: i64 = 0;
+                        if bits == 8 {
+                            l = (p_mem_read8(sp) - 128) << 8;
+                            if ch == 2 { r = (p_mem_read8(sp + 1) - 128) << 8; } else { r = l; }
+                        } else {
+                            l = mp_u16(sp);
+                            if ch == 2 { r = mp_u16(sp + 2); } else { r = l; }
+                        }
+                        p_mem_write32(out + o * 4, (l & 0xFFFF) | ((r & 0xFFFF) << 16));
+                        pos_q16 = pos_q16 + step_q16;
+                    }
+                    o = o + 1;
+                }
+                hda_stream_fill(page, out, 1024);
+                if active == 0 {
+                    mode = 1;
+                    last = page;
+                }
+            } else {
+                hda_stream_fill(page, out, 0);
+                silent = silent + 1;
+            }
+            page = hda_stream_free();
+        }
+        if mode == 1 && silent >= 15 {
+            mode = 2;
+        }
+        if mode == 2 && hda_stream_page() == ((last + 1) & 15) {
+            stop = 1;
+        }
+        p_hlt();
+    }
+    // The codec has its own buffers, still playing from the ring's end
+    var drain: i64 = timer_ticks32();
+    while timer_ticks32() - drain < 350 && mp_poll_stop() == 0 {
+        p_hlt();
+    }
+    hda_stream_end();
+    vm_free_page(out);
+    return 0;
+}
+
+// Draw one decoded JPEG image centered on the framebuffer with a small progress bar at bottom
+fn mp_draw_video_frame(frame_idx: i64, total_frames: i64) -> void {
+    var fw: i64 = fb_read64(FB_WIDTH);
+    var fh: i64 = fb_read64(FB_HEIGHT);
+    var sw: i64 = j_width();
+    var sh: i64 = j_height();
+    var sbuf: i64 = j_image_buf();
+    if sw <= 0 || sh <= 0 || sbuf == 0 { return; }
+
+    var max_w: i64 = fw - 40;
+    var max_h: i64 = fh - 60;
+    var dw: i64 = sw;
+    var dh: i64 = sh;
+    if dw > max_w { dh = dh * max_w / dw; dw = max_w; }
+    if dh > max_h { dw = dw * max_h / dh; dh = max_h; }
+    if dw < 1 { dw = 1; }
+    if dh < 1 { dh = 1; }
+    var ox: i64 = (fw - dw) / 2;
+    var oy: i64 = (fh - 32 - dh) / 2;
+
+    var bb: i64 = fb_backbuf();
+    // Clear frame letterbox on first frame
+    if frame_idx == 0 {
+        var pairs: i64 = (fw * fh) / 2;
+        var z: i64 = 0;
+        var blk: i64 = 0x00111827 * 0x100000000 + 0x00111827;
+        while z < pairs { p_mem_write64(bb + z * 8, blk); z = z + 1; }
+    }
+
+    var y: i64 = 0;
+    while y < dh {
+        var sy: i64 = y * sh / dh;
+        if sy >= sh { sy = sh - 1; }
+        var dst: i64 = bb + ((oy + y) * fw + ox) * 4;
+        var src_row: i64 = sbuf + sy * sw * 3;
+        var x: i64 = 0;
+        while x < dw {
+            var sx: i64 = x * sw / dw;
+            if sx >= sw { sx = sw - 1; }
+            var sp: i64 = src_row + sx * 3;
+            p_mem_write32(dst + x * 4, (p_mem_read8(sp) << 16) | (p_mem_read8(sp + 1) << 8) | p_mem_read8(sp + 2));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+
+    // Bottom progress bar
+    var bar_y: i64 = fh - 16;
+    var bar_w: i64 = fw - 64;
+    var fill_w: i64 = bar_w;
+    if total_frames > 0 { fill_w = (frame_idx + 1) * bar_w / total_frames; }
+    if fill_w > bar_w { fill_w = bar_w; }
+    var py: i64 = 0;
+    while py < 8 {
+        var row: i64 = bb + ((bar_y + py) * fw + 32) * 4;
+        var px: i64 = 0;
+        while px < bar_w {
+            var col: i64 = 0x374151;
+            if px < fill_w { col = 0x38BDF8; }
+            p_mem_write32(row + px * 4, col);
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+    fb_present();
+}
+
+// Play an MJPEG stream or AVI (RIFF....AVI with 00dc/00db JPEG chunks) on the framebuffer
+pub fn mp_play_video_buf(buf: i64, len: i64) -> i64 {
+    if len < 32 || fb_active() == 0 { return -1; }
+    var played: i64 = 0;
+
+    // Case 1: RIFF....AVI container with movi LIST chunks
+    if mp_four(buf, 82, 73, 70, 70) == 1 && mp_four(buf + 8, 65, 86, 73, 32) == 1 {
+        // Count JPEG video chunks first for progress bar
+        var total: i64 = 0;
+        var scan: i64 = 12;
+        while scan + 8 <= len {
+            if mp_four(buf + scan, 76, 73, 83, 84) == 1 {
+                scan = scan + 12;
+                continue;
+            }
+            var csz: i64 = mp_u32(buf + scan + 4);
+            if csz < 0 || csz > len - scan - 8 { break; }
+            if (mp_four(buf + scan, 48, 48, 100, 99) == 1 || mp_four(buf + scan, 48, 48, 100, 98) == 1) && csz > 16 {
+                total = total + 1;
+            }
+            scan = scan + 8 + csz + (csz & 1);
+        }
+        if total == 0 { return -1; }
+        var at: i64 = 12;
+        while at + 8 <= len {
+            if mp_poll_stop() == 1 { break; }
+            if mp_four(buf + at, 76, 73, 83, 84) == 1 {
+                at = at + 12;
+                continue;
+            }
+            var csz2: i64 = mp_u32(buf + at + 4);
+            if csz2 < 0 || csz2 > len - at - 8 { break; }
+            if (mp_four(buf + at, 48, 48, 100, 99) == 1 || mp_four(buf + at, 48, 48, 100, 98) == 1) && csz2 > 16 {
+                var t0: i64 = timer_ticks32();
+                if jpeg_decode(buf + at + 8, csz2) == 0 {
+                    mp_draw_video_frame(played, total);
+                    played = played + 1;
+                }
+                while timer_ticks32() - t0 < 6 {
+                    if mp_poll_stop() == 1 { return 0; }
+                    p_hlt();
+                }
+            }
+            at = at + 8 + csz2 + (csz2 & 1);
+        }
+        if played > 0 { return 0; }
+        return -1;
+    }
+
+    // Case 2: Raw concatenated MJPEG stream (SOI FF D8 ... EOI FF D9)
+    var pos: i64 = 0;
+    while pos + 4 < len {
+        if mp_poll_stop() == 1 { break; }
+        while pos + 1 < len && !(p_mem_read8(buf + pos) == 0xFF && p_mem_read8(buf + pos + 1) == 0xD8) { pos = pos + 1; }
+        if pos + 4 >= len { break; }
+        var end: i64 = pos + 2;
+        while end + 1 < len && !(p_mem_read8(buf + end) == 0xFF && p_mem_read8(buf + end + 1) == 0xD9) { end = end + 1; }
+        if end + 2 > len { break; }
+        var flen: i64 = end + 2 - pos;
+        var t1: i64 = timer_ticks32();
+        if jpeg_decode(buf + pos, flen) == 0 {
+            mp_draw_video_frame(played, 0);
+            played = played + 1;
+        }
+        while timer_ticks32() - t1 < 6 {
+            if mp_poll_stop() == 1 { return 0; }
+            p_hlt();
+        }
+        pos = end + 2;
+    }
+    if played > 0 { return 0; }
+    return -1;
+}
+
+// Fetch media URL into a temporary 4 MB buffer and play (audio: WAV/MP3, video: AVI/MJPEG)
+pub fn mp_fetch_and_play(url: i64, ulen: i64, is_video: i64) -> i64 {
+    var mbuf: i64 = vm_alloc_pages(MP_BUF_PAGES);
+    if mbuf == 0 { return -1; }
+    var r: i64 = wg_get_into(url, ulen, mbuf, MP_BUF_PAGES * 4096);
+    var res: i64 = -1;
+    if r == 0 && wg_get_last_len >= 16 {
+        var mlen: i64 = wg_get_last_len;
+        if is_video == 1 || (mp_four(mbuf, 82, 73, 70, 70) == 1 && mp_four(mbuf + 8, 65, 86, 73, 32) == 1) || (p_mem_read8(mbuf) == 0xFF && p_mem_read8(mbuf + 1) == 0xD8) {
+            res = mp_play_video_buf(mbuf, mlen);
+        } else if mp_four(mbuf, 82, 73, 70, 70) == 1 && mp_four(mbuf + 8, 87, 65, 86, 69) == 1 {
+            res = mp_play_wav_buf(mbuf, mlen);
+        } else {
+            // Try MP3 buffer decode -> HDA
+            var mr: i64 = mp3_play_buf(mbuf, mlen);
+            if mr >= 0 { res = 0; }
+        }
+    }
+    var p: i64 = 0;
+    while p < MP_BUF_PAGES { vm_free_page(mbuf + p * 4096); p = p + 1; }
+    return res;
+}
