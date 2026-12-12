@@ -476,13 +476,18 @@ nore:[kernel fault
 EOF
 }
 
-netservers_args() { echo "-netdev user,id=n0,hostfwd=tcp:127.0.0.1:8080-:8080,hostfwd=udp:127.0.0.1:9090-:9090 -device e1000,netdev=n0"; }
+# (the Linux side's ports are the suite's own: 8080 and 9090 are ports other
+# programs take — a WordPress container on the Windows side publishing 8080
+# made this forward fail in the second whole run on s3, December 11, 2026,
+# and in WSL a listener on the Windows side covers the loopback. The kernel's
+# servers keep their ports; the clients below connect to these)
+netservers_args() { echo "-netdev user,id=n0,hostfwd=tcp:127.0.0.1:18080-:8080,hostfwd=udp:127.0.0.1:19090-:9090 -device e1000,netdev=n0"; }
 netservers_cmds() { cat <<EOF
 net
 ~udpecho 9090
-@run python3 $(clients)/guest_clients.py udp 9090
+@run python3 $(clients)/guest_clients.py udp 19090
 ~serve 8080
-@run python3 $(clients)/guest_clients.py tcp 8080
+@run python3 $(clients)/guest_clients.py tcp 18080
 @sendkey esc
 jobs
 EOF
@@ -1596,6 +1601,11 @@ for c in "${CASES[@]}"; do
   after=""
   if ! serial_ok "$want" "$log"; then
     after="the log"
+  elif grep -q "by the count of those given out differ" "$log" 2>/dev/null; then
+    # `jobs` says this when the count of pages given out is not what the
+    # bitmaps say. No case looked for it, and a whole run passed with it
+    # there on December 11, 2026 (kernel/vm.fd tells of it)
+    after="the pages free by the bitmaps and by the count of those given out differ"
   elif type "${c}"_after > /dev/null 2>&1; then
     said=$("${c}"_after "$log" 2>&1) || after="after the boot: ${said:-it returned 1}"
     [ -z "$after" ] && [ -n "$said" ] && after="after the boot (its hook said): ${said}"

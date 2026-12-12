@@ -18,11 +18,13 @@
 # that in — once the kernel's server is waiting (the line before it has
 # been typed), with the ports forwarded:
 #
-#   ARGS="-netdev user,id=n0,hostfwd=tcp:127.0.0.1:8080-:8080,\
-# hostfwd=udp:127.0.0.1:9090-:9090 -device e1000,netdev=n0" \
+# (the Linux side's ports are the suite's own: 8080 and 9090 are ports other
+# programs take; the kernel's servers keep theirs)
+#   ARGS="-netdev user,id=n0,hostfwd=tcp:127.0.0.1:18080-:8080,\
+# hostfwd=udp:127.0.0.1:19090-:9090 -device e1000,netdev=n0" \
 #   bash scripts/qemu-try.sh "udpecho 9090" \
-#       "@run python3 <this file's path> udp 9090" "serve 8080" \
-#       "@run python3 <this file's path> tcp 8080" "@sendkey esc"
+#       "@run python3 <this file's path> udp 19090" "serve 8080" \
+#       "@run python3 <this file's path> tcp 18080" "@sendkey esc"
 import socket, sys, time
 
 MODE = sys.argv[1] if len(sys.argv) > 2 else ""

@@ -125,12 +125,38 @@ at_prompt() {
   [ -f "$log" ] || return 1
   [ "$(tail -c 16 "$log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' | tail -c 2)" = "> " ]
 }
+# A prompt seen must stay: the look is taken again a tenth of a second later,
+# and the log must not have grown in between. The shell shows a command of
+# the start-up file's as it runs it — "> elf COUNT.ELF", to the serial port a
+# character at a time — and between the space and the command's first letter
+# the log ends with "> ". A look that falls there (the first after Return,
+# when the kernel is just taking the key) once took it for the prompt: the
+# typer sent what came next at once, and the `startup` case of the suite
+# failed (the first whole run of December 11, 2026, on the copy s3).
+at_prompt_still() {
+  at_prompt || return 1
+  n=$(size)
+  sleep 0.1
+  [ "$(size)" = "$n" ] && at_prompt
+}
+# The first prompt. Some boots print much before it — the UEFI ones name every
+# entry of the firmware's memory map, and a first start shows the help: about
+# 18 KB, at the pace the serial port goes (a kilobyte a second, less on a busy
+# host) — so the wait goes on while the log still grows, up to three times
+# the boot time in all. It is given up when nothing has come for the whole of
+# the boot time, as it was when the boot time ran out before: a kernel that
+# prints no more prints no prompt. (In the second whole run on s3, December
+# 11, 2026, the devload case lost its boot that way: its log ends two lines
+# before the end of the help, and no command was typed.)
 prompt() {
-  i=0
-  while [ $i -lt $bq ]; do
+  i=0; last=-1; quiet=0
+  while [ $i -lt $((bq * 3)) ]; do
     alive || return 1
-    at_prompt && return 0
-    sleep 0.25; i=$((i + 1))
+    at_prompt_still && return 0
+    n=$(size)
+    if [ "$n" = "$last" ]; then quiet=$((quiet + 1)); else quiet=0; fi
+    [ $quiet -ge $bq ] && return 1
+    last=$n; sleep 0.25; i=$((i + 1))
   done
   return 1
 }
@@ -148,7 +174,7 @@ back() {
   i=0
   while [ $i -lt $1 ]; do
     alive || return 1
-    at_prompt && return 0
+    at_prompt_still && return 0
     sleep 0.25; i=$((i + 1))
   done
   return 1

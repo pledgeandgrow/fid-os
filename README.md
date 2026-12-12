@@ -213,9 +213,9 @@ pieces of it are repeatable:
 
   ```bash
   C=scripts/tests/guest_clients.py
-  ARGS="-netdev user,id=n0,hostfwd=tcp:127.0.0.1:8080-:8080,hostfwd=udp:127.0.0.1:9090-:9090 -device e1000,netdev=n0" \
-      bash scripts/qemu-try.sh "udpecho 9090" "@run python3 $C udp 9090" \
-          "serve 8080" "@run python3 $C tcp 8080" "@sendkey esc"
+  ARGS="-netdev user,id=n0,hostfwd=tcp:127.0.0.1:18080-:8080,hostfwd=udp:127.0.0.1:19090-:9090 -device e1000,netdev=n0" \
+      bash scripts/qemu-try.sh "udpecho 9090" "@run python3 $C udp 19090" \
+          "serve 8080" "@run python3 $C tcp 18080" "@sendkey esc"
   ```
 
   ends with `udp: OK` and `tcp: OK` under "this side of QEMU". (In WSL,
@@ -275,7 +275,11 @@ every case in that copy, `verdict DIR` says `stable` only for two clean
 runs on an unchanged copy, and `same DIR` says whether the working tree
 still is that content — which is what may be committed as a checkpoint.
 Nothing has ever run on hardware other than QEMU: stable here means stable
-in the emulator, on the cases the suite has.
+in the emulator, on the cases the suite has — and no more than they look
+at. On December 11, 2026, a tree had just passed twice when a line of
+`jobs` that no case looked at showed that in one of the two runs the count
+of pages given out had come out 3072 pages too high. The suite refuses that
+line in every case now.
 
 ## The shell
 
@@ -671,7 +675,11 @@ Two rules keep a program's pages and the kernel's own memory apart
 - The kernel keeps 8 MB of the pool for itself (`VM_RESERVE_PAGES`). What
   a program asks for goes through `vm_alloc_page_user` and
   `vm_alloc_2m_user`, which give nothing once only the reserve would be
-  left; the kernel's own allocations go on. And the kernel does not
+  left; the kernel's own allocations go on. The pool's bits and the count
+  of pages given out are changed with interrupts off (since December 11,
+  2026), so that the timer's switch of context cannot write one context's
+  change over the other's; `jobs` prints both counts and a line when they
+  differ. And the kernel does not
   start on a machine whose firmware keeps memory inside its own regions:
   the USB stick's loader refuses first and lists what is kept (its menu's
   `F` starts all the same, for a machine that is to be looked at), and
@@ -717,7 +725,7 @@ ports, `PhysMem` for physical memory, `Irq` for interrupts on and off,
 
 ```fid
 use serial with { Port };
-use vm with { PhysMem, Paging };
+use vm with { PhysMem, Paging, Irq };
 ```
 
 This needs a compiler with [compiler-patch/](compiler-patch/README.md)

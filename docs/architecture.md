@@ -387,6 +387,35 @@ the reserve would be left; every other allocation is the kernel's own and
 goes on. Until December 9, 2026, a program could take the last page, and
 the kernel's next one was refused with it.
 
+A program's limit is the count of pages given out (`vm_taken`), and `jobs`
+prints the pages free by the bitmaps and by that count, and a line when
+the two differ. On December 11, 2026, they did after the heap case in one
+of two whole runs: the count was 3072 pages, six pages of 2 MB, too high,
+and the heap program had gone on into the reserve. The bits of the pool
+and that count were each changed by a read, a change and a write, and the
+timer's switch of context (a thousand times a second) can fall between the
+read and the write while the shell's context gives an ended program's
+pages back; what the running program took meanwhile is written over.
+Made to happen at will in a private build (a switch forced into that
+window once), it gave just that: the count too high by what the program
+took in the slice it ran (ten pages of 2 MB), the bitmaps whole, the heap
+program on to 576 MB; with the switch forced before every one of the
+shell's give-backs and the change made as it is since that day, the two
+counts stayed equal. Since that day the five places that change the bits
+or the count (`vm_alloc_page`, `vm_free_page`, `vm_alloc_2m`,
+`vm_free_2m`, `vm_alloc_pages`) do so with interrupts off (`vm_lock`,
+`vm_resume`), for a few hundred instructions each, the zeroing outside; a
+run of pages is looked for from the first page that may be free, so that
+the looking is short. The suite refuses that line in every case. And the
+shell's wait for a key holds the kernel's lock (`user_lock`, user.fd)
+while it gives an ended program back, as every other caller of that code
+does: the pool is safe at the pool itself, and the rest of the give-back
+(the process's places in the table of capabilities) is not cut through
+either. Other state that the shell's context and a program's thread both
+change (the compiler's heap, the tables of the memory filesystem, what a
+command typed while a program runs beside the shell touches) has no such
+care yet.
+
 Why the pool takes nothing between 64 MB and 2 GB: the kernel reaches its
 memory at the address where it is, and a program's pages are mapped in the
 same tables, at the program's addresses (its heap from 64 MB, its `mmap`
@@ -883,7 +912,10 @@ in `fractal-vision.md`.
   stable when the whole regression has passed twice in a row on one and
   the same copy of it, with nothing changed in that copy between the two
   runs or since. One clean run says the tree passed once; a fault fixed
-  after a run leaves a tree that has not run yet. `freeze DIR` copies
+  after a run leaves a tree that has not run yet. And it means no more
+  than the cases look at: on December 11, 2026, after two clean runs, a
+  line of `jobs` that no case looked at told of a fault (the pool's
+  count, above). `freeze DIR` copies
   the tree outside the repository and says its digest; `run DIR 1` and
   `run DIR 2` run every case in that copy, keeping each run's logs;
   `verdict DIR` says `stable` only for two clean runs on an unchanged
