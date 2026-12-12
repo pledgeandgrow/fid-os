@@ -104,6 +104,7 @@ fn f_pages() -> i64 {
         FAT_SIZE_SCRATCH = state + 32;
         FAT_NAME_SCRATCH = state + 48;
         FAT_DUMMY_NAME = state + 80;
+        if fw_fat_page == 0 { fw_fat_page = vm_alloc_page(); }
     }
     if f_path == 0 {
         f_path = vm_alloc_page();
@@ -128,6 +129,7 @@ pub fn vfs_pages() -> i64 {
 pub fn fat32_init() -> i64 {
     p_mem_write8(FAT_INITIALIZED, 0);
     fat_free_hint = 2;
+    fw_fat_forget();
     if f_pages() != 0 { return -1; }
     if blk_mounted() < 0 { return -1; }
     if blk_mounted_read(0, FAT32_BUF) != 0 { return -1; }
@@ -1090,7 +1092,10 @@ pub fn fat32_writable() -> i64 {
 
 // Set the FAT entry for a cluster, in every copy of the FAT.
 // Returns 0, or -1 if the disk cannot be written. Replaces FAT32_BUF.
+// (A change of the FAT's outside the file writer: the sector of it the
+// writer keeps in memory, if any, is no longer the disk's.)
 pub fn fat32_write_fat(cluster: i64, value: i64) -> i64 {
+    fw_fat_forget();
     var reserved: i64 = p_mem_read32(FAT_RESERVED_SECTORS);
     var bps: i64 = p_mem_read32(FAT_BYTES_PER_SECTOR);
     var fat_offset: i64 = cluster * 4;
@@ -1115,11 +1120,29 @@ pub fn fat32_write_fat(cluster: i64, value: i64) -> i64 {
 // from its start for each)
 var fat_free_hint: i64 = 2;
 
-// The first cluster whose FAT entry is free (0), or -1. Replaces FAT32_BUF.
+// The first cluster that is not the volume's. A FAT is sized in whole
+// sectors, so it usually has entries past the last cluster whose sectors
+// the volume has room for. Nothing can be written to those (what is
+// mounted refuses their blocks), and once such a volume has been filled to
+// its end the clusters given back since are not used — the look for a free
+// one starts after the last one given and meets those entries first —
+// until the volume is mounted again. From what is mounted: the clusters
+// its blocks hold after the FAT.
+fn fat_cluster_limit() -> i64 {
+    var first_data: i64 = p_mem_read32(FAT_FIRST_DATA_SECTOR);
+    var spc: i64 = p_mem_read32(FAT_SECTORS_PER_CLUSTER);
+    var blocks: i64 = blk_mount_blocks();
+    if blocks <= first_data || spc < 1 { return 2; }
+    return 2 + (blocks - first_data) / spc;
+}
+
+// The first cluster whose FAT entry is free (0), or -1: one of the
+// volume's, from fat_free_hint on and then from the start. Replaces FAT32_BUF.
 pub fn fat32_find_free_cluster() -> i64 {
     var reserved: i64 = p_mem_read32(FAT_RESERVED_SECTORS);
     var bps: i64 = p_mem_read32(FAT_BYTES_PER_SECTOR);
     var spf: i64 = p_mem_read32(FAT_SECTORS_PER_FAT);
+    var limit: i64 = fat_cluster_limit();
     var tries: i64 = 0;
     while tries < 2 {
         var sector: i64 = reserved;
@@ -1134,7 +1157,7 @@ pub fn fat32_find_free_cluster() -> i64 {
             while i < bps {
                 if p_mem_read32(FAT32_BUF + i) == 0 {
                     var c: i64 = ((sector - reserved) * bps + i) / 4;
-                    if c >= 2 {
+                    if c >= 2 && c < limit {
                         fat_free_hint = c + 1;
                         return c;
                     }
@@ -1153,75 +1176,246 @@ pub fn fat32_find_free_cluster() -> i64 {
 }
 
 // ─── A file written as its data comes ─────────────────────────────────────
-// (filetool.fd: a copy of a file too big to hold at once) Cluster by
-// cluster into LM_FAT_WBUF, the chain made as it grows, the entry made at
-// the end with the size the file has then.
+// (filetool.fd: a copy of a file too big to hold at once, tlsclient.fd: a
+// page fetched) What is less than a cluster is held in LM_FAT_WBUF until
+// the cluster is full; whole clusters go straight from what came, in runs
+// of consecutive free clusters, so that one command of the disk writes many
+// sectors. The FAT is changed in one sector of memory at a time, written to
+// the disk when the sector is left and at the end of every call: nothing of
+// it stays in memory between two calls (a copy between two disks changes
+// the mount between them). The entry is made at the end with the size the
+// file has then.
 
 var fw_first: i64 = 0;         // the chain's first cluster (0: nothing yet)
 var fw_last: i64 = 0;          // its last
 var fw_len: i64 = 0;           // bytes taken
-var fw_hold: i64 = 0;          // bytes held in LM_FAT_WBUF for the cluster being filled
+var fw_hold: i64 = 0;          // bytes held in LM_FAT_WBUF for the last cluster
+var fw_run: i64 = 0;           // the run being written from what came: its first cluster not yet written
+var fw_run_left: i64 = 0;      // of it, clusters not yet written
+
+// The FAT's sector the writer changes in memory: a page of the pool (0:
+// none was had, and every entry is then written to the disk as it is
+// changed, as all of the FAT always was), the sector's number (-1: none),
+// and which of its 128 entries are changed
+var fw_fat_page: i64 = 0;
+var fw_fat_sec: i64 = -1;
+var fw_fat_from: i64 = 128;
+var fw_fat_to: i64 = -1;
+
+// n bytes from `from` to `to`, eight at a time
+fn fw_copy(from: i64, to: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i + 8 <= n {
+        p_mem_write64(to + i, p_mem_read64(from + i));
+        i = i + 8;
+    }
+    while i < n {
+        p_mem_write8(to + i, p_mem_read8(from + i));
+        i = i + 1;
+    }
+}
+
+// The FAT's sector kept in memory, written to the disk in every copy of the
+// FAT, the entries changed in it. 0, or -1
+fn fw_fat_flush() -> i64 {
+    if fw_fat_page == 0 || fw_fat_sec < 0 { return 0; }
+    if fw_fat_from <= fw_fat_to {
+        var num_fats: i64 = p_mem_read32(FAT_NUM_FATS);
+        var spf: i64 = p_mem_read32(FAT_SECTORS_PER_FAT);
+        var copy: i64 = 0;
+        while copy < num_fats {
+            var sector: i64 = fw_fat_sec + copy * spf;
+            if copy == 0 {
+                if blk_mounted_write(sector, fw_fat_page) != 0 { return -1; }
+            } else {
+                if blk_mounted_read(sector, FAT32_BUF) != 0 { return -1; }
+                var i: i64 = fw_fat_from;
+                while i <= fw_fat_to {
+                    p_mem_write32(FAT32_BUF + i * 4, p_mem_read32(fw_fat_page + i * 4));
+                    i = i + 1;
+                }
+                if blk_mounted_write(sector, FAT32_BUF) != 0 { return -1; }
+            }
+            copy = copy + 1;
+        }
+    }
+    fw_fat_from = 128;
+    fw_fat_to = -1;
+    return 0;
+}
+
+// The FAT's sector kept in memory forgotten: when the volume mounted is
+// another, or anything else changed the FAT (never while entries are
+// changed: the writer writes them at the end of each of its calls)
+fn fw_fat_forget() -> void {
+    fw_fat_sec = -1;
+    fw_fat_from = 128;
+    fw_fat_to = -1;
+}
+
+// An entry of the FAT changed for the writer: in the sector kept in memory
+// (when it is in another sector, the one kept is written and the other
+// read), or on the disk at once when there is no page to keep one. 0, or -1
+fn fw_fat_set(cluster: i64, value: i64) -> i64 {
+    if fw_fat_page == 0 { return fat32_write_fat(cluster, value); }
+    var sector: i64 = p_mem_read32(FAT_RESERVED_SECTORS) + cluster / 128;
+    if sector != fw_fat_sec {
+        if fw_fat_flush() != 0 { return -1; }
+        fw_fat_sec = -1;
+        if blk_mounted_read(sector, fw_fat_page) != 0 { return -1; }
+        fw_fat_sec = sector;
+    }
+    var at: i64 = cluster % 128;
+    p_mem_write32(fw_fat_page + at * 4, value & 0x0FFFFFFF);
+    if at < fw_fat_from { fw_fat_from = at; }
+    if at > fw_fat_to { fw_fat_to = at; }
+    return 0;
+}
+
+// A run of consecutive free clusters for what is to be written, `want`
+// clusters at most, from the first free one on, within the one sector of
+// the FAT it starts in: each of its clusters linked to the next, the last
+// with the end mark, and the chain's last cluster (if there is one) to the
+// run's first. The run is fw_run, with fw_run_left clusters to write. 0, or
+// -1 (the volume is full, or a read or a write failed)
+fn fw_alloc_run(want: i64) -> i64 {
+    if fw_fat_flush() != 0 { return -1; }
+    var c: i64 = fat32_find_free_cluster();
+    if c < 2 { return -1; }
+    if fw_fat_page != 0 {
+        // The sector just read into FAT32_BUF is the one the run starts in:
+        // it is taken from there, not read a second time
+        fw_fat_sec = p_mem_read32(FAT_RESERVED_SECTORS) + c / 128;
+        fw_copy(FAT32_BUF, fw_fat_page, 512);
+    }
+    var most: i64 = 128 - (c % 128);
+    if most > want { most = want; }
+    var rest: i64 = fat_cluster_limit() - c;
+    if most > rest { most = rest; }
+    var n: i64 = 0;
+    while n < most {
+        var entry: i64 = 0;
+        if fw_fat_page != 0 {
+            entry = p_mem_read32(fw_fat_page + ((c + n) % 128) * 4);
+        } else {
+            entry = fat32_read_fat(c + n);
+        }
+        if entry != 0 { break; }
+        n = n + 1;
+    }
+    var i: i64 = 0;
+    while i + 1 < n {
+        if fw_fat_set(c + i, c + i + 1) != 0 { return -1; }
+        i = i + 1;
+    }
+    if fw_fat_set(c + n - 1, 0x0FFFFFFF) != 0 { return -1; }
+    if fw_first == 0 {
+        fw_first = c;
+    } else {
+        if fw_fat_set(fw_last, c) != 0 { return -1; }
+    }
+    fw_last = c + n - 1;
+    fat_free_hint = c + n;
+    fw_run = c;
+    fw_run_left = n;
+    return 0;
+}
 
 pub fn fat_writer_begin() -> void {
     fw_first = 0;
     fw_last = 0;
     fw_len = 0;
     fw_hold = 0;
+    fw_run = 0;
+    fw_run_left = 0;
 }
 
-// More data, `len` bytes at `data`: 0, or -1 (the volume is full, or a
-// write failed; fat_writer_abort gives back what was taken)
-pub fn fat_writer_write(data: i64, len: i64) -> i64 {
-    var csize: i64 = fat_cluster_size();
+// `count` clusters from `cluster`, each as many sectors as a cluster holds,
+// from buf: one command of the disk for each 64 sectors (the most every
+// driver takes at once). 0, or -1
+fn fat_write_run(cluster: i64, count: i64, buf: i64) -> i64 {
+    var left: i64 = count * p_mem_read32(FAT_SECTORS_PER_CLUSTER);
+    var lba: i64 = fat32_cluster_to_sector(cluster);
     var at: i64 = 0;
-    while at < len {
-        if fw_hold == 0 {
-            var c: i64 = fat32_find_free_cluster();
-            if c < 2 { return -1; }
-            if fat32_write_fat(c, 0x0FFFFFFF) != 0 { return -1; }
-            if fw_last >= 2 {
-                if fat32_write_fat(fw_last, c) != 0 { return -1; }
-            }
-            if fw_first == 0 { fw_first = c; }
-            fw_last = c;
-        }
-        var take: i64 = csize - fw_hold;
-        if take > len - at { take = len - at; }
-        var i: i64 = 0;
-        while i < take {
-            p_mem_write8(LM_FAT_WBUF + fw_hold + i, p_mem_read8(data + at + i));
-            i = i + 1;
-        }
-        fw_hold = fw_hold + take;
-        fw_len = fw_len + take;
-        at = at + take;
-        if fw_hold == csize {
-            if fat_write_whole_cluster(fw_last, LM_FAT_WBUF) != 0 { return -1; }
-            fw_hold = 0;
-        }
+    while left > 0 {
+        var n: i64 = left;
+        if n > 64 { n = 64; }
+        if blk_mounted_write_many(lba, n, buf + at * 512) != n { return -1; }
+        lba = lba + n;
+        at = at + n;
+        left = left - n;
     }
     return 0;
 }
 
+// More data, `len` bytes at `data`: 0, or -1 (the volume is full, or a read
+// or a write failed; fat_writer_abort gives back what was taken)
+pub fn fat_writer_write(data: i64, len: i64) -> i64 {
+    var csize: i64 = fat_cluster_size();
+    var at: i64 = 0;
+    while at < len {
+        // The cluster in the buffer is filled first
+        if fw_hold > 0 {
+            var take: i64 = csize - fw_hold;
+            if take > len - at { take = len - at; }
+            fw_copy(data + at, LM_FAT_WBUF + fw_hold, take);
+            fw_hold = fw_hold + take;
+            fw_len = fw_len + take;
+            at = at + take;
+            if fw_hold == csize {
+                if fat_write_whole_cluster(fw_last, LM_FAT_WBUF) != 0 { return -1; }
+                fw_hold = 0;
+            }
+        }
+        // Whole clusters. From what came straight when that is the kernel's
+        // own memory below 2 GB (one run for a disk too); otherwise through
+        // the buffer, as much of it as is whole clusters, in one command
+        var unit: i64 = 4096 / csize;
+        if data < 0x80000000 { unit = (len - at) / csize; }
+        while fw_hold == 0 && (len - at) >= csize {
+            if fw_run_left == 0 {
+                if fw_alloc_run((len - at) / csize) != 0 { return -1; }
+            }
+            var n: i64 = fw_run_left;
+            if n > (len - at) / csize { n = (len - at) / csize; }
+            if n > unit { n = unit; }
+            if data >= 0x80000000 {
+                fw_copy(data + at, LM_FAT_WBUF, n * csize);
+                if fat_write_run(fw_run, n, LM_FAT_WBUF) != 0 { return -1; }
+            } else {
+                if fat_write_run(fw_run, n, data + at) != 0 { return -1; }
+            }
+            fw_len = fw_len + n * csize;
+            at = at + n * csize;
+            fw_run = fw_run + n;
+            fw_run_left = fw_run_left - n;
+        }
+        // What is left is less than a cluster: into the buffer, with a
+        // cluster of its own (written when it is full, or at the end)
+        if fw_hold == 0 && at < len {
+            if fw_alloc_run(1) != 0 { return -1; }
+            fw_run_left = 0;
+            fw_copy(data + at, LM_FAT_WBUF, len - at);
+            fw_hold = len - at;
+            fw_len = fw_len + len - at;
+            at = len;
+        }
+    }
+    return fw_fat_flush();
+}
+
 // Give back the clusters of a file whose writing failed
 pub fn fat_writer_abort() -> void {
+    fw_fat_flush();
     if fw_first >= 2 { fat_free_chain(fw_first); }
     fat_writer_begin();
 }
 
-// The file's entry, with the chain as it is: 0; -1; -2 the volume is
-// read-only; -3 the name is not one a file can have (the file must not be
-// there already)
-pub fn fat_writer_end(name_addr: i64, name_len: i64) -> i64 {
-    if p_mem_read8(FAT_INITIALIZED) != 1 { return -1; }
-    if fat32_writable() != 1 { return -2; }
-    if perm_write_ok(name_addr, name_len) == 0 { return -4; }
-    var dir: i64 = fat_dir_of(name_addr, name_len);
-    if dir < 2 { return -1; }
-    if fat_name_valid(f_last, f_last_len) == 0 { return -3; }
-    fat_dir_find(dir, f_last, f_last_len);
-    if f_e_off >= 0 { return -1; }
-    // A last cluster partly filled: the rest of it blank
+// The file's data as it stands made whole: the FAT's sector kept in memory
+// written, a last cluster partly filled completed (the rest of it blank)
+// and written. 0, or -1
+fn fat_writer_data_end() -> i64 {
+    if fw_fat_flush() != 0 { return -1; }
     if fw_hold > 0 {
         var csize: i64 = fat_cluster_size();
         var i: i64 = fw_hold;
@@ -1232,6 +1426,22 @@ pub fn fat_writer_end(name_addr: i64, name_len: i64) -> i64 {
         if fat_write_whole_cluster(fw_last, LM_FAT_WBUF) != 0 { return -1; }
         fw_hold = 0;
     }
+    return 0;
+}
+
+// The file's entry, with the chain as it is: 0; -1; -2 the volume is
+// read-only; -3 the name is not one a file can have (the file must not be
+// there already); -4 the one asking may not write there
+pub fn fat_writer_end(name_addr: i64, name_len: i64) -> i64 {
+    if p_mem_read8(FAT_INITIALIZED) != 1 { return -1; }
+    if fat32_writable() != 1 { return -2; }
+    if perm_write_ok(name_addr, name_len) == 0 { return -4; }
+    var dir: i64 = fat_dir_of(name_addr, name_len);
+    if dir < 2 { return -1; }
+    if fat_name_valid(f_last, f_last_len) == 0 { return -3; }
+    fat_dir_find(dir, f_last, f_last_len);
+    if f_e_off >= 0 { return -1; }
+    if fat_writer_data_end() != 0 { return -1; }
     return fat_dir_add(dir, 0x20, fw_first, fw_len);
 }
 
@@ -1285,36 +1495,11 @@ fn fat_free_chain(first: i64) -> void {
     }
 }
 
-// A file's new contents: a chain of clusters holding the data, the rest
-// of the last cluster blank. Returns the first cluster (0 for nothing),
-// or -1. Replaces FAT32_BUF.
-fn fat_write_data(data_addr: i64, data_len: i64) -> i64 {
-    if data_len < 1 { return 0; }
-    var cluster_size: i64 = fat_cluster_size();
-    var n: i64 = (data_len + cluster_size - 1) / cluster_size;
-    var first: i64 = fat_alloc_chain(n);
-    if first < 0 { return -1; }
-    var c: i64 = first;
-    var at: i64 = 0;
-    while at < data_len {
-        var i: i64 = 0;
-        while i < cluster_size {
-            var b: i64 = 0;
-            if at + i < data_len { b = p_mem_read8(data_addr + at + i); }
-            p_mem_write8(FAT32_BUF + i, b);
-            i = i + 1;
-        }
-        if fat_write_whole_cluster(c, FAT32_BUF) != 0 { return -1; }
-        at = at + cluster_size;
-        c = fat32_read_fat(c);
-    }
-    return first;
-}
-
 // Create a file at a path with up to 16 MB of data (none: an empty file).
 // There must be none of that name. Returns 0, or -1; -2 if the volume is
-// mounted read-only; -3 if the name is not one a file can have. Replaces
-// FAT32_BUF.
+// mounted read-only; -3 if the name is not one a file can have. The data
+// goes as a file written as its data comes does (fat_writer_write: in runs
+// of clusters, the FAT changed a sector at a time). Replaces FAT32_BUF.
 pub fn fat32_create_file(name_addr: i64, name_len: i64, data_addr: i64, data_len: i64) -> i64 {
     if p_mem_read8(FAT_INITIALIZED) != 1 { return -1; }
     if fat32_writable() != 1 { return -2; }
@@ -1324,9 +1509,12 @@ pub fn fat32_create_file(name_addr: i64, name_len: i64, data_addr: i64, data_len
     if fat_name_valid(f_last, f_last_len) == 0 { return -3; }
     fat_dir_find(dir, f_last, f_last_len);
     if f_e_off >= 0 { return -1; }
-    var first: i64 = fat_write_data(data_addr, data_len);
-    if first < 0 { return -1; }
-    return fat_dir_add(dir, 0x20, first, data_len);
+    fat_writer_begin();
+    if fat_writer_write(data_addr, data_len) != 0 { fat_writer_abort(); return -1; }
+    if fat_writer_data_end() != 0 { fat_writer_abort(); return -1; }
+    var r: i64 = fat_dir_add(dir, 0x20, fw_first, fw_len);
+    if r != 0 { fat_writer_abort(); }
+    return r;
 }
 
 // Mark the remembered entry deleted, and with it the parts of a long name

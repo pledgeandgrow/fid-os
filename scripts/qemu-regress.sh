@@ -117,12 +117,21 @@ has:CR3: 0x70000
 EOF
 }
 
+# The fuzzer beside the shell must have ended before the emulator is closed.
+# After `spawn` the typer waits for the prompt only while the log does not
+# end with it. When the fuzzer's first line follows the prompt (as a rule)
+# it waits until the fuzzer has ended; when the first line comes before the
+# prompt (once in so many boots: December 12, 2026, the second whole run of
+# the copy with the quicker writer) it types on, and after `run 9` the
+# prompt is the last thing with the fuzzer at a third of its 50000 calls
+# (they take 4 to 5 seconds). The last line gives it 15 seconds more.
 fuzz_cmds() { cat <<'EOF'
 run 13
 spawn 13
 jobs
 run 4
 run 9
+@sleep 15
 EOF
 }
 fuzz_want() { cat <<'EOF'
@@ -1364,7 +1373,15 @@ EOF
 # goes on, the machine is stopped from the monitor and closed paused:
 # nothing of the kernel runs after that, as after a power cut, and no volume
 # is put away. (What the emulator itself held back for the disk it writes
-# when it closes: the cut is the kernel's, not the disk's.) The image goes
+# when it closes: the cut is the kernel's, not the disk's.) The copy
+# prints a dot for each 512 KB it writes, 2.4 seconds apart since December
+# 12, 2026 (13 before): its log is never still for long while the writing
+# goes on (about 16 seconds; in 100 before), and the typer, which waits for
+# stillness after a command that never returns, would wait until the
+# writing is over and the reading back begun — the copy whole, nothing
+# half-written to look at. So the case gives the typer half a second of
+# stillness for its waits (SETTLE), and the cut comes 8 seconds after the
+# copy began: in its fourth stage of eight. The image goes
 # back as the guest left it, and scripts/tests/fatcut.py looks at it: the
 # copy must have been under way (COPY.BIN not there yet, or shorter than
 # BIG.BIN). The second boot mounts what was left, reads it and writes to it,
@@ -1379,6 +1396,9 @@ cut_volume() {
 }
 
 cutwrite_prep() {
+  # (A second cutwrite in this directory starts from a new volume: cutboot
+  # has put the volume as its boot left it in cutdisk.img's place)
+  [ -f "$WORK/cutwrite/cutdisk.img" ] && rm -f "$WORK/cutdisk.img"
   [ -f "$WORK/cutdisk.img" ] && return 0
   disk_prep || return 1
   # 4 MB made of the SHA-256 of the numbers 0 to 131071: the same every time
@@ -1391,7 +1411,7 @@ cutwrite_cmds() { cat <<'EOF'
 mount ata0 0 rw
 ls
 ~copy BIG.BIN COPY.BIN
-@sleep 15
+@sleep 8
 @stop
 @info status
 EOF
@@ -1440,6 +1460,50 @@ EOF
 }
 cutboot_after() {
   cut_volume "$WORK/cutboot/cutdisk.img" BIG.BIN "$CUT_SHA" COPY.BIN
+}
+
+# ─── A volume filled to its end ───────────────────────────────────────────
+# The volume (scripts/mkfull.py) has 2248 clusters free, all at its end; its
+# FAT has entries past the last cluster of the volume, as a FAT sized in
+# whole sectors does. A copy of 1 MB takes 2048 of them; the next does not
+# fit: it is refused, having taken the last 200, which it gives back; a small
+# file (200 clusters) is then written into the room it left — which the
+# kernel finds only by looking from the start of the FAT again, its look for
+# a free cluster starting after the last one given, where it now stands past
+# the last cluster of the volume. (Until December 12, 2026 the entries past
+# the last cluster were taken for free ones: the small file was refused.)
+# Then the first copy is removed and another written in its place. The image
+# goes back as the guest left it, and scripts/tests/fatfull.py looks at it.
+fatfull_prep() {
+  [ -f "$WORK/fulldisk.img" ] && return 0
+  "$PY" -I -B scripts/mkfull.py "$WORK/fulldisk.img" > "$WORK/fulldisk.log" 2>&1 || { tail -3 "$WORK/fulldisk.log"; return 1; }
+}
+fatfull_args() { echo "-drive file=fulldisk.img,format=raw,if=ide"; }
+fatfull_keep() { :; }
+fatfull_cmds() { cat <<'EOF'
+mount ata0 0 rw
+cp A.BIN LAST.BIN
+cp A.BIN OVER.BIN
+cp S.BIN H.BIN
+rm LAST.BIN
+cp A.BIN AGAIN.BIN
+sha256 H.BIN
+sha256 AGAIN.BIN
+ls
+EOF
+}
+fatfull_want() { cat <<EOF
+has:Mounted: partition 0 of ata0, FAT32, writable
+has:cp: copied 1048576 B
+has:cp: write failed
+has:cp: copied 102400 B
+has:$(sed -n '2p' "$WORK/fulldisk.img.sha")  H.BIN
+has:$(sed -n '1p' "$WORK/fulldisk.img.sha")  AGAIN.BIN
+nore:panic
+EOF
+}
+fatfull_after() {
+  found=$("$PY" -I -B scripts/tests/fatfull.py "$WORK/fatfull/fulldisk.img" "$WORK/fulldisk.img.sha") || { printf '%s\n' "$found"; return 1; }
 }
 
 # ─── A soak: the same things many times, and the memory as it was ─────────
@@ -1506,7 +1570,7 @@ soak_after() {
   return 0
 }
 
-CASES=(core fuzz files smap netclients netservers rtl8139 ipv6 keys socks bigheap bigheapram bigheap5g usb hub ext4 sata slowdisk power reset sleep uefi devload tools ntfs exfat rescue startup vault jpeg wav users tls apps cutwrite cutboot soak)
+CASES=(core fuzz files smap netclients netservers rtl8139 ipv6 keys socks bigheap bigheapram bigheap5g usb hub ext4 sata slowdisk power reset sleep uefi devload tools ntfs exfat rescue startup vault jpeg wav users tls apps cutwrite cutboot fatfull soak)
 [ "${1:-}" = "-l" ] && { printf '%s\n' "${CASES[@]}"; exit 0; }
 if [ $# -gt 0 ]; then CASES=("$@"); fi
 
@@ -1570,7 +1634,7 @@ for c in "${CASES[@]}"; do
   [ -f "$WORK/ext4disk.img" ] && cp "$WORK/ext4disk.img" "$WORK/$c/"
   [ -f "$WORK/ext4inline.img" ] && cp "$WORK/ext4inline.img" "$WORK/$c/"
   # (the images of the other cases, each made by its own case's prep)
-  for img in ntfs exfat rescue startup vault jpeg wav users usrdst tlsdisk featdisk cutdisk; do
+  for img in ntfs exfat rescue startup vault jpeg wav users usrdst tlsdisk featdisk cutdisk fulldisk; do
     [ -f "$WORK/$img.img" ] && cp "$WORK/$img.img" "$WORK/$c/"
   done
   if [ -d "$WORK/usb" ]; then mkdir -p "$WORK/$c/usb"; cp "$WORK/usb/fides-os-usb.img" "$WORK/$c/usb/"; fi
@@ -1584,14 +1648,19 @@ for c in "${CASES[@]}"; do
     netclients) total=170 ;; netservers) total=180 ;; rtl8139) total=170 ;; ipv6) total=220 ;; keys) total=100 ;; socks) total=170 ;; bigheap) total=90 ;; bigheapram) total=200 ;; bigheap5g) total=290 ;; usb|hub) total=140 ;; ext4) total=330 ;; sata) total=100 ;;
     slowdisk) total=200 ;;
     tools) total=200 ;; ntfs) total=220 ;; exfat) total=160 ;; rescue) total=260 ;; startup) total=170 ;; vault) total=340 ;; jpeg) total=260 ;; wav) total=200 ;; users) total=240 ;; tls) total=220 ;; apps) total=360 ;;
-    power|reset) total=70 ;; uefi|devload) total=240 ;; cutwrite|cutboot) total=150 ;; soak) total=200 ;; *) total=180 ;;
+    power|reset) total=70 ;; uefi|devload) total=240 ;; cutwrite|cutboot) total=150 ;; fatfull) total=200 ;; soak) total=200 ;; *) total=180 ;;
   esac
   # shellcheck disable=SC2086
+  # How still the log must be for the typer (scripts/qemu-try.sh's SETTLE):
+  # cutwrite's copy prints a dot every 2.4 seconds, and the typer must not
+  # wait for the writing to be over
+  settle=15
+  [ "$c" = cutwrite ] && settle=2
   # What the guest leaves in its images goes back only where a case keeps it
   keep=0
   type "${c}"_keep > /dev/null 2>&1 && keep=1
   # shellcheck disable=SC2086
-  WORK="$WORK/$c" BOOT="$BOOT" TOTAL=$total UEFI=$uefi NETLAB=$lab WRITEBACK=$keep ARGS="$args" bash scripts/qemu-try.sh "${cmds[@]}" > "$WORK/$c.run.log" 2>&1
+  WORK="$WORK/$c" BOOT="$BOOT" TOTAL=$total UEFI=$uefi NETLAB=$lab WRITEBACK=$keep SETTLE=$settle ARGS="$args" bash scripts/qemu-try.sh "${cmds[@]}" > "$WORK/$c.run.log" 2>&1
   mv "$WORK/$c/try.serial.log" "$log" 2>/dev/null
   mv "$WORK/$c/try.serial.log.qemu" "$log.qemu" 2>/dev/null
   # "" when the case passes. A case passes when its log passes and its hook

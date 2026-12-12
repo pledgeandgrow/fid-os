@@ -610,8 +610,22 @@ mapped passed a range check; `legacy_range_ok` now walks the tables).
   matched by their short form (8.3, any case) and their long form where a
   file has one (a file made here gets a short name only). A file too
   large to hold is written through `fat_writer_begin`, `fat_writer_write`
-  and `fat_writer_end` as its data comes (`filetool.fd`, `vault.fd`). The volume's boot sector must be the first block of what
-  is mounted, with 512-byte sectors and 1 to 8 sectors per cluster;
+  and `fat_writer_end` as its data comes (`filetool.fd`, `vault.fd`,
+  `tlsclient.fd`): in runs of consecutive free clusters, whole clusters
+  straight from what came — 64 sectors to a disk command — when that is
+  the kernel's own memory below 2 GB, and through a 4 KB buffer otherwise
+  (a disk command takes one address); less than a cluster is held until
+  more comes. The FAT is changed one sector at a time in a page of the
+  pool and written to every copy of it at the end of each call, and the
+  entry is made at the end. A file made from memory whole
+  (`fat32_create_file`: `cp`, what the commands save) is written the same
+  way. A free cluster is looked for among the volume's clusters only
+  (`fat_cluster_limit`): a FAT is sized in whole sectors and has entries
+  past the last cluster the volume has room for, which were taken for
+  free ones — so a volume filled to its end left the clusters given back
+  unused until it was mounted again (the case `fatfull`). The volume's
+  boot sector must be the first block of what is mounted, with 512-byte
+  sectors and 1 to 8 sectors per cluster;
   `fat32_init` refuses anything else. Everything goes through one cluster
   buffer, so any read replaces what it holds. A file marked read-only on
   the disk is left alone, and nothing is written on a volume mounted
@@ -816,7 +830,10 @@ mapped passed a range check; `legacy_range_ok` now walks the tables).
 
 - `tlsclient.fd`: TLS 1.3 as a client (RFC 8446), one stream of
   `tcpstream.fd` under it. X25519 (`curve.fd`) and two suites,
-  ChaCha20-Poly1305 (`crypt.fd`) and AES-128-GCM (`aesgcm.fd`); HKDF over
+  ChaCha20-Poly1305 (`crypt.fd`) and AES-128-GCM (`aesgcm.fd`: AES's
+  block in four 32-bit words over the S-box, GHASH a nibble at a time
+  with one shift of two words, the round keys and the hash table made
+  once for a key); HKDF over
   SHA-256 with the labels of the RFC; the server's certificates
   (`x509.fd`) checked from its own up to one whose issuer is named in
   `ROOTS.PEM` on the boot volume, each within its time, the first holding
@@ -826,7 +843,8 @@ mapped passed a range check; `legacy_range_ok` now walks the tables).
   chunks, or up to the end of the stream; a redirection to another place,
   on the same server or another TLS one, is followed (four times at most).
   `fetch https://host[:port]/path [file]` writes the file on the volume
-  mounted, which must be mounted `rw`; `fetchv` prints what the handshake
+  mounted, which must be mounted `rw`, its body given to the file writer
+  a whole record at a time; `fetchv` prints what the handshake
   derived, to compare with a server's key log. `tls test` runs every part
   against `tlsvec.fd` (made by `scripts/tests/tls_vectors.py` from the
   RFCs' and NIST's answers; RSA's confirmed by OpenSSL), and the servers of
@@ -909,7 +927,7 @@ in `fractal-vision.md`.
   `shell` under QEMU and checks COM1; `shell-input` types at the shell,
   `shell-user` runs three ring-3 programs there, `shell-spawn` one beside
   it. The compiler repository runs the same script as its own test.
-- `scripts/qemu-regress.sh`: the regression, thirty-seven cases, each one boot
+- `scripts/qemu-regress.sh`: the regression, thirty-eight cases, each one boot
   in QEMU with its own devices (a FAT32 disk or an ext4 one; a network
   card, with the local test servers or with ports forwarded to the host;
   a USB controller with and without a hub; `-cpu max` for SMEP and SMAP;
@@ -918,8 +936,9 @@ in `fractal-vision.md`.
   serial log must hold what the case says (`has:`, `line:`, `nore:`,
   `qemu:`); a failing case lists every check it failed. `fuzz` runs the
   fuzzer in both memory layouts, `smap` the file, mail and SMS calls with
-  SMAP on, S3 sleep woken from the monitor, a soak of half an hour. About
-  an hour and a quarter for all thirty-seven on an idle machine (the
+  SMAP on, S3 sleep woken from the monitor, a volume filled to its end and
+  written into (`fatfull`), a soak of half an hour. About an hour and a
+  quarter for all thirty-eight on an idle machine (the
   emulator's serial port is the limit), more on a busy one; `-l` lists
   the cases, and names run only those.
 - `scripts/stable-check.sh`: what *stable* means, as a script. A tree is
@@ -946,6 +965,16 @@ in `fractal-vision.md`.
   a client of `udpecho` and `serve` through the ports QEMU forwards).
 - `python scripts/layout-check.py`: the memory map's regions do not
   overlap.
+- `python -B scripts/tests/aestwin.py` and `python -B
+  scripts/tests/fattwin.py`: the Python twins of `kernel/aesgcm.fd` and of
+  the FAT32 writer, written before the kernel was tried in QEMU (December
+  12, 2026). The first checks the cipher as it was against the answers of
+  FIPS 197 and of the GCM specification, then the cipher as it is against
+  the cipher as it was on random blocks and keys; the second runs the
+  writer as it is and as it was over a simulated disk and reads what each
+  left by a reader of its own (64 scenarios, a write ended half-way, a
+  volume too small, a disk that refuses a write, a volume filled to its
+  end).
 
 What was run on November 28 and 29, 2026, all in QEMU 8.2.2: the commands
 of the tables on both boot paths (the direct one and the USB stick under
