@@ -1587,6 +1587,55 @@ pub fn tcp_checksum(src_ip: i64, dst_ip: i64, pkt: i64, len: i64) -> i64 {
     return (~sum) & 0xFFFF;
 }
 
+// Interrupts off; the flags, for tcp_resume (the pool's changes are made
+// under the same care, kernel/vm.fd)
+fn tcp_lock() -> i64 {
+    var f: i64 = 0;
+    unsafe { f = asm!("pushfq; pop rax", out("rax") f); }
+    p_cli();
+    return f;
+}
+
+// The flags back: interrupts on again only if they were
+fn tcp_resume(f: i64) -> void {
+    if (f & 0x200) != 0 { p_sti(); }
+}
+
+// The room a socket's receive buffer has, as told to the other side: what
+// the buffer (TCP_RECV_BUF_SIZE) can still take. Until December 11, 2026
+// every segment said 65535 whatever the kernel held; the buffer kept one
+// segment and refused the next, and the other side waited on its
+// retransmission timer for each: 12 to 15 KB a second in the emulator, for
+// a bulk transfer. A socket that is not found (a reset to a port nobody
+// has) says the buffer's size.
+fn tcp_window_of(src_port: i64) -> i64 {
+    var i: i64 = 0;
+    while i < TCP_SOCKET_MAX {
+        var base: i64 = TCP_SOCKET_TABLE + i * TCP_SOCKET_SIZE;
+        if p_mem_read32(base) == 1 {
+            if p_mem_read32(base + 4) == src_port {
+                return TCP_RECV_BUF_SIZE - p_mem_read32(base + 32);
+            }
+        }
+        i = i + 1;
+    }
+    return TCP_RECV_BUF_SIZE;
+}
+
+// An acknowledgement with nothing else in it, saying the room the socket's
+// buffer has now: for a reader that has moved what it held (tcpstream.fd).
+// The other side sends no more than the window allows, and would wait for
+// its next probe of a shut window (seconds) if the room were not said.
+// Returns 0, or -1: no such socket, or its connection is not open.
+pub fn tcp_window_update(sid: i64) -> i64 {
+    if sid < 0 || sid >= TCP_SOCKET_MAX { return -1; }
+    var base: i64 = TCP_SOCKET_TABLE + sid * TCP_SOCKET_SIZE;
+    if p_mem_read32(base) != 1 { return -1; }
+    if p_mem_read32(base + 16) != TCP_ESTABLISHED { return -1; }
+    tcp_send_checked(p_mem_read32(base + 8), p_mem_read32(base + 4), p_mem_read32(base + 12), p_mem_read32(base + 20), p_mem_read32(base + 24), TCP_ACK, 0, 0);
+    return 0;
+}
+
 // Send a TCP packet with proper checksum
 pub fn tcp_send_checked(dst_ip: i64, src_port: i64, dst_port: i64, seq: i64, ack: i64, flags: i64, data: i64, data_len: i64) -> i64 {
     var pkt: i64 = PKT_BUF;
@@ -1604,8 +1653,9 @@ pub fn tcp_send_checked(dst_ip: i64, src_port: i64, dst_port: i64, seq: i64, ack
     p_mem_write8(pkt + 11, ack & 0xFF);
     p_mem_write8(pkt + 12, 0x50);  // data offset = 5 (20 bytes)
     p_mem_write8(pkt + 13, flags);
-    p_mem_write8(pkt + 14, 0xFF);  // window size
-    p_mem_write8(pkt + 15, 0xFF);
+    var win: i64 = tcp_window_of(src_port);
+    p_mem_write8(pkt + 14, (win >> 8) & 0xFF);  // window size: the room the socket's buffer has
+    p_mem_write8(pkt + 15, win & 0xFF);
     p_mem_write8(pkt + 16, 0);    // checksum (fill later)
     p_mem_write8(pkt + 17, 0);
     p_mem_write8(pkt + 18, 0);    // urgent pointer
@@ -1814,24 +1864,52 @@ pub fn tcp_handle(buf: i64, len: i64, src_ip: i64) -> i64 {
                             // the card lost on the way and the other side sent
                             // again comes after what followed it, and so does
                             // a repeat of one taken; neither is kept, and the
-                            // acknowledgement they wait for is sent back. Nor
-                            // is one taken while the one before it is still
-                            // unread (the buffer holds one): it comes again.
-                            if seq != p_mem_read32(base + 24) || p_mem_read8(TCP_RECV_FLAG) == 1 {
+                            // acknowledgement they wait for is sent back.
+                            // Interrupts off from the look at what is next in
+                            // order until the socket's numbers are written.
+                            // This runs in the shell's poll, where the timer's
+                            // switch may cut it off anywhere, while a program
+                            // beside the shell moves what the buffer holds
+                            // under the kernel's lock (user.fd), which the
+                            // shell's poll does not hold: a segment put half
+                            // behind another would be lost, or taken twice.
+                            // The copy goes eight bytes at a time, so this is
+                            // a few thousand instructions for a full segment
+                            // (the pool's five changes are made under the same
+                            // care, kernel/vm.fd). The acknowledgement goes out
+                            // after it.
+                            var tflags: i64 = tcp_lock();
+                            if seq != p_mem_read32(base + 24) {
+                                tcp_resume(tflags);
                                 tcp_send_checked(remote_ip, local_port, remote_port, p_mem_read32(base + 20), p_mem_read32(base + 24), TCP_ACK, 0, 0);
                                 return 0;
                             }
-                            // Store received data in the socket's recv buffer
+                            // Store received data in the socket's recv buffer,
+                            // behind what it holds. Only what the buffer has
+                            // room for (the window the kernel gave): a longer
+                            // segment is cut, and the rest comes again. With no
+                            // room at all, the segment waits for the reader.
+                            var held: i64 = p_mem_read32(base + 32);
                             var recv_buf: i64 = p_mem_read32(base + 28);
                             var copy_len: i64 = data_len;
-                            if copy_len > TCP_RECV_BUF_SIZE { copy_len = TCP_RECV_BUF_SIZE; }
+                            if copy_len > TCP_RECV_BUF_SIZE - held { copy_len = TCP_RECV_BUF_SIZE - held; }
+                            if copy_len == 0 {
+                                tcp_resume(tflags);
+                                tcp_send_checked(remote_ip, local_port, remote_port, p_mem_read32(base + 20), p_mem_read32(base + 24), TCP_ACK, 0, 0);
+                                return 0;
+                            }
                             var j: i64 = 0;
+                            while j + 8 <= copy_len {
+                                p_mem_write64(recv_buf + held + j, p_mem_read64(data_addr + j));
+                                j = j + 8;
+                            }
                             while j < copy_len {
-                                p_mem_write8(recv_buf + j, p_mem_read8(data_addr + j));
+                                p_mem_write8(recv_buf + held + j, p_mem_read8(data_addr + j));
                                 j = j + 1;
                             }
-                            p_mem_write32(base + 32, copy_len);
+                            p_mem_write32(base + 32, held + copy_len);
                             p_mem_write8(TCP_RECV_FLAG, 1);
+                            tcp_resume(tflags);
                             // Send ACK, and our FIN with it when theirs rides
                             // along: the connection is over on both sides
                             // then (the data is taken first). Only what the
@@ -1856,6 +1934,17 @@ pub fn tcp_handle(buf: i64, len: i64, src_ip: i64) -> i64 {
                         }
                         // Handle FIN
                         if (flags & TCP_FIN) != 0 {
+                            // The end comes after all the data. One that
+                            // is not the next in order is not taken: a
+                            // segment before it is still on its way (lost
+                            // on the way, or refused until the reader made
+                            // room), and taking the end would tell the
+                            // other side that all was delivered. It is
+                            // answered, and comes again.
+                            if seq != p_mem_read32(base + 24) {
+                                tcp_send_checked(remote_ip, local_port, remote_port, p_mem_read32(base + 20), p_mem_read32(base + 24), TCP_ACK, 0, 0);
+                                return 0;
+                            }
                             p_mem_write32(base + 24, seq + 1);
                             tcp_send_checked(remote_ip, local_port, remote_port, p_mem_read32(base + 20), p_mem_read32(base + 24), TCP_ACK | TCP_FIN, 0, 0);
                             p_mem_write32(base + 16, TCP_CLOSED);

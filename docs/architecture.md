@@ -765,8 +765,22 @@ mapped passed a range check; `legacy_range_ok` now walks the tables).
   which wakes whoever waits: the stack itself is not run from the interrupt,
   the frame is taken by the next poll. The card's receive ring holds sixteen
   frames, so a long burst loses some: the stack takes a segment only when it
-  is the next in sequence (and none while the previous is unread) and
-  acknowledges what it has, and the other side sends the rest again. ARP with a 16-entry cache (`net_resolve` asks for
+  is the next in sequence and the socket's buffer has room for it, and
+  acknowledges what it has, and the other side sends the rest again. The
+  window it gives is that room (4 KB less what the buffer holds, several
+  segments, until the reader moves it on), said again whenever the buffer
+  is empty. Until December 11, 2026 it said 65535 whatever it held, the
+  buffer kept one segment and refused a second, so the other side waited
+  on its retransmission timer for each: 12 to 15 KB a second in the
+  emulator, for a bulk transfer. A segment is put into the buffer with
+  interrupts off (a few thousand instructions, the copy eight bytes at
+  a time): it happens in the shell's poll, where the timer's switch may
+  cut it off, while a program beside the shell moves the buffer under the
+  kernel's lock. `net.fd` has `Irq` for that. The other side's end of the
+  stream is taken only when it is the next in order: until that day it
+  was taken whatever came before it, so a segment refused or lost just
+  before it made a short stream that both sides believed whole.
+  ARP with a 16-entry cache (`net_resolve` asks for
   two and a half seconds, the request again every tenth of one: the
   emulator's card holds back what it receives for a second after it is
   started; who asks is remembered too). IPv4, ICMP echo (`ping <address>`,
