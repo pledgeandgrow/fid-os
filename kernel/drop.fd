@@ -1,0 +1,777 @@
+// kernel/drop.fd — a secure drop: a file from one machine to another on
+// the local network, hidden and signed from end to end, with four words
+// to tell that nobody is in between
+//
+//   drop receive [seconds]      wait for a file (at most ten minutes, or the
+//                              5 to 600 seconds said; Esc ends the wait). What
+//                              comes is written on the volume mounted, as the
+//                              file it was there (a plain name of one file);
+//                              a file of that name must not be here already
+//   drop send FILE [ADDRESS]   send FILE to the machine at ADDRESS; without
+//                              an address, to a machine that waits, asked
+//                              for on the local network
+//
+// How it goes. Each side makes a key of a moment (X25519); the key of the
+// exchange is made of both public keys and of what the two secrets share,
+// and four words are made of both public keys: each machine shows them,
+// and the one who receives says whether they are the same (a machine in
+// between would have two keys and two sets of words). Nothing is sent until
+// then. Every record is sealed with ChaCha20-Poly1305 under the key of the
+// exchange, with its number and length signed too; the last record holds
+// the digest of the whole file, and it is checked before the file is kept.
+//
+// The words are four bytes of a digest, each as a word of a list of 256 of
+// this system's own (not the PGP word list, which was not at hand): 32
+// bits, which shows a machine in between, and is no password. Until the
+// evening of December 11, 2026 they were three (24 bits). The side that
+// receives chooses its key after the other's is known, so a machine in
+// between that learns the words on one side first could try keys until the
+// other side is shown the same words, inside the ten seconds the one who
+// sends waits for an answer: sixteen million keys is a few seconds' work
+// for a fast machine, and four billion is not to be done in them.
+//
+// In the ledger: the connection of the one who sends (tcpstream.fd).
+//
+// Run in QEMU on December 12, 2026 (written December 11), in both directions
+// against a receiver and a sender written in Node: files of 2554 bytes and of
+// 80509 bytes (21 records) sent, to an address given and after the ask on the
+// network, and found identical on the other side; one refused by the receiver
+// before anything went; received and kept, refused by the other side, refused
+// here, and two names that were not a plain name refused. Never between two
+// machines of this system, nor on hardware.
+
+module drop;
+
+use layout;
+use console;
+use vm;
+use fs;
+use vfs;
+use crypt;
+use curve;
+use net;
+use tcpstream;
+use isr;
+use keyboard;
+
+const DR_PORT: i64 = 8471;
+const DR_CHUNK: i64 = 4096;
+const DR_PAGES: i64 = 8;
+
+const DR_PRIV: i64 = 0;             // 32: this side's secret of a moment
+const DR_PUB: i64 = 32;             // 32: its public key
+const DR_BASE: i64 = 64;            // 32: the curve's base point (9)
+const DR_OTHER: i64 = 96;           // 32: the other side's public key
+const DR_SHARED: i64 = 128;         // 32: what the two secrets share
+const DR_KEY: i64 = 160;            // 32: the key of the exchange
+const DR_SAS: i64 = 192;            // 32: the digest the words are made of
+const DR_NONCE: i64 = 224;          // 12
+const DR_SCRATCH: i64 = 256;        // 768: X25519's
+const DR_HASH: i64 = 1024;          // 256: a digest's context
+const DR_DIGEST: i64 = 1280;        // 32
+const DR_IP: i64 = 1328;            // 8: an address, a port
+const DR_NAME: i64 = 20480;         // 64: the name of the file that comes, kept apart from what is unsealed
+const DR_TX: i64 = 4096;            // 8192: a record
+const DR_PLAIN: i64 = 12288;        // 8192: a record's plaintext
+
+// A record: its number (8 bytes, big), the length of what it holds (2
+// bytes, big), then what it holds sealed, then the 16-byte tag. Number 0 is
+// the yes of the one who receives; 1 up are the file's parts; the last is
+// the digest of the whole file. The nonce of a record is its number.
+
+// The list of the words (256, a comma between)
+const DR_WORDS: str = "alpaca,badger,camel,dolphin,ermine,falcon,gecko,heron,ibex,jaguar,koala,lemur,magpie,narwhal,otter,panther,quail,rabbit,seal,tiger,urchin,vole,walrus,yak,zebra,anaconda,bison,cheetah,dingo,eagle,ferret,gibbon,amber,beige,cobalt,crimson,emerald,gold,indigo,ivory,jade,lavender,lilac,magenta,maroon,ochre,olive,pearl,pink,purple,ruby,saffron,scarlet,silver,tan,teal,topaz,turquoise,violet,white,yellow,black,brown,gray,breeze,cyclone,drizzle,fog,frost,gale,hail,heatwave,hurricane,mist,monsoon,rain,sleet,snow,storm,thunder,aurora,comet,cosmos,dawn,dusk,eclipse,galaxy,jupiter,mars,mercury,meteor,moon,neptune,pluto,saturn,sunrise,star,sun,venus,uranus,asteroid,nebula,orbit,quasar,sky,twilight,zenith,horizon,lightning,rainbow,shadow,tide,acacia,basil,cedar,clover,daffodil,elm,fern,hawthorn,iris,jasmine,kelp,lily,maple,nettle,oak,pine,poppy,quince,rose,sage,thyme,tulip,vine,willow,yarrow,zinnia,bamboo,cactus,daisy,edelweiss,heather,lotus,apple,bread,butter,cheese,cherry,cocoa,coffee,honey,lemon,mango,nutmeg,onion,pepper,rice,salt,sugar,anchor,bell,book,candle,compass,door,engine,feather,gate,hammer,ink,jacket,key,lantern,mirror,needle,oar,pencil,quilt,rope,sail,tent,umbrella,vase,watch,wheel,yarn,zipper,basket,crown,drum,fountain,beach,bridge,canyon,castle,cave,desert,forest,glacier,harbor,island,jungle,lake,meadow,mountain,oasis,prairie,river,valley,village,waterfall,lagoon,reef,summit,tundra,swamp,hill,cliff,field,grove,stream,marsh,dune,alto,ballet,cello,chorus,dance,echo,flute,guitar,harmony,hymn,jazz,melody,opera,piano,rhythm,sonata,brave,calm,daring,eager,gentle,humble,jolly,kind,lively,merry,noble,patient,quiet,serene,tender,wise";
+
+var dr_base: i64 = 0;
+var dr_wait_ms: i64 = 600000;        // how long `drop receive` waits
+
+// The pages of a drop, taken once
+fn dr_get() -> i64 {
+    if dr_base != 0 { return dr_base; }
+    var b: i64 = vm_alloc_pages(DR_PAGES);
+    if b == 0 { return 0; }
+    var i: i64 = 0;
+    while i < DR_PAGES * 4096 {
+        p_mem_write64(b + i, 0);
+        i = i + 8;
+    }
+    dr_base = b;
+    return b;
+}
+
+// A key of a moment: the secret clamped as the curve's definition says, and
+// its public key
+fn dr_keypair() -> void {
+    cr_random(dr_base + DR_PRIV, 32);
+    p_mem_write8(dr_base + DR_PRIV, p_mem_read8(dr_base + DR_PRIV) & 248);
+    p_mem_write8(dr_base + DR_PRIV + 31, (p_mem_read8(dr_base + DR_PRIV + 31) & 127) | 64);
+    p_mem_write8(dr_base + DR_BASE, 9);
+    x25519(dr_base + DR_PRIV, dr_base + DR_BASE, dr_base + DR_PUB, dr_base + DR_SCRATCH);
+}
+
+// The key of the exchange and the digest of the words, from both public
+// keys and what the secrets share. 0, or -1 (the other's key is not a point)
+fn dr_derive() -> i64 {
+    if x25519(dr_base + DR_PRIV, dr_base + DR_OTHER, dr_base + DR_SHARED, dr_base + DR_SCRATCH) != 0 { return -1; }
+    // The lesser of the two public keys first, on both sides alike
+    var lo: i64 = DR_PUB;
+    var hi: i64 = DR_OTHER;
+    var i: i64 = 0;
+    while i < 32 {
+        var a: i64 = p_mem_read8(dr_base + DR_PUB + i);
+        var b: i64 = p_mem_read8(dr_base + DR_OTHER + i);
+        if a != b {
+            lo = DR_PUB;
+            hi = DR_OTHER;
+            if a > b {
+                lo = DR_OTHER;
+                hi = DR_PUB;
+            }
+            i = 32;
+        }
+        i = i + 1;
+    }
+    var c: i64 = dr_base + DR_HASH;
+    cr_sha_begin(c);
+    cr_sha_update(c, "FIDROP-KEY" as i64, 10);
+    cr_sha_update(c, dr_base + lo, 32);
+    cr_sha_update(c, dr_base + hi, 32);
+    cr_sha_update(c, dr_base + DR_SHARED, 32);
+    cr_sha_end(c, dr_base + DR_KEY);
+    cr_sha_begin(c);
+    cr_sha_update(c, "FIDROP-SAS" as i64, 10);
+    cr_sha_update(c, dr_base + lo, 32);
+    cr_sha_update(c, dr_base + hi, 32);
+    cr_sha_end(c, dr_base + DR_SAS);
+    cr_zero(dr_base + DR_SHARED, 32);
+    return 0;
+}
+
+// The `index`th word of the list at `out`: its length
+fn dr_word(index: i64, out: i64) -> i64 {
+    var lit: i64 = DR_WORDS as i64;
+    var n: i64 = 0;
+    var len: i64 = 0;
+    while p_mem_read8(lit) != 0 {
+        if p_mem_read8(lit) == 44 {
+            if n == index { return len; }
+            n = n + 1;
+            len = 0;
+        } else {
+            if n == index && len < 15 {
+                p_mem_write8(out + len, p_mem_read8(lit));
+                len = len + 1;
+            }
+        }
+        lit = lit + 1;
+    }
+    return len;
+}
+
+// The four words, as a line
+fn dr_say_words() -> void {
+    var i: i64 = 0;
+    while i < 4 {
+        if i > 0 { con_putc(32); }
+        con_putn(dr_base + DR_PLAIN + 4096, dr_word(p_mem_read8(dr_base + DR_SAS + i), dr_base + DR_PLAIN + 4096));
+        i = i + 1;
+    }
+}
+
+// The nonce of the record number `seq`
+fn dr_nonce(seq: i64) -> void {
+    var i: i64 = 0;
+    while i < 8 {
+        p_mem_write8(dr_base + DR_NONCE + i, seq & 0xFF);
+        seq = seq / 256;
+        i = i + 1;
+    }
+    while i < 12 {
+        p_mem_write8(dr_base + DR_NONCE + i, 0);
+        i = i + 1;
+    }
+}
+
+// The record number `seq` holding `len` bytes of DR_PLAIN, sealed in DR_TX:
+// its length
+fn dr_seal(seq: i64, len: i64) -> i64 {
+    var tx: i64 = dr_base + DR_TX;
+    dr_nonce(seq);
+    var i: i64 = 7;
+    while i >= 0 {
+        p_mem_write8(tx + i, seq & 0xFF);
+        seq = seq / 256;
+        i = i - 1;
+    }
+    p_mem_write8(tx + 8, (len >> 8) & 0xFF);
+    p_mem_write8(tx + 9, len & 0xFF);
+    i = 0;
+    while i < len {
+        p_mem_write8(tx + 10 + i, p_mem_read8(dr_base + DR_PLAIN + i));
+        i = i + 1;
+    }
+    cr_seal(dr_base + DR_KEY, dr_base + DR_NONCE, tx, 10, tx + 10, len, tx + 10 + len);
+    return 10 + len + 16;
+}
+
+// The record in DR_TX (its number, its length, what it holds and its tag
+// all read) opened in place: 0, or -1 (the tag is wrong)
+fn dr_open(len: i64) -> i64 {
+    var tx: i64 = dr_base + DR_TX;
+    var seq: i64 = 0;
+    var i: i64 = 0;
+    while i < 8 {
+        seq = seq * 256 + p_mem_read8(tx + i);
+        i = i + 1;
+    }
+    dr_nonce(seq);
+    return cr_open(dr_base + DR_KEY, dr_base + DR_NONCE, tx, 10, tx + 10, len, tx + 10 + len);
+}
+
+// A number of `n` bytes, big, at `at`
+fn dr_be(at: i64, n: i64) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        v = v * 256 + p_mem_read8(at + i);
+        i = i + 1;
+    }
+    return v;
+}
+
+// A number of `n` bytes, big, at `at`
+fn dr_put_be(at: i64, n: i64, v: i64) -> void {
+    var i: i64 = n - 1;
+    while i >= 0 {
+        p_mem_write8(at + i, v & 0xFF);
+        v = v / 256;
+        i = i - 1;
+    }
+}
+
+// A machine that waits, asked on the local network: its address, or 0
+fn dr_find() -> i64 {
+    con_puts("drop: asking the local network for a machine that waits...\n");
+    con_flush();
+    udp_send(0xFFFFFFFF, DR_PORT, DR_PORT, "FIDROP?" as i64, 7);
+    var start: i64 = timer_ticks32();
+    while timer_ticks32() - start < 4000 {
+        var n: i64 = udp_take(DR_PORT, dr_base + DR_PLAIN, 64, dr_base + DR_IP, dr_base + DR_IP + 8);
+        if n == 8 {
+            if p_mem_read8(dr_base + DR_PLAIN) == 70 && p_mem_read8(dr_base + DR_PLAIN + 7) == 10 {
+                return p_mem_read32(dr_base + DR_IP);
+            }
+        }
+        net_idle_poll();
+    }
+    return 0;
+}
+
+// Whether a key pressed is y (1), anything else that ends a line (0), or
+// nothing (-1)
+fn dr_yes_no() -> i64 {
+    var sc: i64 = kbd_read_scancode();
+    var m: i64 = kbd_process_modifiers(sc);
+    if m < 0 { return -1; }
+    if m == 0x15 { return 1; }
+    return 0;
+}
+
+// ─── sending ──────────────────────────────────────────────────────────────
+
+// `drop send FILE [ADDRESS]`
+fn dr_send(file_at: i64, file_len: i64, host_at: i64, host_len: i64) -> i64 {
+    if dr_get() == 0 {
+        con_puts("drop: not enough memory\n");
+        return -1;
+    }
+    var kind: i64 = fs_lookup(file_at, file_len);
+    if kind == FS_NONE {
+        con_puts("drop: no file named ");
+        con_putn(file_at, file_len);
+        con_putc(10);
+        return -1;
+    }
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    var size: i64 = p_mem_read64(LM_FS_SIZE);
+    if size < 1 {
+        con_puts("drop: nothing in the file\n");
+        return -1;
+    }
+    var ip: i64 = 0;
+    if host_len > 0 {
+        ip = ts_parse_ip(host_at, host_len);
+        if ip < 0 {
+            con_puts("drop: that is not an address\n");
+            return -1;
+        }
+    } else {
+        ip = dr_find();
+        if ip <= 0 {
+            con_puts("drop: no machine that waits answered; give its address: drop send FILE 192.168.1.20\n");
+            return -1;
+        }
+    }
+    var sid: i64 = ts_connect(ip, DR_PORT);
+    if sid < 0 {
+        con_puts("drop: no machine answered at ");
+        print_ip(ip);
+        con_putc(10);
+        return -1;
+    }
+    con_puts("drop: connected to ");
+    print_ip(ip);
+    con_puts("\n");
+    dr_keypair();
+    // The file's name after its last slash
+    var name_at: i64 = file_at;
+    var name_len: i64 = file_len;
+    var k: i64 = 0;
+    while k < file_len {
+        if p_mem_read8(file_at + k) == 47 {
+            name_at = file_at + k + 1;
+            name_len = file_len - k - 1;
+        }
+        k = k + 1;
+    }
+    if name_len < 1 || name_len > 64 {
+        con_puts("drop: the file has no name it could be given there\n");
+        ts_close(sid);
+        return -1;
+    }
+    // The head
+    var tx: i64 = dr_base + DR_TX;
+    var n: i64 = 0;
+    while n < 8 {
+        p_mem_write8(tx + n, p_mem_read8("FIDROP1\n" as i64 + n));
+        n = n + 1;
+    }
+    dr_put_be(tx + n, 2, name_len);
+    n = n + 2;
+    k = 0;
+    while k < name_len {
+        p_mem_write8(tx + n + k, p_mem_read8(name_at + k));
+        k = k + 1;
+    }
+    n = n + name_len;
+    dr_put_be(tx + n, 8, size);
+    n = n + 8;
+    k = 0;
+    while k < 32 {
+        p_mem_write8(tx + n + k, p_mem_read8(dr_base + DR_PUB + k));
+        k = k + 1;
+    }
+    n = n + 32;
+    var bad: i64 = 0;
+    if ts_send(sid, tx, n) != n { bad = 1; }
+    // The other's public key
+    if bad == 0 && ts_read_exact(sid, tx, 40, 10000) != 40 { bad = 1; }
+    if bad == 0 {
+        k = 0;
+        while k < 8 {
+            if p_mem_read8(tx + k) != p_mem_read8("FIDROP1\n" as i64 + k) { bad = 1; }
+            k = k + 1;
+        }
+    }
+    if bad == 0 {
+        k = 0;
+        while k < 32 {
+            p_mem_write8(dr_base + DR_OTHER + k, p_mem_read8(tx + 8 + k));
+            k = k + 1;
+        }
+        if dr_derive() != 0 {
+            con_puts("drop: what came back is not a public key: nothing was sent\n");
+            bad = 1;
+        }
+    }
+    if bad != 0 {
+        con_puts("drop: the other machine did not answer as a drop does; nothing was sent\n");
+        ts_close(sid);
+        return -1;
+    }
+    con_puts("drop: sending ");
+    con_putn(name_at, name_len);
+    con_puts(" (");
+    print_dec(size);
+    con_puts(" bytes)\n");
+    con_puts("drop: the four words, for the other machine to show too: ");
+    dr_say_words();
+    con_putc(10);
+    con_puts("drop: waiting for the other machine to say they are the same (at most a minute)...\n");
+    con_flush();
+    // The yes: record 0, "GO"
+    var ok: i64 = 0;
+    if ts_read_exact(sid, tx, 10, 60000) == 10 {
+        var len: i64 = ((p_mem_read8(tx + 8) << 8) | p_mem_read8(tx + 9)) & 0xFFFF;
+        if dr_be(tx, 8) == 0 && len == 2 {
+            if ts_read_exact(sid, tx + 10, 18, 5000) == 18 {
+                if dr_open(2) == 0 {
+                    if p_mem_read8(tx + 10) == 71 && p_mem_read8(tx + 11) == 79 { ok = 1; }
+                }
+            }
+        }
+    }
+    if ok == 0 {
+        con_puts("drop: the other machine did not take it (the words were not the same there, or it said no): nothing was sent\n");
+        ts_close(sid);
+        return -1;
+    }
+    // The file, a part at a time
+    var c: i64 = dr_base + DR_HASH;
+    cr_sha_begin(c);
+    var at: i64 = 0;
+    var seq: i64 = 1;
+    var next_say: i64 = 262144;
+    while at < size && bad == 0 {
+        var want: i64 = size - at;
+        if want > DR_CHUNK { want = DR_CHUNK; }
+        user_lock = 1;
+        var got: i64 = fs_read_at(kind, ref, size, at, dr_base + DR_PLAIN, want);
+        user_lock = 0;
+        if got != want {
+            bad = 1;
+        } else {
+            cr_sha_update(c, dr_base + DR_PLAIN, want);
+            var rl: i64 = dr_seal(seq, want);
+            if ts_send(sid, tx, rl) != rl {
+                bad = 1;
+            } else {
+                at = at + want;
+                seq = seq + 1;
+                if at >= next_say {
+                    con_puts("  ");
+                    print_dec(at / 1024);
+                    con_puts(" KB\n");
+                    con_flush();
+                    next_say = next_say + 262144;
+                }
+            }
+        }
+    }
+    if bad == 0 {
+        // The digest of the whole file is the last record
+        cr_sha_end(c, dr_base + DR_DIGEST);
+        k = 0;
+        while k < 32 {
+            p_mem_write8(dr_base + DR_PLAIN + k, p_mem_read8(dr_base + DR_DIGEST + k));
+            k = k + 1;
+        }
+        var rl2: i64 = dr_seal(seq, 32);
+        if ts_send(sid, tx, rl2) != rl2 { bad = 1; }
+    }
+    ts_close(sid);
+    if bad != 0 {
+        con_puts("drop: the connection failed at ");
+        print_dec(at);
+        con_puts(" bytes: what was sent is not whole there\n");
+        return -1;
+    }
+    con_puts("drop: sent (");
+    print_dec(size);
+    con_puts(" bytes); its digest went with it\n");
+    return 0;
+}
+
+// ─── receiving ────────────────────────────────────────────────────────────
+
+// `drop receive`
+fn dr_receive() -> i64 {
+    if dr_get() == 0 {
+        con_puts("drop: not enough memory\n");
+        return -1;
+    }
+    if vfs_writable() != 1 || p_mem_read8(FAT_INITIALIZED) != 1 {
+        con_puts("drop: mount a writable FAT32 volume first (what comes is written on it)\n");
+        return -1;
+    }
+    var sid: i64 = ts_listen(DR_PORT);
+    if sid < 0 {
+        con_puts("drop: no network\n");
+        return -1;
+    }
+    con_puts("drop: waiting for a machine to send a file (at most ");
+    print_dec(dr_wait_ms / 1000);
+    con_puts(" seconds; Esc ends the wait)...\n");
+    con_flush();
+    var start: i64 = timer_ticks32();
+    var open: i64 = 0;
+    var gave_up: i64 = 0;
+    while open == 0 && gave_up == 0 {
+        open = ts_open(sid);
+        if open == 1 { break; }
+        if open < 0 {
+            con_puts("drop: the socket was closed\n");
+            return -1;
+        }
+        // A machine asking whether one waits
+        var n: i64 = udp_take(DR_PORT, dr_base + DR_PLAIN, 64, dr_base + DR_IP, dr_base + DR_IP + 8);
+        if n == 7 {
+            if p_mem_read8(dr_base + DR_PLAIN) == 70 && p_mem_read8(dr_base + DR_PLAIN + 6) == 63 {
+                udp_send(p_mem_read32(dr_base + DR_IP), DR_PORT, DR_PORT, "FIDROP1\n" as i64, 8);
+            }
+        }
+        var raw: i64 = kbd_poll_scancode();
+        while raw >= 0 {
+            var m: i64 = kbd_process_modifiers(raw);
+            if m == 0x01 { gave_up = 1; }
+            raw = kbd_poll_scancode();
+        }
+        if timer_ticks32() - start > dr_wait_ms { gave_up = 1; }
+        net_idle_poll();
+    }
+    if open != 1 {
+        con_puts("drop: nothing came; no longer waiting\n");
+        ts_close(sid);
+        return -1;
+    }
+    con_puts("drop: a machine is connected\n");
+    var tx: i64 = dr_base + DR_TX;
+    var bad: i64 = 0;
+    var name_len: i64 = 0;
+    var size: i64 = 0;
+    // The head: what it is, the name's length, the name, the size, the public key
+    if ts_read_exact(sid, tx, 10, 10000) != 10 { bad = 1; }
+    if bad == 0 {
+        var k: i64 = 0;
+        while k < 8 {
+            if p_mem_read8(tx + k) != p_mem_read8("FIDROP1\n" as i64 + k) { bad = 1; }
+            k = k + 1;
+        }
+    }
+    if bad == 0 {
+        name_len = dr_be(tx + 8, 2);
+        if name_len < 1 || name_len > 64 { bad = 1; }
+    }
+    if bad == 0 && ts_read_exact(sid, dr_base + DR_PLAIN, name_len + 40, 10000) != name_len + 40 { bad = 1; }
+    if bad == 0 {
+        size = dr_be(dr_base + DR_PLAIN + name_len, 8);
+        var k2: i64 = 0;
+        while k2 < 32 {
+            p_mem_write8(dr_base + DR_OTHER + k2, p_mem_read8(dr_base + DR_PLAIN + name_len + 8 + k2));
+            k2 = k2 + 1;
+        }
+        if size < 1 || size > 2000000000 { bad = 1; }
+    }
+    if bad == 0 {
+        // The name apart from the buffer records are unsealed into (the yes
+        // is written there): and a plain name of one file, nothing but what
+        // can be typed, no folder, and not made of dots alone. A name that is
+        // not plain (bad = 2) is said as it came, when it can be: one with a
+        // character that cannot be typed (bad = 1) is not printed
+        var kc: i64 = 0;
+        var dots: i64 = 0;
+        while kc < name_len {
+            var ch: i64 = p_mem_read8(dr_base + DR_PLAIN + kc);
+            if ch < 32 || ch > 126 { bad = 1; }
+            if (ch == 47 || ch == 92) && bad == 0 { bad = 2; }
+            if ch == 46 { dots = dots + 1; }
+            p_mem_write8(dr_base + DR_NAME + kc, ch);
+            kc = kc + 1;
+        }
+        if dots == name_len && bad == 0 { bad = 2; }
+    }
+    if bad == 0 {
+        dr_keypair();
+        if dr_derive() != 0 { bad = 1; }
+    }
+    if bad == 2 {
+        con_puts("drop: it came as ");
+        con_putn(dr_base + DR_NAME, name_len);
+        con_puts(": not the plain name of one file; nothing was taken\n");
+        ts_close(sid);
+        return -1;
+    }
+    if bad != 0 {
+        con_puts("drop: what came was not a drop; nothing was taken\n");
+        ts_close(sid);
+        return -1;
+    }
+    // This side's public key
+    var k3: i64 = 0;
+    while k3 < 8 {
+        p_mem_write8(tx + k3, p_mem_read8("FIDROP1\n" as i64 + k3));
+        k3 = k3 + 1;
+    }
+    k3 = 0;
+    while k3 < 32 {
+        p_mem_write8(tx + 8 + k3, p_mem_read8(dr_base + DR_PUB + k3));
+        k3 = k3 + 1;
+    }
+    if ts_send(sid, tx, 40) != 40 {
+        con_puts("drop: the other machine is gone\n");
+        ts_close(sid);
+        return -1;
+    }
+    con_puts("drop: a file named ");
+    con_putn(dr_base + DR_NAME, name_len);
+    con_puts(" (");
+    print_dec(size);
+    con_puts(" bytes)\n");
+    con_puts("drop: the four words: ");
+    dr_say_words();
+    con_putc(10);
+    con_puts("drop: are they the same on the other machine? (y, else anything) ");
+    con_flush();
+    var yes: i64 = 0;
+    var answered: i64 = 0;
+    while answered == 0 {
+        var r: i64 = dr_yes_no();
+        if r >= 0 {
+            answered = 1;
+            yes = r;
+        }
+    }
+    con_putc(10);
+    if yes != 1 {
+        con_puts("drop: refused; nothing was taken\n");
+        ts_close(sid);
+        return -1;
+    }
+    // A file of that name must not be here already
+    var taken: i64 = fs_lookup(dr_base + DR_NAME, name_len);
+    if taken != FS_NONE {
+        con_puts("drop: a file of that name is already here; nothing was taken\n");
+        ts_close(sid);
+        return -1;
+    }
+    // The yes: record 0, "GO"
+    p_mem_write8(dr_base + DR_PLAIN, 71);
+    p_mem_write8(dr_base + DR_PLAIN + 1, 79);
+    var gl: i64 = dr_seal(0, 2);
+    if ts_send(sid, tx, gl) != gl {
+        // The other machine closed before the yes went: it said no there
+        con_puts("drop: the other machine is gone (it closed before the yes went: it said no there, or went away); nothing was taken\n");
+        ts_close(sid);
+        return -1;
+    }
+    // The parts
+    var c: i64 = dr_base + DR_HASH;
+    cr_sha_begin(c);
+    var got: i64 = 0;
+    var seq: i64 = 1;
+    var next_say: i64 = 262144;
+    fat_writer_begin();
+    var whole: i64 = 0;
+    var nothing: i64 = 0;
+    while bad == 0 && whole == 0 {
+        if ts_read_exact(sid, tx, 10, 60000) != 10 {
+            bad = 1;
+            // Not one record after the yes was given: the other machine said no, or went away
+            if got == 0 { nothing = 1; }
+        } else {
+            var len: i64 = ((p_mem_read8(tx + 8) << 8) | p_mem_read8(tx + 9)) & 0xFFFF;
+            var num: i64 = dr_be(tx, 8);
+            if num != seq || len < 1 || len > 4096 || ts_read_exact(sid, tx + 10, len + 16, 60000) != len + 16 {
+                bad = 1;
+            } else if dr_open(len) != 0 {
+                con_puts("drop: a record did not verify: what came is thrown away\n");
+                bad = 1;
+            } else if len == 32 && got == size {
+                // The last: the digest of the whole file
+                cr_sha_end(c, dr_base + DR_DIGEST);
+                var k4: i64 = 0;
+                while k4 < 32 {
+                    if p_mem_read8(tx + 10 + k4) != p_mem_read8(dr_base + DR_DIGEST + k4) { bad = 1; }
+                    k4 = k4 + 1;
+                }
+                if bad != 0 { con_puts("drop: the digest of what came is not the digest of what was sent: thrown away\n"); }
+                whole = 1;
+            } else {
+                if got + len > size {
+                    con_puts("drop: more came than was said: thrown away\n");
+                    bad = 1;
+                } else {
+                    cr_sha_update(c, tx + 10, len);
+                    if fat_writer_write(tx + 10, len) != 0 {
+                        con_puts("drop: the volume is full: what came is thrown away\n");
+                        bad = 1;
+                    } else {
+                        got = got + len;
+                        seq = seq + 1;
+                        if got >= next_say {
+                            con_puts("  ");
+                            print_dec(got / 1024);
+                            con_puts(" KB\n");
+                            con_flush();
+                            next_say = next_say + 262144;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ts_close(sid);
+    if bad != 0 {
+        fat_writer_abort();
+        if nothing == 1 {
+            con_puts("drop: the other machine sent nothing after the words (it said no, or went away): nothing was taken\n");
+            return -1;
+        }
+        con_puts("drop: not kept (");
+        print_dec(got);
+        con_puts(" bytes had come)\n");
+        return -1;
+    }
+    var wr: i64 = fat_writer_end(dr_base + DR_NAME, name_len);
+    if wr != 0 {
+        fat_writer_abort();
+        con_puts("drop: the file could not be written on the volume\n");
+        return -1;
+    }
+    con_puts("drop: kept ");
+    con_putn(dr_base + DR_NAME, name_len);
+    con_puts(" (");
+    print_dec(size);
+    con_puts(" bytes); its digest is the same here and there\n");
+    return 0;
+}
+
+// `drop receive`, `drop send FILE [ADDRESS]`
+pub fn dr_cmd(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = 5;
+    while s < input_len && p_mem_read8(INPUT_BUF_ADDR + s) == 32 { s = s + 1; }
+    if s >= input_len {
+        con_puts("drop receive [seconds] | drop send FILE [ADDRESS]\n");
+        return;
+    }
+    var e: i64 = s;
+    while e < input_len && p_mem_read8(INPUT_BUF_ADDR + e) != 32 { e = e + 1; }
+    var w: i64 = INPUT_BUF_ADDR + s;
+    var wl: i64 = e - s;
+    // receive [seconds]
+    if wl == 7 && p_mem_read8(w) == 114 && p_mem_read8(w + 1) == 101 && p_mem_read8(w + 2) == 99 && p_mem_read8(w + 3) == 101 && p_mem_read8(w + 4) == 105 && p_mem_read8(w + 5) == 118 && p_mem_read8(w + 6) == 101 {
+        dr_wait_ms = 600000;
+        var rest: i64 = e;
+        while rest < input_len && p_mem_read8(INPUT_BUF_ADDR + rest) == 32 { rest = rest + 1; }
+        if rest < input_len {
+            var n: i64 = 0;
+            var k: i64 = rest;
+            var ok: i64 = 1;
+            while k < input_len {
+                var c: i64 = p_mem_read8(INPUT_BUF_ADDR + k);
+                if c < 48 || c > 57 { ok = 0; } else { n = n * 10 + (c - 48); }
+                k = k + 1;
+            }
+            if ok == 1 && n >= 5 && n <= 600 { dr_wait_ms = n * 1000; }
+        }
+        dr_receive();
+        return;
+    }
+    // send FILE [ADDRESS]
+    if wl == 4 && p_mem_read8(w) == 115 && p_mem_read8(w + 1) == 101 && p_mem_read8(w + 2) == 110 && p_mem_read8(w + 3) == 100 {
+        var f: i64 = e;
+        while f < input_len && p_mem_read8(INPUT_BUF_ADDR + f) == 32 { f = f + 1; }
+        var fe: i64 = f;
+        while fe < input_len && p_mem_read8(INPUT_BUF_ADDR + fe) != 32 { fe = fe + 1; }
+        if fe <= f {
+            con_puts("drop send FILE [ADDRESS]\n");
+            return;
+        }
+        var h: i64 = fe;
+        while h < input_len && p_mem_read8(INPUT_BUF_ADDR + h) == 32 { h = h + 1; }
+        dr_send(INPUT_BUF_ADDR + f, fe - f, INPUT_BUF_ADDR + h, input_len - h);
+        return;
+    }
+    con_puts("drop receive [seconds] | drop send FILE [ADDRESS]\n");
+}

@@ -15,6 +15,13 @@
 //   luks format <disk> <part> [pass] YES        format partition/disk as LUKS1 (AES-256-XTS)
 //   luks open <disk> <part> [pass]              unlock LUKS1 volume -> BLK_CRYPT disk
 //   luks close [disk]                           unmount & detach BLK_CRYPT disk (wipes keys)
+//   luks seal <disk> <part> [pass]             the volume's key sealed to this
+//                                              machine's TPM 2.0, to its start as it is
+//                                              (PCR 7 and 8; tpmseal.fd)
+//   luks open <disk> <part> tpm                unlocked by the TPM, with no word typed:
+//                                              only on the machine it was sealed to,
+//                                              started as it was then
+//   luks unseal <disk> <part>                  the sealed key taken off
 //   luks status                                 list active mapped encrypted disks
 
 module luks;
@@ -29,6 +36,8 @@ use vm;
 use vfs;
 use rofs;
 use mkfs;
+use tpmseal;
+use ledger;
 
 const LK_ACTIVE: i64 = 0x00AC71F3;
 const LK_DEAD: i64 = 0x0000DEAD;
@@ -45,6 +54,7 @@ const LK_DEAD: i64 = 0x0000DEAD;
 //   2016..2079 AF hash input (64 B)
 //   2080..2591 512 B sector buffer
 var lk_m: i64 = 0;
+var lk_hold: i64 = 0;                    // 1 while `luks seal` only unlocks (lk_open)
 
 fn lk_ready() -> i64 {
     if lk_m != 0 { return 0; }
@@ -296,6 +306,13 @@ fn lk_dump(disk: i64, part: i64) -> void {
         }
         s = s + 1;
     }
+    // Whether the key is sealed to a machine's TPM
+    var secs: i64 = lk_m + 2080;
+    if blk_read(disk, base + LK_SEAL_LBA, secs) == 0 {
+        if lk_seal_there(secs) != 0 {
+            con_puts("  TPM seal       : the key is sealed to a machine's TPM (PCR 7 and 8)\n");
+        }
+    }
 }
 
 fn lk_format(disk: i64, part: i64, pass: i64, plen: i64) -> void {
@@ -393,30 +410,33 @@ fn lk_format(disk: i64, part: i64, pass: i64, plen: i64) -> void {
     }
 }
 
-fn lk_open(disk: i64, part: i64, pass: i64, plen: i64) -> void {
-    if lk_resolve_target(disk, part) != 0 { con_puts("luks: invalid disk or partition\n"); return; }
+// The volume unlocked with the passphrase: 1, or 0 (said). The master key is
+// at lk_m + 1344. With `lk_hold` 1 it is left there for `luks seal` (nothing
+// is opened); else the payload is attached as a disk and the key wiped after
+fn lk_open(disk: i64, part: i64, pass: i64, plen: i64) -> i64 {
+    if lk_resolve_target(disk, part) != 0 { con_puts("luks: invalid disk or partition\n"); return 0; }
     var base: i64 = p_mem_read64(lk_m + 2600);
     var blocks: i64 = p_mem_read64(lk_m + 2608);
     if blk_read(disk, base, lk_m) != 0 || blk_read(disk, base + 1, lk_m + 512) != 0 {
         con_puts("luks: read header failed\n");
-        return;
+        return 0;
     }
     if lk_is_luks(lk_m) == 0 || lk_be16(lk_m + 6) != 1 {
         con_puts("luks: not a LUKS1 volume\n");
-        return;
+        return 0;
     }
     if lk_str_eq(lk_m + 8, "aes" as i64) == 0 ||
        lk_str_eq(lk_m + 40, "xts-plain64" as i64) == 0 ||
        lk_str_eq(lk_m + 72, "sha256" as i64) == 0 {
         con_puts("luks: unsupported cipher/mode/hash (expected aes / xts-plain64 / sha256)\n");
-        return;
+        return 0;
     }
     var pay_off: i64 = lk_be32(lk_m + 104);
     var key_bytes: i64 = lk_be32(lk_m + 108);
     var mk_iter: i64 = lk_be32(lk_m + 164);
     if (key_bytes != 32 && key_bytes != 64) || pay_off < 8 || pay_off >= blocks - 8 || mk_iter < 1 {
         con_puts("luks: invalid header parameters\n");
-        return;
+        return 0;
     }
     var nr: i64 = 10;
     if key_bytes == 64 { nr = 14; }
@@ -479,20 +499,279 @@ fn lk_open(disk: i64, part: i64, pass: i64, plen: i64) -> void {
 
     if found == 0 {
         con_puts("luks: wrong passphrase (no keyslot unlocked master key)\n");
-        return;
+        return 0;
     }
+    if lk_hold == 1 { return 1; }
 
     var mapped: i64 = blk_attach_crypt(disk, base + pay_off, blocks - pay_off, lk_m + 1344, key_bytes, blk_writable(disk));
     if mapped < 0 {
         con_puts("luks: could not attach encrypted block device\n");
-        return;
+        return 0;
     }
     con_puts("luks: unlocked! Mapped as disk "); print_dec(mapped);
     con_puts(" ("); con_putz(blk_name(mapped));
     con_puts(", "); mk_bytes((blocks - pay_off) * 512);
     con_puts(", AES-"); print_dec(key_bytes * 4); con_puts("-XTS-PLAIN64)\n");
-    con_puts("  Use `mount "); print_dec(mapped); con_puts(" 0 ro` or `rw` (or `format ");
-    print_dec(mapped); con_puts(" 0 fat32 YES` if new).\n");
+    // The partition the volume is: 0 when one volume fills the disk (as one
+    // made elsewhere does); 1 after `format N 0` here, which makes a table
+    // (until December 12, 2026 this said 0, which `mount` refused then)
+    var pnum: i64 = 0;
+    var parts: i64 = blk_parts(mapped);
+    if parts > 0 { pnum = blk_part_number(mapped, 0); }
+    con_puts("  Use `mount "); print_dec(mapped); con_putc(32); print_dec(pnum); con_puts(" ro` or `rw`");
+    if parts == 0 {
+        con_puts(" (or, on a new volume, `format "); print_dec(mapped); con_puts(" 0 fat32 YES`, then its partition 1)");
+    }
+    con_puts(".\n");
+    return 1;
+}
+
+// ─── the key sealed to the machine's TPM (tpmseal.fd) ────────────────────
+//
+// What is kept of the key sealed by the TPM is in the fourth sector of the
+// volume (512 bytes). LUKS1's header is its first two sectors (the heads of
+// its eight keyslots are inside them); the first keyslot's material begins
+// after them: at the eighth sector in a volume this kernel makes, at the
+// 4096th in one cryptsetup makes. A volume with a keyslot there is refused
+// by `luks seal`. Nothing else looks in that sector:
+//   "FIDESEAL", the form of the record (1), two bytes to spare, the key's
+//   bytes, the length of the private part, of the public part, ten bytes to
+//   spare, then the two parts as the TPM gave them. The parts are protected
+//   by the TPM alone; the head is checked against them by the TPM's policy
+//   (a record changed opens nothing).
+const LK_SEAL_LBA: i64 = 4;
+
+
+// Whether the sector holds a sealed key: the key's bytes, or 0
+fn lk_seal_there(sec: i64) -> i64 {
+    if p_mem_read8(sec) != 0x46 || p_mem_read8(sec + 1) != 0x49 || p_mem_read8(sec + 2) != 0x44 ||
+       p_mem_read8(sec + 3) != 0x45 || p_mem_read8(sec + 4) != 0x53 || p_mem_read8(sec + 5) != 0x45 ||
+       p_mem_read8(sec + 6) != 0x41 || p_mem_read8(sec + 7) != 0x4C { return 0; }
+    if lk_be16(sec + 8) != 1 { return 0; }
+    var kb: i64 = lk_be16(sec + 14);
+    if kb != 32 && kb != 64 { return 0; }
+    var pl: i64 = lk_be16(sec + 16);
+    var pu: i64 = lk_be16(sec + 18);
+    if pl < 8 || pl > 416 || pu < 8 || pu > 128 { return 0; }
+    if 32 + pl + pu > 512 { return 0; }
+    return kb;
+}
+
+// In the ledger: the volume (disk, part) and what was done to its seal
+fn lk_seal_note(disk: i64, part: i64, what: i64) -> void {
+    var t: i64 = lk_m + 2016;
+    var p: i64 = 0;
+    var w: i64 = 0;
+    while w < 5 { p_mem_write8(t + p, p_mem_read8("disk " as i64 + w)); p = p + 1; w = w + 1; }
+    p = lk_num_text(disk, t + p);
+    p_mem_write8(t + p, 32); p = p + 1;
+    w = 0;
+    while w < 5 { p_mem_write8(t + p, p_mem_read8("part " as i64 + w)); p = p + 1; w = w + 1; }
+    p = p + lk_num_text(part, t + p);
+    p_mem_write8(t + p, 58); p = p + 1;
+    p_mem_write8(t + p, 32); p = p + 1;
+    w = 0;
+    while p_mem_read8(what + w) != 0 && p < 78 {
+        p_mem_write8(t + p, p_mem_read8(what + w));
+        p = p + 1;
+        w = w + 1;
+    }
+    ledger_disk(t, p);
+}
+
+// A number at `dst`: how many bytes it took
+fn lk_num_text(n: i64, dst: i64) -> i64 {
+    var v: i64 = n;
+    if v < 0 { v = 0; }
+    var k: i64 = 1;
+    var p10: i64 = 1;
+    while v / p10 >= 10 {
+        p10 = p10 * 10;
+        k = k + 1;
+    }
+    var i: i64 = 0;
+    while i < k {
+        p_mem_write8(dst + i, 48 + (v / p10) % 10);
+        p10 = p10 / 10;
+        i = i + 1;
+    }
+    return k;
+}
+
+// The header read and looked at as lk_open does: 0, or -1 (said). Its
+// numbers are left at lk_m + 2600 and after: the first sector of the payload,
+// the key's bytes, the iterations of its digest
+fn lk_header(disk: i64) -> i64 {
+    var base: i64 = p_mem_read64(lk_m + 2600);
+    var blocks: i64 = p_mem_read64(lk_m + 2608);
+    if blk_read(disk, base, lk_m) != 0 || blk_read(disk, base + 1, lk_m + 512) != 0 {
+        con_puts("luks: read header failed\n");
+        return -1;
+    }
+    if lk_is_luks(lk_m) == 0 || lk_be16(lk_m + 6) != 1 {
+        con_puts("luks: not a LUKS1 volume\n");
+        return -1;
+    }
+    if lk_str_eq(lk_m + 8, "aes" as i64) == 0 ||
+       lk_str_eq(lk_m + 40, "xts-plain64" as i64) == 0 ||
+       lk_str_eq(lk_m + 72, "sha256" as i64) == 0 {
+        con_puts("luks: unsupported cipher/mode/hash (expected aes / xts-plain64 / sha256)\n");
+        return -1;
+    }
+    var pay_off: i64 = lk_be32(lk_m + 104);
+    var key_bytes: i64 = lk_be32(lk_m + 108);
+    var mk_iter: i64 = lk_be32(lk_m + 164);
+    if (key_bytes != 32 && key_bytes != 64) || pay_off < 8 || pay_off >= blocks - 8 || mk_iter < 1 {
+        con_puts("luks: invalid header parameters\n");
+        return -1;
+    }
+    p_mem_write64(lk_m + 2616, pay_off);
+    p_mem_write64(lk_m + 2624, key_bytes);
+    p_mem_write64(lk_m + 2632, mk_iter);
+    return 0;
+}
+
+// `luks seal <disk> <part> [passphrase]`: the volume is unlocked with the
+// passphrase, and its key sealed to this machine's TPM, to its start as it is
+fn lk_seal(disk: i64, part: i64, pass: i64, plen: i64) -> void {
+    if blk_writable(disk) != 1 { con_puts("luks: the disk is not writable\n"); return; }
+    lk_hold = 1;
+    var ok: i64 = lk_open(disk, part, pass, plen);
+    lk_hold = 0;
+    if ok != 1 { return; }
+    // No keyslot of the volume may lie where the record goes. In a volume
+    // this kernel makes the first begins at the eighth sector, and cryptsetup
+    // puts it at the 4096th; another tool's is refused here, not overwritten
+    var s: i64 = 0;
+    while s < 8 {
+        var ko: i64 = lk_m + 208 + s * 48;
+        if lk_be32(ko) == LK_ACTIVE && lk_be32(ko + 40) <= LK_SEAL_LBA {
+            con_puts("luks: a keyslot of this volume lies where the sealed key would go: not sealed\n");
+            lk_wipe();
+            return;
+        }
+        s = s + 1;
+    }
+    var base: i64 = p_mem_read64(lk_m + 2600);
+    var key_bytes: i64 = lk_be32(lk_m + 108);
+    var sec: i64 = lk_m + 2080;
+    cr_zero(sec, 512);
+    con_puts("luks: sealing the key...\n");
+    con_flush();
+    var n: i64 = tpmseal_seal(lk_m + 1344, key_bytes, sec + 32, 480);
+    if n < 0 {
+        con_puts("luks: the key was not sealed; the volume is as it was\n");
+        lk_wipe();
+        return;
+    }
+    cr_copy("FIDESEAL" as i64, sec, 8);
+    lk_wbe16(sec + 8, 1);
+    lk_wbe16(sec + 12, 0);
+    lk_wbe16(sec + 14, key_bytes);
+    var pl: i64 = lk_be16(sec + 32);
+    lk_wbe16(sec + 16, pl);
+    lk_wbe16(sec + 18, lk_be16(sec + 34 + pl));
+    if blk_write(disk, base + LK_SEAL_LBA, sec) != 0 {
+        con_puts("luks: the sealed key could not be written; the volume is as it was\n");
+        lk_wipe();
+        return;
+    }
+    lk_seal_note(disk, part, "its key was sealed to the TPM" as i64);
+    con_puts("luks: the key of disk "); print_dec(disk); con_puts(" part "); print_dec(part);
+    con_puts(" is sealed to this machine's TPM, to its start as it is now (PCR 7 and\n");
+    con_puts("  PCR 8): `luks open "); print_dec(disk); con_puts(" "); print_dec(part);
+    con_puts(" tpm` opens it here, and only here. The passphrase opens it still.\n");
+    con_puts("  After an update of the kernel, or a change in the firmware's keys, seal again.\n");
+    lk_wipe();
+}
+
+// `luks open <disk> <part> tpm`: the key asked of this machine's TPM
+fn lk_open_tpm(disk: i64, part: i64) -> void {
+    if lk_resolve_target(disk, part) != 0 { con_puts("luks: invalid disk or partition\n"); return; }
+    if lk_header(disk) != 0 { return; }
+    var base: i64 = p_mem_read64(lk_m + 2600);
+    var blocks: i64 = p_mem_read64(lk_m + 2608);
+    var pay_off: i64 = p_mem_read64(lk_m + 2616);
+    var key_bytes: i64 = p_mem_read64(lk_m + 2624);
+    var mk_iter: i64 = p_mem_read64(lk_m + 2632);
+    var sec: i64 = lk_m + 2080;
+    if blk_read(disk, base + LK_SEAL_LBA, sec) != 0 {
+        con_puts("luks: the sector of the sealed key could not be read\n");
+        return;
+    }
+    var kb: i64 = lk_seal_there(sec);
+    if kb == 0 {
+        con_puts("luks: the key of this volume is not sealed to a TPM (`luks seal ");
+        print_dec(disk); con_puts(" "); print_dec(part);
+        con_puts(" [passphrase]` seals it)\n");
+        return;
+    }
+    if kb != key_bytes {
+        con_puts("luks: the sealed key is not of this volume's header: nothing opened\n");
+        return;
+    }
+    var pl: i64 = lk_be16(sec + 16);
+    var pu: i64 = lk_be16(sec + 18);
+    con_puts("luks: asking the TPM for the key...\n");
+    con_flush();
+    var mk: i64 = lk_m + 1344;
+    var n: i64 = tpmseal_unseal(sec + 32, 4 + pl + pu, mk, 64);
+    if n < 0 {
+        cr_zero(mk, 64);
+        if n == -2 {
+            lk_seal_note(disk, part, "the TPM would not give its sealed key" as i64);
+            con_puts("luks: not opened: this is not the machine it was sealed to, or it did not start as it did\n");
+        } else {
+            con_puts("luks: not opened (the TPM did not give the key)\n");
+        }
+        return;
+    }
+    // What came must be this volume's key
+    var dig: i64 = lk_m + 1408;
+    cr_pbkdf2_len(mk, key_bytes, lk_m + 132, 32, mk_iter, dig, 20);
+    if n != key_bytes || cr_eq_n(dig, lk_m + 112, 20) != 1 {
+        cr_zero(mk, 64);
+        con_puts("luks: what the TPM gave is not this volume's key: nothing opened\n");
+        return;
+    }
+    var mapped: i64 = blk_attach_crypt(disk, base + pay_off, blocks - pay_off, mk, key_bytes, blk_writable(disk));
+    cr_zero(mk, 64);
+    if mapped < 0 {
+        con_puts("luks: could not attach encrypted block device\n");
+        return;
+    }
+    lk_seal_note(disk, part, "its sealed key was given by the TPM" as i64);
+    con_puts("luks: unlocked by the TPM! Mapped as disk "); print_dec(mapped);
+    con_puts(" ("); con_putz(blk_name(mapped));
+    con_puts(", "); mk_bytes((blocks - pay_off) * 512);
+    con_puts(", AES-"); print_dec(key_bytes * 4); con_puts("-XTS-PLAIN64)\n");
+    var pnum: i64 = 0;
+    if blk_parts(mapped) > 0 { pnum = blk_part_number(mapped, 0); }
+    con_puts("  Use `mount "); print_dec(mapped); con_putc(32); print_dec(pnum); con_puts(" ro` or `rw`.\n");
+}
+
+// `luks unseal <disk> <part>`: the sealed key taken off the volume (the
+// passphrase opens it still)
+fn lk_unseal(disk: i64, part: i64) -> void {
+    if lk_resolve_target(disk, part) != 0 { con_puts("luks: invalid disk or partition\n"); return; }
+    if blk_writable(disk) != 1 { con_puts("luks: the disk is not writable\n"); return; }
+    // The header first: it says where the volume begins (the sector is the volume's fourth)
+    if lk_header(disk) != 0 { return; }
+    var base: i64 = p_mem_read64(lk_m + 2600);
+    var sec: i64 = lk_m + 2080;
+    if blk_read(disk, base + LK_SEAL_LBA, sec) != 0 { con_puts("luks: read failed\n"); return; }
+    if lk_seal_there(sec) == 0 {
+        con_puts("luks: the key of this volume is not sealed to a TPM\n");
+        return;
+    }
+    cr_zero(sec, 512);
+    if blk_write(disk, base + LK_SEAL_LBA, sec) != 0 {
+        con_puts("luks: write failed\n");
+        return;
+    }
+    lk_seal_note(disk, part, "its sealed key was taken off" as i64);
+    con_puts("luks: the sealed key of disk "); print_dec(disk); con_puts(" part "); print_dec(part);
+    con_puts(" is taken off; the passphrase opens the volume still\n");
 }
 
 fn lk_close(target: i64) -> void {
@@ -592,7 +871,12 @@ pub fn cmd_luks(input_len: i64) -> void {
         var s4: i64 = lk_wstart(s3 + l3, input_len); var l4: i64 = lk_wlen(s4, input_len);
         var d: i64 = lk_num(s2, l2);
         var p: i64 = lk_num(s3, l3);
-        if d < 0 || p < 0 { con_puts("usage: luks open <disk> <part> [passphrase]\n"); return; }
+        if d < 0 || p < 0 { con_puts("usage: luks open <disk> <part> [passphrase | tpm]\n"); return; }
+        if l4 == 3 && lk_eq(s4, 3, "tpm" as i64) == 1 {
+            lk_open_tpm(d, p);
+            lk_wipe();
+            return;
+        }
         var pbuf: i64 = lk_m + 1024;
         var plen: i64 = 0;
         if l4 > 0 {
@@ -608,6 +892,38 @@ pub fn cmd_luks(input_len: i64) -> void {
         lk_wipe();
         return;
     }
+    if l1 == 4 && lk_eq(s1, 4, "seal" as i64) == 1 {
+        var s2: i64 = lk_wstart(s1 + l1, input_len); var l2: i64 = lk_wlen(s2, input_len);
+        var s3: i64 = lk_wstart(s2 + l2, input_len); var l3: i64 = lk_wlen(s3, input_len);
+        var s4: i64 = lk_wstart(s3 + l3, input_len); var l4: i64 = lk_wlen(s4, input_len);
+        var d: i64 = lk_num(s2, l2);
+        var p: i64 = lk_num(s3, l3);
+        if d < 0 || p < 0 { con_puts("usage: luks seal <disk> <part> [passphrase]\n"); return; }
+        var pbuf: i64 = lk_m + 1024;
+        var plen: i64 = 0;
+        if l4 > 0 {
+            plen = l4;
+            if plen > 250 { plen = 250; }
+            cr_copy(INPUT_BUF_ADDR + s4, pbuf, plen);
+        } else {
+            con_puts("LUKS1 passphrase (hidden): "); con_flush();
+            plen = ss_read_hidden(pbuf, 250);
+            if plen <= 0 { con_puts("luks: cancelled\n"); lk_wipe(); return; }
+        }
+        lk_seal(d, p, pbuf, plen);
+        lk_wipe();
+        return;
+    }
+    if l1 == 6 && lk_eq(s1, 6, "unseal" as i64) == 1 {
+        var s2: i64 = lk_wstart(s1 + l1, input_len); var l2: i64 = lk_wlen(s2, input_len);
+        var s3: i64 = lk_wstart(s2 + l2, input_len); var l3: i64 = lk_wlen(s3, input_len);
+        var d: i64 = lk_num(s2, l2);
+        var p: i64 = lk_num(s3, l3);
+        if d < 0 || p < 0 { con_puts("usage: luks unseal <disk> <part>\n"); return; }
+        lk_unseal(d, p);
+        lk_wipe();
+        return;
+    }
     if l1 == 5 && lk_eq(s1, 5, "close" as i64) == 1 {
         var s2: i64 = lk_wstart(s1 + l1, input_len); var l2: i64 = lk_wlen(s2, input_len);
         var d: i64 = -1;
@@ -615,5 +931,6 @@ pub fn cmd_luks(input_len: i64) -> void {
         lk_close(d);
         return;
     }
-    con_puts("usage: luks <dump <disk> [part] | format <disk> <part> [pass] YES | open <disk> <part> [pass] | close [disk] | status>\n");
+    con_puts("usage: luks <dump <disk> [part] | format <disk> <part> [pass] YES | open <disk> <part> [pass | tpm]>\n");
+    con_puts("       luks <seal <disk> <part> [pass] | unseal <disk> <part> | close [disk] | status>\n");
 }

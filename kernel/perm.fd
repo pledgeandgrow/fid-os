@@ -43,6 +43,8 @@ use block;
 use crypt;
 use user;
 use isr;
+use secops;
+use ledger;
 
 const P_MAX: i64 = 16;
 const P_ENT: i64 = 80;                    // a user in the table
@@ -58,6 +60,13 @@ const P_NEW1: i64 = 128;                  // 128: a passphrase typed
 const P_NEW2: i64 = 256;                  // 128: the same, again
 const P_OLD: i64 = 384;                   // 128: the passphrase now
 const P_HASHBUF: i64 = 512;               // 32: a key as derived
+const P_TSEC: i64 = 640;                  // 20: a second factor's secret, in the clear for a moment
+const P_TKEY: i64 = 672;                  // 32: the key it is sealed under
+const P_TTAG: i64 = 704;                  // 16: its tag
+const P_TSALT: i64 = 736;                 // 17: the user's salt with a T after it
+const P_TREC: i64 = 64;                   // a second factor in the page of them: [0] 48 or 0, [8] 48 bytes sealed: the nonce at 8, the tag at 20, the secret at 36
+const P_TLEN: i64 = 48;                   // 12 of the nonce, 16 of the tag, 20 of the secret
+const P_TSL: i64 = 56;                    // 1: the secret's own length (10 to 20), kept with the 48 in the file
 
 pub var perm_on: i64 = 0;                 // the stick has users: nobody does anything until logged in
 pub var perm_admin: i64 = 1;              // the one logged in is the administrator
@@ -74,6 +83,8 @@ var p_txt: i64 = 0;                       // a page: a users' file as read, or a
 var p_abs: i64 = 0;                       // a page: an absolute path being checked
 var p_buf: i64 = 0;                       // a page: a path being built; the words of a command
 var p_pass: i64 = 0;                      // a page: passphrases as typed
+var p_totp: i64 = 0;                      // a page: the second factors of the users (sealed), by the table's places
+var p_tsec_len: i64 = 20;                 // the secret's length, while it is in the clear
 
 fn p_pages() -> i64 {
     if p_tab == 0 { p_tab = vm_alloc_page(); }
@@ -81,7 +92,92 @@ fn p_pages() -> i64 {
     if p_abs == 0 { p_abs = vm_alloc_page(); }
     if p_buf == 0 { p_buf = vm_alloc_page(); }
     if p_pass == 0 { p_pass = vm_alloc_page(); }
-    if p_tab == 0 || p_txt == 0 || p_abs == 0 || p_buf == 0 || p_pass == 0 { return -1; }
+    if p_totp == 0 { p_totp = vm_alloc_page(); }
+    if p_tab == 0 || p_txt == 0 || p_abs == 0 || p_buf == 0 || p_pass == 0 || p_totp == 0 { return -1; }
+    return 0;
+}
+
+fn p_trec(i: i64) -> i64 { return p_totp + i * P_TREC; }
+
+// ─── A second factor at login: the code of an authenticator ───────────────
+//
+// A user may have one: the secret of an authenticator (a key or a program
+// that shows six digits which change every thirty seconds), kept in the
+// users' file sealed under a key made from the passphrase alone: PBKDF2 of
+// it, with the user's salt and a T after it, and a tenth of the rounds. The
+// file does not give the secret without the passphrase. At login the code is
+// asked after the passphrase; the step before and the step after are taken
+// too. The clock must have a date (timesync.fd, or `clock set`): without one
+// nobody with a second factor is let in.
+//   passwd totp         the one logged in has one made: the passphrase is
+//                       asked, the secret is shown to put in the
+//                       authenticator, and the code it shows is asked
+//   passwd totp off     the one logged in has none (the passphrase is asked)
+// A passphrase changed seals the secret again under the new one; when the
+// administrator changes the passphrase of another user, that user's second
+// factor is removed (the administrator's passphrase does not open it).
+
+// The key the user `u`'s secret is sealed under, from the passphrase: 32 bytes at P_TKEY
+fn p_totp_key(pass: i64, plen: i64, u: i64) -> void {
+    p_copy(u + P_SALT, p_pass + P_TSALT, 16);
+    p_mem_write8(p_pass + P_TSALT + 16, 84);
+    var rounds: i64 = p_mem_read64(u + P_ROUNDS) / 10;
+    if rounds < 1000 { rounds = 1000; }
+    cr_pbkdf2(pass, plen, p_pass + P_TSALT, 17, rounds, p_pass + P_TKEY);
+}
+
+// The user's sealed secret opened with the passphrase (`plen` letters): 0
+// (the 20 bytes at P_TSEC), or -1
+fn p_totp_open(who: i64, pass: i64, plen: i64) -> i64 {
+    var rec: i64 = p_trec(who);
+    if p_mem_read64(rec) != P_TLEN { return -1; }
+    // The secret is as long as it was sealed (10 to 20 bytes): until
+    // December 12, 2026 its length was kept nowhere and twenty were opened,
+    // so a secret that was not twenty bytes long never opened
+    var sl: i64 = p_mem_read8(rec + P_TSL);
+    if sl < 10 || sl > 20 { return -1; }
+    var u: i64 = p_user(who);
+    p_totp_key(pass, plen, u);
+    p_tsec_len = sl;
+    p_copy(rec + 36, p_pass + P_TSEC, sl);
+    p_copy(rec + 20, p_pass + P_TTAG, 16);
+    var r: i64 = cr_open(p_pass + P_TKEY, rec + 8, u + P_NAME, p_text_len(u + P_NAME, 16), p_pass + P_TSEC, sl, p_pass + P_TTAG);
+    cr_zero(p_pass + P_TKEY, 32);
+    if r != 0 {
+        cr_zero(p_pass + P_TSEC, 20);
+        return -1;
+    }
+    return 0;
+}
+
+// The 20 bytes at P_TSEC sealed for the user under the passphrase: 0, or -1
+fn p_totp_seal(who: i64, pass: i64, plen: i64) -> i64 {
+    var rec: i64 = p_trec(who);
+    var u: i64 = p_user(who);
+    p_totp_key(pass, plen, u);
+    cr_random(rec + 8, 12);
+    cr_zero(rec + 36, 20);
+    p_copy(p_pass + P_TSEC, rec + 36, p_tsec_len);
+    cr_seal(p_pass + P_TKEY, rec + 8, u + P_NAME, p_text_len(u + P_NAME, 16), rec + 36, p_tsec_len, rec + 20);
+    cr_zero(p_pass + P_TKEY, 32);
+    p_mem_write8(rec + P_TSL, p_tsec_len);
+    p_mem_write64(rec, P_TLEN);
+    return 0;
+}
+
+// Whether the six digits typed at `at` are the code of the secret at P_TSEC
+// now (the step before and after are taken too): 1, 0, or -1 (the clock has
+// no date)
+fn p_totp_ok(at: i64, len: i64) -> i64 {
+    var step: i64 = so_totp_step();
+    if step < 0 { return -1; }
+    var typed: i64 = p_number(at, len);
+    if typed < 0 { return 0; }
+    var d: i64 = -1;
+    while d <= 1 {
+        if so_totp_at(p_pass + P_TSEC, p_tsec_len, step + d) == typed { return 1; }
+        d = d + 1;
+    }
     return 0;
 }
 
@@ -361,7 +457,26 @@ fn p_parse_user(at: i64, l: i64, n: i64) -> i64 {
     if p_mem_read8(p_txt + s) != 32 { return -1; }
     s = s + 1;
     var adm: i64 = p_mem_read8(p_txt + s);
-    if s + 1 != at + l { return -1; }
+    s = s + 1;
+    // A second factor after it: T and 98 hex (48 bytes sealed, and the
+    // length of the secret)
+    p_mem_write64(p_trec(n), 0);
+    if s < at + l {
+        if p_mem_read8(p_txt + s) != 32 { return -1; }
+        s = s + 1;
+        if p_mem_read8(p_txt + s) != 84 { return -1; }
+        s = s + 1;
+        if p_mem_read8(p_txt + s) != 32 { return -1; }
+        s = s + 1;
+        if at + l - s != 98 { return -1; }
+        if p_unhex(p_txt + s, 49, p_trec(n) + 8) != 0 { return -1; }
+        // (past the 98: until December 12, 2026 the line was held not to end
+        // where it ends, so no file with a second factor in it read whole,
+        // and the save refused the file it had just written)
+        s = s + 98;
+        p_mem_write64(p_trec(n), P_TLEN);
+    }
+    if s != at + l { return -1; }
     if adm != 65 && adm != 85 { return -1; }
     p_mem_write64(u + P_ADMIN, 0);
     if adm == 65 { p_mem_write64(u + P_ADMIN, 1); }
@@ -481,6 +596,14 @@ fn p_save() -> i64 {
         p_mem_write8(p_txt + n, 85);
         if p_mem_read64(u + P_ADMIN) == 1 { p_mem_write8(p_txt + n, 65); }
         n = n + 1;
+        // The second factor, when the user has one: its 48 sealed bytes and
+        // the length of the secret, as 98 hex
+        if p_totp != 0 && p_mem_read64(p_trec(i)) == P_TLEN {
+            p_copy(" T " as i64, p_txt + n, 3);
+            n = n + 3;
+            cr_hex(p_trec(i) + 8, P_TLEN + 1, p_txt + n);
+            n = n + 98;
+        }
         p_mem_write8(p_txt + n, 10);
         n = n + 1;
         i = i + 1;
@@ -572,6 +695,22 @@ fn p_refuse() -> void {
     }
 }
 
+var p_bad_wait: i64 = 500;   // after a wrong code: how long the next try waits (ms)
+
+// A wrong code at login: said, and waited for, twice as long each time (half
+// a minute at most). The code is asked only after the right passphrase, so
+// the one who gets here may have it: the code is not to be guessed quickly
+fn p_wrong_code() -> void {
+    con_puts("Wrong code\n");
+    var t0: i64 = timer_ticks32();
+    while timer_ticks32() - t0 < p_bad_wait {
+        con_flush();
+        p_hlt();
+    }
+    p_bad_wait = p_bad_wait * 2;
+    if p_bad_wait > 30000 { p_bad_wait = 30000; }
+}
+
 // The current folder of the mounted volume made the root
 fn p_to_root() -> void {
     if p_mem_read8(FAT_INITIALIZED) == 1 { fat32_cd(p_buf, 0); }
@@ -581,6 +720,7 @@ fn p_to_root() -> void {
 // if there are no pages for the table)
 pub fn perm_login() -> i64 {
     if p_pages() != 0 { return -1; }
+
     con_putc(10);
     con_puts("Fides OS: log in (the name is shown, the passphrase is not; a prompt ends in > )\n");
     var go: i64 = 1;
@@ -594,6 +734,7 @@ pub fn perm_login() -> i64 {
         } else {
             var who: i64 = p_find(p_pass + P_LINE, n);
             if who < 0 {
+                ledger_login(p_pass + P_LINE, n, "not let in: no user of that name" as i64);
                 p_refuse();
             } else {
                 con_puts("passphrase> ");
@@ -603,7 +744,46 @@ pub fn perm_login() -> i64 {
                 if m < 0 {
                     con_putc(10);
                 } else {
+                    var let_in: i64 = 0;
+                    var wrong_code: i64 = 0;
+                    var with_code: i64 = 0;
+                    var why: i64 = "not let in: a wrong passphrase" as i64;
                     if p_key_is(p_pass + P_OLD, m, p_user(who)) == 1 {
+                        let_in = 1;
+                        // A second factor: the code of an authenticator
+                        if p_mem_read64(p_trec(who)) == P_TLEN {
+                            with_code = 1;
+                            let_in = 0;
+                            con_puts("code (six digits)> ");
+                            con_flush();
+                            var c: i64 = p_read_line(p_pass + P_LINE, 15);
+                            con_putc(10);
+                            if c < 0 {
+                                con_putc(10);
+                                why = "not let in: no code given" as i64;
+                            } else if p_totp_open(who, p_pass + P_OLD, m) == 0 {
+                                var ok: i64 = p_totp_ok(p_pass + P_LINE, c);
+                                if ok == 1 {
+                                    let_in = 1;
+                                } else if ok < 0 {
+                                    con_puts("The clock has no date: the code cannot be checked. Start the stick where the time can be had.\n");
+                                    why = "not let in: the clock has no date, the code was not checked" as i64;
+                                } else {
+                                    wrong_code = 1;
+                                    why = "a wrong code at login" as i64;
+                                }
+                            } else {
+                                // Sealed under another passphrase, or damaged: said as
+                                // what it is, waited for as a refusal is
+                                con_puts("The second factor of this user cannot be opened with this passphrase: nobody is let in\n");
+                                why = "not let in: the second factor cannot be opened" as i64;
+                            }
+                            cr_zero(p_pass + P_TSEC, 20);
+                        }
+                    }
+                    var uname: i64 = p_user(who) + P_NAME;
+                    if let_in == 1 {
+                        p_bad_wait = 500;
                         perm_me = who;
                         perm_admin = 0;
                         if p_mem_read64(p_user(who) + P_ADMIN) == 1 { perm_admin = 1; }
@@ -612,9 +792,21 @@ pub fn perm_login() -> i64 {
                         if p_mem_read8(FAT_INITIALIZED) == 1 && fat32_writable() != 1 {
                             con_puts("The stick is mounted read-only: `mount <disk> <partition> rw` lets you write.\n");
                         }
+                        if with_code == 1 {
+                            ledger_login(uname, p_text_len(uname, 16), "logged in, with a code" as i64);
+                        } else {
+                            ledger_login(uname, p_text_len(uname, 16), "logged in" as i64);
+                        }
                         go = 0;
                     } else {
-                        p_refuse();
+                        if wrong_code == 1 {
+                            // Not the code that was typed: the user's name
+                            ledger_login(uname, p_text_len(uname, 16), why);
+                            p_wrong_code();
+                        } else {
+                            ledger_login(p_pass + P_LINE, n, why);
+                            p_refuse();
+                        }
                     }
                 }
             }
@@ -708,6 +900,7 @@ pub fn cmd_logout() -> void {
         tmpfs_delete(e);
         e = next;
     }
+    ledger_login(p_me_name(), p_text_len(p_me_name(), 16), "logged out" as i64);
     con_puts("Logged out");
     if ended > 0 {
         con_puts(" (");
@@ -828,6 +1021,7 @@ pub fn cmd_user(input_len: i64) -> void {
             p_mem_write8(u + i, 0);
             i = i + 1;
         }
+        if p_totp != 0 { p_mem_write64(p_trec(p_n), 0); }
         k = 0;
         while k < nlen {
             p_mem_write8(u + P_NAME + k, p_fold(p_mem_read8(name + k)));
@@ -896,6 +1090,7 @@ pub fn cmd_user(input_len: i64) -> void {
         var i: i64 = who;
         while i + 1 < p_n {
             p_copy(p_user(i + 1), p_user(i), P_ENT);
+            if p_totp != 0 { p_copy(p_trec(i + 1), p_trec(i), P_TREC); }
             i = i + 1;
         }
         p_n = p_n - 1;
@@ -946,6 +1141,13 @@ pub fn cmd_passwd(input_len: i64) -> void {
         return;
     }
     var nw: i64 = p_words(input_len);
+    // `passwd totp`, `passwd totp off`: a second factor
+    if nw >= 1 && p_word_len(0) == 4 && p_mem_read8(p_word(0)) == 116 && p_mem_read8(p_word(0) + 1) == 111 && p_mem_read8(p_word(0) + 2) == 116 && p_mem_read8(p_word(0) + 3) == 112 {
+        var off: i64 = 0;
+        if nw >= 2 && p_word_len(1) == 3 && p_mem_read8(p_word(1)) == 111 && p_mem_read8(p_word(1) + 1) == 102 && p_mem_read8(p_word(1) + 2) == 102 { off = 1; }
+        p_totp_cmd(off, nw);
+        return;
+    }
     var who: i64 = perm_me;
     if nw >= 1 {
         who = p_find(p_word(0), p_word_len(0));
@@ -954,14 +1156,38 @@ pub fn cmd_passwd(input_len: i64) -> void {
     }
     if p_need_writable() != 0 { return; }
     var u: i64 = p_user(who);
+    var asked: i64 = 0;
     // A user's own, given by the user: the passphrase now is asked for first
     if perm_admin == 0 {
         con_puts("The passphrase now: ");
         con_flush();
         var m: i64 = p_read_hidden(p_pass + P_OLD, 127);
         con_putc(10);
+        asked = m;
         if m < 0 { con_puts("(given up)\n"); return; }
         if p_key_is(p_pass + P_OLD, m, u) == 0 { con_puts("Wrong passphrase: nothing changed\n"); return; }
+    }
+    // A second factor is sealed under the passphrase: the user's own is
+    // opened now, to be sealed again under the new one (the passphrase now
+    // is asked for, whoever gives the new one)
+    var keep_t: i64 = 0;
+    if p_mem_read64(p_trec(who)) == P_TLEN {
+        if who == perm_me {
+            if asked == 0 {
+                con_puts("The passphrase now: ");
+                con_flush();
+                asked = p_read_hidden(p_pass + P_OLD, 127);
+                con_putc(10);
+                if asked < 0 { con_puts("(given up)\n"); return; }
+                if p_key_is(p_pass + P_OLD, asked, u) == 0 { con_puts("Wrong passphrase: nothing changed\n"); return; }
+            }
+            if p_totp_open(who, p_pass + P_OLD, asked) == 0 { keep_t = 1; }
+        }
+        if keep_t == 0 {
+            con_puts("The second factor of ");
+            con_putn(u + P_NAME, p_text_len(u + P_NAME, 16));
+            con_puts(" is removed with the passphrase: the user makes one again (`passwd totp`)\n");
+        }
     }
     var n1: i64 = p_new_pass(u + P_NAME);
     if n1 < 0 { return; }
@@ -969,20 +1195,136 @@ pub fn cmd_passwd(input_len: i64) -> void {
     var hash: i64 = p_txt + 3100;
     cr_random(salt, 16);
     cr_pbkdf2(p_pass + P_NEW1, n1, salt, 16, p_mem_read64(u + P_ROUNDS), hash);
-    cr_zero(p_pass, 4096);
     // The list written with the new salt and key; put back if it fails
     var old_salt: i64 = p_txt + 3200;
     var old_hash: i64 = p_txt + 3300;
+    var old_t: i64 = p_txt + 3400;
     p_copy(u + P_SALT, old_salt, 16);
     p_copy(u + P_HASH, old_hash, 32);
+    p_copy(p_trec(who), old_t, P_TREC);
     p_copy(salt, u + P_SALT, 16);
     p_copy(hash, u + P_HASH, 32);
+    // The second factor under the new passphrase (the new salt makes the key)
+    if keep_t == 1 {
+        p_totp_seal(who, p_pass + P_NEW1, n1);
+    } else {
+        p_mem_write64(p_trec(who), 0);
+    }
+    cr_zero(p_pass + P_NEW1, 128);
+    cr_zero(p_pass + P_NEW2, 128);
+    cr_zero(p_pass + P_OLD, 128);
+    cr_zero(p_pass + P_TSEC, 20);
     if p_save() != 0 {
         p_copy(old_salt, u + P_SALT, 16);
         p_copy(old_hash, u + P_HASH, 32);
+        p_copy(old_t, p_trec(who), P_TREC);
         return;
     }
     con_puts("The passphrase of ");
     con_putn(u + P_NAME, p_text_len(u + P_NAME, 16));
     con_puts(" is changed\n");
+    if keep_t == 1 { con_puts("The second factor is sealed again under the new passphrase\n"); }
+}
+
+// `passwd totp` (off 0): the one logged in has a second factor made, its
+// secret made here; `passwd totp <secret in base32>`: with the secret
+// another device or a printed sheet has (ten to twenty bytes). `passwd totp
+// off` (off 1): the one logged in has none
+fn p_totp_cmd(off: i64, nw: i64) -> void {
+    con_putc(10);
+    if perm_on == 0 {
+        con_puts("No users are defined on this stick: there is nobody to give a second factor to\n");
+        return;
+    }
+    if p_need_writable() != 0 { return; }
+    var who: i64 = perm_me;
+    var u: i64 = p_user(who);
+    var has: i64 = p_mem_read64(p_trec(who));
+    if off == 1 {
+        if has != P_TLEN {
+            con_puts("You have no second factor\n");
+            return;
+        }
+        con_puts("The passphrase now: ");
+        con_flush();
+        var m0: i64 = p_read_hidden(p_pass + P_OLD, 127);
+        con_putc(10);
+        if m0 < 0 { con_puts("(given up)\n"); return; }
+        if p_key_is(p_pass + P_OLD, m0, u) == 0 { con_puts("Wrong passphrase: nothing changed\n"); return; }
+        cr_zero(p_pass, 4096);
+        var old0: i64 = p_txt + 3400;
+        p_copy(p_trec(who), old0, P_TREC);
+        p_mem_write64(p_trec(who), 0);
+        if p_save() != 0 {
+            p_copy(old0, p_trec(who), P_TREC);
+            return;
+        }
+        con_puts("The second factor of ");
+        con_putn(u + P_NAME, p_text_len(u + P_NAME, 16));
+        con_puts(" is removed: the passphrase alone lets the user in\n");
+        ledger_login(u + P_NAME, p_text_len(u + P_NAME, 16), "the second factor taken off" as i64);
+        return;
+    }
+    con_puts("A second factor for ");
+    con_putn(u + P_NAME, p_text_len(u + P_NAME, 16));
+    con_puts(": the secret of an authenticator (a key or a program that shows six digits which change every thirty seconds).\n");
+    con_puts("The passphrase now: ");
+    con_flush();
+    var m: i64 = p_read_hidden(p_pass + P_OLD, 127);
+    con_putc(10);
+    if m < 0 { con_puts("(given up)\n"); return; }
+    if p_key_is(p_pass + P_OLD, m, u) == 0 { con_puts("Wrong passphrase: nothing changed\n"); return; }
+    if so_totp_step() < 0 {
+        cr_zero(p_pass, 4096);
+        con_puts("The clock has no date: the code could not be checked (timesync, or `clock set`)\n");
+        return;
+    }
+    // A secret given (ten to twenty bytes in base32), or one made here (twenty bytes)
+    var slen: i64 = 20;
+    if off == 0 && nw >= 2 {
+        slen = so_b32_decode(p_word(1), p_word_len(1), p_pass + P_TSEC);
+        if slen < 10 || slen > 20 {
+            cr_zero(p_pass, 4096);
+            con_puts("The secret is not one of ten to twenty bytes in base32 (as the service that made it shows it)\n");
+            return;
+        }
+    }
+    if nw < 2 { cr_random(p_pass + P_TSEC, 20); }
+    p_tsec_len = slen;
+    var b32: i64 = p_txt + 2000;
+    var bl: i64 = so_b32_make(p_pass + P_TSEC, slen, b32);
+    con_puts("Put this in the authenticator (");
+    con_putn(p_txt + 2100, p_put_num(p_txt + 2100, slen));
+    con_puts(" bytes, in base32):\n  ");
+    var g: i64 = 0;
+    while g < bl {
+        con_putn(b32 + g, 4);
+        con_putc(32);
+        g = g + 4;
+    }
+    con_putc(10);
+    con_puts("The code it shows now: ");
+    con_flush();
+    var c: i64 = p_read_line(p_pass + P_LINE, 15);
+    con_putc(10);
+    var ok: i64 = -1;
+    if c >= 0 { ok = p_totp_ok(p_pass + P_LINE, c); }
+    if ok != 1 {
+        cr_zero(p_pass + P_TSEC, 20);
+        con_puts("Not the code the secret makes: nothing was changed\n");
+        return;
+    }
+    var old: i64 = p_txt + 3400;
+    p_copy(p_trec(who), old, P_TREC);
+    p_totp_seal(who, p_pass + P_OLD, m);
+    cr_zero(p_pass + P_TSEC, 20);
+    if p_save() != 0 {
+        p_copy(old, p_trec(who), P_TREC);
+        return;
+    }
+    con_puts("The second factor of ");
+    con_putn(u + P_NAME, p_text_len(u + P_NAME, 16));
+    con_puts(" is made: at login the code is asked after the passphrase.\n");
+    ledger_login(u + P_NAME, p_text_len(u + P_NAME, 16), "the second factor made" as i64);
+    con_puts("If the authenticator is lost, the stick's users' files (USERS.A, USERS.B) are the only way in: keep a copy of the secret somewhere safe.\n");
 }

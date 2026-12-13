@@ -1,0 +1,781 @@
+// kernel/jpegenc.fd — a JPEG encoder
+//
+//   je_encode(src, w, h, stride, quality, sub420, out, max)
+//       a picture of `w` by `h` pixels, 32 bits a pixel (xRGB, as the
+//       framebuffer keeps them), `stride` bytes a row, written to `out` as
+//       a baseline JPEG (JFIF): its length, or -1 (no pages for the tables,
+//       or a size it cannot take), or -2 (no room in `out`)
+//
+//   quality  1 to 100 (the usual scale of the two tables of the standard)
+//   sub420   0: a block for each of the three parts in every 8 by 8 pixels
+//            1: the two colour parts at half resolution (a 16 by 16 square
+//               holds four of the first part and one of each of the others)
+//
+// The Huffman tables are those the standard gives (K.3 to K.6), written into
+// the file as every JPEG has them, so any decoder can read what comes out.
+// The cosine transform is done as it is defined (two passes of eight
+// products each way, from a table made with 16 bits after the point), not
+// by the usual shortcuts: slower, and nothing in it to get wrong. A picture
+// of the screen (1024 by 768) takes seconds in the emulator.
+//
+// What uses it: `shot <file.jpg>` (shot.fd) and print to PDF (pdf.fd: a
+// PNG's pixels and the screen's as a JPEG in the file).
+//
+//   jenc test [FILE.JPG]   a picture made here, encoded both ways, decoded
+//                          by the kernel's decoder and compared with what
+//                          went in; with a name, the file is written too
+//
+// Run in QEMU on December 11, 2026: `jenc test` (the 128 by 96 picture, full
+// colour: 7347 bytes in 532 ms; mean error 2 of 255 read back by the
+// kernel's decoder, 1.95 against the intended picture by Windows' own
+// decoder), `shot SCREEN.JPG` (1024 by 768, 80509 bytes in 15.8 s), and the
+// pictures inside the PDF files made that day.
+
+module jpegenc;
+
+use layout;
+use console;
+use vm;
+use jpeg;
+use isr;
+use fs;
+
+// The pages of the encoder: the tables, then a block being worked on
+const JX_P: i64 = 0;             // 64 × 8: cos((2x+1)uπ/16), 16.16 (u × 8 + x)
+const JX_C: i64 = 512;           // 8: 65536 × c(u) / 2, which makes the scale the standard's
+const JX_ZZ: i64 = 576;          // 64 × 8: the place in the block of the k-th coefficient in order
+const JX_BY: i64 = 1096;         // 64 × 8: the first table of the standard
+const JX_BC: i64 = 1616;         // 64 × 8: the second
+const JX_QY: i64 = 2136;         // 64: the quantization table as it is written
+const JX_QC: i64 = 2200;         // 64
+const JX_DHT: i64 = 2304;        // the DHT segment's bytes (about 1100)
+const JX_CODE: i64 = 4096;       // 4 × 256 × 8: a symbol's code in a table
+const JX_LEN: i64 = 12288;       // 4 × 256: its length
+const JX_PREV: i64 = 13312;      // 3 × 8: the last DC of each part
+const JX_S: i64 = 13344;         // 64: the samples of a block
+const JX_G: i64 = 13504;         // 64 × 8: after the first pass, then the quantized coefficients
+const JX_COEF: i64 = 14048;      // 64 × 8: the coefficients
+const JX_Y: i64 = 14592;         // 256: a 16 by 16 square of the first part
+const JX_CB: i64 = 14848;        // 256
+const JX_CR: i64 = 15104;        // 256
+const JX_PAGES: i64 = 4;
+
+const JX_P_TEXT: str = "65536,65536,65536,65536,65536,65536,65536,65536,64277,54491,36410,12785,-12785,-36410,-54491,-64277,60547,25080,-25080,-60547,-60547,-25080,25080,60547,54491,-12785,-64277,-36410,36410,64277,12785,-54491,46341,-46341,-46341,46341,46341,-46341,-46341,46341,36410,-64277,12785,54491,-54491,-12785,64277,-36410,25080,-60547,60547,-25080,-25080,60547,-60547,25080,12785,-36410,54491,-64277,64277,-54491,36410,-12785";
+const JX_C_TEXT: str = "23170,32768,32768,32768,32768,32768,32768,32768";
+const JX_ZZ_TEXT: str = "0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63";
+const JX_BY_TEXT: str = "16,11,10,16,24,40,51,61,12,12,14,19,26,58,60,55,14,13,16,24,40,57,69,56,14,17,22,29,51,87,80,62,18,22,37,56,68,109,103,77,24,35,55,64,81,104,113,92,49,64,78,87,103,121,120,101,72,92,95,98,112,100,103,99";
+const JX_BC_TEXT: str = "17,18,24,47,99,99,99,99,18,21,26,66,99,99,99,99,24,26,56,99,99,99,99,99,47,66,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99";
+// The Huffman tables of the standard: for each, how many codes are of each
+// length (1 to 16), then the symbols in their order
+const JX_DC_L_BITS: str = "0,1,5,1,1,1,1,1,1,0,0,0,0,0,0,0";
+const JX_DC_L_VALS: str = "0,1,2,3,4,5,6,7,8,9,10,11";
+const JX_DC_C_BITS: str = "0,3,1,1,1,1,1,1,1,1,1,0,0,0,0,0";
+const JX_DC_C_VALS: str = "0,1,2,3,4,5,6,7,8,9,10,11";
+const JX_AC_L_BITS: str = "0,2,1,3,3,2,4,3,5,5,4,4,0,0,1,125";
+const JX_AC_L_VALS: str = "1,2,3,0,4,17,5,18,33,49,65,6,19,81,97,7,34,113,20,50,129,145,161,8,35,66,177,193,21,82,209,240,36,51,98,114,130,9,10,22,23,24,25,26,37,38,39,40,41,42,52,53,54,55,56,57,58,67,68,69,70,71,72,73,74,83,84,85,86,87,88,89,90,99,100,101,102,103,104,105,106,115,116,117,118,119,120,121,122,131,132,133,134,135,136,137,138,146,147,148,149,150,151,152,153,154,162,163,164,165,166,167,168,169,170,178,179,180,181,182,183,184,185,186,194,195,196,197,198,199,200,201,202,210,211,212,213,214,215,216,217,218,225,226,227,228,229,230,231,232,233,234,241,242,243,244,245,246,247,248,249,250";
+const JX_AC_C_BITS: str = "0,2,1,2,4,4,3,4,7,5,4,4,0,1,2,119";
+const JX_AC_C_VALS: str = "0,1,2,3,17,4,5,33,49,6,18,65,81,7,97,113,19,34,50,129,8,20,66,145,161,177,193,9,35,51,82,240,21,98,114,209,10,22,36,52,225,37,241,23,24,25,26,38,39,40,41,42,53,54,55,56,57,58,67,68,69,70,71,72,73,74,83,84,85,86,87,88,89,90,99,100,101,102,103,104,105,106,115,116,117,118,119,120,121,122,130,131,132,133,134,135,136,137,138,146,147,148,149,150,151,152,153,154,162,163,164,165,166,167,168,169,170,178,179,180,181,182,183,184,185,186,194,195,196,197,198,199,200,201,202,210,211,212,213,214,215,216,217,218,226,227,228,229,230,231,232,233,234,242,243,244,245,246,247,248,249,250";
+
+var jx_base: i64 = 0;
+var jx_dht_len: i64 = 0;
+var jx_tp: i64 = 0;                      // where a table's text is being read
+
+// The file being written
+var jx_out: i64 = 0;
+var jx_max: i64 = 0;
+var jx_len: i64 = 0;
+var jx_acc: i64 = 0;                     // the bits not yet written (the lowest `jx_nbits`)
+var jx_nbits: i64 = 0;
+var jx_full: i64 = 0;
+
+// The next number of the text at jx_tp (commas between, a minus before)
+fn jx_next() -> i64 {
+    var v: i64 = 0;
+    var neg: i64 = 0;
+    while p_mem_read8(jx_tp) == 32 || p_mem_read8(jx_tp) == 44 { jx_tp = jx_tp + 1; }
+    if p_mem_read8(jx_tp) == 45 {
+        neg = 1;
+        jx_tp = jx_tp + 1;
+    }
+    while p_mem_read8(jx_tp) >= 48 && p_mem_read8(jx_tp) <= 57 {
+        v = v * 10 + p_mem_read8(jx_tp) - 48;
+        jx_tp = jx_tp + 1;
+    }
+    if neg == 1 { v = -v; }
+    return v;
+}
+
+// A table of 64 (or 8) numbers from its text to `dst`
+fn jx_read(dst: i64, text: i64) -> void {
+    jx_tp = text;
+    var i: i64 = 0;
+    while i < 64 {
+        p_mem_write64(dst + i * 8, jx_next());
+        i = i + 1;
+    }
+}
+
+// One table of codes: `t` 0 the first part's DC, 1 its AC, 2 the others' DC,
+// 3 their AC. Its bytes go into the DHT segment, its codes into the tables
+fn jx_codes(t: i64, bits: i64, vals: i64) -> void {
+    var p: i64 = jx_base + JX_DHT + jx_dht_len;
+    p_mem_write8(p, ((t % 2) * 16) + (t / 2));
+    jx_tp = bits;
+    var i: i64 = 1;
+    while i <= 16 {
+        var c: i64 = jx_next();
+        p_mem_write8(p + i, c);
+        i = i + 1;
+    }
+    jx_tp = vals;
+    var code: i64 = 0;
+    var len: i64 = 1;
+    var nsym: i64 = 0;
+    i = 0;
+    while i < 16 {
+        var c2: i64 = p_mem_read8(p + 1 + i);
+        var j: i64 = 0;
+        while j < c2 {
+            var sym: i64 = jx_next();
+            p_mem_write8(p + 17 + nsym, sym);
+            p_mem_write64(jx_base + JX_CODE + t * 2048 + sym * 8, code);
+            p_mem_write8(jx_base + JX_LEN + t * 256 + sym, len);
+            code = code + 1;
+            nsym = nsym + 1;
+            j = j + 1;
+        }
+        code = code * 2;
+        len = len + 1;
+        i = i + 1;
+    }
+    jx_dht_len = jx_dht_len + 17 + nsym;
+}
+
+// The pages and the tables, once. 0, or -1 (no pages)
+fn jx_init() -> i64 {
+    if jx_base != 0 { return 0; }
+    var b: i64 = vm_alloc_pages(JX_PAGES);
+    if b == 0 { return -1; }
+    var i: i64 = 0;
+    while i < JX_PAGES * 4096 {
+        p_mem_write64(b + i, 0);
+        i = i + 8;
+    }
+    jx_base = b;
+    jx_tp = JX_P_TEXT as i64;
+    i = 0;
+    while i < 64 {
+        p_mem_write64(b + JX_P + i * 8, jx_next());
+        i = i + 1;
+    }
+    jx_tp = JX_C_TEXT as i64;
+    i = 0;
+    while i < 8 {
+        p_mem_write64(b + JX_C + i * 8, jx_next());
+        i = i + 1;
+    }
+    jx_read(b + JX_ZZ, JX_ZZ_TEXT as i64);
+    jx_read(b + JX_BY, JX_BY_TEXT as i64);
+    jx_read(b + JX_BC, JX_BC_TEXT as i64);
+    // The four tables of codes
+    jx_dht_len = 0;
+    jx_codes(0, JX_DC_L_BITS as i64, JX_DC_L_VALS as i64);
+    jx_codes(1, JX_AC_L_BITS as i64, JX_AC_L_VALS as i64);
+    jx_codes(2, JX_DC_C_BITS as i64, JX_DC_C_VALS as i64);
+    jx_codes(3, JX_AC_C_BITS as i64, JX_AC_C_VALS as i64);
+    return 0;
+}
+
+// The two quantization tables for a quality of 1 to 100, each in the order
+// of the block (the first row first); the file has them in the zigzag's
+fn jx_quality(q: i64) -> void {
+    if q < 1 { q = 1; }
+    if q > 100 { q = 100; }
+    var scale: i64 = 5000 / q;
+    if q >= 50 { scale = 200 - q * 2; }
+    var i: i64 = 0;
+    while i < 64 {
+        var vy: i64 = (p_mem_read64(jx_base + JX_BY + i * 8) * scale + 50) / 100;
+        var vc: i64 = (p_mem_read64(jx_base + JX_BC + i * 8) * scale + 50) / 100;
+        if vy < 1 { vy = 1; }
+        if vy > 255 { vy = 255; }
+        if vc < 1 { vc = 1; }
+        if vc > 255 { vc = 255; }
+        p_mem_write8(jx_base + JX_QY + i, vy);
+        p_mem_write8(jx_base + JX_QC + i, vc);
+        i = i + 1;
+    }
+}
+
+// ─── the bytes ────────────────────────────────────────────────────────────
+
+fn jx_byte(c: i64) -> void {
+    if jx_len >= jx_max {
+        jx_full = 1;
+        return;
+    }
+    p_mem_write8(jx_out + jx_len, c & 0xFF);
+    jx_len = jx_len + 1;
+}
+
+fn jx_marker(m: i64) -> void {
+    jx_byte(0xFF);
+    jx_byte(m);
+}
+
+// A segment's start: its marker and its length
+fn jx_seg(m: i64, len: i64) -> void {
+    jx_marker(m);
+    jx_byte((len >> 8) & 0xFF);
+    jx_byte(len & 0xFF);
+}
+
+fn jx_w16(v: i64) -> void {
+    jx_byte((v >> 8) & 0xFF);
+    jx_byte(v & 0xFF);
+}
+
+// `n` bits (the lowest of `code`), the first one the highest
+fn jx_bits(code: i64, n: i64) -> void {
+    if n <= 0 { return; }
+    jx_acc = (jx_acc << n) | (code & ((1 << n) - 1));
+    jx_nbits = jx_nbits + n;
+    while jx_nbits >= 8 {
+        var c: i64 = (jx_acc >> (jx_nbits - 8)) & 0xFF;
+        jx_byte(c);
+        // A byte of ones would read as a marker: a zero follows it
+        if c == 0xFF { jx_byte(0); }
+        jx_nbits = jx_nbits - 8;
+    }
+    jx_acc = jx_acc & ((1 << jx_nbits) - 1);
+}
+
+// The last byte, filled with ones (each round writes one byte and leaves
+// one bit fewer)
+fn jx_flush() -> void {
+    while jx_nbits > 0 { jx_bits(0x7FFF, 7); }
+}
+
+// The code of the symbol `sym` in the table `t`
+fn jx_huff(t: i64, sym: i64) -> void {
+    jx_bits(p_mem_read64(jx_base + JX_CODE + t * 2048 + sym * 8), p_mem_read8(jx_base + JX_LEN + t * 256 + sym));
+}
+
+// JFIF: what the file is
+fn jx_app0() -> void {
+    jx_seg(0xE0, 16);
+    jx_byte(74); jx_byte(70); jx_byte(73); jx_byte(70); jx_byte(0);
+    jx_byte(1); jx_byte(1);
+    jx_byte(0);
+    jx_w16(1);
+    jx_w16(1);
+    jx_byte(0); jx_byte(0);
+}
+
+fn jx_dqt() -> void {
+    jx_seg(0xDB, 132);
+    jx_byte(0);
+    var i: i64 = 0;
+    while i < 64 {
+        jx_byte(p_mem_read8(jx_base + JX_QY + p_mem_read64(jx_base + JX_ZZ + i * 8)));
+        i = i + 1;
+    }
+    jx_byte(1);
+    i = 0;
+    while i < 64 {
+        jx_byte(p_mem_read8(jx_base + JX_QC + p_mem_read64(jx_base + JX_ZZ + i * 8)));
+        i = i + 1;
+    }
+}
+
+fn jx_sof(w: i64, h: i64, sub420: i64) -> void {
+    jx_seg(0xC0, 17);
+    jx_byte(8);
+    jx_w16(h);
+    jx_w16(w);
+    jx_byte(3);
+    jx_byte(1);
+    if sub420 == 1 { jx_byte(0x22); } else { jx_byte(0x11); }
+    jx_byte(0);
+    jx_byte(2);
+    jx_byte(0x11);
+    jx_byte(1);
+    jx_byte(3);
+    jx_byte(0x11);
+    jx_byte(1);
+}
+
+fn jx_dht() -> void {
+    jx_seg(0xC4, jx_dht_len + 2);
+    var i: i64 = 0;
+    while i < jx_dht_len {
+        jx_byte(p_mem_read8(jx_base + JX_DHT + i));
+        i = i + 1;
+    }
+}
+
+fn jx_sos() -> void {
+    jx_seg(0xDA, 12);
+    jx_byte(3);
+    jx_byte(1); jx_byte(0);
+    jx_byte(2); jx_byte(0x11);
+    jx_byte(3); jx_byte(0x11);
+    jx_byte(0); jx_byte(63); jx_byte(0);
+}
+
+// ─── the transform ────────────────────────────────────────────────────────
+
+// The eight by eight samples at `s` (`stride` a row) as 64 coefficients at
+// `o`, on the standard's scale (a block that is all k comes out as 8k in the
+// first)
+fn jx_fdct(s: i64, stride: i64, o: i64) -> void {
+    var p: i64 = jx_base + JX_P;
+    var g: i64 = jx_base + JX_G;
+    var r: i64 = 0;
+    var u: i64 = 0;
+    var c: i64 = 0;
+    // Each row: its eight coefficients, each with the c of its frequency
+    // (a half and a square root of a half for the first) and a half: what
+    // the standard's (1/4) c(u) c(v) takes from each pass. They are kept
+    // with six bits more than whole numbers, so that the second pass rounds
+    // once, not twice
+    while r < 8 {
+        u = 0;
+        while u < 8 {
+            var acc: i64 = 0;
+            c = 0;
+            while c < 8 {
+                acc = acc + (p_mem_read8(s + r * stride + c) - 128) * p_mem_read64(p + (u * 8 + c) * 8) * p_mem_read64(jx_base + JX_C + u * 8);
+                c = c + 1;
+            }
+            // To the nearest (a division cuts toward zero, so a negative sum
+            // loses its half)
+            if acc >= 0 { acc = acc + 33554432; } else { acc = acc - 33554432; }
+            p_mem_write64(g + (r * 8 + u) * 8, acc / 67108864);
+            u = u + 1;
+        }
+        r = r + 1;
+    }
+    // Each column of those
+    u = 0;
+    while u < 8 {
+        var v: i64 = 0;
+        while v < 8 {
+            var acc: i64 = 0;
+            r = 0;
+            while r < 8 {
+                acc = acc + p_mem_read64(g + (r * 8 + v) * 8) * p_mem_read64(p + (u * 8 + r) * 8) * p_mem_read64(jx_base + JX_C + u * 8);
+                r = r + 1;
+            }
+            if acc >= 0 { acc = acc + 137438953472; } else { acc = acc - 137438953472; }
+            p_mem_write64(o + (u * 8 + v) * 8, acc / 274877906944);
+            v = v + 1;
+        }
+        u = u + 1;
+    }
+}
+
+// A coefficient on its quantization table's scale, to the nearest
+fn jx_quant(c: i64, q: i64) -> i64 {
+    if c >= 0 { return (c + q / 2) / q; }
+    return -((-c + q / 2) / q);
+}
+
+// How many bits the size of `v` is (0 when it is 0)
+fn jx_cat(v: i64) -> i64 {
+    var x: i64 = v;
+    if x < 0 { x = -x; }
+    var n: i64 = 0;
+    while x > 0 {
+        n = n + 1;
+        x = x / 2;
+    }
+    return n;
+}
+
+// The coefficients at jx_COEF, quantized and written: `comp` 0 the first
+// part, 1 or 2 the others
+fn jx_emit(comp: i64) -> void {
+    var qt: i64 = jx_base + JX_QY;
+    var tdc: i64 = 0;
+    var tac: i64 = 1;
+    if comp != 0 {
+        qt = jx_base + JX_QC;
+        tdc = 2;
+        tac = 3;
+    }
+    var coef: i64 = jx_base + JX_COEF;
+    var q: i64 = jx_base + JX_G;
+    var k: i64 = 0;
+    while k < 64 {
+        var v: i64 = jx_quant(p_mem_read64(coef + k * 8), p_mem_read8(qt + k));
+        // The standard's sizes: eleven bits for the first, ten for the rest
+        if k == 0 {
+            if v > 2047 { v = 2047; }
+            if v < -2047 { v = -2047; }
+        } else {
+            if v > 1023 { v = 1023; }
+            if v < -1023 { v = -1023; }
+        }
+        p_mem_write64(q + k * 8, v);
+        k = k + 1;
+    }
+    // The first coefficient, as the difference from the last block's
+    var prev: i64 = jx_base + JX_PREV + comp * 8;
+    var diff: i64 = p_mem_read64(q) - p_mem_read64(prev);
+    p_mem_write64(prev, p_mem_read64(q));
+    var size: i64 = jx_cat(diff);
+    jx_huff(tdc, size);
+    // A negative value is written as one less (its one's complement)
+    if diff < 0 { diff = diff - 1; }
+    jx_bits(diff, size);
+    // The rest, in the zigzag's order: a run of zeros, then one's size
+    var zz: i64 = jx_base + JX_ZZ;
+    var run: i64 = 0;
+    k = 1;
+    while k < 64 {
+        var v2: i64 = p_mem_read64(q + p_mem_read64(zz + k * 8) * 8);
+        if v2 == 0 {
+            run = run + 1;
+        } else {
+            while run >= 16 {
+                jx_huff(tac, 0xF0);
+                run = run - 16;
+            }
+            var size2: i64 = jx_cat(v2);
+            jx_huff(tac, (run << 4) | size2);
+            if v2 < 0 { v2 = v2 - 1; }
+            jx_bits(v2, size2);
+            run = 0;
+        }
+        k = k + 1;
+    }
+    if run > 0 { jx_huff(tac, 0); }
+}
+
+// The pixel at (x, y), the nearest there is when it is outside the picture
+fn jx_pixel(src: i64, w: i64, h: i64, stride: i64, x: i64, y: i64) -> i64 {
+    if x >= w { x = w - 1; }
+    if y >= h { y = h - 1; }
+    return p_mem_read32(src + y * stride + x * 4);
+}
+
+// One of the three parts of a pixel: 0 its light, 1 and 2 its colour
+fn jx_part(px: i64, comp: i64) -> i64 {
+    var r: i64 = (px >> 16) & 0xFF;
+    var g: i64 = (px >> 8) & 0xFF;
+    var b: i64 = px & 0xFF;
+    var v: i64 = 0;
+    if comp == 0 {
+        // The light (BT.601, as JPEG files are read everywhere)
+        v = (19595 * r + 38470 * g + 7471 * b + 32768) / 65536;
+    } else {
+        // The two colour differences: a sixth of the scale, about 128
+        var d: i64 = 0;
+        if comp == 1 {
+            d = -11059 * r - 21709 * g + 32768 * b;
+        } else {
+            d = 32768 * r - 27439 * g - 5329 * b;
+        }
+        // To the nearest (a division cuts toward zero)
+        if d >= 0 { v = 128 + (d + 32768) / 65536; } else { v = 128 - (-d + 32768) / 65536; }
+    }
+    // A saturated colour makes a part go past its ends: the nearest there is
+    if v < 0 { v = 0; }
+    if v > 255 { v = 255; }
+    return v;
+}
+
+// The block at (x, y) of the part `comp`, transformed and written
+fn jx_block(src: i64, w: i64, h: i64, stride: i64, x: i64, y: i64, comp: i64) -> void {
+    var s: i64 = jx_base + JX_S;
+    var j: i64 = 0;
+    while j < 8 {
+        var i: i64 = 0;
+        while i < 8 {
+            p_mem_write8(s + j * 8 + i, jx_part(jx_pixel(src, w, h, stride, x + i, y + j), comp));
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    jx_fdct(s, 8, jx_base + JX_COEF);
+    jx_emit(comp);
+}
+
+// The block at (bx, by) of a 16 by 16 square of one part (stride 16)
+fn jx_from_square(square: i64, bx: i64, by: i64, comp: i64) -> void {
+    var s: i64 = jx_base + JX_S;
+    var j: i64 = 0;
+    while j < 8 {
+        var i: i64 = 0;
+        while i < 8 {
+            p_mem_write8(s + j * 8 + i, p_mem_read8(square + (by * 8 + j) * 16 + bx * 8 + i));
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    jx_fdct(s, 8, jx_base + JX_COEF);
+    jx_emit(comp);
+}
+
+// A square of 16 by 16 pixels at (x, y) with the colour parts at half their
+// resolution (the mean of each four)
+fn jx_mcu(src: i64, w: i64, h: i64, stride: i64, x: i64, y: i64) -> void {
+    var j: i64 = 0;
+    while j < 16 {
+        var i: i64 = 0;
+        while i < 16 {
+            var px: i64 = jx_pixel(src, w, h, stride, x + i, y + j);
+            p_mem_write8(jx_base + JX_Y + j * 16 + i, jx_part(px, 0));
+            if (i % 2) == 0 && (j % 2) == 0 {
+                var p2: i64 = jx_pixel(src, w, h, stride, x + i + 1, y + j);
+                var p3: i64 = jx_pixel(src, w, h, stride, x + i, y + j + 1);
+                var p4: i64 = jx_pixel(src, w, h, stride, x + i + 1, y + j + 1);
+                p_mem_write8(jx_base + JX_CB + (j / 2) * 16 + (i / 2), (jx_part(px, 1) + jx_part(p2, 1) + jx_part(p3, 1) + jx_part(p4, 1) + 2) / 4);
+                p_mem_write8(jx_base + JX_CR + (j / 2) * 16 + (i / 2), (jx_part(px, 2) + jx_part(p2, 2) + jx_part(p3, 2) + jx_part(p4, 2) + 2) / 4);
+            }
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    var by: i64 = 0;
+    while by < 2 {
+        var bx: i64 = 0;
+        while bx < 2 {
+            jx_from_square(jx_base + JX_Y, bx, by, 0);
+            bx = bx + 1;
+        }
+        by = by + 1;
+    }
+    jx_from_square(jx_base + JX_CB, 0, 0, 1);
+    jx_from_square(jx_base + JX_CR, 0, 0, 2);
+}
+
+// The picture as a JPEG in `out` (`max` bytes): its length, or -1, or -2
+pub fn je_encode(src: i64, w: i64, h: i64, stride: i64, quality: i64, sub420: i64, out: i64, max: i64) -> i64 {
+    if w < 1 || h < 1 || w > 65535 || h > 65535 { return -1; }
+    if jx_init() != 0 { return -1; }
+    jx_quality(quality);
+    jx_out = out;
+    jx_max = max;
+    jx_len = 0;
+    jx_acc = 0;
+    jx_nbits = 0;
+    jx_full = 0;
+    p_mem_write64(jx_base + JX_PREV, 0);
+    p_mem_write64(jx_base + JX_PREV + 8, 0);
+    p_mem_write64(jx_base + JX_PREV + 16, 0);
+    jx_marker(0xD8);
+    jx_app0();
+    jx_dqt();
+    jx_sof(w, h, sub420);
+    jx_dht();
+    jx_sos();
+    var y: i64 = 0;
+    var step: i64 = 8;
+    if sub420 == 1 { step = 16; }
+    while y < h && jx_full == 0 {
+        var x: i64 = 0;
+        while x < w && jx_full == 0 {
+            if sub420 == 1 {
+                jx_mcu(src, w, h, stride, x, y);
+            } else {
+                jx_block(src, w, h, stride, x, y, 0);
+                jx_block(src, w, h, stride, x, y, 1);
+                jx_block(src, w, h, stride, x, y, 2);
+            }
+            x = x + step;
+        }
+        y = y + step;
+    }
+    jx_flush();
+    jx_marker(0xD9);
+    if jx_full == 1 { return -2; }
+    return jx_len;
+}
+
+// --- the test -----------------------------------------------------------
+
+// A picture made here (w by h, 32 bits a pixel) at `buf`: bars of colour, a
+// slope of shades, rings, and a checker of one pixel, which is the hardest
+// to encode
+fn jx_picture(buf: i64, w: i64, h: i64) -> void {
+    var y: i64 = 0;
+    while y < h {
+        var x: i64 = 0;
+        while x < w {
+            var r: i64 = 0;
+            var g: i64 = 0;
+            var b: i64 = 0;
+            if y < h / 4 {
+                // Eight bars
+                var k: i64 = x * 8 / w;
+                r = 255 - k * 32;
+                g = k * 32;
+                b = 128;
+            } else if y < h / 2 {
+                // A slope
+                r = x * 255 / (w - 1);
+                g = y * 255 / (h - 1);
+                b = 64;
+            } else if y < h * 3 / 4 {
+                // Rings
+                var dx: i64 = x - w / 2;
+                var dy: i64 = y - h / 2;
+                var d: i64 = (dx * dx + dy * dy) & 63;
+                r = d * 4;
+                g = 255 - d * 4;
+                b = 200;
+            } else {
+                // The checker
+                r = 255;
+                g = 255;
+                b = 255;
+                if ((x + y) % 2) == 0 {
+                    r = 0;
+                    g = 0;
+                    b = 0;
+                }
+            }
+            p_mem_write32(buf + (y * w + x) * 4, (r << 16) | (g << 8) | b);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+
+// What the decoder made of the file (j_image_buf, w by h) against the
+// picture: the mean error over every pixel and part, and the worst one
+// outside the last quarter (a checker of one pixel cannot come out of a
+// transform of blocks of eight)
+fn jx_compare(src: i64, w: i64, h: i64, label: i64, ll: i64) -> void {
+    var dec: i64 = j_image_buf();
+    var n: i64 = 0;
+    var sum: i64 = 0;
+    var worst: i64 = 0;
+    var y: i64 = 0;
+    while y < h {
+        var x: i64 = 0;
+        while x < w {
+            var want: i64 = p_mem_read32(src + (y * w + x) * 4);
+            var dr: i64 = p_mem_read8(dec + (y * w + x) * 3) - ((want >> 16) & 0xFF);
+            var dg: i64 = p_mem_read8(dec + (y * w + x) * 3 + 1) - ((want >> 8) & 0xFF);
+            var db: i64 = p_mem_read8(dec + (y * w + x) * 3 + 2) - (want & 0xFF);
+            if dr < 0 { dr = -dr; }
+            if dg < 0 { dg = -dg; }
+            if db < 0 { db = -db; }
+            sum = sum + dr + dg + db;
+            if y < h * 3 / 4 {
+                if dr > worst { worst = dr; }
+                if dg > worst { worst = dg; }
+                if db > worst { worst = db; }
+            }
+            n = n + 3;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    con_putc(32);
+    con_putc(32);
+    con_putn(label, ll);
+    con_puts(": mean error ");
+    print_dec(sum / n);
+    con_puts(" of 255, worst outside the checker ");
+    print_dec(worst);
+    con_putc(10);
+}
+
+// One encoding, said and compared. The length, or -1 or -2
+fn jx_try(pic: i64, w: i64, h: i64, sub420: i64, file: i64) -> i64 {
+    var t0: i64 = timer_ticks32();
+    var len: i64 = je_encode(pic, w, h, w * 4, 90, sub420, file, 64 * 4096);
+    var t1: i64 = timer_ticks32();
+    con_puts("  ");
+    print_dec(w);
+    con_puts(" by ");
+    print_dec(h);
+    con_puts(", quality 90, ");
+    if sub420 == 1 {
+        con_puts("half-resolution colour: ");
+    } else {
+        con_puts("full colour: ");
+    }
+    if len == -1 { con_puts("no pages, or a size it cannot take\n"); return len; }
+    if len == -2 { con_puts("no room for the file\n"); return len; }
+    print_dec(len);
+    con_puts(" bytes in ");
+    print_dec(t1 - t0);
+    con_puts(" ms\n");
+    if jpeg_decode(file, len) != 0 {
+        con_puts("    the kernel's decoder refuses it (`view` on the file says why)
+");
+        return len;
+    }
+    if j_width() != w || j_height() != h {
+        con_puts("    decoded as ");
+        print_dec(j_width());
+        con_puts(" by ");
+        print_dec(j_height());
+        con_putc(10);
+        return len;
+    }
+    jx_compare(pic, w, h, "decoded by the kernel's decoder" as i64, 31);
+    return len;
+}
+
+// jenc test [FILE.JPG]
+pub fn je_cmd(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = 5;
+    while s < input_len && p_mem_read8(INPUT_BUF_ADDR + s) == 32 { s = s + 1; }
+    var e: i64 = s;
+    while e < input_len && p_mem_read8(INPUT_BUF_ADDR + e) != 32 { e = e + 1; }
+    if e - s != 4 || p_mem_read8(INPUT_BUF_ADDR + s) != 116 || p_mem_read8(INPUT_BUF_ADDR + s + 1) != 101 || p_mem_read8(INPUT_BUF_ADDR + s + 2) != 115 || p_mem_read8(INPUT_BUF_ADDR + s + 3) != 116 {
+        con_puts("jenc test [FILE.JPG]\n");
+        return;
+    }
+    var pic: i64 = vm_alloc_pages(16);
+    var file: i64 = vm_alloc_pages(64);
+    if pic == 0 || file == 0 {
+        con_puts("jenc: no memory\n");
+        return;
+    }
+    // Sizes that are not multiples of 8 or 16 too: the blocks at the edges
+    // are filled with the nearest pixel there is
+    var w: i64 = 128;
+    var h: i64 = 96;
+    jx_picture(pic, w, h);
+    jx_try(pic, w, h, 0, file);
+    jx_try(pic, w, h, 1, file);
+    w = 101;
+    h = 67;
+    jx_picture(pic, w, h);
+    jx_try(pic, w, h, 0, file);
+    jx_try(pic, w, h, 1, file);
+    // The first of them again (the buffer holds the last), when a name is given
+    var f: i64 = e;
+    while f < input_len && p_mem_read8(INPUT_BUF_ADDR + f) == 32 { f = f + 1; }
+    var flen: i64 = input_len - f;
+    while flen > 0 && p_mem_read8(INPUT_BUF_ADDR + f + flen - 1) == 32 { flen = flen - 1; }
+    if flen > 0 {
+        w = 128;
+        h = 96;
+        jx_picture(pic, w, h);
+        var len: i64 = je_encode(pic, w, h, w * 4, 90, 0, file, 64 * 4096);
+        var wr: i64 = 1;
+        if len > 0 { wr = fs_write_file(INPUT_BUF_ADDR + f, flen, file, len); }
+        con_puts("  ");
+        con_putn(INPUT_BUF_ADDR + f, flen);
+        if wr == 0 {
+            con_puts(" written (the 128 by 96 picture, full colour, ");
+            print_dec(len);
+            con_puts(" bytes)\n");
+        } else {
+            con_puts(" not written (the volume is read-only, or no room)\n");
+        }
+    }
+    var p: i64 = 0;
+    while p < 64 { vm_free_page(file + p * 4096); p = p + 1; }
+    p = 0;
+    while p < 16 { vm_free_page(pic + p * 4096); p = p + 1; }
+}

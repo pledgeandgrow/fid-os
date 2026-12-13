@@ -38,6 +38,16 @@ if [ -f "$here/tests/tlspki/a.chain.crt" ]; then
     > "$work/netlab-tls-aes.log" 2>&1 &
   ports="$ports 8443 8444 8445 8446 8447"
 fi
+# The browser's servers (the case `browser`): scripts/tests/brsrv.py, the pages of
+# scripts/tests/br/pages and faults made to order, on 18641 (the page's own
+# origin) and on 18642 (another origin); scripts/tests/wssrv.py on 18643, a
+# socket that echoes
+if [ -f "$here/tests/brsrv.py" ] && [ -d "$here/tests/br/pages" ]; then
+  python3 "$here/tests/brsrv.py" 18641 "$here/tests/br/pages" "$work/netlab-br-a.log" > /dev/null 2>&1 &
+  python3 "$here/tests/brsrv.py" 18642 "$here/tests/br/pages" "$work/netlab-br-b.log" > /dev/null 2>&1 &
+  python3 "$here/tests/wssrv.py" 18643 "$work/netlab-br-ws.log" > /dev/null 2>&1 &
+  ports="$ports 18641 18642 18643"
+fi
 servers=$(jobs -p)
 # Until they listen (up to ten seconds)
 i=0
@@ -79,6 +89,8 @@ wait $servers 2>/dev/null
       # next to what the guest's `fetchv` prints, when the two are compared)
     fi
   done
+  echo "--- the browser's servers (18641, 18642; the socket on 18643)"
+  cat "$work/netlab-br-a.log" "$work/netlab-br-b.log" "$work/netlab-br-ws.log" 2>/dev/null
 } >> "$log"
 rm -f "$log.netlab"
 exit 0

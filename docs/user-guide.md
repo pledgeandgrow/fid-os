@@ -48,7 +48,18 @@ To run entirely from memory and leave no trace on the USB stick or internal disk
   the copy, and detaches the USB stick so it can be physically unplugged.
 - `toram crypt` — copies the mounted volume into an **AES-256-XTS-PLAIN64**
   encrypted RAM disk backed by an ephemeral key generated at boot.
-- `STARTUP.TXT` — add `toram`, `panickey on`, `proxy <ip> <port> only`, or
+- `toram keep` — copies the volume into RAM as `toram` does, but keeps the USB
+  stick attached and notes every block written in the copy, so that the session
+  can be kept: `session` shows how much changed and what happens at the end,
+  `session save` writes the changes back to the stick now, `session discard YES`
+  throws them away, and `session keep`, `session forget` and `session ask` say
+  what is written back at power-off (everything, nothing, or what you answer to
+  a question). The last three are lines of `STARTUP.TXT` too, under `toram
+  keep` (the copy is read-only until `mount 1 0 rw`). With `toram crypt`
+  the copy is encrypted in memory, and nothing of it is written back.
+  (December 11, 2026; run in QEMU on December 12.)
+- `STARTUP.TXT` — add `toram` (or `toram keep`, with `session keep`,
+  `session forget` or `session ask`), `panickey on`, `proxy <ip> <port> only`, or
   `doh <ip> <host> /dns-query 443` to apply them automatically before the shell
   prompt.
 - **Shutdown wipe**: `poweroff`, `reboot`, and the panic key
@@ -116,9 +127,24 @@ or `Enter`/`Space` to change):
   - `parted <d> rm <slot> YES`, `parted <d> boot <1-4> on|off YES`,
     `parted <d> type <slot> <type> YES`.
 - **Format**: `format <disk> <part> fat32|exfat YES` (FAT32 requires ≥ 33 MB;
-  exFAT accepts any size).
+  exFAT accepts any size). With `part` 0 the whole disk is made one volume,
+  as the first partition of a new table: `mount <disk> 1 rw` mounts it.
 - **Rescue assistants**: `guide rescue`, `guide backup`, `guide wipe`, plus
   `clone`, `wipe`, `badblocks`, `carve`, `diskhash`.
+- **What one program may do (`grant app`)**: a file beside a program, named as
+  the program with `.CAP` for its extension (`HELLO.BIN` has `HELLO.CAP`), says
+  in words what the program may be given: `console` (the console and the
+  keyboard), `files`, `readonly` (its files read only), `memory`, `network`, or
+  `all`. What the file does not name is not given, whatever `grant` says; what
+  it names is given only if `grant` gives it too. `grant app NAME console files`
+  writes the file (`grant app NAME` alone shows it). A program without one is
+  given what `grant` gives every program. The file is read when the program
+  starts; a copy a program makes of itself has what its parent's file gave.
+  Each thing such a program is refused is in the ledger under its name.
+  This is for programs that run in ring 3 (`run`, `spawn`, `elf`), not for the
+  shell's own commands; the program's file is named without a slash, as a
+  file of the volume is (`run HELLO.BIN`). (December 11, 2026; run in QEMU
+  on December 12.)
 
 ---
 
@@ -130,9 +156,23 @@ AFsplit/AFmerge), interoperable with Linux `cryptsetup`:
 - `luks dump <disk> [part]` — inspect LUKS1 header (or detect BitLocker `-FVE-FS-`).
 - `luks format <disk> <part> [passphrase] YES` — create a 512-bit AES-256-XTS LUKS1 volume.
 - `luks open <disk> <part> [passphrase]` — unlock and attach transparent block
-  device `cryptN`; then `mount <N> 0 ro|rw` (or `format <N> 0 fat32 YES`).
+  device `cryptN`; then `mount <N> ro|rw` with the partition `luks open` names
+  (0 for a volume that fills the disk, as one made elsewhere; 1 after
+  `format <N> 0 fat32 YES` here).
 - `luks close [disk]` — unmount, detach, and zero all expanded AES round keys in RAM.
 - `luks status` — list active encrypted mappings.
+- `luks seal <disk> <part> [passphrase]` — keeps the volume's key sealed to
+  this machine's TPM 2.0, to the way the machine started; from then on
+  `luks open <disk> <part> tpm` unlocks it with no word typed, and only on this
+  machine started as it was then. `luks unseal <disk> <part>` takes the seal
+  off. The passphrase opens the volume all along. After an update of the kernel
+  or a change in the firmware's keys the seal opens nothing: seal again.
+  **Whoever can start the machine as it was then opens the disk without any
+  word**: this is for a disk that is to open only here, not a second factor.
+  (December 11, 2026; run in QEMU on December 12 against a TPM emulator
+  written here: a volume with a file on it sealed, opened by the TPM after a
+  restart and the file read, refused after a PCR changed. A real TPM was
+  never seen.)
 
 ### Authenticated Password Store (`pass`)
 `PASS.FDB` uses RFC 8439 ChaCha20-Poly1305 AEAD (`FPW2`) with PBKDF2-HMAC-SHA256
@@ -142,6 +182,27 @@ AFsplit/AFmerge), interoperable with Linux `cryptsetup`:
 - `pass list [master]` — lists sites and usernames only (**never** prints passwords).
 - `pass get <site> [master]` — reveals one password and copies it to the clipboard.
 - `pass del <site> [master]`, `pass passwd [old] [new]`, `pass lock`.
+
+### A Second Factor at Login (`passwd totp`)
+On a stick with users, a user may have a second factor: the code of an
+authenticator (a key or a program that shows six digits which change every
+thirty seconds). Its secret is kept in the users' file, sealed under a key made
+from the passphrase, so the file alone does not give it.
+- `passwd totp` — makes a secret, asks the passphrase, shows the secret to put
+  into the authenticator, and asks for the code it shows.
+- `passwd totp <secret in base32>` — with the secret another device or a
+  printed sheet has (ten to twenty bytes).
+- `passwd totp off` — removes the second factor (the passphrase is asked).
+
+At login the code is asked after the passphrase; the step before and the step
+after are taken too, and each wrong code makes the next try wait twice as long
+(half a minute at most). The clock must have a date (`ntp`, or `clock set`):
+without one nobody with a second factor is let in. If the authenticator is
+lost, a copy of the stick's users' files (`USERS.A`, `USERS.B`) is the only way
+in: keep the secret somewhere safe. A passphrase changed seals the secret again
+under the new one. Each login, each refusal and each logout is in the
+ledger under the name typed. (December 11, 2026; run in QEMU on December 12:
+enrolled, two wrong codes refused, the right one let in, then taken off.)
 
 ### Encrypted Contacts (`contacts`)
 `CONTACTS.FDB` is sealed with RFC 8439 ChaCha20-Poly1305 (`FDB2`) and prompts
@@ -190,6 +251,43 @@ hidden for the session passphrase:
     session cookie jar (`cookies`), RFC 6455 WebSocket client (`ws`), CSS Flexbox /
     Grid / box panels / descendant selectors, `<audio>` (WAV/MP3) and `<video>`
     (MJPEG/AVI) playback.
+  - **Keeping a page** (December 11, 2026; run in QEMU on December 12): `p`
+    writes the page as a PDF file (its text as text, its pictures and its
+    links); `o` keeps the page in a file with everything it fetched
+    (`PAGE.FPG` by default), to read again with no network: `browse
+    offline:PAGE` opens it and asks nothing of a network while it is open,
+    and `g` loads the page from the network instead.
+  - **What a page may ask for**: a page of the Web is given no file of the
+    machine, and a page of the disk (opened as `browse PAGE.HTM`) is
+    answered by no network.
+- **A file from one machine to another (`drop`)**: on the local network, sealed
+  and signed from end to end. On the machine that waits, `drop receive`; on the
+  other, `drop send FILE` (or `drop send FILE ADDRESS`). Four words are shown
+  on both machines: the one who receives checks they are the same and answers
+  `y`; nothing of the file is sent before that. A machine in between would
+  show different words on the two. The file is kept under a plain name only
+  (never a path), and only if the volume has no file of that name. (December
+  11, 2026; run in QEMU on December 12 in both directions, against a
+  receiver and a sender written in Node. The words come from a list of this
+  system's own, not the PGP word list.)
+- **Scripts (`js -f FILE.JS words`)**: a JavaScript file run from the shell,
+  with the object `sys`: `sys.run("ls -l")` runs a command line and gives what
+  it said; `sys.read("NAME")` and `sys.write("NAME", text)` read and write a
+  file; `sys.args` holds the words after the script's name; `sys.time()` the
+  time since the start. It is a subset of the language (no classes, promises,
+  exceptions), slow, and stopped after a million steps. (December 11, 2026.)
+- **What the machine did (`ledger`)**: a record in memory of connections
+  opened, names asked of a name server, files written, USB disks attached,
+  programs started and what they were refused, scripts and faults, each with its
+  time. `ledger` shows the last forty, `ledger all` everything, `ledger save`
+  writes them to `LEDGER.TXT`, and at power-off they are written there by
+  themselves, before a kept session is written back to its stick. Logins are
+  recorded too: who was let in, who was refused and why, a second factor made
+  or taken off, a logout. Nothing is signed, and what went over a connection
+  is not recorded. (December 11, 2026; run in QEMU on December 11 and 12.)
+- **Pictures and documents**: `shot SCREEN.JPG` and `shot SCREEN.PDF` keep the
+  screen as a JPEG or as a one-page PDF; `topdf IN OUT.PDF [a4|letter]` makes a
+  PDF of a text file, a JPEG or a PNG. (December 11, 2026.)
 - **Printing (`printer`, `print`) & Bluetooth (`bt`)**:
   - `printer set <ip> [port] [raw|ps|ipp]` or `printer usb`, then `print <file>`
     (Raw TCP/9100, PostScript/TCP, IPP/631 verified in QEMU; USB printer built).
@@ -213,7 +311,10 @@ hidden for the session passphrase:
   bounded ECMAScript-subset JS engine with live DOM. It is **not** a full modern
   browser engine (no JS ES6+ classes/promises/async/Canvas/WebGL/WASM, no H.264/VP9/AV1
   video, no frames/iframes), and has a unique handmade fingerprint (not equivalent
-  to Tor Browser).
+  to Tor Browser). **No same-origin policy**: a page's script may read what
+  any site answers to `fetch()` and reach the local network; only files of
+  the machine are kept from it (`file://`), and a page of the disk is kept
+  from every network.
 - **Text encoding**: ASCII (full printable 32–126) + Latin-1 Supplement (Western
   European accents) + `€`; no Cyrillic, Arabic, Greek, CJK, or right-to-left scripts.
 - **Accessibility**: 2× logical canvas, high-contrast theme, keyboard
@@ -224,3 +325,14 @@ hidden for the session passphrase:
   detected only).
 - **Filesystem repair**: `fsckfat` checks and reclaims orphan FAT32 clusters
   (verified in QEMU); exFAT/ext4/NTFS `fsck` tools are not yet implemented.
+- **The TPM's sealing** (`luks seal`): tried only against a TPM emulator
+  written here; a real TPM's answers were never seen. A disk sealed to a
+  machine opens for whoever can start it as it was: it is not a second factor.
+- **The ledger** is not signed: whoever can write the volume can change
+  `LEDGER.TXT`. It says a connection was opened, not what went over it.
+- **The secure drop's words** are four words (32 bits) from a list of this
+  system's own: they show a machine in between, and are no password.
+- **Kept pages** hold everything the page and its scripts fetched by `GET`
+  while it was shown and what answered well (at most 128 things, 32 MB), in
+  plain: look at the file before you give it to anyone. Nothing sent by `POST`
+  is kept.

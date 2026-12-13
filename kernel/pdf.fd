@@ -1,0 +1,1376 @@
+// kernel/pdf.fd — PDF files written here
+//
+//   topdf IN OUT.PDF [a4|letter]
+//       a text file: a document of its text, in the standard fonts (nothing
+//       of the fonts is put in the file: every reader has them), wrapped at
+//       the paper's edge, numbered at the foot. The first line of the file is
+//       its title.
+//       a JPEG: the picture on a page, as it is (a baseline file) or made a
+//       baseline file again
+//       a PNG: the picture on a page, as a JPEG
+//   shot SCREEN.PDF (shot.fd): the screen on a page
+//   in the browser, `p` (browser.fd): the page as a document: its text as
+//       text, laid out again as wide as the paper, its pictures, and its
+//       links as links. Nothing of what the page looked like on the screen
+//       is kept (its own fonts, its colours but those its style names)
+//
+// The file is written in memory first (blocks of 64 KB, at most 2048 of
+// them: 128 MB) and put on the volume in one piece at the end.
+//
+// Run in QEMU on December 11, 2026: `topdf` of a text file (four pages, on
+// A4 and on letter), of a JPEG and of a PNG, and `shot SCREEN.PDF`: the five
+// files pass `qpdf --check`, their text is read back whole by `pdftotext`
+// and their pages render with `pdftoppm`; the JPEG put in as it is is the
+// file it came from, byte for byte. The browser's `p`: run in QEMU on
+// December 12, 2026 (a page of the Web: two pages, its text, its pictures,
+// its link), after three faults found that day were repaired: a rectangle
+// glued to the operator before it, the page's pictures not named among its
+// resources, and its colours written a hundred times too large.
+
+module pdf;
+
+use layout;
+use console;
+use vm;
+use fs;
+use vfs;
+use isr;
+use jpegenc;
+use jpeg;
+use png;
+use webdoc;
+use webget;
+
+// ─── the blocks a file is built in ────────────────────────────────────────
+
+const PDF_CAP: i64 = 65528;             // a block, less the 8 bytes of its link
+const PDF_BLK_PAGES: i64 = 16;
+const PDF_MAX_BLOCKS: i64 = 2048;
+const PDF_MAX_PAGES: i64 = 2048;
+const PDF_PAGE_REC: i64 = 96;           // a page: its two lists (32 each), 3 numbers
+const PDF_MAX_IMAGES: i64 = 512;
+const PDF_IMAGE_REC: i64 = 48;          // an image: its list (32), its width, its height
+const PDF_MAX_OBJECTS: i64 = 16384;
+
+// The list being written to (the current one). A list is blocks of 64 KB in
+// a chain: the first word of a block is the next block's address, or 0.
+var pdf_head: i64 = 0;
+var pdf_tail: i64 = 0;
+var pdf_fill: i64 = 0;
+var pdf_len: i64 = 0;
+var pdf_oom: i64 = 0;
+var pdf_live: i64 = 0;                  // blocks taken by every list
+
+var pdf_pages: i64 = 0;                 // the table of pages
+var pdf_npages: i64 = 0;
+var pdf_images: i64 = 0;                // the table of images
+var pdf_nimages: i64 = 0;
+var pdf_img_first: i64 = 0;             // the page being built: its first image's number
+var pdf_offsets: i64 = 0;               // where each object begins, by its number
+var pdf_file: i64 = 0;                  // a page: the list of the file (32 bytes), the title, a scratch
+var pdf_tb: i64 = 0;                    // 64 KB: the text file being read
+var pdf_title_len: i64 = 0;
+pub var pdf_made_pages: i64 = 0;     // the last document: its pages, its bytes
+pub var pdf_made_bytes: i64 = 0;
+
+var pdf_pw: i64 = 595;                  // the paper, in points (A4; letter is 612 by 792)
+var pdf_ph: i64 = 842;
+const PDF_MARGIN: i64 = 57;         // 2 cm
+var pdf_cols: i64 = 80;                 // the characters a line takes
+var pdf_rows: i64 = 60;                 // the lines a page takes
+var pdf_lines: i64 = 0;                 // on the page being built
+var pdf_rowmax: i64 = 60;               // what this page takes
+const PDF_LEAD: i64 = 12;           // points from one line to the next
+const PDF_SIZE: i64 = 10;           // the size of the text
+var pdf_titled: i64 = 0;                // 1: the first line was made the title
+var pdf_lbuf: i64 = 0;                  // 16 KB: the logical line, as the fonts have it
+var pdf_llen: i64 = 0;
+const PDF_LCAP: i64 = 16384;
+var pdf_pend: i64 = 0;                  // 4 bytes: the bytes of a character beyond ASCII
+var pdf_plen: i64 = 0;
+var pdf_tkind: i64 = 0;
+var pdf_tref: i64 = 0;
+var pdf_tsize: i64 = 0;
+var pdf_tat: i64 = 0;
+var pdf_tn: i64 = 0;
+var pdf_tp: i64 = 0;
+
+fn pdf_putc(c: i64) -> void {
+    if pdf_oom == 1 { return; }
+    if pdf_head == 0 || pdf_fill == PDF_CAP {
+        if pdf_live >= PDF_MAX_BLOCKS { pdf_oom = 1; return; }
+        var b: i64 = vm_alloc_pages(PDF_BLK_PAGES);
+        if b == 0 { pdf_oom = 1; return; }
+        if pdf_tail != 0 { p_mem_write64(pdf_tail, b); }
+        pdf_tail = b;
+        if pdf_head == 0 { pdf_head = b; }
+        pdf_fill = 0;
+        pdf_live = pdf_live + 1;
+    }
+    p_mem_write8(pdf_tail + 8 + pdf_fill, c);
+    pdf_fill = pdf_fill + 1;
+    pdf_len = pdf_len + 1;
+}
+
+fn pdf_write(at: i64, len: i64) -> void {
+    var i: i64 = 0;
+    while i < len {
+        pdf_putc(p_mem_read8(at + i));
+        i = i + 1;
+    }
+}
+
+// A literal (its bytes up to its zero)
+fn pdf_lit(lit: str) -> void {
+    var a: i64 = lit as i64;
+    var i: i64 = 0;
+    while p_mem_read8(a + i) != 0 {
+        pdf_putc(p_mem_read8(a + i));
+        i = i + 1;
+    }
+}
+
+fn pdf_dec(n: i64) -> void {
+    var v: i64 = n;
+    if v < 0 {
+        pdf_putc(45);
+        v = -v;
+    }
+    var p: i64 = 1;
+    while v / p >= 10 { p = p * 10; }
+    while p >= 1 {
+        pdf_putc(48 + ((v / p) % 10));
+        p = p / 10;
+    }
+}
+
+// A number in tenths (574 is 57.4): the point only when it needs one
+fn pdf_fix(v: i64) -> void {
+    var a: i64 = v;
+    if a < 0 {
+        pdf_putc(45);
+        a = -a;
+    }
+    pdf_dec(a / 10);
+    if a % 10 != 0 {
+        pdf_putc(46);
+        pdf_putc(48 + (a % 10));
+    }
+}
+
+// A list is read with these: the block, the next byte in it, the bytes left
+var pdf_rb: i64 = 0;
+var pdf_ra: i64 = 0;
+var pdf_rn: i64 = 0;
+
+fn pdf_read_open(head: i64, len: i64) -> void {
+    pdf_rb = head;
+    pdf_ra = 0;
+    pdf_rn = len;
+}
+
+// The next byte of the list, or -1 at its end
+fn pdf_read_get() -> i64 {
+    if pdf_rn == 0 { return -1; }
+    if pdf_rb == 0 { return -1; }
+    if pdf_ra == PDF_CAP {
+        pdf_rb = p_mem_read64(pdf_rb);
+        pdf_ra = 0;
+        if pdf_rb == 0 {
+            pdf_rn = 0;
+            return -1;
+        }
+    }
+    var c: i64 = p_mem_read8(pdf_rb + 8 + pdf_ra);
+    pdf_ra = pdf_ra + 1;
+    pdf_rn = pdf_rn - 1;
+    return c;
+}
+
+// The current list and the one in a slot (32 bytes) change places
+fn pdf_swap(slot: i64) -> void {
+    var h: i64 = p_mem_read64(slot);
+    var t: i64 = p_mem_read64(slot + 8);
+    var f: i64 = p_mem_read64(slot + 16);
+    var l: i64 = p_mem_read64(slot + 24);
+    p_mem_write64(slot, pdf_head);
+    p_mem_write64(slot + 8, pdf_tail);
+    p_mem_write64(slot + 16, pdf_fill);
+    p_mem_write64(slot + 24, pdf_len);
+    pdf_head = h;
+    pdf_tail = t;
+    pdf_fill = f;
+    pdf_len = l;
+}
+
+// A list's blocks given back
+fn pdf_chain_free(head: i64) -> void {
+    var b: i64 = head;
+    while b != 0 {
+        var n: i64 = p_mem_read64(b);
+        var k: i64 = 0;
+        while k < PDF_BLK_PAGES {
+            vm_free_page(b + k * 4096);
+            k = k + 1;
+        }
+        pdf_live = pdf_live - 1;
+        b = n;
+    }
+}
+
+fn pdf_free_pages(at: i64, n: i64) -> void {
+    if at == 0 { return; }
+    var k: i64 = 0;
+    while k < n {
+        vm_free_page(at + k * 4096);
+        k = k + 1;
+    }
+}
+
+// The tables of a document. 0, or -1
+fn pdf_begin() -> i64 {
+    pdf_pages = vm_alloc_pages(48);
+    pdf_images = vm_alloc_pages(6);
+    pdf_offsets = vm_alloc_pages(32);
+    pdf_file = vm_alloc_page();
+    pdf_lbuf = vm_alloc_pages(4);
+    pdf_tb = vm_alloc_pages(16);
+    pdf_npages = 0;
+    pdf_nimages = 0;
+    pdf_img_first = 0;
+    pdf_oom = 0;
+    pdf_title_len = 0;
+    if pdf_pages == 0 || pdf_images == 0 || pdf_offsets == 0 || pdf_file == 0 || pdf_lbuf == 0 || pdf_tb == 0 {
+        pdf_end_all();
+        return -1;
+    }
+    pdf_pend = pdf_file + 64;
+    return 0;
+}
+
+// Everything a document took, given back
+fn pdf_end_all() -> void {
+    if pdf_pages != 0 {
+        var i: i64 = 0;
+        while i < PDF_MAX_PAGES {
+            pdf_chain_free(p_mem_read64(pdf_pages + i * PDF_PAGE_REC));
+            pdf_chain_free(p_mem_read64(pdf_pages + i * PDF_PAGE_REC + 32));
+            i = i + 1;
+        }
+    }
+    if pdf_images != 0 {
+        var j: i64 = 0;
+        while j < PDF_MAX_IMAGES {
+            pdf_chain_free(p_mem_read64(pdf_images + j * PDF_IMAGE_REC));
+            j = j + 1;
+        }
+    }
+    if pdf_file != 0 { pdf_chain_free(p_mem_read64(pdf_file)); }
+    pdf_chain_free(pdf_head);
+    pdf_head = 0;
+    pdf_tail = 0;
+    pdf_fill = 0;
+    pdf_len = 0;
+    pdf_free_pages(pdf_pages, 48);
+    pdf_free_pages(pdf_images, 6);
+    pdf_free_pages(pdf_offsets, 32);
+    pdf_free_pages(pdf_file, 1);
+    pdf_free_pages(pdf_lbuf, 4);
+    pdf_free_pages(pdf_tb, 16);
+    pdf_pages = 0;
+    pdf_images = 0;
+    pdf_offsets = 0;
+    pdf_file = 0;
+    pdf_lbuf = 0;
+    pdf_tb = 0;
+}
+
+// ─── text as the fonts have it ────────────────────────────────────────────
+
+// `len` bytes of UTF-8 at `src` as the bytes of WinAnsi (what the standard
+// fonts are asked for), at most `max` at `dst`: how many were written. What
+// the fonts have no glyph for is a question mark; control characters are
+// dropped; a byte of Latin-1 that is not in UTF-8 is kept as it is.
+fn pdf_win(src: i64, len: i64, dst: i64, max: i64) -> i64 {
+    var i: i64 = 0;
+    var n: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(src + i);
+        var out: i64 = -1;
+        var take: i64 = 1;
+        if c < 32 || c == 127 {
+            out = -1;
+        } else if c < 128 {
+            out = c;
+        } else if c >= 194 && c <= 223 && i + 1 < len {
+            var cp: i64 = ((c & 31) << 6) | (p_mem_read8(src + i + 1) & 63);
+            take = 2;
+            out = -1;
+            if cp >= 160 { out = cp; }
+        } else if c >= 224 && c <= 239 && i + 2 < len {
+            var cp2: i64 = ((c & 15) << 12) | ((p_mem_read8(src + i + 1) & 63) << 6) | (p_mem_read8(src + i + 2) & 63);
+            take = 3;
+            out = -2;
+            if cp2 == 8364 { out = 128; }
+            if cp2 == 8218 { out = 130; }
+            if cp2 == 402 { out = 131; }
+            if cp2 == 8222 { out = 132; }
+            if cp2 == 8230 { out = 133; }
+            if cp2 == 8224 { out = 134; }
+            if cp2 == 8225 { out = 135; }
+            if cp2 == 710 { out = 136; }
+            if cp2 == 8240 { out = 137; }
+            if cp2 == 352 { out = 138; }
+            if cp2 == 8249 { out = 139; }
+            if cp2 == 338 { out = 140; }
+            if cp2 == 381 { out = 142; }
+            if cp2 == 8216 { out = 145; }
+            if cp2 == 8217 { out = 146; }
+            if cp2 == 8220 { out = 147; }
+            if cp2 == 8221 { out = 148; }
+            if cp2 == 8226 { out = 149; }
+            if cp2 == 8211 { out = 150; }
+            if cp2 == 8212 { out = 151; }
+            if cp2 == 732 { out = 152; }
+            if cp2 == 8482 { out = 153; }
+            if cp2 == 353 { out = 154; }
+            if cp2 == 8250 { out = 155; }
+            if cp2 == 339 { out = 156; }
+            if cp2 == 382 { out = 158; }
+            if cp2 == 376 { out = 159; }
+        } else if c >= 240 && c <= 244 && i + 3 < len {
+            take = 4;
+            out = -2;
+        } else if c >= 160 {
+            out = c;
+        }
+        if out != -1 && n < max {
+            if out == -2 { out = 63; }
+            p_mem_write8(dst + n, out);
+            n = n + 1;
+        }
+        i = i + take;
+    }
+    return n;
+}
+
+// `len` bytes as a string of the file: what would end it is written after a
+// reverse solidus
+fn pdf_string(at: i64, len: i64) -> void {
+    pdf_putc(40);
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(at + i);
+        if c == 40 || c == 41 || c == 92 { pdf_putc(92); }
+        pdf_putc(c);
+        i = i + 1;
+    }
+    pdf_putc(41);
+}
+
+// A colour (xRGB) as three numbers from 0 to 1, each before a space. (Until
+// December 12, 2026 the thousandths were written as if tenths: 26 was 10.2,
+// which every reader takes for white, and the coloured text of a page of the
+// browser could not be seen.)
+fn pdf_rgb(col: i64) -> void {
+    pdf_thousandths((((col >> 16) & 0xFF) * 1000 + 127) / 255);
+    pdf_thousandths((((col >> 8) & 0xFF) * 1000 + 127) / 255);
+    pdf_thousandths(((col & 0xFF) * 1000 + 127) / 255);
+}
+
+// A number of thousandths from 0 to 1 (102 is 0.102, 500 is 0.5), before a space
+fn pdf_thousandths(v: i64) -> void {
+    pdf_putc(32);
+    pdf_dec(v / 1000);
+    var r: i64 = v % 1000;
+    if r % 100 != 0 {
+        // Three digits
+        pdf_putc(46);
+        pdf_putc(48 + r / 100);
+        pdf_putc(48 + (r / 10) % 10);
+        pdf_putc(48 + r % 10);
+    } else if r % 10 != 0 {
+        // Two
+        pdf_putc(46);
+        pdf_putc(48 + r / 100);
+        pdf_putc(48 + (r / 10) % 10);
+    } else if r != 0 {
+        // One
+        pdf_putc(46);
+        pdf_putc(48 + r / 100);
+    }
+}
+
+// ─── pages ─────────────────────────────────────────────────────────────────
+
+// The page being built is put away (numbered, as the next one) and a new
+// one is started. A page with nothing on it is not kept.
+fn pdf_page_close() -> void {
+    if pdf_len == 0 { return; }
+    if pdf_npages >= PDF_MAX_PAGES {
+        pdf_oom = 1;
+        return;
+    }
+    var rec: i64 = pdf_pages + pdf_npages * PDF_PAGE_REC;
+    p_mem_write64(rec + 64, 7 + pdf_npages * 2);
+    p_mem_write64(rec + 72, 8 + pdf_npages * 2);
+    // The page's pictures are those from where the page began (until
+    // December 12, 2026 they were counted from its end: a page of the browser
+    // named none of its pictures, and no reader of PDFs showed them)
+    p_mem_write64(rec + 80, pdf_img_first);
+    pdf_swap(rec);
+    pdf_npages = pdf_npages + 1;
+    pdf_img_first = pdf_nimages;
+}
+
+// The page of a text file is ended: its number at the foot
+fn pdf_page_end() -> void {
+    if pdf_len > 0 {
+        var n: i64 = pdf_npages + 1;
+        var digits: i64 = 1;
+        while n >= 10 {
+            digits = digits + 1;
+            n = n / 10;
+        }
+        pdf_lit("BT /F3 8 Tf 0.4 g ");
+        pdf_fix((pdf_pw * 10 - digits * 45) / 2);
+        pdf_lit(" 300 Td (");
+        pdf_dec(pdf_npages + 1);
+        pdf_lit(") Tj ET\n");
+    }
+    pdf_page_close();
+    pdf_lines = 0;
+    pdf_rowmax = pdf_rows;
+}
+
+// A line of a text file, on the page being built
+fn pdf_out_line(buf: i64, len: i64) -> void {
+    if pdf_lines >= pdf_rowmax { pdf_page_end(); }
+    pdf_lit("BT /F1 ");
+    pdf_dec(PDF_SIZE);
+    pdf_lit(" Tf 0 g ");
+    pdf_fix(PDF_MARGIN * 10);
+    pdf_putc(32);
+    // The first line's foot line: the top of the paper less the title's room
+    var top: i64 = PDF_MARGIN + 9;
+    pdf_fix(pdf_ph * 10 - (top + pdf_lines * PDF_LEAD) * 10);
+    pdf_lit(" Td ");
+    pdf_string(buf, len);
+    pdf_lit(" Tj ET\n");
+    pdf_lines = pdf_lines + 1;
+}
+
+// The first line of the file, as the title of the document
+fn pdf_title_line(buf: i64, len: i64) -> void {
+    if len > 90 { len = 90; }
+    pdf_lit("BT /F4 16 Tf 0.1 0.15 0.3 rg ");
+    pdf_fix(PDF_MARGIN * 10);
+    pdf_putc(32);
+    pdf_fix((pdf_ph - PDF_MARGIN - 18) * 10);
+    pdf_lit(" Td ");
+    pdf_string(buf, len);
+    pdf_lit(" Tj ET\n");
+    // A rule under it
+    pdf_lit("0.6 G 0.8 w ");
+    pdf_fix(PDF_MARGIN * 10);
+    pdf_putc(32);
+    pdf_fix((pdf_ph - PDF_MARGIN - 26) * 10);
+    pdf_lit(" m ");
+    pdf_fix((pdf_pw - PDF_MARGIN) * 10);
+    pdf_putc(32);
+    pdf_fix((pdf_ph - PDF_MARGIN - 26) * 10);
+    pdf_lit(" l S\n");
+    pdf_lines = 3;
+}
+
+// The logical line as lines of the page: what fits is written as it is, and
+// what does not is cut at the last space of the latter half of what fits (or
+// hard, when there is none). With `final` 0 the buffer is full: only what
+// makes whole lines is written and the rest stays for what comes next.
+fn pdf_lwrap(final: i64) -> void {
+    var at: i64 = 0;
+    while at < pdf_llen {
+        var rest: i64 = pdf_llen - at;
+        if rest <= pdf_cols {
+            if final == 1 {
+                pdf_out_line(pdf_lbuf + at, rest);
+                at = pdf_llen;
+            } else {
+                break;
+            }
+        } else {
+            var cut: i64 = pdf_cols;
+            var j: i64 = pdf_cols;
+            while j >= pdf_cols / 2 {
+                if p_mem_read8(pdf_lbuf + at + j) == 32 {
+                    cut = j;
+                    j = 0;
+                } else {
+                    j = j - 1;
+                }
+            }
+            pdf_out_line(pdf_lbuf + at, cut);
+            at = at + cut;
+            while at < pdf_llen && p_mem_read8(pdf_lbuf + at) == 32 { at = at + 1; }
+        }
+    }
+    if at >= pdf_llen {
+        pdf_llen = 0;
+    } else {
+        // What is left goes to the start of the buffer
+        var m: i64 = 0;
+        while at + m < pdf_llen {
+            p_mem_write8(pdf_lbuf + m, p_mem_read8(pdf_lbuf + at + m));
+            m = m + 1;
+        }
+        pdf_llen = pdf_llen - at;
+    }
+}
+
+// The logical line, when it is the first with something in it: the title
+fn pdf_take_title() -> void {
+    var k: i64 = 0;
+    var blank: i64 = 1;
+    while k < pdf_llen {
+        if p_mem_read8(pdf_lbuf + k) != 32 { blank = 0; }
+        k = k + 1;
+    }
+    if blank == 1 {
+        pdf_llen = 0;
+        return;
+    }
+    pdf_title_line(pdf_lbuf, pdf_llen);
+    pdf_titled = 1;
+    pdf_llen = 0;
+}
+
+fn pdf_tfill() -> void {
+    var want: i64 = pdf_tsize - pdf_tat;
+    if want > 65536 { want = 65536; }
+    pdf_tn = 0;
+    if want <= 0 { return; }
+    var got: i64 = fs_read_at(pdf_tkind, pdf_tref, pdf_tsize, pdf_tat, pdf_tb, want);
+    if got > 0 {
+        pdf_tn = got;
+        pdf_tat = pdf_tat + got;
+    }
+    pdf_tp = 0;
+}
+
+// The next byte of the file, or -1
+fn pdf_tget() -> i64 {
+    if pdf_tp >= pdf_tn {
+        pdf_tfill();
+        if pdf_tn == 0 { return -1; }
+    }
+    var c: i64 = p_mem_read8(pdf_tb + pdf_tp);
+    pdf_tp = pdf_tp + 1;
+    return c;
+}
+
+// The characters beyond ASCII that were waited for, as text
+fn pdf_pflush() -> void {
+    if pdf_plen > 0 {
+        pdf_llen = pdf_llen + pdf_win(pdf_pend, pdf_plen, pdf_lbuf + pdf_llen, PDF_LCAP - pdf_llen);
+        pdf_plen = 0;
+    }
+}
+
+// The text file as a document. 0, or -1 (not a text file: said), -2 (no
+// memory), -3 (nothing in it)
+fn pdf_text_file(kind: i64, ref: i64, size: i64, out_name: i64, out_len: i64) -> i64 {
+    pdf_tkind = kind;
+    pdf_tref = ref;
+    pdf_tsize = size;
+    pdf_tat = 0;
+    pdf_tn = 0;
+    pdf_tp = 0;
+    pdf_cols = (pdf_pw - 2 * PDF_MARGIN) / 6;
+    pdf_rows = (pdf_ph - 2 * PDF_MARGIN) / PDF_LEAD;
+    pdf_rowmax = pdf_rows - 3;
+    pdf_lines = 0;
+    pdf_titled = 0;
+    pdf_llen = 0;
+    pdf_plen = 0;
+    // What the first 4 KB is: text, or not
+    var odd: i64 = 0;
+    var k: i64 = 0;
+    var b0: i64 = -1;
+    var b1: i64 = -1;
+    var b2: i64 = -1;
+    while k < 4096 {
+        var c: i64 = pdf_tget();
+        if c < 0 { break; }
+        if k == 0 { b0 = c; }
+        if k == 1 { b1 = c; }
+        if k == 2 { b2 = c; }
+        if c < 32 && c != 9 && c != 10 && c != 12 && c != 13 && c != 27 { odd = odd + 1; }
+        k = k + 1;
+    }
+    if (b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF) {
+        con_puts("  a text file in UTF-16, which is not read here (the shell's files are in UTF-8)\n");
+        return -1;
+    }
+    if odd > 40 {
+        con_puts("  not a text file\n");
+        return -1;
+    }
+    // Again from the start (past the mark of UTF-8, where there is one)
+    pdf_tat = 0;
+    if b0 == 0xEF && b1 == 0xBB && b2 == 0xBF { pdf_tat = 3; }
+    pdf_tn = 0;
+    pdf_tp = 0;
+    var last_cr: i64 = 0;
+    var any: i64 = 0;
+    while pdf_oom == 0 {
+        var c: i64 = pdf_tget();
+        if c < 0 { break; }
+        any = 1;
+        if c == 10 && last_cr == 1 {
+            // The line was ended by the return before it
+            last_cr = 0;
+        } else if c == 10 || c == 13 {
+            pdf_pflush();
+            if pdf_titled == 0 { pdf_take_title(); } else { pdf_lwrap(1); }
+            last_cr = 0;
+            if c == 13 { last_cr = 1; }
+        } else if c == 9 {
+            pdf_pflush();
+            while (pdf_llen % 8) != 0 && pdf_llen < PDF_LCAP - 1 {
+                p_mem_write8(pdf_lbuf + pdf_llen, 32);
+                pdf_llen = pdf_llen + 1;
+            }
+        } else if c == 12 {
+            pdf_pflush();
+            if pdf_titled == 0 { pdf_take_title(); } else { pdf_lwrap(1); }
+            pdf_page_end();
+        } else if c == 27 {
+            // What a terminal would have taken: Esc, and a bracketed sequence after it
+            pdf_pflush();
+            var n1: i64 = pdf_tget();
+            if n1 == 91 {
+                var d: i64 = pdf_tget();
+                while d >= 0 && (d < 64 || d > 126) { d = pdf_tget(); }
+            }
+        } else if c < 32 || c == 127 {
+            // Nothing
+        } else if c >= 128 {
+            if pdf_plen < 4 {
+                p_mem_write8(pdf_pend + pdf_plen, c);
+                pdf_plen = pdf_plen + 1;
+            }
+            if pdf_plen == 4 { pdf_pflush(); }
+        } else {
+            pdf_pflush();
+            p_mem_write8(pdf_lbuf + pdf_llen, c);
+            pdf_llen = pdf_llen + 1;
+        }
+        if pdf_llen >= PDF_LCAP - 8 {
+            pdf_pflush();
+            if pdf_titled == 0 { pdf_take_title(); } else { pdf_lwrap(0); }
+        }
+    }
+    pdf_pflush();
+    if pdf_titled == 0 { pdf_take_title(); } else { pdf_lwrap(1); }
+    // The last page is put away too (a page is kept only when it is closed)
+    pdf_page_end();
+    if any == 0 || pdf_npages == 0 {
+        return -3;
+    }
+    return pdf_finish(out_name, out_len);
+}
+
+// ─── pictures ─────────────────────────────────────────────────────────────
+
+// A JPEG (`len` bytes) as the next image of the document, `w` by `h`: its
+// number, or -1
+fn pdf_new_image(data: i64, len: i64, w: i64, h: i64) -> i64 {
+    if pdf_nimages >= PDF_MAX_IMAGES { return -1; }
+    var slot: i64 = pdf_images + pdf_nimages * PDF_IMAGE_REC;
+    pdf_swap(slot);
+    pdf_write(data, len);
+    pdf_swap(slot);
+    if pdf_oom == 1 { return -1; }
+    p_mem_write64(slot + 32, w);
+    p_mem_write64(slot + 40, h);
+    pdf_nimages = pdf_nimages + 1;
+    return pdf_nimages - 1;
+}
+
+// Pixels (`iw` by `ih`, three bytes each) as a JPEG in the document: the
+// image's number, or -1
+fn pdf_image_rgb(pixels: i64, iw: i64, ih: i64) -> i64 {
+    if iw < 1 || ih < 1 || iw * ih > 4000000 { return -1; }
+    var tpages: i64 = (iw * ih * 4 + 4095) / 4096;
+    var jpages: i64 = (iw * ih + 4095) / 4096;
+    var tmp: i64 = vm_alloc_pages(tpages);
+    var jpg: i64 = vm_alloc_pages(jpages);
+    if tmp == 0 || jpg == 0 {
+        pdf_free_pages(tmp, tpages);
+        pdf_free_pages(jpg, jpages);
+        return -1;
+    }
+    var i: i64 = 0;
+    while i < iw * ih {
+        p_mem_write32(tmp + i * 4, (p_mem_read8(pixels + i * 3) << 16) | (p_mem_read8(pixels + i * 3 + 1) << 8) | p_mem_read8(pixels + i * 3 + 2));
+        i = i + 1;
+    }
+    var len: i64 = je_encode(tmp, iw, ih, iw * 4, 85, 1, jpg, jpages * 4096);
+    pdf_free_pages(tmp, tpages);
+    var r: i64 = -1;
+    if len > 0 { r = pdf_new_image(jpg, len, iw, ih); }
+    pdf_free_pages(jpg, jpages);
+    return r;
+}
+
+// A page with the image `idx` on it, as large as the paper takes it
+fn pdf_page_picture(idx: i64) -> void {
+    var slot: i64 = pdf_images + idx * PDF_IMAGE_REC;
+    var iw: i64 = p_mem_read64(slot + 32);
+    var ih: i64 = p_mem_read64(slot + 40);
+    var inner_w: i64 = pdf_pw - 72;
+    var inner_h: i64 = pdf_ph - 72;
+    var w10: i64 = 0;
+    var h10: i64 = 0;
+    var x10: i64 = 0;
+    var y10: i64 = 0;
+    if iw * inner_h <= ih * inner_w {
+        // As high as the paper: its width by its proportions
+        h10 = inner_h * 10;
+        w10 = iw * inner_h * 10 / ih;
+        x10 = (pdf_pw * 10 - w10) / 2;
+        y10 = 360;
+    } else {
+        w10 = inner_w * 10;
+        h10 = ih * inner_w * 10 / iw;
+        x10 = 360;
+        y10 = (pdf_ph * 10 - h10) / 2;
+    }
+    pdf_lit("q ");
+    pdf_fix(w10);
+    pdf_lit(" 0 0 ");
+    pdf_fix(h10);
+    pdf_putc(32);
+    pdf_fix(x10);
+    pdf_putc(32);
+    pdf_fix(y10);
+    pdf_lit(" cm /Im0 Do Q\n");
+}
+
+// The dimensions of a JPEG, from its first bytes: 0, or -1 (a form a PDF
+// does not take as it is: progressive, arithmetic, twelve bits, one colour
+// or four). Its height is left at pdf_file + 32, its width at + 40, the
+// number of its colours at + 48.
+fn pdf_jpeg_form(data: i64, len: i64) -> i64 {
+    if len < 4 || p_mem_read8(data) != 0xFF || p_mem_read8(data + 1) != 0xD8 { return -1; }
+    var p: i64 = 2;
+    while p + 4 <= len {
+        if p_mem_read8(data + p) != 0xFF { return -1; }
+        var m: i64 = p_mem_read8(data + p + 1);
+        // Fill bytes, and markers without a length
+        while m == 0xFF {
+            p = p + 1;
+            if p + 2 > len { return -1; }
+            m = p_mem_read8(data + p + 1);
+        }
+        if m == 0xD8 || m == 0x01 || (m >= 0xD0 && m <= 0xD7) {
+            p = p + 2;
+        } else if m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC {
+            // A frame
+            if p + 10 > len { return -1; }
+            p_mem_write64(pdf_file + 32, p_mem_read8(data + p + 5) * 256 + p_mem_read8(data + p + 6));
+            p_mem_write64(pdf_file + 40, p_mem_read8(data + p + 7) * 256 + p_mem_read8(data + p + 8));
+            p_mem_write64(pdf_file + 48, p_mem_read8(data + p + 9));
+            // Baseline (the first two kinds of frame), eight bits, three colours
+            if m != 0xC0 && m != 0xC1 { return -1; }
+            if p_mem_read8(data + p + 4) != 8 { return -1; }
+            if p_mem_read8(data + p + 9) != 3 { return -1; }
+            return 0;
+        } else {
+            var seglen: i64 = p_mem_read8(data + p + 2) * 256 + p_mem_read8(data + p + 3);
+            if seglen < 2 { return -1; }
+            p = p + 2 + seglen;
+        }
+    }
+    return -1;
+}
+
+// The page with a picture is put away, its pictures being those from `first` on
+fn pdf_page_kept(first: i64) -> void {
+    pdf_page_close();
+    if pdf_npages > 0 {
+        p_mem_write64(pdf_pages + (pdf_npages - 1) * PDF_PAGE_REC + 80, first);
+    }
+}
+
+// The pixels the kernel's decoders keep (three bytes each) on a page
+fn pdf_decoded_page(w: i64, h: i64, buf: i64, out_name: i64, out_len: i64) -> i64 {
+    var first: i64 = pdf_nimages;
+    var idx: i64 = pdf_image_rgb(buf, w, h);
+    if idx < 0 { return -2; }
+    pdf_page_picture(idx);
+    pdf_page_kept(first);
+    return pdf_finish(out_name, out_len);
+}
+
+// A picture file as a document of one page. 0, or -1 (no memory), -2 (not a
+// picture, or one that cannot be put in a PDF)
+fn pdf_picture_file(kind: i64, ref: i64, size: i64, out_name: i64, out_len: i64) -> i64 {
+    // The file, whole: no decoder here takes it in pieces (at most 16 MB)
+    if size < 8 || size > 16777216 { return -2; }
+    var pages: i64 = (size + 4095) / 4096;
+    var data: i64 = vm_alloc_pages(pages);
+    if data == 0 { return -1; }
+    var got: i64 = fs_read_at(kind, ref, size, 0, data, size);
+    var r: i64 = -2;
+    if got == size {
+        var b0: i64 = p_mem_read8(data);
+        var b1: i64 = p_mem_read8(data + 1);
+        if b0 == 0xFF && b1 == 0xD8 {
+            if pdf_jpeg_form(data, size) == 0 {
+                // As it is: every reader of PDF files takes a baseline JPEG
+                var w: i64 = p_mem_read64(pdf_file + 40);
+                var h: i64 = p_mem_read64(pdf_file + 32);
+                if w > 0 && h > 0 {
+                    var first: i64 = pdf_nimages;
+                    var idx: i64 = pdf_new_image(data, size, w, h);
+                    if idx >= 0 {
+                        pdf_page_picture(idx);
+                        pdf_page_kept(first);
+                        r = pdf_finish(out_name, out_len);
+                    } else {
+                        r = -1;
+                    }
+                }
+            } else if jpeg_decode(data, size) == 0 {
+                r = pdf_decoded_page(j_width(), j_height(), j_image_buf(), out_name, out_len);
+            }
+        } else if b0 == 137 && b1 == 80 {
+            if png_decode(data, size) == 0 {
+                r = pdf_decoded_page(j_width(), j_height(), j_image_buf(), out_name, out_len);
+            }
+        }
+    }
+    pdf_free_pages(data, pages);
+    return r;
+}
+
+// The screen (`w` by `h`, four bytes a pixel, `stride` a row) on a page: the
+// file, or -1
+pub fn pdf_screen(pixels: i64, w: i64, h: i64, stride: i64, out_name: i64, out_len: i64) -> i64 {
+    if w < 1 || h < 1 { return -1; }
+    if pdf_begin() != 0 { return -1; }
+    var jpages: i64 = (w * h + 4095) / 4096;
+    var jpg: i64 = vm_alloc_pages(jpages);
+    if jpg == 0 {
+        pdf_end_all();
+        return -1;
+    }
+    var len: i64 = je_encode(pixels, w, h, stride, 90, 1, jpg, jpages * 4096);
+    var r: i64 = -1;
+    if len > 0 {
+        var first: i64 = pdf_nimages;
+        var idx: i64 = pdf_new_image(jpg, len, w, h);
+        if idx >= 0 {
+            pdf_page_picture(idx);
+            pdf_page_kept(first);
+            r = pdf_finish(out_name, out_len);
+        }
+    }
+    pdf_free_pages(jpg, jpages);
+    return r;
+}
+
+// ─── a page of the browser ────────────────────────────────────────────────
+
+// The page as it is laid out (webdoc.fd: `doc_w` pixels wide, `doc_h` high;
+// its addresses are made absolute against `base`) as a document: 0, or -1
+// (no memory), -2 (not written), -3 (nothing in it)
+pub fn pdf_webdoc(doc_w: i64, doc_h: i64, base: i64, base_len: i64, out_name: i64, out_len: i64) -> i64 {
+    if doc_w < 1 { return -3; }
+    if pdf_begin() != 0 { return -1; }
+    pdf_title_len = pdf_win(wd_s, wd_title_len, pdf_file + 128, 200);
+    // How wide the document is on the paper (in points), how high a page
+    var inner: i64 = pdf_pw - 72;
+    var page_h: i64 = pdf_ph - 72;
+    // Where the page being built begins in the document (in pixels)
+    var page_top: i64 = 0;
+    var open: i64 = 0;
+    var i: i64 = 0;
+    while i < wd_ecount && pdf_oom == 0 {
+        var e: i64 = wd_e + i * 56;
+        var x: i64 = p_mem_read64(e);
+        var y: i64 = p_mem_read64(e + 8);
+        var w: i64 = p_mem_read64(e + 16);
+        var h: i64 = p_mem_read64(e + 24);
+        var off: i64 = p_mem_read64(e + 32);
+        var len: i64 = p_mem_read64(e + 40);
+        var packed: i64 = p_mem_read64(e + 48);
+        var kind: i64 = packed & 0xFF;
+        i = i + 1;
+        if x >= doc_w || y >= doc_h || w <= 0 || h <= 0 { continue; }
+        if x + w > doc_w { w = doc_w - x; }
+        // A thing that would not fit the page, and is not too tall for any
+        // page, begins the next one
+        if open == 1 && (y + h - page_top) * inner > page_h * doc_w && h * inner * 4 <= page_h * doc_w {
+            pdf_page_close();
+            open = 0;
+        }
+        if open == 0 {
+            page_top = y;
+            open = 1;
+        }
+        // In tenths of a point, from the paper's edges
+        var x10: i64 = 360 + (x * inner * 10 + doc_w / 2) / doc_w;
+        var w10: i64 = (w * inner * 10 + doc_w / 2) / doc_w;
+        // Its foot and its top, as the file counts (up from the paper's foot)
+        var yb10: i64 = pdf_ph * 10 - 360 - ((y + h - page_top) * inner * 10 + doc_w / 2) / doc_w;
+        var yt10: i64 = pdf_ph * 10 - 360 - ((y - page_top) * inner * 10 + doc_w / 2) / doc_w;
+        var h10: i64 = yt10 - yb10;
+        if kind == WD_TEXT && len > 0 {
+            var scale: i64 = (packed >> 8) & 0xFF;
+            var style: i64 = (packed >> 16) & 0xFFFF;
+            var link: i64 = ((packed >> 32) & 0xFFFF) - 1;
+            var ci: i64 = (packed >> 48) & 0xFF;
+            if scale < 1 { scale = 1; }
+            // Courier is six tenths as wide as it is high; the font here is eight pixels wide
+            var size10: i64 = (800 * scale * inner + 3 * doc_w) / (6 * doc_w);
+            // The foot line of the letters: seven rows of the eight down
+            var base10: i64 = pdf_ph * 10 - 360 - ((y + 7 * scale - page_top) * inner * 10 + doc_w / 2) / doc_w;
+            pdf_lit("BT /F");
+            if (style & 1) != 0 {
+                pdf_lit("2");
+            } else {
+                pdf_lit("1");
+            }
+            pdf_putc(32);
+            pdf_fix(size10);
+            pdf_lit(" Tf");
+            // Black on paper, but where the page's style names a colour; links are blue
+            if ci > 0 {
+                pdf_rgb(wd_colour(ci - 1, 0));
+                pdf_lit(" rg");
+            } else if link >= 0 {
+                pdf_lit(" 0 0 0.8 rg");
+            } else {
+                pdf_lit(" 0 g");
+            }
+            pdf_putc(32);
+            pdf_fix(x10);
+            pdf_putc(32);
+            pdf_fix(base10);
+            pdf_lit(" Td ");
+            var tl: i64 = pdf_win(wd_t + off, len, pdf_lbuf, 16000);
+            pdf_string(pdf_lbuf, tl);
+            pdf_lit(" Tj ET\n");
+            // A line under a link, and under what is underlined
+            if ((style >> 1) & 1) != 0 || link >= 0 {
+                if ci > 0 {
+                    pdf_rgb(wd_colour(ci - 1, 0));
+                    pdf_lit(" RG");
+                } else if link >= 0 {
+                    pdf_lit(" 0 0 0.8 RG");
+                } else {
+                    pdf_lit(" 0 G");
+                }
+                pdf_lit(" 0.4 w ");
+                pdf_fix(x10);
+                pdf_putc(32);
+                pdf_fix(base10 - 15);
+                pdf_lit(" m ");
+                pdf_fix(x10 + w10);
+                pdf_putc(32);
+                pdf_fix(base10 - 15);
+                pdf_lit(" l S\n");
+            }
+            if link >= 0 {
+                pdf_link(link, x10, base10, w10, size10, base, base_len);
+            }
+        } else if kind == WD_IMAGE {
+            var m: i64 = wd_image_rec(off);
+            var iw: i64 = p_mem_read64(m + 40);
+            var ih: i64 = p_mem_read64(m + 48);
+            var px: i64 = p_mem_read64(m + 56);
+            var idx: i64 = -1;
+            if (p_mem_read64(m + 32) & 1) != 0 && px != 0 { idx = pdf_image_rgb(px, iw, ih); }
+            pdf_picture(idx, x10, yb10, w10, h10);
+        } else if kind == WD_RULE {
+            pdf_lit("0.75 g");
+            pdf_rect(x10, yb10, w10, h10);
+            pdf_lit(" f\n");
+        } else if kind == WD_PANEL {
+            var ground: i64 = p_mem_read64(e + 32);
+            var bpack: i64 = p_mem_read64(e + 40);
+            var bw: i64 = (bpack >> 32) & 0xFF;
+            if ground >= 0 {
+                pdf_rgb(ground);
+                pdf_lit(" rg");
+                pdf_rect(x10, yb10, w10, h10);
+                pdf_lit(" f\n");
+            }
+            if bw > 0 {
+                pdf_rgb(bpack & 0xFFFFFF);
+                pdf_lit(" RG 0.7 w");
+                pdf_rect(x10, yb10, w10, h10);
+                pdf_lit(" S\n");
+            }
+        } else if kind == WD_BOX {
+            pdf_lit("0.6 G 0.5 w");
+            pdf_rect(x10, yb10, w10, h10);
+            pdf_lit(" S\n");
+        } else if kind == WD_FIELD || kind == WD_MEDIA {
+            pdf_lit("0.93 g");
+            pdf_rect(x10, yb10, w10, h10);
+            pdf_lit(" f\n0.5 G 0.5 w");
+            pdf_rect(x10, yb10, w10, h10);
+            pdf_lit(" S\n");
+        }
+    }
+    pdf_page_close();
+    if pdf_npages == 0 {
+        pdf_end_all();
+        return -3;
+    }
+    return pdf_finish(out_name, out_len);
+}
+
+// A rectangle, as a path. (It begins with a space: what comes before it may
+// be an operator with no space after it, as "rg" and "w" are. Until
+// December 12, 2026 the page of a web page came out with "rg52.7", which
+// no reader of PDFs takes for two things)
+fn pdf_rect(x10: i64, y10: i64, w10: i64, h10: i64) -> void {
+    pdf_putc(32);
+    pdf_fix(x10);
+    pdf_putc(32);
+    pdf_fix(y10);
+    pdf_putc(32);
+    pdf_fix(w10);
+    pdf_putc(32);
+    pdf_fix(h10);
+    pdf_lit(" re");
+}
+
+// An image on the page being built (`idx`: its number; -1: its outline)
+fn pdf_picture(idx: i64, x10: i64, y10: i64, w10: i64, h10: i64) -> void {
+    if idx < 0 || pdf_npages >= PDF_MAX_PAGES {
+        pdf_lit("0.6 G 0.5 w ");
+        pdf_rect(x10, y10, w10, h10);
+        pdf_lit(" S\n");
+        return;
+    }
+    var first: i64 = pdf_img_first;
+    var local: i64 = idx - first;
+    if local < 0 || local >= 64 {
+        // More than 64 pictures on a page: the rest are outlines
+        pdf_lit("0.6 G 0.5 w ");
+        pdf_rect(x10, y10, w10, h10);
+        pdf_lit(" S\n");
+        return;
+    }
+    pdf_lit("q ");
+    pdf_fix(w10);
+    pdf_lit(" 0 0 ");
+    pdf_fix(h10);
+    pdf_putc(32);
+    pdf_fix(x10);
+    pdf_putc(32);
+    pdf_fix(y10);
+    pdf_lit(" cm /Im");
+    pdf_dec(local);
+    pdf_lit(" Do Q\n");
+}
+
+// A link of the page (its number in webdoc's list) as a link of the file,
+// over the text at (x10, base10), `w10` wide, of the size `size10`. Only
+// what the file can open is made one: http and https addresses (the rest
+// are scripts and places in the page)
+fn pdf_link(link: i64, x10: i64, base10: i64, w10: i64, size10: i64, base: i64, base_len: i64) -> void {
+    if pdf_npages >= PDF_MAX_PAGES { return; }
+    // The address as the page has it (its length is left at pdf_file + 32)
+    var lref: i64 = wd_link_url(link, pdf_file + 32);
+    if lref < 0 { return; }
+    var alen: i64 = wg_resolve(base, base_len, wd_u + lref, p_mem_read64(pdf_file + 32), pdf_file + 256);
+    if alen < 8 { return; }
+    if alen > 1800 { alen = 1800; }
+    var http: i64 = 1;
+    var k: i64 = 0;
+    while k < 4 {
+        if p_mem_read8(pdf_file + 256 + k) != p_mem_read8("http" as i64 + k) { http = 0; }
+        k = k + 1;
+    }
+    if http == 0 { return; }
+    var rec: i64 = pdf_pages + pdf_npages * PDF_PAGE_REC;
+    pdf_swap(rec + 32);
+    pdf_lit("<< /Type /Annot /Subtype /Link /Rect [");
+    pdf_fix(x10);
+    pdf_putc(32);
+    pdf_fix(base10 - 25);
+    pdf_putc(32);
+    pdf_fix(x10 + w10);
+    pdf_putc(32);
+    pdf_fix(base10 + size10);
+    pdf_lit("] /Border [0 0 0] /A << /S /URI /URI ");
+    pdf_string(pdf_file + 256, alen);
+    pdf_lit(" >> >>\n");
+    pdf_swap(rec + 32);
+}
+
+// ─── the file ─────────────────────────────────────────────────────────────
+
+// Where the object `n` begins
+fn pdf_obj_begin(n: i64) -> void {
+    p_mem_write64(pdf_offsets + n * 8, pdf_len);
+    pdf_dec(n);
+    pdf_lit(" 0 obj\n");
+}
+
+// A list of the document as the bytes between `stream` and `endstream`
+fn pdf_stream_copy(head: i64, len: i64) -> void {
+    pdf_read_open(head, len);
+    var c: i64 = pdf_read_get();
+    while c >= 0 {
+        pdf_putc(c);
+        c = pdf_read_get();
+    }
+}
+
+// The document written: every object, the table of where they are, and
+// then the file. 0, or -1 (no memory, or more than fits: said), -2 (not written)
+fn pdf_finish(out_name: i64, out_len: i64) -> i64 {
+    var r: i64 = 0;
+    if pdf_oom == 1 {
+        con_puts("  more than fits in memory for one document\n");
+        r = -1;
+    }
+    pdf_made_pages = 0;
+    if r == 0 {
+        pdf_swap(pdf_file);
+        pdf_lit("%PDF-1.4\n%");
+        // Four bytes past ASCII, that no reader takes the file for plain text
+        pdf_putc(0xE2);
+        pdf_putc(0xE3);
+        pdf_putc(0xCF);
+        pdf_putc(0xD3);
+        pdf_putc(10);
+        pdf_obj_begin(1);
+        pdf_lit("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        pdf_obj_begin(3);
+        pdf_lit("<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>\nendobj\n");
+        pdf_obj_begin(4);
+        pdf_lit("<< /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold /Encoding /WinAnsiEncoding >>\nendobj\n");
+        pdf_obj_begin(5);
+        pdf_lit("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n");
+        pdf_obj_begin(6);
+        pdf_lit("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n");
+        var p: i64 = 0;
+        while p < pdf_npages {
+            var rec: i64 = pdf_pages + p * PDF_PAGE_REC;
+            pdf_obj_begin(p_mem_read64(rec + 64));
+            pdf_lit("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ");
+            pdf_dec(pdf_pw);
+            pdf_putc(32);
+            pdf_dec(pdf_ph);
+            pdf_lit("] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R >>");
+            var first: i64 = p_mem_read64(rec + 80);
+            var nlocal: i64 = pdf_nimages - first;
+            if nlocal > 64 { nlocal = 64; }
+            if nlocal > 0 {
+                pdf_lit(" /XObject << ");
+                var j: i64 = 0;
+                while j < nlocal {
+                    pdf_lit("/Im");
+                    pdf_dec(j);
+                    pdf_putc(32);
+                    pdf_dec(7 + pdf_npages * 2 + first + j);
+                    pdf_lit(" 0 R ");
+                    j = j + 1;
+                }
+                pdf_putc(62);
+                pdf_putc(62);
+            }
+            pdf_lit(" >> /Contents ");
+            pdf_dec(p_mem_read64(rec + 72));
+            pdf_lit(" 0 R");
+            if p_mem_read64(rec + 56) > 0 {
+                pdf_lit(" /Annots [");
+                pdf_stream_copy(p_mem_read64(rec + 32), p_mem_read64(rec + 56));
+                pdf_putc(93);
+            }
+            pdf_lit(" >>\nendobj\n");
+            pdf_obj_begin(p_mem_read64(rec + 72));
+            pdf_lit("<< /Length ");
+            pdf_dec(p_mem_read64(rec + 24));
+            pdf_lit(" >>\nstream\n");
+            pdf_stream_copy(p_mem_read64(rec), p_mem_read64(rec + 24));
+            pdf_lit("\nendstream\nendobj\n");
+            p = p + 1;
+        }
+        var q: i64 = 0;
+        while q < pdf_nimages {
+            var irec: i64 = pdf_images + q * PDF_IMAGE_REC;
+            pdf_obj_begin(7 + pdf_npages * 2 + q);
+            pdf_lit("<< /Type /XObject /Subtype /Image /Width ");
+            pdf_dec(p_mem_read64(irec + 32));
+            pdf_lit(" /Height ");
+            pdf_dec(p_mem_read64(irec + 40));
+            pdf_lit(" /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ");
+            pdf_dec(p_mem_read64(irec + 24));
+            pdf_lit(" >>\nstream\n");
+            pdf_stream_copy(p_mem_read64(irec), p_mem_read64(irec + 24));
+            pdf_lit("\nendstream\nendobj\n");
+            q = q + 1;
+        }
+        pdf_obj_begin(2);
+        pdf_lit("<< /Type /Pages /Count ");
+        pdf_dec(pdf_npages);
+        pdf_lit(" /Kids [");
+        var k: i64 = 0;
+        while k < pdf_npages {
+            pdf_putc(32);
+            pdf_dec(7 + k * 2);
+            pdf_lit(" 0 R");
+            k = k + 1;
+        }
+        pdf_lit(" ] >>\nendobj\n");
+        // The table of where each object begins
+        var nobj: i64 = 6 + pdf_npages * 2 + pdf_nimages;
+        var xref: i64 = pdf_len;
+        pdf_lit("xref\n0 ");
+        pdf_dec(nobj + 1);
+        pdf_lit("\n0000000000 65535 f \n");
+        var n: i64 = 1;
+        while n <= nobj {
+            // Ten digits, a space, five of the version, a space, n, a space, a new line
+            var v: i64 = p_mem_read64(pdf_offsets + n * 8);
+            var d: i64 = 1000000000;
+            while d >= 1 {
+                pdf_putc(48 + ((v / d) % 10));
+                d = d / 10;
+            }
+            pdf_lit(" 00000 n \n");
+            n = n + 1;
+        }
+        pdf_lit("trailer\n<< /Size ");
+        pdf_dec(nobj + 1);
+        pdf_lit(" /Root 1 0 R /Info << /Producer (Fides OS)");
+        if pdf_title_len > 0 {
+            pdf_lit(" /Title ");
+            pdf_string(pdf_file + 128, pdf_title_len);
+        }
+        pdf_lit(" >> >>\nstartxref\n");
+        pdf_dec(xref);
+        pdf_lit("\n%%EOF\n");
+        // The whole of it in one place, and the file
+        var pages: i64 = (pdf_len + 4095) / 4096;
+        var buf: i64 = vm_alloc_pages(pages);
+        if buf == 0 {
+            con_puts("  no room in memory for the whole file at once (");
+            print_dec(pdf_len);
+            con_puts(" bytes)\n");
+            r = -1;
+        } else {
+            pdf_read_open(pdf_head, pdf_len);
+            var at: i64 = 0;
+            var c2: i64 = pdf_read_get();
+            while c2 >= 0 {
+                p_mem_write8(buf + at, c2);
+                at = at + 1;
+                c2 = pdf_read_get();
+            }
+            var wr: i64 = fs_write_file(out_name, out_len, buf, pdf_len);
+            if wr != 0 {
+                r = -2;
+            } else {
+                pdf_made_pages = pdf_npages;
+                pdf_made_bytes = pdf_len;
+            }
+        }
+        pdf_free_pages(buf, pages);
+    }
+    pdf_end_all();
+    return r;
+}
+
+// ─── the command ──────────────────────────────────────────────────────────
+
+// `topdf IN OUT.PDF [a4|letter]`
+pub fn pdf_cmd(input_len: i64) -> void {
+    con_putc(10);
+    var in_at: i64 = 6;
+    while in_at < input_len && p_mem_read8(INPUT_BUF_ADDR + in_at) == 32 { in_at = in_at + 1; }
+    var in_end: i64 = in_at;
+    while in_end < input_len && p_mem_read8(INPUT_BUF_ADDR + in_end) != 32 { in_end = in_end + 1; }
+    var out_at: i64 = in_end;
+    while out_at < input_len && p_mem_read8(INPUT_BUF_ADDR + out_at) == 32 { out_at = out_at + 1; }
+    var out_end: i64 = out_at;
+    while out_end < input_len && p_mem_read8(INPUT_BUF_ADDR + out_end) != 32 { out_end = out_end + 1; }
+    var rest: i64 = out_end;
+    while rest < input_len && p_mem_read8(INPUT_BUF_ADDR + rest) == 32 { rest = rest + 1; }
+    if in_end <= in_at || out_end <= out_at {
+        con_puts("topdf IN OUT.PDF [a4|letter]\n  a text file, a JPEG or a PNG as a document\n");
+        return;
+    }
+    pdf_pw = 595;
+    pdf_ph = 842;
+    if rest < input_len {
+        var pc: i64 = p_mem_read8(INPUT_BUF_ADDR + rest);
+        if pc == 108 || pc == 76 {
+            pdf_pw = 612;
+            pdf_ph = 792;
+        }
+    }
+    var kind: i64 = fs_lookup(INPUT_BUF_ADDR + in_at, in_end - in_at);
+    if kind == FS_NONE {
+        con_puts("  no file named ");
+        con_putn(INPUT_BUF_ADDR + in_at, in_end - in_at);
+        con_putc(10);
+        return;
+    }
+    if p_mem_read8(INPUT_BUF_ADDR + out_at) != 47 {
+        if vfs_writable() != 1 {
+            con_puts("  mount a writable volume first (or name a memory file, /NAME.PDF)\n");
+            return;
+        }
+    }
+    var size: i64 = p_mem_read64(LM_FS_SIZE);
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    if pdf_begin() != 0 {
+        con_puts("  not enough memory\n");
+        return;
+    }
+    // What its first bytes say it is
+    var head: i64 = fs_read_at(kind, ref, size, 0, pdf_tb, 65536);
+    var r: i64 = 0;
+    var is_text: i64 = 1;
+    var said: i64 = 0;
+    if head >= 2 {
+        var b0: i64 = p_mem_read8(pdf_tb);
+        var b1: i64 = p_mem_read8(pdf_tb + 1);
+        if (b0 == 0xFF && b1 == 0xD8) || (b0 == 137 && b1 == 80) {
+            is_text = 0;
+            r = pdf_picture_file(kind, ref, size, INPUT_BUF_ADDR + out_at, out_end - out_at);
+        }
+    }
+    if is_text == 1 {
+        r = pdf_text_file(kind, ref, size, INPUT_BUF_ADDR + out_at, out_end - out_at);
+        if r == -1 { said = 1; }
+    }
+    if r == 0 { said = 1; }
+    con_puts("  ");
+    con_putn(INPUT_BUF_ADDR + in_at, in_end - in_at);
+    if r == 0 {
+        con_puts(" made into ");
+        con_putn(INPUT_BUF_ADDR + out_at, out_end - out_at);
+        con_putc(10);
+    } else if r == -2 && is_text == 0 {
+        con_puts(": not a picture, or one that cannot be put in a PDF (a progressive JPEG, or one of 16 bits)\n");
+    } else if r == -2 {
+        con_puts(": the file was not written (the volume is full, or read-only)\n");
+    } else if r == -3 {
+        con_puts(": nothing in it to make a document of\n");
+    } else if said == 0 {
+        con_puts(": not made into a document\n");
+    }
+    // What a document took that was not given back (a text file it refused)
+    pdf_end_all();
+}

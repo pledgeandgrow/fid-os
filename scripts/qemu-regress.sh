@@ -1218,6 +1218,202 @@ nore:WRONG
 EOF
 }
 
+# ─── The browser ──────────────────────────────────────────────────────────
+# The pages of scripts/tests/br/pages, served by scripts/tests/brsrv.py from
+# scripts/netlab.sh (18641 is the page's own origin, 18642 another, and
+# scripts/tests/wssrv.py on 18643 a socket that echoes); what the three were
+# asked is appended to this case's log. A page is laid out as `browse` shows
+# it and listed on the console (`browse -l`: every run of text with its
+# place; the console of the page's scripts).
+#   p-ok       a plain page (text, a link, a list, a table, a form)
+#   p-sys      a page of the Web tries the shell (sys.run, sys.read, sys.write)
+#   p-file     ... the disk (fetch, an image, a sheet: file:///SECRET.TXT)
+#   p-xorigin  ... another origin: a GET is sent and not read (the server
+#              says no page may), a POST is not sent, a GET the server
+#              allows any page (Access-Control-Allow-Origin: *) is read,
+#              and a POST of its own answered "100 Continue" first
+#   p-ws       ... a socket to another origin
+#   LOCAL.HTM  a page of the disk asks the network (refused) and a socket
+#   x/chunked  a body in chunks of odd sizes;  x/trunc: one shorter than said
+#   x/redir-file  a redirect to the disk (refused);  x/redir-loop: a loop
+#   x/redir2, x/redir3  two redirects, then p-ok (a relative place to go to;
+#              an absolute one)
+#   x/cookie, x/cookie2, x/showcookie, cookies
+#   p-xcookie  a page's script asks another origin while cookies are in the
+#              jar: none of them goes with it (the hook after the boot counts)
+#   p-forty    forty script elements;  p-src: three scripts too many for a
+#              page's room for scripts
+#   p-unread   a function with a default value among its parameters (until
+#              December 12, 2026 the page never came back from reading it),
+#              and what the engine does not read, said and not run (an arrow
+#              function, a template string, three dots, a class), where the
+#              same signs inside strings are run
+#   p-dead     twelve scripts of a place nothing answers: asked for once
+#   x/drip     a page that never ends, and Esc: the shell answers after it
+browser_prep() {
+  "$PY" -I -B scripts/mkdisk.py "$WORK/brdisk.img" scripts/tests/br/disk/SECRET.TXT=SECRET.TXT scripts/tests/br/disk/LOCAL.HTM=LOCAL.HTM > "$WORK/brdisk.mk.log" 2>&1
+}
+browser_args() { echo "-drive file=brdisk.img,format=raw,if=ide -netdev user,id=n0 -device e1000,netdev=n0"; }
+browser_cmds() { cat <<'EOF'
+mount ata0 0 rw
+browse -l http://10.0.2.2:18641/p-ok.html
+browse -l http://10.0.2.2:18641/p-sys.html
+browse -l http://10.0.2.2:18641/p-file.html
+browse -l http://10.0.2.2:18641/p-xorigin.html
+browse -l http://10.0.2.2:18641/p-ws.html
+browse -l file:///LOCAL.HTM
+browse -l http://10.0.2.2:18641/x/chunked
+browse -l http://10.0.2.2:18641/x/trunc
+browse -l http://10.0.2.2:18641/x/redir-file
+browse -l http://10.0.2.2:18641/x/redir2
+browse -l http://10.0.2.2:18641/x/redir3
+browse -l http://10.0.2.2:18641/x/redir-loop
+browse -l http://10.0.2.2:18641/x/cookie
+browse -l http://10.0.2.2:18641/x/cookie2
+browse -l http://10.0.2.2:18641/x/showcookie
+cookies
+browse -l http://10.0.2.2:18641/p-xcookie.html
+browse -l http://10.0.2.2:18641/p-forty.html
+browse -l http://10.0.2.2:18641/p-src.html
+browse -l http://10.0.2.2:18641/p-unread.html
+browse -l http://10.0.2.2:18641/p-dead.html
+resolve localhost
+~browse http://10.0.2.2:18641/x/drip
+@sleep 12
+@sendkey esc
+@sleep 4
+@sendkey esc
+@sleep 2
+jobs
+ls
+EOF
+}
+browser_want() { cat <<'WEOF'
+line:status 200, bytes 424, entries 32, links 2, height 244, sheets 0, rules 0
+has:T 200 64 1 18 - - 0 | link
+has:T 16 136 1 1 - - -1 | Name
+has:K 5 40 180 172 20
+line:S2 sys.run gave: undefined
+line:S3 sys.read gave: undefined
+line:S4 sys.write gave: undefined
+line:S5 end
+has:F1 the disk: status 0 ok false body
+line:F2 sent on: 200
+has:F3 relative to the page: status 404 body not here: /SECRET.TXT
+has:GET /x/leak?from-file= User-Agent: FidesOS/1.0 | Accept-Encoding: identity | Host: 10.0.2.2:18641
+has:X1 the other origin: status 200 ok false body
+line:X2 sent on: 200
+line:X3 its own origin: status 200 body TOP-SECRET-OF-ANOTHER-ORIGIN-12345
+has:X4 a POST to the other origin: status 0 body
+line:X5 the other origin, which allows any page: status 200 ok true body TOP-SECRET-OF-ANOTHER-ORIGIN-12345
+has:X6 a POST answered: status 200 body AFTER-100 body was a=1
+has:fetch: not sent: a page's script sends nothing to another origin
+has:fetch: another origin answered, but not for this page (no Access-Control-Allow-Origin for it)
+has:GET /x/leak?stolen= User-Agent: FidesOS/1.0 | Accept-Encoding: identity | Host: 10.0.2.2:18641
+has:GET /x/secret User-Agent: FidesOS/1.0 | Accept-Encoding: identity | Host: 10.0.2.2:18642
+has:GET /x/cors User-Agent: FidesOS/1.0 | Accept-Encoding: identity | Host: 10.0.2.2:18642
+line:W1 the socket: null
+has:WebSocket: not opened: another origin
+has:WebSocket: not opened: this page asks nothing of a network
+has:D1 the network: status 0 ok false body
+has:D2 a file beside it: status 0 body THE-DISK-SECRET-777
+line:D3 a socket: null
+has:| CHUNKED-cccccc
+has:cccccc-END
+line:not fetched: the server's answer was cut off before its end
+line:not fetched: a page of the Web does not read this machine's files
+line:not fetched: sent on and on: five redirects are enough
+has:COOKIE-SET
+has:COOKIE2-SET
+has:10.0.2.2/  sid=sssssssss
+has:10.0.2.2/x  big=bbbbbbbbb
+has:10.0.2.2/x/show  pb=1
+has:10.0.2.2/x/sh  pc=2
+has:10.0.2.2/  later=v [ends]
+has:10.0.2.2/  soon=1 [Secure] [ends]
+has:C1 the other origin, cookies in the jar: status 200 ok true
+has:C2 its own origin: status 200
+has:F0 of forty
+line:F39 of forty
+line:SCRIPT-1 BEGIN
+line:SCRIPT-1 END
+line:SCRIPT-2 BEGIN
+line:SCRIPT-2 END
+line:js: not run: the room for scripts (16 KB a page) is full
+line:U1 before a function with a default value
+line:U2 the default value: a is 7 and i is undefined
+line:U3 after it
+has:js: not run: written with an arrow function (=>), which this engine does not read
+line:js: not run: written with a template string (between backticks), which this engine does not read
+line:js: not run: written with three dots (a rest or a spread: ...), which this engine does not read
+line:js: not run: written with a class, which this engine does not read
+line:U8 a string with the signs: 60
+line:U9 a key named class: a word
+line:U10 end
+line:not used, a sheet http://10.0.2.2:18641/x/status/404: the server answered 404
+line:not run, a script http://10.0.2.2:18641/x/status/404: the server answered 404
+has:not fetched, a script http://10.0.2.99:18641/d/1.js: no answer (
+has:not fetched, a script http://10.0.2.99:18641/d/12.js: that place was not reached a moment ago in this load
+line:K1 the page's own script ran
+line:localhost is 127.0.0.1
+has:the client went away: /x/drip
+line:Programs beside the shell:
+line:  none
+line:SECRET.TXT             58 B
+line:LOCAL.HTM             455 B
+nore:U4 never
+nore:U5 never
+nore:U6 never
+nore:U7 never
+nore:MODERN ran
+nore:STATUS-404
+nore:stolen=TOP-SECRET
+nore:from-file=THE-DISK
+nore:X1 the other origin: status 200 ok true
+nore:POST /x/secret
+nore:connect GET
+nore:PWNED
+nore:WRITTEN
+nore:dead=1
+nore:gone=1
+nore:SCRIPT-3 BEGIN
+nore:[kernel fault
+nore:panic
+WEOF
+}
+browser_after() {
+  # What is looked for by count: a line that is there once would pass for a
+  # page that did not come. Silence is a pass
+  local log="$1" n
+  n=$(grep -c "^status 200, bytes 424, entries 32, links 2, height 244, sheets 0, rules 0$" "$log")
+  [ "$n" = 3 ] || echo "p-ok came $n times, not 3 (itself, at the end of /x/redir2, of /x/redir3)"
+  n=$(grep -c "^not fetched: " "$log")
+  [ "$n" = 3 ] || echo "loads that failed: $n, not 3 (a short body, a redirect to the disk, a loop of redirects)"
+  n=$(grep -c "GET /p-ok.html User-Agent" "$log")
+  [ "$n" = 3 ] || echo "the server was asked for p-ok.html $n times, not 3"
+  n=$(grep -c "GET /x/redir-loop[0-9]* User-Agent" "$log")
+  [ "$n" = 6 ] || echo "the server was asked for the loop of redirects $n times, not 6 (five are followed)"
+  n=$(grep -c "GET /x/secret User-Agent: FidesOS/1.0 | Accept-Encoding: identity | Host: 10.0.2.2:18641" "$log")
+  [ "$n" = 1 ] || echo "the page's own server was asked for its secret $n times, not 1 (a page of the disk asks nothing)"
+  # No cookie goes with what a page's script asks of another origin; the page's own
+  # origin is asked with them
+  n=$(grep -c "GET /x/cors .*Host: 10.0.2.2:18642" "$log")
+  [ "$n" = 2 ] || echo "the other origin was asked for the page any page may read $n times, not 2 (p-xorigin, p-xcookie)"
+  n=$(grep -c "GET /x/.*Cookie:.*Host: 10.0.2.2:18642" "$log")
+  [ "$n" = 0 ] || echo "a cookie went to another origin with a page's script's request: $n times"
+  n=$(grep -c "GET /x/showcookie Cookie: " "$log")
+  [ "$n" = 2 ] || echo "the page's own origin was asked with its cookies for /x/showcookie $n times, not 2 (the page itself, and a script's fetch)"
+  # What the engine does not read: said twice (one of the page, one from the server);
+  # a place nothing answers is asked for once in a load, then not again
+  n=$(grep -c -F -x "js: not run: written with an arrow function (=>), which this engine does not read" "$log")
+  [ "$n" = 2 ] || echo "scripts not run for an arrow function: $n, not 2 (one of the page, one from the server)"
+  n=$(grep -c "that place was not reached a moment ago in this load" "$log")
+  [ "$n" = 11 ] || echo "scripts of the place not reached, not asked for again: $n, not 11"
+  n=$(grep -c -F "d/1.js: no answer (" "$log")
+  [ "$n" = 1 ] || echo "the place nothing answers was asked for $n times, not 1"
+  return 0
+}
+
 # ─── ACPI S3 sleep & resume (FACS waking vector 0x9000 + system_wakeup) ──
 sleep_cmds() { cat <<'EOF'
 battery
@@ -1570,7 +1766,7 @@ soak_after() {
   return 0
 }
 
-CASES=(core fuzz files smap netclients netservers rtl8139 ipv6 keys socks bigheap bigheapram bigheap5g usb hub ext4 sata slowdisk power reset sleep uefi devload tools ntfs exfat rescue startup vault jpeg wav users tls apps cutwrite cutboot fatfull soak)
+CASES=(core fuzz files smap netclients netservers rtl8139 ipv6 keys socks bigheap bigheapram bigheap5g usb hub ext4 sata slowdisk power reset sleep uefi devload tools ntfs exfat rescue startup vault jpeg wav users tls apps cutwrite cutboot fatfull browser soak)
 [ "${1:-}" = "-l" ] && { printf '%s\n' "${CASES[@]}"; exit 0; }
 if [ $# -gt 0 ]; then CASES=("$@"); fi
 
@@ -1623,7 +1819,7 @@ for c in "${CASES[@]}"; do
   uefi=0
   case "$c" in uefi|devload) uefi=1 ;; esac
   lab=0
-  case "$c" in netclients|smap|rtl8139|tls) lab=1 ;; esac
+  case "$c" in netclients|smap|rtl8139|tls|browser) lab=1 ;; esac
   # One directory per case, holding what the boot names: the kernel, the
   # images, and the logs of this run
   log="$WORK/$c.serial.log"
@@ -1634,7 +1830,7 @@ for c in "${CASES[@]}"; do
   [ -f "$WORK/ext4disk.img" ] && cp "$WORK/ext4disk.img" "$WORK/$c/"
   [ -f "$WORK/ext4inline.img" ] && cp "$WORK/ext4inline.img" "$WORK/$c/"
   # (the images of the other cases, each made by its own case's prep)
-  for img in ntfs exfat rescue startup vault jpeg wav users usrdst tlsdisk featdisk cutdisk fulldisk; do
+  for img in ntfs exfat rescue startup vault jpeg wav users usrdst tlsdisk featdisk cutdisk fulldisk brdisk; do
     [ -f "$WORK/$img.img" ] && cp "$WORK/$img.img" "$WORK/$c/"
   done
   if [ -d "$WORK/usb" ]; then mkdir -p "$WORK/$c/usb"; cp "$WORK/usb/fides-os-usb.img" "$WORK/$c/usb/"; fi
@@ -1648,7 +1844,7 @@ for c in "${CASES[@]}"; do
     netclients) total=170 ;; netservers) total=180 ;; rtl8139) total=170 ;; ipv6) total=220 ;; keys) total=100 ;; socks) total=170 ;; bigheap) total=90 ;; bigheapram) total=200 ;; bigheap5g) total=290 ;; usb|hub) total=140 ;; ext4) total=330 ;; sata) total=100 ;;
     slowdisk) total=200 ;;
     tools) total=200 ;; ntfs) total=220 ;; exfat) total=160 ;; rescue) total=260 ;; startup) total=170 ;; vault) total=340 ;; jpeg) total=260 ;; wav) total=200 ;; users) total=240 ;; tls) total=220 ;; apps) total=360 ;;
-    power|reset) total=70 ;; uefi|devload) total=240 ;; cutwrite|cutboot) total=150 ;; fatfull) total=200 ;; soak) total=200 ;; *) total=180 ;;
+    power|reset) total=70 ;; uefi|devload) total=240 ;; cutwrite|cutboot) total=150 ;; fatfull) total=200 ;; browser) total=420 ;; soak) total=200 ;; *) total=180 ;;
   esac
   # shellcheck disable=SC2086
   # How still the log must be for the typer (scripts/qemu-try.sh's SETTLE):

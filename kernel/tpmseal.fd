@@ -1,0 +1,473 @@
+// kernel/tpmseal.fd — a key sealed by the machine's TPM 2.0 to the way the
+// machine started
+//
+//   tpmseal_seal(key, len, out, max)      the key (at most 128 bytes) sealed:
+//                                          what is kept of it is written at
+//                                          `out` (its private part and its
+//                                          public part, as the TPM gives
+//                                          them): how many bytes, or -1 (no
+//                                          TPM answered, or its answer was
+//                                          lost), -2 (the TPM said no: it is
+//                                          said), -3 (too long, or no room)
+//   tpmseal_unseal(rec, rlen, out, max)   the key back: how many bytes, or -1
+//                                          (no TPM answered), -2 (this machine
+//                                          did not start as it did when the
+//                                          key was sealed: the TPM would not),
+//                                          -3 (the TPM said no: it is said),
+//                                          -4 (not what seal wrote)
+//
+// How (TPM 2.0, Part 3): a primary key is made under the owner hierarchy for
+// the moment (RSA 2048; AES-128-CFB protects what is under it); the key is
+// made a data object under it whose only way in is its policy, which is
+// TPM2_PolicyPCR on PCR 7 and PCR 8 of the SHA-256 bank. To open it a policy
+// session is started, PolicyPCR is said to it with the PCRs as they are now,
+// the object is loaded, and TPM2_Unseal is asked with the session. The
+// private part is opaque outside the TPM: it is protected with keys made
+// from the primary key's seed and the owner hierarchy's proof, which are in
+// the TPM alone. A copy of it on another machine, or on this one after
+// another start than the one it was sealed in (another kernel: PCR 8 holds
+// the start of this kernel as it was loaded; another Secure Boot policy:
+// PCR 7), opens nothing.
+//
+// What the commands of the shell make of it is in luks.fd (`luks seal`,
+// `luks open <disk> <part> tpm`).
+//
+// Seen only against an emulator written here for it (scripts/tests/tpmemu.py):
+// the bytes a real TPM answers were never seen.
+
+module tpmseal;
+
+use layout;
+use console;
+use vm;
+use crypt;
+use tpm;
+
+const TSL_TX: i64 = 0;                     // a page: the command
+const TSL_RX: i64 = 4096;                  // a page: the answer
+const TSL_SC: i64 = 8192;                  // a page: what the policy is made of
+const TSL_P7: i64 = 8192;                  // 32: PCR 7 as it is
+const TSL_P8: i64 = 8224;                  // 32: PCR 8 as it is
+const TSL_COMP: i64 = 8256;                // 32: their digest together (what PolicyPCR is told)
+const TSL_CPH: i64 = 8288;                 // 32: the hash of the command's parts
+const TSL_POL: i64 = 8320;                 // 32: the policy
+const TSL_ZERO: i64 = 8352;                // 32 zero bytes
+const TSL_FF: i64 = 8384;                  // one byte: 0xFF
+const TSL_CC: i64 = 8388;                  // 4: TPM2_PolicyPCR, as the TPM writes a command
+const TSL_SEL: i64 = 8392;                 // 10: one selection: PCR 7 and 8 of SHA-256
+const TSL_HASH: i64 = 8448;                // 256: a digest's context
+
+const TSL_CC_CREATE_PRIMARY: i64 = 0x131;
+const TSL_CC_CREATE: i64 = 0x153;
+const TSL_CC_LOAD: i64 = 0x157;
+const TSL_CC_FLUSH: i64 = 0x165;
+const TSL_CC_START_SESSION: i64 = 0x176;
+const TSL_CC_POLICY_PCR: i64 = 0x17F;
+const TSL_CC_UNSEAL: i64 = 0x15E;
+
+// What a command gives when it did not do what was asked: -1 when no answer
+// came, -(0x1001 and the TPM's code) when the TPM said no
+fn tsl_refused(rc: i64) -> i64 {
+    if rc == -1 { return -1; }
+    return -1 - 0x1000 - rc;
+}
+
+// Is `r` (a command's answer) the TPM's saying no?
+fn tsl_said_no(r: i64) -> i64 {
+    if r < -0x1000 { return 1; }
+    return 0;
+}
+
+// The code the TPM said in `r`
+fn tsl_said_code(r: i64) -> i64 {
+    return -1 - 0x1000 - r;
+}
+
+// Did the TPM say no because the policy of the object did not hold? The
+// emulator written here (scripts/tests/tpmemu.py) answers 0x99 at Unseal. A
+// TPM is expected to answer TPM_RC_POLICY or TPM_RC_PCR_CHANGED, whose
+// numbers in TPM 2.0 Part 2 are given here as 0x126 and 0x128: from memory
+// of that text, which was not at hand to check, and no device answered them
+// here. Any other answer is said with its code.
+const TSL_RC_POLICY: i64 = 0x126;
+const TSL_RC_PCR_CHANGED: i64 = 0x128;
+const TSL_RC_POLICY_EMU: i64 = 0x99;
+
+fn tsl_policy_failed(r: i64) -> i64 {
+    if tsl_said_no(r) == 0 { return 0; }
+    var rc: i64 = tsl_said_code(r);
+    if rc == TSL_RC_POLICY_EMU || rc == TSL_RC_POLICY || rc == TSL_RC_PCR_CHANGED { return 1; }
+    return 0;
+}
+
+const TSL_MAX_PRIVATE: i64 = 416;          // what is kept: at most this (a child of the primary key)
+const TSL_MAX_PUBLIC: i64 = 128;
+
+var tsl_m: i64 = 0;
+
+fn tsl_ready() -> i64 {
+    if tsl_m != 0 { return 0; }
+    tsl_m = vm_alloc_pages(3);
+    if tsl_m == 0 { return -1; }
+    cr_zero(tsl_m, 3 * 4096);
+    p_mem_write8(tsl_m + TSL_FF, 0xFF);
+    tsl_w32(tsl_m + TSL_CC, TSL_CC_POLICY_PCR);
+    // TPML_PCR_SELECTION: one; SHA-256 (0x000B); three bytes of selection;
+    // PCR 7 (the 7th bit of the first byte) and PCR 8 (the first of the second)
+    tsl_w32(tsl_m + TSL_SEL, 1);
+    tsl_w16(tsl_m + TSL_SEL + 4, 0x000B);
+    p_mem_write8(tsl_m + TSL_SEL + 6, 3);
+    p_mem_write8(tsl_m + TSL_SEL + 7, 0x80);
+    p_mem_write8(tsl_m + TSL_SEL + 8, 0x01);
+    p_mem_write8(tsl_m + TSL_SEL + 9, 0);
+    return 0;
+}
+
+fn tsl_w16(p: i64, v: i64) -> void {
+    p_mem_write8(p, (v >> 8) & 0xFF);
+    p_mem_write8(p + 1, v & 0xFF);
+}
+
+fn tsl_w32(p: i64, v: i64) -> void {
+    p_mem_write8(p, (v >> 24) & 0xFF);
+    p_mem_write8(p + 1, (v >> 16) & 0xFF);
+    p_mem_write8(p + 2, (v >> 8) & 0xFF);
+    p_mem_write8(p + 3, v & 0xFF);
+}
+
+fn tsl_r16(p: i64) -> i64 {
+    return (p_mem_read8(p) << 8) | p_mem_read8(p + 1);
+}
+
+fn tsl_r32(p: i64) -> i64 {
+    return (p_mem_read8(p) << 24) | (p_mem_read8(p + 1) << 16) | (p_mem_read8(p + 2) << 8) | p_mem_read8(p + 3);
+}
+
+// The start of a command: its tag, its size, its code, one handle, then a
+// place for an authorization of nine bytes (an empty password session)
+fn tsl_head_sessions(code: i64, handle: i64, size: i64) -> void {
+    var tx: i64 = tsl_m + TSL_TX;
+    tsl_w16(tx, 0x8002);
+    tsl_w32(tx + 2, size);
+    tsl_w32(tx + 6, code);
+    tsl_w32(tx + 10, handle);
+    tsl_w32(tx + 14, 9);
+    tsl_w32(tx + 18, 0x40000009);
+    tsl_w16(tx + 22, 0);
+    p_mem_write8(tx + 24, 0);
+    tsl_w16(tx + 25, 0);
+}
+
+// The start of a command without an authorization
+fn tsl_head_plain(code: i64, handle: i64, size: i64) -> void {
+    var tx: i64 = tsl_m + TSL_TX;
+    tsl_w16(tx, 0x8001);
+    tsl_w32(tx + 2, size);
+    tsl_w32(tx + 6, code);
+    tsl_w32(tx + 10, handle);
+}
+
+// A command sent: its answer's code (0 when the TPM did it), or -1 when the
+// answer was lost
+fn tsl_code() -> i64 {
+    var n: i64 = tpm_transact(tsl_m + TSL_TX, tsl_r32(tsl_m + TSL_TX + 2), tsl_m + TSL_RX, 4096);
+    if n < 10 { return -1; }
+    return tsl_r32(tsl_m + TSL_RX + 6);
+}
+
+// What came back from the TPM: -1 when no answer came, -2 when the TPM said no
+fn tsl_kind(r: i64) -> i64 {
+    if r == -1 { return -1; }
+    return -2;
+}
+
+// The TPM said no to `what` (a literal): the code, and what it is when it is known
+fn tsl_say(what: i64, rc: i64) -> void {
+    if rc == -1 {
+        con_puts("  no answer of the TPM came for ");
+        con_putz(what);
+        con_putc(10);
+        return;
+    }
+    con_puts("  the TPM said no to ");
+    con_putz(what);
+    con_puts(": 0x");
+    tsl_hex(rc);
+    if rc == TSL_RC_POLICY_EMU || rc == TSL_RC_POLICY || rc == TSL_RC_PCR_CHANGED { con_puts(" (its policy did not hold)"); }
+    if rc == 0x100 { con_puts(" (it was not started)"); }
+    if rc == 0x101 { con_puts(" (it failed)"); }
+    if rc == 0x121 { con_puts(" (it is locked: too many wrong answers)"); }
+    con_putc(10);
+}
+
+fn tsl_hex(v: i64) -> void {
+    var digits: i64 = "0123456789abcdef" as i64;
+    var shift: i64 = 28;
+    var begun: i64 = 0;
+    while shift >= 0 {
+        var d: i64 = (v >> shift) & 0xF;
+        if d != 0 || begun == 1 || shift == 0 {
+            con_putc(p_mem_read8(digits + d));
+            begun = 1;
+        }
+        shift = shift - 4;
+    }
+}
+
+// ─── the policy ───────────────────────────────────────────────────────────
+
+// PCR 7 and PCR 8 as they are, and their digest together (what PolicyPCR is
+// told): 0, or -1
+fn tsl_pcrs_now() -> i64 {
+    if tpm_pcr_read(7, tsl_m + TSL_P7) != 0 { return -1; }
+    if tpm_pcr_read(8, tsl_m + TSL_P8) != 0 { return -1; }
+    var c: i64 = tsl_m + TSL_HASH;
+    cr_sha_begin(c);
+    // The three bytes of the selection, then each PCR in its order
+    cr_sha_update(c, tsl_m + TSL_SEL + 7, 3);
+    cr_sha_update(c, tsl_m + TSL_P7, 32);
+    cr_sha_update(c, tsl_m + TSL_P8, 32);
+    cr_sha_end(c, tsl_m + TSL_COMP);
+    return 0;
+}
+
+// The policy of a key sealed to PCR 7 and PCR 8, as the TPM works it out
+// when PolicyPCR is the first thing said to a session: 0, or -1
+fn tsl_policy() -> i64 {
+    if tsl_pcrs_now() != 0 { return -1; }
+    var c: i64 = tsl_m + TSL_HASH;
+    // The hash of the parts of PolicyPCR: no name (0xFF), the selection, the PCRs
+    cr_sha_begin(c);
+    cr_sha_update(c, tsl_m + TSL_ZERO, 32);
+    cr_sha_update(c, tsl_m + TSL_FF, 1);
+    cr_sha_update(c, tsl_m + TSL_SEL, 10);
+    cr_sha_update(c, tsl_m + TSL_COMP, 32);
+    cr_sha_end(c, tsl_m + TSL_CPH);
+    // The policy: what it was (nothing), the command, that hash
+    cr_sha_begin(c);
+    cr_sha_update(c, tsl_m + TSL_ZERO, 32);
+    cr_sha_update(c, tsl_m + TSL_CC, 4);
+    cr_sha_update(c, tsl_m + TSL_CPH, 32);
+    cr_sha_end(c, tsl_m + TSL_POL);
+    return 0;
+}
+
+// ─── the commands of the TPM ──────────────────────────────────────────────
+
+// A primary key made under the owner hierarchy (RSA 2048, to protect what is
+// sealed under it): its handle, or -1, or -(0x1001 and the TPM's code)
+fn tsl_primary() -> i64 {
+    // The key of a moment: no way in but an empty word; AES-128-CFB under it
+    tsl_head_sessions(TSL_CC_CREATE_PRIMARY, 0x40000001, 67);
+    var tx: i64 = tsl_m + TSL_TX;
+    tsl_w16(tx + 27, 4);                 // TPM2B_SENSITIVE_CREATE
+    tsl_w16(tx + 29, 0);
+    tsl_w16(tx + 31, 0);
+    tsl_w16(tx + 33, 26);                // TPM2B_PUBLIC: RSA, SHA-256, a parent that decrypts
+    tsl_w16(tx + 35, 0x0001);
+    tsl_w16(tx + 37, 0x000B);
+    tsl_w32(tx + 39, 0x43803000);
+    tsl_w16(tx + 43, 0);                 // no policy
+    tsl_w16(tx + 45, 0x0006);            // AES
+    tsl_w16(tx + 47, 0x0080);            // 128 bits
+    tsl_w16(tx + 49, 0x0043);            // CFB
+    tsl_w16(tx + 51, 0x0010);            // no scheme
+    tsl_w16(tx + 53, 0x0800);            // 2048 bits
+    tsl_w32(tx + 55, 0);
+    tsl_w16(tx + 59, 0);                 // unique: none given (the TPM makes the key)
+    tsl_w16(tx + 61, 0);                 // outsideInfo
+    tsl_w32(tx + 63, 0);                 // creationPCR
+    var rc: i64 = tsl_code();
+    if rc != 0 { return tsl_refused(rc); }
+    return tsl_r32(tsl_m + TSL_RX + 10);
+}
+
+// The key (`len` bytes, at most 128) sealed under `parent`, its policy at
+// `policy`: what is kept of it at `out` (its private part, its public part):
+// how many bytes, or -1, -2, -3
+fn tsl_create(parent: i64, data: i64, len: i64, policy: i64, out: i64, max: i64) -> i64 {
+    if len < 1 || len > 128 { return -3; }
+    var size: i64 = 87 + len;
+    tsl_head_sessions(TSL_CC_CREATE, parent, size);
+    var tx: i64 = tsl_m + TSL_TX;
+    tsl_w16(tx + 27, 4 + len);          // TPM2B_SENSITIVE_CREATE: no way in, the key
+    tsl_w16(tx + 29, 0);
+    tsl_w16(tx + 31, len);
+    cr_copy(data, tx + 33, len);
+    var pub: i64 = tx + 33 + len;
+    tsl_w16(pub, 46);                   // TPM2B_PUBLIC: a keyed hash, SHA-256, in by policy only
+    tsl_w16(pub + 2, 0x0008);
+    tsl_w16(pub + 4, 0x000B);
+    tsl_w32(pub + 6, 0x42400000);
+    tsl_w16(pub + 10, 32);
+    cr_copy(policy, pub + 12, 32);
+    tsl_w16(pub + 44, 0x0010);          // a scheme for nothing: a data object
+    tsl_w16(pub + 46, 0);               // unique: none given
+    var after: i64 = pub + 48;
+    tsl_w16(after, 0);                  // outsideInfo
+    tsl_w32(after + 2, 0);              // creationPCR
+    var rc: i64 = tsl_code();
+    if rc != 0 { return tsl_refused(rc); }
+    var rx: i64 = tsl_m + TSL_RX;
+    var plen: i64 = tsl_r16(rx + 14);
+    var q: i64 = rx + 16 + plen;
+    var publen: i64 = tsl_r16(q);
+    if plen < 8 || plen > TSL_MAX_PRIVATE || publen < 8 || publen > TSL_MAX_PUBLIC { return -3; }
+    if 2 + plen + 2 + publen > max { return -3; }
+    cr_copy(rx + 14, out, 2 + plen);
+    cr_copy(q, out + 2 + plen, 2 + publen);
+    return 2 + plen + 2 + publen;
+}
+
+// The sealed key loaded again under `parent`: its handle, or -1, or -(0x1001 and the TPM's code).
+// `priv` and `pub` are the two parts as they are kept (each with its length
+// of two bytes before it)
+fn tsl_load(parent: i64, priv: i64, plen: i64, pub: i64, publen: i64) -> i64 {
+    var size: i64 = 27 + plen + publen;
+    tsl_head_sessions(TSL_CC_LOAD, parent, size);
+    cr_copy(priv, tsl_m + TSL_TX + 27, plen);
+    cr_copy(pub, tsl_m + TSL_TX + 27 + plen, publen);
+    var rc: i64 = tsl_code();
+    if rc != 0 { return tsl_refused(rc); }
+    return tsl_r32(tsl_m + TSL_RX + 10);
+}
+
+// A session for a policy (SHA-256, bound to nothing): its handle, or -1, or -(0x1001 and the TPM's code)
+fn tsl_session() -> i64 {
+    // (TPMT_SYM_DEF with no algorithm has no key bits and no mode after it)
+    tsl_head_plain(TSL_CC_START_SESSION, 0, 59);
+    var tx: i64 = tsl_m + TSL_TX;
+    tsl_w32(tx + 10, 0x40000007);       // no key of decryption
+    tsl_w32(tx + 14, 0x40000007);       // bound to nothing
+    tsl_w16(tx + 18, 32);               // this side's nonce
+    cr_random(tx + 20, 32);
+    tsl_w16(tx + 52, 0);                // no salt
+    p_mem_write8(tx + 54, 3);           // TPM_SE_POLICY
+    tsl_w16(tx + 55, 0x0010);           // no symmetric algorithm
+    tsl_w16(tx + 57, 0x000B);           // SHA-256
+    var rc: i64 = tsl_code();
+    if rc != 0 { return tsl_refused(rc); }
+    return tsl_r32(tsl_m + TSL_RX + 10);
+}
+
+// PolicyPCR said to the session: the PCRs are those of `tsl_pcrs_now`
+fn tsl_policy_pcr(session: i64) -> i64 {
+    tsl_head_plain(TSL_CC_POLICY_PCR, session, 58);
+    cr_copy(tsl_m + TSL_SEL, tsl_m + TSL_TX + 14, 10);
+    tsl_w16(tsl_m + TSL_TX + 24, 32);
+    cr_copy(tsl_m + TSL_COMP, tsl_m + TSL_TX + 26, 32);
+    var rc: i64 = tsl_code();
+    if rc != 0 { return tsl_refused(rc); }
+    return 0;
+}
+
+// Unseal asked of the session: the key at `out`, how many bytes; or -1, or -(0x1001 and the TPM's code)
+fn tsl_unseal_cmd(session: i64, obj: i64, out: i64, max: i64) -> i64 {
+    tsl_head_sessions(TSL_CC_UNSEAL, obj, 27);
+    tsl_w32(tsl_m + TSL_TX + 18, session);   // the policy session, ended by this
+    var rc: i64 = tsl_code();
+    if rc != 0 { return tsl_refused(rc); }
+    var dlen: i64 = tsl_r16(tsl_m + TSL_RX + 14);
+    if dlen < 1 || dlen > 128 || dlen > max { return -3; }
+    cr_copy(tsl_m + TSL_RX + 16, out, dlen);
+    return dlen;
+}
+
+fn tsl_flush(handle: i64) -> void {
+    tsl_head_plain(TSL_CC_FLUSH, handle, 14);
+    tsl_code();
+}
+
+// ─── seal and unseal ──────────────────────────────────────────────────────
+
+pub fn tpmseal_seal(data: i64, len: i64, out: i64, max: i64) -> i64 {
+    if len < 1 || len > 128 { return -3; }
+    if tpm_probe() == 0 {
+        con_puts("  no TPM is answered at 0xFED40000\n");
+        return -1;
+    }
+    if tsl_ready() != 0 { return -1; }
+    var parent: i64 = tsl_primary();
+    if parent < 0 {
+        tsl_say("the making of a key to seal under" as i64, tsl_said_code(parent));
+        return tsl_kind(parent);
+    }
+    var r: i64 = -1;
+    if tsl_policy() == 0 {
+        r = tsl_create(parent, data, len, tsl_m + TSL_POL, out, max);
+        if r < 0 && r != -3 {
+            if tsl_said_no(r) == 1 { tsl_say("the sealing of the key" as i64, tsl_said_code(r)); }
+            r = tsl_kind(r);
+        }
+    } else {
+        con_puts("  the PCRs could not be read\n");
+    }
+    tsl_flush(parent);
+    return r;
+}
+
+pub fn tpmseal_unseal(rec: i64, rlen: i64, out: i64, max: i64) -> i64 {
+    if rlen < 6 { return -4; }
+    var plen: i64 = tsl_r16(rec);
+    if plen < 8 || plen > TSL_MAX_PRIVATE || 2 + plen + 2 > rlen { return -4; }
+    var publen: i64 = tsl_r16(rec + 2 + plen);
+    if publen < 8 || publen > TSL_MAX_PUBLIC || 2 + plen + 2 + publen > rlen { return -4; }
+    if tpm_probe() == 0 {
+        con_puts("  no TPM is answered at 0xFED40000\n");
+        return -1;
+    }
+    if tsl_ready() != 0 { return -1; }
+    var parent: i64 = tsl_primary();
+    if parent < 0 {
+        tsl_say("the making of a key to open under" as i64, tsl_said_code(parent));
+        return tsl_kind(parent);
+    }
+    var r: i64 = -1;
+    var session: i64 = tsl_session();
+    if session < 0 {
+        tsl_say("the starting of a session" as i64, tsl_said_code(session));
+        r = tsl_kind(session);
+    } else {
+        r = tsl_open_with(parent, session, rec, plen, publen, out, max);
+    }
+    if session >= 0x02000000 { tsl_flush(session); }
+    tsl_flush(parent);
+    return r;
+}
+
+// With the session started: the policy said to it, the key loaded, unsealed
+fn tsl_open_with(parent: i64, session: i64, rec: i64, plen: i64, publen: i64, out: i64, max: i64) -> i64 {
+    var r: i64 = -1;
+    if tsl_policy() == 0 {
+        var pr: i64 = tsl_policy_pcr(session);
+        if pr == 0 {
+            var obj: i64 = tsl_load(parent, rec, 2 + plen, rec + 2 + plen, 2 + publen);
+            if obj >= 0 {
+                r = tsl_unseal_cmd(session, obj, out, max);
+                if tsl_policy_failed(r) == 1 {
+                    // The PCRs are not what they were: another machine, or another start
+                    con_puts("  the TPM would not: this machine did not start as it did when the key was sealed\n");
+                    r = -2;
+                } else if tsl_said_no(r) == 1 {
+                    tsl_say("the opening of the sealed key" as i64, tsl_said_code(r));
+                    r = -3;
+                }
+                if obj >= 0x80000000 { tsl_flush(obj); }
+            } else {
+                tsl_say("the loading of the sealed key" as i64, tsl_said_code(obj));
+                r = tsl_kind(obj);
+            }
+        } else {
+            if tsl_policy_failed(pr) == 1 {
+                con_puts("  the TPM would not: this machine did not start as it did when the key was sealed\n");
+                r = -2;
+            } else {
+                tsl_say("PolicyPCR" as i64, tsl_said_code(pr));
+                r = tsl_kind(pr);
+            }
+        }
+    } else {
+        con_puts("  the PCRs could not be read\n");
+    }
+    return r;
+}

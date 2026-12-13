@@ -1,0 +1,457 @@
+// kernel/offline.fd — a page kept in a file, to read with no network
+//
+//   in the browser, `o` keeps the page shown, with everything it fetched
+//       (its pictures, its style sheets, what its scripts asked for) in a
+//       file (PAGE.FPG by default)
+//   `browse offline:PAGE` opens it again; while it is open nothing is asked
+//       of a network: what the file has is shown, and what it has not is
+//       refused (`g` loads the page from the network instead)
+//
+// The file: "FPG1", the count of what it holds, the length of its
+// addresses, a table of what it holds (32 bytes each: its kind, where its
+// address is and how long, how long the thing is and where it is), the
+// addresses, then the things themselves. The first thing is the page. An
+// address a thing was asked by, when it was sent on to another, is kept
+// too, with the number of the thing it came to.
+//
+// Kept in memory while the page is shown: at most 128 things, each at most
+// 2 MB (what a fetch holds anyway), 32 MB together; what does not fit is
+// left out and counted (ofl_dropped).
+//
+// webget.fd asks here before and after every fetch.
+//
+// Run in QEMU on December 12, 2026 (written December 11): `o` kept a page of
+// the Web with its two pictures, each identical to what the server sent;
+// `browse offline:PAGE` laid out the same 96 entries as the live page, its
+// script was given what the file has, and the server saw no request; `g`
+// fetched the page from the network again.
+
+module offline;
+
+use layout;
+use console;
+use vm;
+use fs;
+
+// 0: nothing; 1: what the page shown fetched is kept in memory; 2: a page
+// kept in a file is open
+pub var ofl_state: i64 = 0;
+pub var ofl_got: i64 = 0;                // how much of the body was put in the buffer
+pub var ofl_dropped: i64 = 0;            // what did not fit, or was too large to keep
+var ofl_served: i64 = 0;                 // the last fetch was answered from the kept page, or refused
+
+const OFL_MAX: i64 = 128;
+const OFL_MAX_BODY: i64 = 2097152;
+const OFL_MAX_ALL: i64 = 33554432;
+const OFL_MAX_FILE: i64 = 67108864;
+
+// What the page fetched: 128 entries of 64 bytes in a table kept once made:
+// [0] the address (a page of its own), [8] its length, [16] the thing (pages
+// of its own), [24] its length, [32] its kind (0 a thing, 1 an address that
+// was sent on), [40] the number of the thing it came to
+var ofl_tab: i64 = 0;
+var ofl_n: i64 = 0;
+var ofl_all: i64 = 0;
+var ofl_file: i64 = 0;                   // a kept page's file, whole in memory
+var ofl_file_pages: i64 = 0;
+var ofl_file_len: i64 = 0;
+var ofl_scr: i64 = 0;                    // a page: a name given without its extension, made whole
+
+fn ofl_free(at: i64, pages: i64) -> void {
+    if at == 0 { return; }
+    var k: i64 = 0;
+    while k < pages {
+        vm_free_page(at + k * 4096);
+        k = k + 1;
+    }
+}
+
+// Whether two addresses are the same bytes
+fn ofl_same(a: i64, alen: i64, b: i64, blen: i64) -> i64 {
+    if alen != blen || alen < 0 { return 0; }
+    var i: i64 = 0;
+    while i < alen {
+        if p_mem_read8(a + i) != p_mem_read8(b + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Everything given back, and nothing kept
+pub fn ofl_clear() -> void {
+    if ofl_tab != 0 {
+        var i: i64 = 0;
+        while i < ofl_n {
+            var e: i64 = ofl_tab + i * 64;
+            ofl_free(p_mem_read64(e), 1);
+            if p_mem_read64(e + 32) == 0 {
+                ofl_free(p_mem_read64(e + 16), (p_mem_read64(e + 24) + 4095) / 4096);
+            }
+            i = i + 1;
+        }
+    }
+    ofl_n = 0;
+    ofl_all = 0;
+    ofl_free(ofl_file, ofl_file_pages);
+    ofl_file = 0;
+    ofl_file_pages = 0;
+    ofl_file_len = 0;
+    ofl_state = 0;
+    ofl_dropped = 0;
+    ofl_got = 0;
+    ofl_served = 0;
+}
+
+// A page is fetched: what it fetches is kept from here
+pub fn ofl_page_begin() -> void {
+    ofl_clear();
+    if ofl_tab == 0 { ofl_tab = vm_alloc_pages(2); }
+    ofl_state = 1;
+}
+
+// Where `url` is among what is kept: its number, or -1
+fn ofl_find(url: i64, ulen: i64) -> i64 {
+    var i: i64 = 0;
+    while i < ofl_n {
+        var e: i64 = ofl_tab + i * 64;
+        if ofl_same(url, ulen, p_mem_read64(e), p_mem_read64(e + 8)) == 1 { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// The thing number `target` under the address `url` as well (the address it
+// was asked by, before it was sent on)
+fn ofl_alias(url: i64, ulen: i64, target: i64) -> void {
+    if ofl_n >= OFL_MAX {
+        ofl_dropped = ofl_dropped + 1;
+        return;
+    }
+    if ofl_find(url, ulen) >= 0 { return; }
+    var u: i64 = vm_alloc_page();
+    if u == 0 {
+        ofl_dropped = ofl_dropped + 1;
+        return;
+    }
+    var i: i64 = 0;
+    while i < ulen {
+        p_mem_write8(u + i, p_mem_read8(url + i));
+        i = i + 1;
+    }
+    var e: i64 = ofl_tab + ofl_n * 64;
+    p_mem_write64(e, u);
+    p_mem_write64(e + 8, ulen);
+    p_mem_write64(e + 16, 0);
+    p_mem_write64(e + 24, 0);
+    p_mem_write64(e + 32, 1);
+    p_mem_write64(e + 40, target);
+    ofl_n = ofl_n + 1;
+}
+
+// After a fetch: it ended with `r` (0 when a body came), its status
+// `status`, 1 when it was a POST (not kept), the body `len` bytes at `data`,
+// asked for as `req` and come from `final`. A page of the Web that answered
+// well is kept, under the address it came from and the one it was asked by.
+pub fn ofl_after(req: i64, reqlen: i64, final: i64, finallen: i64, r: i64, status: i64, post: i64, data: i64, len: i64) -> void {
+    if ofl_state != 1 { return; }
+    if ofl_served == 1 { return; }
+    if r != 0 || status != 200 || post != 0 { return; }
+    // Only what came over the Web, with an address that fits
+    if finallen < 8 || finallen > 2047 { return; }
+    var k: i64 = 0;
+    while k < 4 {
+        if p_mem_read8(final + k) != p_mem_read8("http" as i64 + k) { return; }
+        k = k + 1;
+    }
+    if len < 1 || len > OFL_MAX_BODY {
+        ofl_dropped = ofl_dropped + 1;
+        return;
+    }
+    var there: i64 = ofl_find(final, finallen);
+    if there >= 0 {
+        if ofl_same(req, reqlen, final, finallen) == 0 { ofl_alias(req, reqlen, there); }
+        return;
+    }
+    if ofl_n >= OFL_MAX || ofl_all + len > OFL_MAX_ALL {
+        ofl_dropped = ofl_dropped + 1;
+        return;
+    }
+    var u: i64 = vm_alloc_page();
+    var pages: i64 = (len + 4095) / 4096;
+    var d: i64 = vm_alloc_pages(pages);
+    if u == 0 || d == 0 {
+        ofl_free(u, 1);
+        ofl_free(d, pages);
+        ofl_dropped = ofl_dropped + 1;
+        return;
+    }
+    var i: i64 = 0;
+    while i < finallen {
+        p_mem_write8(u + i, p_mem_read8(final + i));
+        i = i + 1;
+    }
+    i = 0;
+    while i < len {
+        p_mem_write8(d + i, p_mem_read8(data + i));
+        i = i + 1;
+    }
+    var e: i64 = ofl_tab + ofl_n * 64;
+    p_mem_write64(e, u);
+    p_mem_write64(e + 8, finallen);
+    p_mem_write64(e + 16, d);
+    p_mem_write64(e + 24, len);
+    p_mem_write64(e + 32, 0);
+    p_mem_write64(e + 40, 0);
+    ofl_n = ofl_n + 1;
+    ofl_all = ofl_all + len;
+    if ofl_same(req, reqlen, final, finallen) == 0 { ofl_alias(req, reqlen, ofl_n - 1); }
+}
+
+// ─── a kept page's file ───────────────────────────────────────────────────
+
+// The thing asked by `url` in the file that is open: its number in the
+// table, or -1. An address that was sent on leads to the thing it came to.
+fn ofl_file_find(url: i64, ulen: i64) -> i64 {
+    if ofl_file == 0 { return -1; }
+    var count: i64 = p_mem_read32(ofl_file + 4);
+    var slen: i64 = p_mem_read32(ofl_file + 8);
+    var strings: i64 = ofl_file + 16 + count * 32;
+    var i: i64 = 0;
+    while i < count {
+        var dir: i64 = ofl_file + 16 + i * 32;
+        var uoff: i64 = p_mem_read32(dir + 4);
+        var ul: i64 = p_mem_read16(dir + 8);
+        if ul == ulen && uoff <= slen && slen - uoff >= ul && ofl_same(url, ulen, strings + uoff, ul) == 1 {
+            var hops: i64 = 0;
+            while p_mem_read8(dir) == 1 && hops < 16 {
+                var t: i64 = p_mem_read32(dir + 12);
+                if t >= count { return -1; }
+                dir = ofl_file + 16 + t * 32;
+                hops = hops + 1;
+            }
+            if p_mem_read8(dir) == 1 { return -1; }
+            return (dir - ofl_file - 16) / 32;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// Before a fetch of `url` into `buf` (`max` bytes): 1 when the address was
+// answered from the kept page that is open (its body is in `buf`, ofl_got
+// bytes of it), -1 when the page does not have it (nothing is asked of a
+// network while one is open), 0 when there is none
+pub fn ofl_before(url: i64, ulen: i64, buf: i64, max: i64) -> i64 {
+    ofl_served = 0;
+    if ofl_state != 2 { return 0; }
+    ofl_served = 1;
+    ofl_got = 0;
+    var idx: i64 = ofl_file_find(url, ulen);
+    if idx < 0 { return -1; }
+    var dir: i64 = ofl_file + 16 + idx * 32;
+    var len: i64 = p_mem_read32(dir + 12);
+    var off: i64 = p_mem_read32(dir + 16);
+    if len > max { len = max; }
+    // Within the file (the difference, never a sum that could go round)
+    if off > ofl_file_len || ofl_file_len - off < len { return -1; }
+    var i: i64 = 0;
+    while i < len {
+        p_mem_write8(buf + i, p_mem_read8(ofl_file + off + i));
+        i = i + 1;
+    }
+    ofl_got = len;
+    return 1;
+}
+
+// Whether a POST may go out: 0, or -1 (a kept page is open: nothing is asked of a network)
+pub fn ofl_post_ok() -> i64 {
+    if ofl_state == 2 { return -1; }
+    return 0;
+}
+
+// The page of a kept file: its address, at `out` (at most `max`): its length, or -1
+pub fn ofl_doc_url(out: i64, max: i64) -> i64 {
+    if ofl_file == 0 { return -1; }
+    var count: i64 = p_mem_read32(ofl_file + 4);
+    var slen: i64 = p_mem_read32(ofl_file + 8);
+    if count < 1 { return -1; }
+    var dir: i64 = ofl_file + 16;
+    var uoff: i64 = p_mem_read32(dir + 4);
+    var ul: i64 = p_mem_read16(dir + 8);
+    if ul > max { ul = max; }
+    if uoff > slen || slen - uoff < ul { return -1; }
+    var i: i64 = 0;
+    while i < ul {
+        p_mem_write8(out + i, p_mem_read8(ofl_file + 16 + count * 32 + uoff + i));
+        i = i + 1;
+    }
+    return ul;
+}
+
+// How many things are kept, and how many bytes
+pub fn ofl_count() -> i64 {
+    if ofl_state == 2 && ofl_file != 0 { return p_mem_read32(ofl_file + 4); }
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < ofl_n {
+        if p_mem_read64(ofl_tab + i * 64 + 32) == 0 { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+pub fn ofl_bytes() -> i64 {
+    if ofl_state == 2 { return ofl_file_len; }
+    return ofl_all;
+}
+
+// Whether a name ends in ".FPG", either case
+fn ofl_has_fpg(name: i64, nlen: i64) -> i64 {
+    if nlen < 4 { return 0; }
+    if p_mem_read8(name + nlen - 4) != 46 { return 0; }
+    var e: i64 = p_mem_read8(name + nlen - 3);
+    var p: i64 = p_mem_read8(name + nlen - 2);
+    var g: i64 = p_mem_read8(name + nlen - 1);
+    if (e == 70 || e == 102) && (p == 80 || p == 112) && (g == 71 || g == 103) { return 1; }
+    return 0;
+}
+
+// A kept file opened. 0, or -1 (not there, or not a kept page: said), -2 (no memory)
+pub fn ofl_load(name: i64, nlen: i64) -> i64 {
+    ofl_clear();
+    // The name as it is; with none of its own, with the file's extension
+    // (`offline:PAGE` is PAGE.FPG). Until December 12, 2026 only the name as
+    // typed was looked for, and the page kept as PAGE.FPG was said not there
+    var kind: i64 = fs_lookup(name, nlen);
+    var fname: i64 = name;
+    var flen: i64 = nlen;
+    if kind == FS_NONE && nlen > 0 && nlen < 250 && ofl_has_fpg(name, nlen) == 0 {
+        if ofl_scr == 0 { ofl_scr = vm_alloc_page(); }
+        if ofl_scr != 0 {
+            var k: i64 = 0;
+            while k < nlen {
+                p_mem_write8(ofl_scr + k, p_mem_read8(name + k));
+                k = k + 1;
+            }
+            p_mem_write8(ofl_scr + k, 46);
+            p_mem_write8(ofl_scr + k + 1, 70);
+            p_mem_write8(ofl_scr + k + 2, 80);
+            p_mem_write8(ofl_scr + k + 3, 71);
+            var k2: i64 = fs_lookup(ofl_scr, nlen + 4);
+            if k2 != FS_NONE {
+                kind = k2;
+                fname = ofl_scr;
+                flen = nlen + 4;
+            }
+        }
+    }
+    if kind == FS_NONE {
+        con_puts("  no file named ");
+        con_putn(fname, flen);
+        con_putc(10);
+        return -1;
+    }
+    var size: i64 = p_mem_read64(LM_FS_SIZE);
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    if size < 48 || size > OFL_MAX_FILE {
+        con_puts("  not a page kept in a file (its size is not one)\n");
+        return -1;
+    }
+    var pages: i64 = (size + 4095) / 4096;
+    var buf: i64 = vm_alloc_pages(pages);
+    if buf == 0 { return -2; }
+    var got: i64 = fs_read_at(kind, ref, size, 0, buf, size);
+    var r: i64 = -1;
+    if got == size {
+        r = 0;
+        if p_mem_read8(buf) != 70 || p_mem_read8(buf + 1) != 80 || p_mem_read8(buf + 2) != 71 || p_mem_read8(buf + 3) != 49 { r = -1; }
+        var count: i64 = p_mem_read32(buf + 4);
+        var slen: i64 = p_mem_read32(buf + 8);
+        if count < 1 || count > 4096 { r = -1; }
+        // The table and the addresses within the file
+        if 16 + count * 32 > size { r = -1; }
+        if 16 + count * 32 + slen > size { r = -1; }
+        // The first thing is the page, and it is within the file
+        var dir: i64 = buf + 16;
+        var dlen: i64 = p_mem_read32(dir + 12);
+        var doff: i64 = p_mem_read32(dir + 16);
+        var uoff: i64 = p_mem_read32(dir + 4);
+        var ul: i64 = p_mem_read16(dir + 8);
+        if p_mem_read8(dir) != 0 || dlen < 1 || doff > size || size - doff < dlen { r = -1; }
+        if uoff > slen || slen - uoff < ul || ul < 8 { r = -1; }
+        if r != 0 {
+            con_puts("  not a page kept in a file\n");
+        }
+    }
+    if r != 0 {
+        ofl_free(buf, pages);
+        return -1;
+    }
+    ofl_file = buf;
+    ofl_file_pages = pages;
+    ofl_file_len = size;
+    ofl_state = 2;
+    return 0;
+}
+
+// What the page shown fetched, as a kept page's file. 0, or -1 (nothing kept:
+// no page was fetched since the browser opened), -2 (no memory), -3 (not written)
+pub fn ofl_save(name: i64, nlen: i64) -> i64 {
+    if ofl_state != 1 || ofl_n < 1 || p_mem_read64(ofl_tab + 32) != 0 { return -1; }
+    var slen: i64 = 0;
+    var i: i64 = 0;
+    while i < ofl_n {
+        slen = slen + p_mem_read64(ofl_tab + i * 64 + 8) + 1;
+        i = i + 1;
+    }
+    var start: i64 = 16 + ofl_n * 32 + slen;
+    var total: i64 = start + ofl_all;
+    var pages: i64 = (total + 4095) / 4096;
+    var buf: i64 = vm_alloc_pages(pages);
+    if buf == 0 { return -2; }
+    // The head
+    p_mem_write8(buf, 70);
+    p_mem_write8(buf + 1, 80);
+    p_mem_write8(buf + 2, 71);
+    p_mem_write8(buf + 3, 49);
+    p_mem_write32(buf + 4, ofl_n);
+    p_mem_write32(buf + 8, slen);
+    // The table, the addresses, the things
+    var sat: i64 = 16 + ofl_n * 32;
+    var dat: i64 = start;
+    i = 0;
+    while i < ofl_n {
+        var e: i64 = ofl_tab + i * 64;
+        var dir: i64 = buf + 16 + i * 32;
+        var ul: i64 = p_mem_read64(e + 8);
+        var u: i64 = p_mem_read64(e);
+        p_mem_write8(dir, p_mem_read64(e + 32));
+        p_mem_write32(dir + 4, sat - (16 + ofl_n * 32));
+        p_mem_write16(dir + 8, ul);
+        var k: i64 = 0;
+        while k < ul {
+            p_mem_write8(buf + sat + k, p_mem_read8(u + k));
+            k = k + 1;
+        }
+        if p_mem_read64(e + 32) == 0 {
+            var len: i64 = p_mem_read64(e + 24);
+            var d: i64 = p_mem_read64(e + 16);
+            p_mem_write32(dir + 12, len);
+            p_mem_write32(dir + 16, dat);
+            k = 0;
+            while k < len {
+                p_mem_write8(buf + dat + k, p_mem_read8(d + k));
+                k = k + 1;
+            }
+            dat = dat + len;
+        } else {
+            p_mem_write32(dir + 12, p_mem_read64(e + 40));
+        }
+        sat = sat + ul + 1;
+        i = i + 1;
+    }
+    var wr: i64 = fs_write_file(name, nlen, buf, total);
+    ofl_free(buf, pages);
+    if wr != 0 { return -3; }
+    return 0;
+}

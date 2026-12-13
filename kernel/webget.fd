@@ -26,11 +26,28 @@
 // differing). Repaired then: the length in Content-Length was read as 0 (the
 // colon before it was not stepped over, and every second fetch came back
 // empty), the buffers of an address lay one over another, and wg_resolve
+// What was run: QEMU on 2026-12-06, pages and feeds over HTTP, nine kinds of
+// relative address (each asked of the server), and the same addresses in a
+// line-for-line Python model against urllib.parse.urljoin (39 cases, none
+// differing). Repaired then: the length in Content-Length was read as 0 (the
+// colon before it was not stepped over, and every second fetch came back
+// empty), the buffers of an address lay one over another, and wg_resolve
 // wrote through an offset as if it were an address.
+//
+// For a person at the keyboard (December 12, 2026; the browser calls
+// wg_wait_begin around a load): Esc and five minutes cut every wait, and
+// the page then says which cut it (10, 11). An interim answer (100 to 199)
+// is stepped over; a head whose empty last line never comes, and a body that
+// ends short, are errors (13), not half a page; a header line longer than
+// the room given is left out whole. The jar of cookies keeps 128 cookies
+// with values of 1600 bytes, and honours Max-Age and Expires. A page's
+// script asks of the network its own origin only, unless the answer says any
+// page may read it (wg_same_origin, wg_acao_ok).
 
 module webget;
 
 use layout;
+use offline;
 use console;
 use fs;
 use user;
@@ -40,6 +57,7 @@ use netproto;
 use tcpstream;
 use tlsclient;
 use socksproxy;
+use timesync;
 
 const WG_PAGES: i64 = 512;          // 2 MB for a body
 const WG_CAP: i64 = WG_PAGES * 4096;
@@ -56,15 +74,30 @@ pub var wg_why: i64 = 0;            // 0 none; 1 no memory; 2 the address is not
 pub var wg_final: i64 = 0;          // the address fetched last (its length: wg_final_len)
 pub var wg_final_len: i64 = 0;
 
-// Session cookie jar (64 cookies x 128 B = 2 pages):
-//   [0] dlen, [1..31] domain (lowercase)
-//   [32] plen, [33..63] path
-//   [64] nlen, [65..95] name
-//   [96] vlen, [97..126] value
-//   [127] flags (bit 0 = used, bit 1 = secure, bit 2 = httponly)
+// The jar of cookies (RFC 6265, a part): WG_CJ_MAX records of WG_CJ_REC
+// bytes (288 KB of the pool's, taken once). A record:
+//   [0] dlen, [8..135] the domain (in small letters)
+//   [136] plen, [144..399] the path
+//   [400] nlen, [408..663] the name
+//   [664] vlen, [672..2271] the value (1600 bytes at most)
+//   [2272] flags (bit 0 used, bit 1 secure, bit 2 httponly)
+//   [2280] when it was set (a count: the oldest gives its place when the jar is full)
+//   [2288] when it ends (seconds since 1970; 0: with the session)
+// A name longer than 255 bytes makes no cookie. The jar is in the memory
+// only: what is in it is gone when the machine is started again.
 var wg_cj: i64 = 0;
-const WG_CJ_MAX: i64 = 64;
-const WG_CJ_REC: i64 = 128;
+const WG_CJ_MAX: i64 = 128;
+const WG_CJ_REC: i64 = 2304;
+const WG_CJ_PAGES: i64 = 72;
+const CJ_DOM: i64 = 8;
+const CJ_PATH: i64 = 144;
+const CJ_NAME: i64 = 408;
+const CJ_VAL: i64 = 672;
+const CJ_VAL_MAX: i64 = 1600;
+const CJ_FLAGS: i64 = 2272;
+const CJ_SET: i64 = 2280;
+const CJ_EXP: i64 = 2288;
+var wg_cj_clock: i64 = 0;
 
 // Pending POST payload for wg_fetch_inner (cleared immediately after send)
 var wg_post_on: i64 = 0;
@@ -76,33 +109,49 @@ var wg_post_ctlen: i64 = 0;
 var wg_m: i64 = 0;                  // four pages: the address fetched last (2048), a
                                     // location (2048), where an address is made
                                     // absolute (2048), the address without its
-                                    // fragment (2048), an address split (256), a
-                                    // line (4096). Each of the first five holds
+                                    // fragment (2048), an address split (256). Each of the
+                                    // first five holds
                                     // the longest address there is, and its 0
 const WGU_LOC: i64 = 2048;          // what a Location: header says
 const WGU_RESOLVE: i64 = 4096;      // wg_resolve's work room
 const WGU_NEXT: i64 = 6144;         // where a redirect sends us
 const WGU_PLAIN: i64 = 8192;        // the address fetched, without its fragment
 const WGU_PARTS: i64 = 10240;       // an address split (48 bytes of 256 used)
-const WG_LINE: i64 = 10496;
-const WG_LINE_MAX: i64 = 4096;
+// Four pages more (wg_line): [0..8191] the line a response's head is read
+// into (the longest address there is, and the cookies); [8192] what the last
+// answer said in Access-Control-Allow-Origin (256); [8448] the origin of the
+// page shown (2048); [10496] the origin of an address (2048); [12544] why the
+// secure connection failed (256); [12800] the place a redirect goes to,
+// when the address it is resolved against is the buffer it would go to
+// (2048); [14848] four places not reached in a load, their names as
+// wg_origin writes them (320 each)
+var wg_line: i64 = 0;
+const WG_LINE_MAX: i64 = 8192;
+const WGX_ACAO: i64 = 8192;
+const WGX_PAGE: i64 = 8448;
+const WGX_ORIG: i64 = 10496;
+const WGX_TLSWHY: i64 = 12544;
+const WGX_LOC2: i64 = 12800;
+const WGX_NXORG: i64 = 14848;
 
 pub fn wg_alloc() -> i64 {
     if wg_buf != 0 { return 0; }
     var b: i64 = vm_alloc_pages(WG_PAGES);
     var m: i64 = vm_alloc_pages(4);
-    var cj: i64 = vm_alloc_pages(2);
-    if b == 0 || m == 0 || cj == 0 { return -1; }
+    var cj: i64 = vm_alloc_pages(WG_CJ_PAGES);
+    var ln: i64 = vm_alloc_pages(4);
+    if b == 0 || m == 0 || cj == 0 || ln == 0 { return -1; }
     var z: i64 = 0;
-    while z < 8192 { p_mem_write64(cj + z, 0); z = z + 8; }
+    while z < WG_CJ_PAGES * 4096 { p_mem_write64(cj + z, 0); z = z + 8; }
     wg_buf = b;
     wg_m = m;
+    wg_line = ln;
     wg_final = m;
     wg_cj = cj;
     return 0;
 }
 
-// ─── Cookie jar (RFC 6265 subset) ────────────────────────────────────────
+// ─── Cookie jar (RFC 6265, a part) ────────────────────────────────────────
 
 fn wg_lower_ch(c: i64) -> i64 {
     if c >= 65 && c <= 90 { return c + 32; }
@@ -138,18 +187,135 @@ fn wg_dom_match(host: i64, hl: i64, dom: i64, dl: i64) -> i64 {
     return wg_eq_ci(host + off, dl, dom, dl);
 }
 
-fn wg_path_match(path: i64, pl: i64, cpath: i64, cpl: i64) -> i64 {
+// Whether the path asked is under the cookie's path (RFC 6265, 5.1.4): the
+// cookie's path is how the other begins, and what comes after it is a slash
+// or nothing (until December 12, 2026 "/fo" was taken for "/foo")
+fn wg_path_match(path: i64, plen: i64, cpath: i64, cpl: i64) -> i64 {
     if cpl <= 1 { return 1; }
-    if pl < cpl { return 0; }
+    if plen < cpl { return 0; }
     var i: i64 = 0;
     while i < cpl {
         if wg_c(path + i) != wg_c(cpath + i) { return 0; }
         i = i + 1;
     }
-    return 1;
+    if plen == cpl { return 1; }
+    if wg_c(cpath + cpl - 1) == 47 { return 1; }
+    if wg_c(path + cpl) == 47 { return 1; }
+    return 0;
 }
 
-// Parse a Set-Cookie header value (`val`, `vlen`) from `host` (`hlen`) and store/delete
+// Days from 1970-01-01 to the year y, the month m (1 to 12) and the day d;
+// -1 for a day before 1970 (Howard Hinnant's algorithm)
+fn wg_days_civil(y: i64, m: i64, d: i64) -> i64 {
+    if y < 1970 || m < 1 || m > 12 || d < 1 || d > 31 { return -1; }
+    var yy: i64 = y;
+    var mm: i64 = m;
+    if mm <= 2 {
+        yy = yy - 1;
+        mm = mm + 12;
+    }
+    var era: i64 = yy / 400;
+    var yoe: i64 = yy - era * 400;
+    var mp: i64 = (mm + 9) % 12;
+    var doy: i64 = (153 * mp + 2) / 5 + d - 1;
+    var doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+// The month of a name of three letters at `at` (1 to 12), 0 when it is none.
+// The names are in small letters: the name looked for is brought to them
+// (with capitals in the table no month was ever found, and no cookie came
+// to its end by its Expires date)
+fn wg_month(at: i64) -> i64 {
+    var names: i64 = "janfebmaraprmayjunjulaugsepoctnovdec" as i64;
+    var m: i64 = 1;
+    while m <= 12 {
+        var k: i64 = 0;
+        var same: i64 = 1;
+        while k < 3 {
+            if wg_lower_ch(wg_c(at + k)) != p_mem_read8(names + (m - 1) * 3 + k) { same = 0; }
+            k = k + 1;
+        }
+        if same == 1 { return m; }
+        m = m + 1;
+    }
+    return 0;
+}
+
+// The number at `at` (at most `digits` of them, inside `len`): -1 when there is none
+fn wg_num_at(at: i64, len: i64, digits: i64) -> i64 {
+    var v: i64 = 0;
+    var k: i64 = 0;
+    while k < len && k < digits && wg_c(at + k) >= 48 && wg_c(at + k) <= 57 {
+        v = v * 10 + wg_c(at + k) - 48;
+        k = k + 1;
+    }
+    if k == 0 { return -1; }
+    return v;
+}
+
+// The time of an HTTP date (RFC 6265, 5.1.1: the forms of RFC 1123, RFC 850
+// and asctime), in seconds since 1970; -1 when it is not a date. The day,
+// the month, the year and the time are found among its words.
+fn wg_http_date(at: i64, len: i64) -> i64 {
+    var p: i64 = 0;
+    var day: i64 = -1;
+    var mon: i64 = 0;
+    var year: i64 = -1;
+    var hour: i64 = -1;
+    var min: i64 = -1;
+    var sec: i64 = 0;
+    while p < len {
+        while p < len && (wg_c(at + p) == 32 || wg_c(at + p) == 9) { p = p + 1; }
+        var e: i64 = p;
+        while e < len && wg_c(at + e) != 32 && wg_c(at + e) != 9 { e = e + 1; }
+        var w: i64 = at + p;
+        var wl: i64 = e - p;
+        while wl > 0 && (wg_c(w + wl - 1) == 44 || wg_c(w + wl - 1) == 59) { wl = wl - 1; }
+        if wl == 3 && wg_month(w) > 0 {
+            mon = wg_month(w);
+        } else if wl >= 9 && wl <= 10 && wg_c(w + 2) == 45 && wg_c(w + 6) == 45 {
+            // dd-Mon-yy (RFC 850's form)
+            day = wg_num_at(w, 2, 2);
+            mon = wg_month(w + 3);
+            year = wg_num_at(w + 7, wl - 7, 4);
+            if year >= 70 && year < 100 { year = year + 1900; }
+            if year >= 0 && year < 70 { year = year + 2000; }
+        } else if wl == 3 && wg_c(w + 1) == 58 {
+            if wg_num_at(w, 2, 2) >= 0 { hour = wg_num_at(w, 2, 2); }
+            if wg_num_at(w + 2, 2, 2) >= 0 { min = wg_num_at(w + 2, 2, 2); }
+        } else if wl == 8 && wg_c(w + 2) == 58 && wg_c(w + 5) == 58 {
+            hour = wg_num_at(w, 2, 2);
+            min = wg_num_at(w + 3, 2, 2);
+            sec = wg_num_at(w + 6, 2, 2);
+        } else {
+            var alld: i64 = 1;
+            var k: i64 = 0;
+            while k < wl {
+                if wg_c(w + k) < 48 || wg_c(w + k) > 57 { alld = 0; }
+                k = k + 1;
+            }
+            if alld == 1 {
+                var v: i64 = wg_num_at(w, wl, 10);
+                if wl == 4 {
+                    year = v;
+                } else if v >= 70 {
+                    year = v + 1900;
+                } else if day < 0 {
+                    day = v;
+                }
+            }
+        }
+        p = e;
+    }
+    if day < 1 || mon == 0 || year < 0 || hour < 0 || min < 0 { return -1; }
+    var days: i64 = wg_days_civil(year, mon, day);
+    if days < 0 { return -1; }
+    return days * 86400 + hour * 3600 + min * 60 + sec;
+}
+
+// A cookie from a Set-Cookie header's value (`val`, `vlen`), set by `host`
+// (RFC 6265, 5.2 and 5.3)
 pub fn wg_cookie_set(host: i64, hlen: i64, val: i64, vlen: i64) -> void {
     if wg_cj == 0 || vlen <= 0 { return; }
     // First segment up to ';' is name=value
@@ -166,8 +332,8 @@ pub fn wg_cookie_set(host: i64, hlen: i64, val: i64, vlen: i64) -> void {
     var v_len: i64 = sc - eq - 1;
     while v_len > 0 && wg_c(v_at) == 32 { v_at = v_at + 1; v_len = v_len - 1; }
     while v_len > 0 && wg_c(v_at + v_len - 1) == 32 { v_len = v_len - 1; }
-    if n_len <= 0 || n_len > 31 { return; }
-    if v_len > 30 { v_len = 30; }
+    if n_len <= 0 || n_len > 255 { return; }
+    if v_len > CJ_VAL_MAX { v_len = CJ_VAL_MAX; }
 
     var dom_at: i64 = host;
     var dom_len: i64 = hlen;
@@ -175,6 +341,12 @@ pub fn wg_cookie_set(host: i64, hlen: i64, val: i64, vlen: i64) -> void {
     var path_len: i64 = 1;
     var flags: i64 = 1;
     var expire: i64 = 0;
+    var ends: i64 = 0;
+    var now: i64 = tm_unix();
+    // 1 when a Max-Age or an Expires that could be read was met (the first of
+    // them is the one that counts, RFC 6265 5.2); 1 when the cookie is not taken
+    var ends_seen: i64 = 0;
+    var refused: i64 = 0;
 
     // Parse attributes after ';'
     var p: i64 = sc;
@@ -186,92 +358,149 @@ pub fn wg_cookie_set(host: i64, hlen: i64, val: i64, vlen: i64) -> void {
         var ae: i64 = p;
         while ae < e && wg_c(val + ae) != 61 { ae = ae + 1; }
         var klen: i64 = ae - p;
+        var va: i64 = val + ae + 1;
+        var vl: i64 = e - ae - 1;
+        if ae >= e { vl = 0; }
+        while vl > 0 && wg_c(va) == 32 { va = va + 1; vl = vl - 1; }
         if wg_eq_ci(val + p, klen, "secure" as i64, 6) == 1 {
             flags = flags | 2;
         } else if wg_eq_ci(val + p, klen, "httponly" as i64, 8) == 1 {
             flags = flags | 4;
-        } else if ae < e {
-            var va: i64 = val + ae + 1;
-            var vl: i64 = e - ae - 1;
-            while vl > 0 && wg_c(va) == 32 { va = va + 1; vl = vl - 1; }
-            if wg_eq_ci(val + p, klen, "domain" as i64, 6) == 1 && vl > 0 {
-                if wg_c(va) == 46 { va = va + 1; vl = vl - 1; }
-                if vl > 0 && wg_dom_match(host, hlen, va, vl) == 1 {
-                    dom_at = va; dom_len = vl;
+        } else if wg_eq_ci(val + p, klen, "domain" as i64, 6) == 1 && vl > 0 {
+            // A domain of the host that sets it, and not a single word ("com"):
+            // the lists of suffixes that may not be said are not had here. Any
+            // other domain: the cookie is not taken at all (RFC 6265 5.3; until
+            // December 12, 2026 the attribute alone was dropped, and the cookie
+            // was kept for the host)
+            if wg_c(va) == 46 { va = va + 1; vl = vl - 1; }
+            var dotted: i64 = 0;
+            var k: i64 = 0;
+            while k < vl {
+                if wg_c(va + k) == 46 { dotted = 1; }
+                k = k + 1;
+            }
+            if vl > 0 && vl <= 127 && dotted == 1 && wg_dom_match(host, hlen, va, vl) == 1 {
+                dom_at = va;
+                dom_len = vl;
+            } else {
+                refused = 1;
+            }
+        } else if wg_eq_ci(val + p, klen, "path" as i64, 4) == 1 && vl > 0 {
+            if wg_c(va) == 47 && vl <= 255 {
+                path_at = va;
+                path_len = vl;
+            }
+        } else if wg_eq_ci(val + p, klen, "max-age" as i64, 7) == 1 && vl > 0 && ends_seen == 0 {
+            if wg_c(va) == 45 {
+                expire = 1;
+                ends_seen = 1;
+            } else {
+                var secs: i64 = wg_num_at(va, vl, 10);
+                if secs >= 0 {
+                    ends_seen = 1;
+                    if secs == 0 { expire = 1; }
+                    if secs > 0 && now >= 0 { ends = now + secs; }
                 }
-            } else if wg_eq_ci(val + p, klen, "path" as i64, 4) == 1 && vl > 0 {
-                path_at = va; path_len = vl;
-            } else if wg_eq_ci(val + p, klen, "max-age" as i64, 7) == 1 && vl > 0 {
-                if wg_c(va) == 45 || (vl == 1 && wg_c(va) == 48) { expire = 1; }
+            }
+        } else if wg_eq_ci(val + p, klen, "expires" as i64, 7) == 1 && vl > 0 && ends_seen == 0 {
+            var t: i64 = wg_http_date(va, vl);
+            if t >= 0 && now >= 0 {
+                ends_seen = 1;
+                if t <= now { expire = 1; }
+                if t > now { ends = t; }
             }
         }
         p = e;
     }
-    if dom_len > 31 { dom_len = 31; }
-    if path_len > 31 { path_len = 31; }
+    if refused == 1 { return; }
 
-    // Find matching slot or first free slot (evict slot 0 if full)
+    // The cookie of that name, domain and path (it is set anew), a free
+    // record, or, in a full jar, the one set earliest
     var slot: i64 = -1;
     var free_slot: i64 = -1;
+    var oldest: i64 = -1;
+    var oldest_set: i64 = 0;
     var i: i64 = 0;
     while i < WG_CJ_MAX {
         var r: i64 = wg_cj + i * WG_CJ_REC;
-        if (wg_c(r + 127) & 1) == 0 {
+        var fl: i64 = p_mem_read64(r + CJ_FLAGS);
+        if (fl & 1) == 0 {
             if free_slot < 0 { free_slot = i; }
         } else {
-            if wg_eq_ci(r + 1, wg_c(r), dom_at, dom_len) == 1 && wg_eq_exact(r + 65, wg_c(r + 64), n_at, n_len) == 1 {
+            var dl: i64 = p_mem_read64(r);
+            var pl: i64 = p_mem_read64(r + 136);
+            var nl: i64 = p_mem_read64(r + 400);
+            if wg_eq_ci(r + CJ_DOM, dl, dom_at, dom_len) == 1 && pl == path_len && nl == n_len
+                && wg_eq_exact(r + CJ_PATH, pl, path_at, path_len) == 1 && wg_eq_exact(r + CJ_NAME, nl, n_at, n_len) == 1 {
                 slot = i;
-                break;
+            }
+            var set_at: i64 = p_mem_read64(r + CJ_SET);
+            if oldest < 0 || set_at < oldest_set {
+                oldest = i;
+                oldest_set = set_at;
             }
         }
         i = i + 1;
     }
     if expire == 1 {
-        if slot >= 0 { p_mem_write8(wg_cj + slot * WG_CJ_REC + 127, 0); }
+        if slot >= 0 { p_mem_write64(wg_cj + slot * WG_CJ_REC + CJ_FLAGS, 0); }
         return;
     }
     if slot < 0 { slot = free_slot; }
-    if slot < 0 { slot = 0; }
+    if slot < 0 { slot = oldest; }
+    if slot < 0 { return; }
     var rec: i64 = wg_cj + slot * WG_CJ_REC;
-    p_mem_write8(rec, dom_len);
+    p_mem_write64(rec, dom_len);
     var k: i64 = 0;
-    while k < dom_len { p_mem_write8(rec + 1 + k, wg_lower_ch(wg_c(dom_at + k))); k = k + 1; }
-    p_mem_write8(rec + 32, path_len);
+    while k < dom_len { p_mem_write8(rec + CJ_DOM + k, wg_lower_ch(wg_c(dom_at + k))); k = k + 1; }
+    p_mem_write64(rec + 136, path_len);
     k = 0;
-    while k < path_len { p_mem_write8(rec + 33 + k, wg_c(path_at + k)); k = k + 1; }
-    p_mem_write8(rec + 64, n_len);
+    while k < path_len { p_mem_write8(rec + CJ_PATH + k, wg_c(path_at + k)); k = k + 1; }
+    p_mem_write64(rec + 400, n_len);
     k = 0;
-    while k < n_len { p_mem_write8(rec + 65 + k, wg_c(n_at + k)); k = k + 1; }
-    p_mem_write8(rec + 96, v_len);
+    while k < n_len { p_mem_write8(rec + CJ_NAME + k, wg_c(n_at + k)); k = k + 1; }
+    p_mem_write64(rec + 664, v_len);
     k = 0;
-    while k < v_len { p_mem_write8(rec + 97 + k, wg_c(v_at + k)); k = k + 1; }
-    p_mem_write8(rec + 127, flags);
+    while k < v_len { p_mem_write8(rec + CJ_VAL + k, wg_c(v_at + k)); k = k + 1; }
+    p_mem_write64(rec + CJ_EXP, ends);
+    wg_cj_clock = wg_cj_clock + 1;
+    p_mem_write64(rec + CJ_SET, wg_cj_clock);
+    p_mem_write64(rec + CJ_FLAGS, flags);
 }
 
 // Write matching cookies into `out` as "a=1; b=2" (skipping HttpOnly when `for_js == 1`). Returns length.
+// A cookie whose time has come is dropped from the jar on the way.
 pub fn wg_cookie_build(host: i64, hlen: i64, path: i64, plen: i64, is_tls: i64, for_js: i64, out: i64, max: i64) -> i64 {
     if wg_cj == 0 { return 0; }
     var p: i64 = 0;
     var i: i64 = 0;
+    var now: i64 = tm_unix();
     while i < WG_CJ_MAX {
         var r: i64 = wg_cj + i * WG_CJ_REC;
-        var fl: i64 = wg_c(r + 127);
+        var fl: i64 = p_mem_read64(r + CJ_FLAGS);
         if (fl & 1) != 0 {
-            var ok: i64 = 1;
-            if (fl & 2) != 0 && is_tls == 0 { ok = 0; }
-            if for_js == 1 && (fl & 4) != 0 { ok = 0; }
-            if ok == 1 && wg_dom_match(host, hlen, r + 1, wg_c(r)) == 1 && wg_path_match(path, plen, r + 33, wg_c(r + 32)) == 1 {
-                var nl: i64 = wg_c(r + 64);
-                var vl: i64 = wg_c(r + 96);
-                var need: i64 = nl + 1 + vl;
-                if p > 0 { need = need + 2; }
-                if p + need <= max {
-                    if p > 0 { p_mem_write8(out + p, 59); p_mem_write8(out + p + 1, 32); p = p + 2; }
-                    var k: i64 = 0;
-                    while k < nl { p_mem_write8(out + p, wg_c(r + 65 + k)); p = p + 1; k = k + 1; }
-                    p_mem_write8(out + p, 61); p = p + 1;
-                    k = 0;
-                    while k < vl { p_mem_write8(out + p, wg_c(r + 97 + k)); p = p + 1; k = k + 1; }
+            var ends: i64 = p_mem_read64(r + CJ_EXP);
+            if ends != 0 && now >= ends {
+                p_mem_write64(r + CJ_FLAGS, 0);
+            } else {
+                var ok: i64 = 1;
+                if (fl & 2) != 0 && is_tls == 0 { ok = 0; }
+                if for_js == 1 && (fl & 4) != 0 { ok = 0; }
+                var dl: i64 = p_mem_read64(r);
+                var pl: i64 = p_mem_read64(r + 136);
+                var nl: i64 = p_mem_read64(r + 400);
+                var vl: i64 = p_mem_read64(r + 664);
+                if ok == 1 && wg_dom_match(host, hlen, r + CJ_DOM, dl) == 1 && wg_path_match(path, plen, r + CJ_PATH, pl) == 1 {
+                    var need: i64 = nl + 1 + vl;
+                    if p > 0 { need = need + 2; }
+                    if p + need <= max {
+                        if p > 0 { p_mem_write8(out + p, 59); p_mem_write8(out + p + 1, 32); p = p + 2; }
+                        var k: i64 = 0;
+                        while k < nl { p_mem_write8(out + p, wg_c(r + CJ_NAME + k)); p = p + 1; k = k + 1; }
+                        p_mem_write8(out + p, 61); p = p + 1;
+                        k = 0;
+                        while k < vl { p_mem_write8(out + p, wg_c(r + CJ_VAL + k)); p = p + 1; k = k + 1; }
+                    }
                 }
             }
         }
@@ -283,7 +512,7 @@ pub fn wg_cookie_build(host: i64, hlen: i64, path: i64, plen: i64, is_tls: i64, 
 pub fn wg_cookie_clear() -> void {
     if wg_cj == 0 { return; }
     var i: i64 = 0;
-    while i < WG_CJ_MAX { p_mem_write8(wg_cj + i * WG_CJ_REC + 127, 0); i = i + 1; }
+    while i < WG_CJ_MAX { p_mem_write64(wg_cj + i * WG_CJ_REC + CJ_FLAGS, 0); i = i + 1; }
 }
 
 pub fn wg_cookie_count() -> i64 {
@@ -291,7 +520,7 @@ pub fn wg_cookie_count() -> i64 {
     var n: i64 = 0;
     var i: i64 = 0;
     while i < WG_CJ_MAX {
-        if (wg_c(wg_cj + i * WG_CJ_REC + 127) & 1) != 0 { n = n + 1; }
+        if (p_mem_read64(wg_cj + i * WG_CJ_REC + CJ_FLAGS) & 1) != 0 { n = n + 1; }
         i = i + 1;
     }
     return n;
@@ -314,12 +543,18 @@ pub fn cmd_cookies(input_len: i64) -> void {
     var i: i64 = 0;
     while i < WG_CJ_MAX {
         var r: i64 = wg_cj + i * WG_CJ_REC;
-        var fl: i64 = wg_c(r + 127);
+        var fl: i64 = p_mem_read64(r + CJ_FLAGS);
         if (fl & 1) != 0 {
-            con_puts("  "); con_putn(r + 1, wg_c(r)); con_putn(r + 33, wg_c(r + 32));
-            con_puts("  "); con_putn(r + 65, wg_c(r + 64)); con_putc(61); con_putn(r + 97, wg_c(r + 96));
+            var vl: i64 = p_mem_read64(r + 664);
+            con_puts("  "); con_putn(r + CJ_DOM, p_mem_read64(r)); con_putn(r + CJ_PATH, p_mem_read64(r + 136));
+            con_puts("  "); con_putn(r + CJ_NAME, p_mem_read64(r + 400)); con_putc(61);
+            // A value is shown by its beginning (48 bytes): the whole of one may be long
+            if vl > 48 { vl = 48; }
+            con_putn(r + CJ_VAL, vl);
+            if p_mem_read64(r + 664) > 48 { con_puts("..."); }
             if (fl & 2) != 0 { con_puts(" [Secure]"); }
             if (fl & 4) != 0 { con_puts(" [HttpOnly]"); }
+            if p_mem_read64(r + CJ_EXP) != 0 { con_puts(" [ends]"); }
             con_putc(10);
         }
         i = i + 1;
@@ -792,14 +1027,45 @@ fn wg_tr_send(is_tls: i64, sid: i64, buf: i64, len: i64) -> i64 {
     return 0;
 }
 
+// How long one wait for the other side lasts: a person at the keyboard
+// waits half a minute, and can cut the waiting (Esc); a program of the
+// suite's is waited for as before
+fn wg_wait() -> i64 {
+    if wg_person == 1 {
+        return 30000;
+    }
+    return 8000;
+}
+
+// Why a wait ended, when a person could have cut it: 10 Esc, 11 the time;
+// else the reason given
+fn wg_wait_why(why: i64) -> i64 {
+    if wg_person == 1 && ts_stop == 1 { return 10; }
+    if wg_person == 1 && ts_stop == 2 { return 11; }
+    return why;
+}
+
+// Why the secure connection failed, as tlsclient.fd says it (a line of the
+// console, which the browser's screen does not show): kept for the message
+fn wg_keep_tls_why() -> void {
+    var from: i64 = tls_why_text();
+    var to: i64 = wg_line + WGX_TLSWHY;
+    var k: i64 = 0;
+    while k < 200 && p_mem_read8(from + k) != 0 {
+        p_mem_write8(to + k, p_mem_read8(from + k));
+        k = k + 1;
+    }
+    p_mem_write8(to + k, 0);
+}
+
 fn wg_tr_read(is_tls: i64, sid: i64, buf: i64, max: i64) -> i64 {
     if is_tls == 1 { return tls_read(buf, max); }
-    return ts_read(sid, buf, max, 8000);
+    return ts_read(sid, buf, max, wg_wait());
 }
 
 fn wg_tr_read_line(is_tls: i64, sid: i64, buf: i64, max: i64) -> i64 {
     if is_tls == 1 { return tls_read_line(buf, max); }
-    return ts_read_line(sid, buf, max, 8000);
+    return ts_read_line(sid, buf, max, wg_wait());
 }
 
 fn wg_tr_close(is_tls: i64, sid: i64) -> void {
@@ -826,7 +1092,7 @@ fn wg_more_tr(is_tls: i64, sid: i64, want: i64) -> i64 {
 }
 
 fn wg_skip_line_tr(is_tls: i64, sid: i64) -> void {
-    var line: i64 = wg_m + WG_LINE;
+    var line: i64 = wg_line;
     wg_tr_read_line(is_tls, sid, line, 64);
 }
 
@@ -843,16 +1109,44 @@ fn wg_put_lit(dst: i64, p: i64, lit: i64) -> i64 {
 // Unified HTTP/1.1 client over plain TCP (is_tls=0) or TLS 1.3 (is_tls=1).
 // Supports GET & POST, Cookie/Set-Cookie jar, redirects (up to 5 hops),
 // Content-Length, Transfer-Encoding: chunked, and EOF-delimited bodies.
+// For a person waiting: an interim answer is stepped over, a head that never
+// ends and a body that ends short are errors (13) and not half a page, a
+// header line longer than the room given is left out whole, and the waiting
+// can be cut (tcpstream.fd; 10 Esc, 11 the time).
 fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 {
     var host: i64 = url + p_mem_read64(parts + 8);
     var host_len: i64 = p_mem_read64(parts + 16);
     var port: i64 = p_mem_read64(parts + 24);
-    var line: i64 = wg_m + WG_LINE;
+    var line: i64 = wg_line;
     var sid: i64 = -1;
+    var n: i64 = 0;
+    var i: i64 = 0;
+
+    // Stopped already (Esc, or the time, while another part of the page was fetched)
+    if wg_person == 1 && ts_stop != 0 {
+        wg_post_on = 0;
+        wg_why = wg_wait_why(5);
+        return -1;
+    }
+    // A sheet, a script or a picture of a place not reached in this load: not
+    // asked for again (the part "A place not reached")
+    if wg_person == 1 && wg_asked == 0 && wg_nx_hit(url, ulen) == 1 {
+        wg_post_on = 0;
+        wg_why = 15;
+        return -1;
+    }
 
     if is_tls == 1 {
+        // The reason of the last time is not this time's: the client of TLS
+        // writes its reason from its handshake on, and a name not answered or
+        // a connection not made comes before (nothing is said then)
+        p_mem_write8(tls_why_text(), 0);
         if tls_open(host, host_len, 0, port) != 0 {
-            wg_why = 4;
+            wg_why = wg_wait_why(4);
+            if wg_why == 4 {
+                wg_keep_tls_why();
+                if p_mem_read8(wg_line + WGX_TLSWHY) == 0 { wg_nx_note(url, ulen, 4); }
+            }
             return -1;
         }
     } else {
@@ -863,19 +1157,25 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
             } else {
                 ip = tls_resolve(host, host_len);
                 if ip < 0 {
-                    wg_why = 3;
+                    if wg_person == 1 && ts_stop != 0 {
+                        wg_why = wg_wait_why(3);
+                    } else {
+                        wg_why = 3;
+                    }
+                    wg_nx_note(url, ulen, wg_why);
                     return -1;
                 }
             }
         }
         sid = sp_connect(host, host_len, ip, port);
         if sid < 0 {
-            wg_why = 5;
+            wg_why = wg_wait_why(5);
+            wg_nx_note(url, ulen, wg_why);
             return -1;
         }
     }
 
-    // Build HTTP/1.1 request headers into `line` (4096 B)
+    // Build HTTP/1.1 request headers into `line` (WG_LINE_MAX bytes)
     var p: i64 = 0;
     if wg_post_on == 1 {
         p = wg_put_lit(line, p, "POST " as i64);
@@ -896,7 +1196,7 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
         while i0 < plen && p < 2200 { p_mem_write8(line + p, wg_c(url + pat + i0)); p = p + 1; i0 = i0 + 1; }
     }
     p = wg_put_lit(line, p, " HTTP/1.1\r\nHost: " as i64);
-    var i: i64 = 0;
+    i = 0;
     while i < host_len && p < 2500 { p_mem_write8(line + p, wg_c(host + i)); p = p + 1; i = i + 1; }
     var def_port: i64 = 80;
     if is_tls == 1 { def_port = 443; }
@@ -906,10 +1206,12 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
     }
     p = wg_put_lit(line, p, "\r\nUser-Agent: FidesOS/1.0\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n" as i64);
 
-    // Attach matching cookies from session jar
+    // The cookies that go: as many of them as the line has room for. Not for
+    // what a page's script asks of another origin (wg_xorigin): that is asked
+    // for the page, not for the person
     var ck_off: i64 = p + 8;
-    if ck_off + 1024 < WG_LINE_MAX {
-        var ckl: i64 = wg_cookie_build(host, host_len, req_path, req_plen, is_tls, 0, line + ck_off, 1000);
+    if wg_xorigin == 0 && ck_off + 128 < WG_LINE_MAX {
+        var ckl: i64 = wg_cookie_build(host, host_len, req_path, req_plen, is_tls, 0, line + ck_off, WG_LINE_MAX - ck_off - 32);
         if ckl > 0 {
             p = wg_put_lit(line, p, "Cookie: " as i64);
             p = p + ckl;
@@ -937,34 +1239,62 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
 
     if wg_tr_send(is_tls, sid, line, p) != 0 {
         wg_tr_close(is_tls, sid);
-        wg_why = 5;
+        wg_why = wg_wait_why(5);
         return -1;
     }
     if wg_post_on == 1 && wg_post_body != 0 && wg_post_blen > 0 {
         if wg_tr_send(is_tls, sid, wg_post_body, wg_post_blen) != 0 {
             wg_tr_close(is_tls, sid);
-            wg_why = 5;
+            wg_why = wg_wait_why(5);
             return -1;
         }
     }
 
-    // Read status line
-    var n: i64 = wg_tr_read_line(is_tls, sid, line, 1024);
-    if n < 12 {
-        wg_tr_close(is_tls, sid);
-        wg_why = 5;
-        return -1;
+    // The status line. An interim answer (100 to 199, "100 Continue"): the
+    // head that follows it is skipped, and the answer is read after it
+    var interim: i64 = 0;
+    while 1 == 1 {
+        n = wg_tr_read_line(is_tls, sid, line, 1024);
+        if n < 12 {
+            wg_tr_close(is_tls, sid);
+            wg_why = wg_wait_why(5);
+            return -1;
+        }
+        wg_status = wg_number(line + 9, 3);
+        if wg_status < 100 || wg_status >= 200 { break; }
+        interim = interim + 1;
+        if interim > 4 || wg_skip_head(is_tls, sid) == 0 {
+            wg_tr_close(is_tls, sid);
+            wg_why = wg_wait_why(13);
+            return -1;
+        }
     }
-    wg_status = wg_number(line + 9, 3);
 
-    // Read response headers (capture Set-Cookie, Location, Content-Length, Transfer-Encoding)
+    // Read response headers (capture Set-Cookie, Location, Content-Length, Transfer-Encoding, Access-Control-Allow-Origin).
+    // The head ends with an empty line: a stream that ends before it, a wait that is cut, or a head of more than 1024 lines, is no head
     var length: i64 = -1;
     var chunked: i64 = 0;
     var loc: i64 = wg_m + WGU_LOC;
+    // From the second hop on, the page's own address is that same buffer: the
+    // place to go to is kept apart then, or it would be written over the
+    // address it is resolved against (until December 12, 2026 the second
+    // redirect of a chain was lost)
+    if url == loc { loc = wg_line + WGX_LOC2; }
     var loc_len: i64 = 0;
-    while 1 == 1 {
+    var acao: i64 = wg_line + WGX_ACAO;
+    var head_end: i64 = 0;
+    var nh: i64 = 0;
+    p_mem_write8(acao, 0);
+    while nh < 1024 {
         n = wg_tr_read_line(is_tls, sid, line, WG_LINE_MAX - 1);
-        if n <= 0 { break; }
+        if n < 0 { break; }
+        if n == 0 {
+            if ts_line_end == 0 { head_end = 1; }
+            break;
+        }
+        nh = nh + 1;
+        // A line longer than the room given is left out whole: a value cut (a place to go to, a cookie) would be a wrong one
+        if ts_line_end == 2 { continue; }
         var at: i64 = wg_header(line, n, "content-length" as i64);
         if at >= 0 { length = wg_number(line + at, n - at); }
         at = wg_header(line, n, "transfer-encoding" as i64);
@@ -978,13 +1308,29 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
             i = 0;
             while i < loc_len { p_mem_write8(loc + i, wg_c(line + at + i)); i = i + 1; }
         }
+        at = wg_header(line, n, "access-control-allow-origin" as i64);
+        if at >= 0 {
+            var al: i64 = n - at;
+            // Whitespace allowed at the end of a value is no part of it
+            while al > 0 && (wg_c(line + at + al - 1) == 32 || wg_c(line + at + al - 1) == 9) { al = al - 1; }
+            if al > 200 { al = 200; }
+            i = 0;
+            while i < al { p_mem_write8(acao + i, wg_c(line + at + i)); i = i + 1; }
+            p_mem_write8(acao + al, 0);
+        }
+    }
+    if head_end != 1 {
+        wg_tr_close(is_tls, sid);
+        wg_post_on = 0;
+        wg_why = wg_wait_why(13);
+        return -1;
     }
 
     if (wg_status == 301 || wg_status == 302 || wg_status == 303 || wg_status == 307 || wg_status == 308) && loc_len > 0 {
         wg_tr_close(is_tls, sid);
         if hops >= 5 {
             wg_post_on = 0;
-            wg_why = 4;
+            wg_why = 14;
             return -1;
         }
         // RFC 7231: 301/302/303 convert POST to GET; 307/308 preserve POST
@@ -998,10 +1344,11 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
             wg_why = 2;
             return -1;
         }
+        var home: i64 = wg_m + WGU_LOC;
         var i4: i64 = 0;
-        while i4 < nl { p_mem_write8(loc + i4, wg_c(next + i4)); i4 = i4 + 1; }
-        p_mem_write8(loc + nl, 0);
-        return wg_fetch_inner(loc, nl, hops + 1);
+        while i4 < nl { p_mem_write8(home + i4, wg_c(next + i4)); i4 = i4 + 1; }
+        p_mem_write8(home + nl, 0);
+        return wg_fetch_inner(home, nl, hops + 1);
     }
 
     wg_post_on = 0;
@@ -1011,12 +1358,15 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
         carry = ts_take(sid, wg_buf, wg_cap);
     }
     wg_len = carry;
-    if (wg_status == 204 || wg_status == 304) {
+    if wg_status == 204 || wg_status == 304 {
         wg_tr_close(is_tls, sid);
         return 0;
     }
+    // Whether the body came whole
+    var short: i64 = 0;
     var r: i64 = 0;
     if chunked == 1 {
+        var whole: i64 = 0;
         while r == 0 {
             n = wg_tr_read_line(is_tls, sid, line, 256);
             if n <= 0 { break; }
@@ -1029,10 +1379,14 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
                 size = size * 16 + c;
                 i = i + 1;
             }
-            if size == 0 { break; }
+            if size == 0 {
+                whole = 1;
+                break;
+            }
             r = wg_more_tr(is_tls, sid, size);
             if r == 0 { wg_skip_line_tr(is_tls, sid); }
         }
+        if whole != 1 { short = 1; }
     } else {
         while length < 0 || wg_len < length {
             var room: i64 = wg_cap - wg_len;
@@ -1046,12 +1400,289 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
             if got <= 0 { break; }
             wg_len = wg_len + got;
         }
+        if length >= 0 && wg_len < length { short = 1; }
     }
+    // A body with no length said ends where the stream does: a wait that was cut is not that end
+    if wg_person == 1 && ts_stop != 0 { short = 1; }
     wg_tr_close(is_tls, sid);
+    if short == 1 {
+        wg_why = wg_wait_why(13);
+        return -1;
+    }
+    return 0;
+}
+
+// The rest of a head that is not looked into (an interim answer's): 1 when
+// its empty last line was read; 0 when the stream ended, the waiting was
+// cut, or there was no end in 256 lines
+fn wg_skip_head(is_tls: i64, sid: i64) -> i64 {
+    var line: i64 = wg_line;
+    var k: i64 = 0;
+    var n: i64 = 1;
+    while k < 256 {
+        n = wg_tr_read_line(is_tls, sid, line, 256);
+        if n == 0 && ts_line_end == 0 { return 1; }
+        if n <= 0 { return 0; }
+        k = k + 1;
+    }
     return 0;
 }
 
 // ─── the address fetched ──────────────────────────────────────────────────
+
+// ─── what a page may fetch ────────────────────────────────────────────────
+//
+// The way of the page shown (browser.fd sets it as each page is loaded):
+// -1 none (a command's own fetching), 0 a page of this machine's disk, 1 a
+// page of the Web (brought over http or https, or kept from the Web in a
+// file). The two never meet here: a page of the Web reads nothing of the
+// disk (until December 11, 2026 a page that asked for "file:///NAME" was
+// given the file, and could send it on), and a page of the disk asks nothing
+// of a network.
+pub var wg_doc_way: i64 = -1;
+
+pub fn wg_set_doc_way(w: i64) -> void {
+    wg_doc_way = w;
+    if w == -1 {
+        wg_page_origin = 0;
+    }
+}
+
+// 1 while a person waits for what is fetched (the browser, around a load,
+// with wg_wait_begin): then the waits of the stream are cut by Esc and by
+// the time (WG_LIMIT_TICKS from where the outermost wait began). Waits nest:
+// a script's fetch inside a page's load keeps the page's time and its stop.
+pub var wg_person: i64 = 0;
+const WG_LIMIT_TICKS: i64 = 300000;
+var wg_wait_depth: i64 = 0;
+
+pub fn wg_wait_begin() -> void {
+    if wg_wait_depth == 0 {
+        ts_stop = 0;
+        ts_deadline = ts_ticks() + WG_LIMIT_TICKS;
+    }
+    wg_wait_depth = wg_wait_depth + 1;
+    wg_person = 1;
+    ts_watch = 1;
+}
+
+pub fn wg_wait_end() -> void {
+    if wg_wait_depth > 0 { wg_wait_depth = wg_wait_depth - 1; }
+    if wg_wait_depth == 0 {
+        wg_person = 0;
+        ts_stop = 0;
+        ts_watch = 0;
+    }
+}
+
+// Nobody waits (a load begins: whatever a load that ended by a fault left is cleared)
+pub fn wg_wait_reset() -> void {
+    wg_wait_depth = 0;
+    wg_person = 0;
+    ts_stop = 0;
+    ts_watch = 0;
+}
+
+// The origin of the page shown, as wg_origin writes it (its length; 0 none).
+// A page's script asks of the network its own origin only (as in every
+// browser: a page must not read another site, or a machine of the local
+// network, through the person who looks at it)
+var wg_page_origin: i64 = 0;
+// 1 while what is fetched is what a page's script asked of another origin:
+// no cookie goes with it (js.fd sets it; as in every browser, where a
+// script's request to another origin carries none unless asked)
+pub var wg_xorigin: i64 = 0;
+
+pub fn wg_set_page(url: i64, ulen: i64) -> void {
+    wg_page_origin = 0;
+    if wg_line == 0 { return; }
+    wg_page_origin = wg_origin(url, ulen, wg_line + WGX_PAGE);
+}
+
+// Whether an address is of the Web (http or https, the letters as they are,
+// as wg_split reads them): 1, or 0
+pub fn wg_is_web(url: i64, ulen: i64) -> i64 {
+    if wg_starts(url, ulen, "http://" as i64) == 1 { return 1; }
+    if wg_starts(url, ulen, "https://" as i64) == 1 { return 1; }
+    return 0;
+}
+
+// Whether a page's request for the network is to be refused before it is
+// made (a socket of the Web's, as a fetch is: websocket.fd's sockets do not
+// come through here): a page of the disk, or one kept in a file
+pub fn wg_net_refused() -> i64 {
+    if wg_doc_way == 0 { return 1; }
+    return ofl_post_ok();
+}
+
+// The origin of an address as "scheme://host[:port]" at `out` (2048 bytes),
+// with a 0: its length. ws is written http and wss https (a socket's origin
+// is its page's), the host in small letters, the port left out when it is
+// the scheme's own. 0 when the address has no origin.
+pub fn wg_origin(url: i64, ulen: i64, out: i64) -> i64 {
+    var p: i64 = 0;
+    while p + 2 < ulen {
+        if wg_c(url + p) == 58 && wg_c(url + p + 1) == 47 && wg_c(url + p + 2) == 47 { break; }
+        p = p + 1;
+    }
+    if p + 2 >= ulen { return 0; }
+    var sch: i64 = "https" as i64;
+    var def_port: i64 = 443;
+    var known: i64 = 0;
+    if p == 5 && wg_eq_ci(url, 5, "https" as i64, 5) == 1 { known = 1; }
+    if p == 3 && wg_eq_ci(url, 3, "wss" as i64, 3) == 1 { known = 1; }
+    if p == 4 && wg_eq_ci(url, 4, "http" as i64, 4) == 1 {
+        known = 1;
+        sch = "http" as i64;
+        def_port = 80;
+    }
+    if p == 2 && wg_eq_ci(url, 2, "ws" as i64, 2) == 1 {
+        known = 1;
+        sch = "http" as i64;
+        def_port = 80;
+    }
+    if known == 0 { return 0; }
+    var q: i64 = p + 3;
+    var h0: i64 = q;
+    var o: i64 = wg_put_lit(out, 0, sch);
+    o = wg_put_lit(out, o, "://" as i64);
+    // The host: to a colon, a slash, a question or a hash (in brackets, a colon is its own)
+    var bracket: i64 = 0;
+    if wg_c(url + q) == 91 { bracket = 1; }
+    while q < ulen {
+        var c: i64 = wg_c(url + q);
+        if bracket == 0 && (c == 58 || c == 47 || c == 63 || c == 35) { break; }
+        if bracket == 1 && c == 93 { q = q + 1; break; }
+        q = q + 1;
+    }
+    var hl: i64 = q - h0;
+    if bracket == 1 && q < ulen && wg_c(url + q) != 58 { hl = hl + 1; q = q + 1; }
+    if hl <= 0 || hl > 253 { return 0; }
+    var k: i64 = 0;
+    while k < hl {
+        p_mem_write8(out + o, wg_lower_ch(wg_c(url + h0 + k)));
+        o = o + 1;
+        k = k + 1;
+    }
+    var port: i64 = def_port;
+    if q < ulen && wg_c(url + q) == 58 {
+        // Every digit of the port, as the splitter reads them (until December
+        // 12, 2026 five at most: a port with a leading 0 was another origin)
+        port = wg_num_at(url + q + 1, ulen - q - 1, 10);
+        if port < 0 || port > 65535 { port = def_port; }
+    }
+    if port != def_port {
+        p_mem_write8(out + o, 58);
+        o = wg_put_number(out, port, o + 1);
+    }
+    p_mem_write8(out + o, 0);
+    return o;
+}
+
+// Whether an address is of the page's own origin: 1 yes; 0 no, or when no page is shown
+pub fn wg_same_origin(url: i64, ulen: i64) -> i64 {
+    if wg_page_origin <= 0 || wg_line == 0 { return 0; }
+    var n: i64 = wg_origin(url, ulen, wg_line + WGX_ORIG);
+    if n <= 0 { return 0; }
+    return wg_eq_exact(wg_line + WGX_PAGE, wg_page_origin, wg_line + WGX_ORIG, n);
+}
+
+// Whether the answer that came from another origin may be read by the page
+// shown: its Access-Control-Allow-Origin is * or the page's origin. The
+// header itself is kept by wg_http_core.
+pub fn wg_acao_ok() -> i64 {
+    var a: i64 = wg_line + WGX_ACAO;
+    var n: i64 = 0;
+    while n < 255 && p_mem_read8(a + n) != 0 { n = n + 1; }
+    if n == 0 { return 0; }
+    if n == 1 && wg_c(a) == 42 { return 1; }
+    return wg_eq_exact(a, n, wg_line + WGX_PAGE, wg_page_origin);
+}
+
+// ─── A place not reached ───────────────────────────────────────────────────
+// A page names twenty sheets and scripts of a server that is down, or whose
+// name no one answers. A browser of the common kind asks once, is refused at
+// once, and goes on. Here a name that is not answered costs four seconds and
+// a half, and a server that is silent about seven; asked one after another,
+// they kept a page from coming for minutes (December 12, 2026: the page of a
+// WordPress named thirteen scripts and seven sheets at localhost). So, when a
+// sheet, a script or a picture was not fetched because its place was not
+// reached, the others of that place are not asked for in this load: they are
+// refused at once (15). The page a person asks for is always asked for, and
+// asking for a page forgets what was not reached (browser.fd: wg_nx_clear,
+// wg_asked); thirty seconds end it too. What a command asks for (a person
+// typed it) is never spared. Through a proxy the place not reached is the
+// proxy's: what is kept then stands for every place.
+const WG_NX_TICKS: i64 = 30000;
+const WG_NX_MAX: i64 = 4;
+const WG_NX_REC: i64 = 352;        // in wg_line's fourth page: the name's length
+                                   // (-1: every place), why, when; the name (320)
+var wg_nx_next: i64 = 0;           // the record the next one goes to, when all are taken
+// 1 while the page a person asked for is fetched (browser.fd sets it): that
+// one is never spared, and keeps nothing for others
+pub var wg_asked: i64 = 0;
+
+pub fn wg_nx_clear() -> void {
+    if wg_line == 0 { return; }
+    var i: i64 = 0;
+    while i < WG_NX_MAX {
+        p_mem_write64(wg_line + WGX_NXORG + i * WG_NX_REC, 0);
+        i = i + 1;
+    }
+}
+
+// The record not taken (the first); when all four are, the oldest
+fn wg_nx_free() -> i64 {
+    var i: i64 = 0;
+    while i < WG_NX_MAX {
+        if p_mem_read64(wg_line + WGX_NXORG + i * WG_NX_REC) == 0 { return i; }
+        i = i + 1;
+    }
+    var k: i64 = wg_nx_next;
+    wg_nx_next = wg_nx_next + 1;
+    if wg_nx_next >= WG_NX_MAX { wg_nx_next = 0; }
+    return k;
+}
+
+// A place was not reached: kept, that the rest of the load does not ask for it
+fn wg_nx_note(url: i64, ulen: i64, why: i64) -> void {
+    // A wait cut by Esc or by the time is not a place not reached
+    if why == 10 || why == 11 { return; }
+    if wg_person != 1 || wg_asked != 0 || wg_line == 0 { return; }
+    var rec: i64 = wg_line + WGX_NXORG + wg_nx_free() * WG_NX_REC;
+    var n: i64 = -1;
+    if sp_on() == 0 {
+        n = wg_origin(url, ulen, rec + 24);
+        if n <= 0 || n >= 320 { return; }
+    }
+    p_mem_write64(rec, n);
+    p_mem_write64(rec + 8, why);
+    p_mem_write64(rec + 16, ts_ticks());
+}
+
+// Whether the address is of a place not reached in this load. A record that
+// grew old is dropped
+fn wg_nx_hit(url: i64, ulen: i64) -> i64 {
+    if wg_line == 0 { return 0; }
+    var now: i64 = ts_ticks();
+    var i: i64 = 0;
+    while i < WG_NX_MAX {
+        var rec: i64 = wg_line + WGX_NXORG + i * WG_NX_REC;
+        var n: i64 = p_mem_read64(rec);
+        if n != 0 {
+            if now - p_mem_read64(rec + 16) >= WG_NX_TICKS {
+                p_mem_write64(rec, 0);
+            } else {
+                if n == -1 { return 1; }
+                if wg_origin(url, ulen, wg_line + WGX_ORIG) == n {
+                    if wg_eq_exact(rec + 24, n, wg_line + WGX_ORIG, n) == 1 { return 1; }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
 
 fn wg_keep_final(url: i64, ulen: i64) -> void {
     var n: i64 = ulen;
@@ -1073,6 +1704,9 @@ fn wg_fetch_inner(url: i64, ulen: i64, hops: i64) -> i64 {
     wg_why = 0;
     wg_status = 0;
     wg_len = 0;
+    if hops == 0 && wg_line != 0 {
+        p_mem_write8(wg_line + WGX_TLSWHY, 0);
+    }
     // Without its fragment
     var nf: i64 = wg_nofragment(url, ulen);
     if nf != ulen {
@@ -1090,11 +1724,24 @@ fn wg_fetch_inner(url: i64, ulen: i64, hops: i64) -> i64 {
     }
     var way: i64 = p_mem_read64(parts);
     wg_keep_final(u, ul);
-    if way == 1 {
-        return wg_http_core(1, u, ul, parts, hops);
+    // The Web and this machine's files do not meet (the head of this part)
+    if (wg_doc_way == 1 && way != 1 && way != 2) || (wg_doc_way == 0 && (way == 1 || way == 2)) {
+        wg_status = 0;
+        wg_len = 0;
+        if wg_doc_way == 1 { wg_why = 8; } else { wg_why = 9; }
+        return -1;
     }
-    if way == 2 {
-        return wg_http_core(0, u, ul, parts, hops);
+    var r: i64 = 0;
+    if way == 1 || way == 2 {
+        if way == 1 {
+            r = wg_http_core(1, u, ul, parts, hops);
+        } else {
+            r = wg_http_core(0, u, ul, parts, hops);
+        }
+        // (the page that came is the answer: the first probe of this patch
+        // found a fall from here into the reading of a file, which threw the
+        // page away and said the name was not found)
+        return r;
     }
     if way == 3 {
         // "file://" gone: the name of the file
@@ -1106,8 +1753,18 @@ fn wg_fetch_inner(url: i64, ulen: i64, hops: i64) -> i64 {
             u = u + 1;
             ul = ul - 1;
         }
+        // A file of the volume mounted
+        user_lock = 1;
+        var got: i64 = fs_read(u, ul, wg_buf, wg_cap);
+        user_lock = 0;
+        if got < 0 {
+            wg_why = 3;
+            return -1;
+        }
+        wg_len = got;
+        return 0;
     }
-    // A file of the volume mounted
+    // Neither the Web nor "file://": a name of the volume mounted
     user_lock = 1;
     var got: i64 = fs_read(u, ul, wg_buf, wg_cap);
     user_lock = 0;
@@ -1129,7 +1786,25 @@ pub fn wg_get(url: i64, ulen: i64) -> i64 {
         }
     }
     wg_post_on = 0;
-    return wg_fetch_inner(url, ulen, 0);
+    // A page kept in a file answers what it has, and nothing else is asked
+    // for from the network while it is open (offline.fd)
+    var os: i64 = ofl_before(url, ulen, wg_buf, wg_cap);
+    if os == 1 {
+        wg_len = ofl_got;
+        wg_status = 200;
+        wg_keep_final(url, ulen);
+        return 0;
+    }
+    if os == -1 {
+        wg_why = 7;
+        wg_status = 0;
+        wg_len = 0;
+        return -1;
+    }
+    var r: i64 = wg_fetch_inner(url, ulen, 0);
+    // Kept in memory while a page is shown, that it may be kept in a file
+    ofl_after(url, ulen, wg_final, wg_final_len, r, wg_status, 0, wg_buf, wg_len);
+    return r;
 }
 
 // HTTP/HTTPS POST request with body (`body`, `blen`) and Content-Type (`ctype`, `ctlen`).
@@ -1146,6 +1821,14 @@ pub fn wg_post(url: i64, ulen: i64, body: i64, blen: i64, ctype: i64, ctlen: i64
     wg_post_blen = blen;
     wg_post_ct = ctype;
     wg_post_ctlen = ctlen;
+    // Nothing is sent to a network while a page kept in a file is open
+    if ofl_post_ok() != 0 {
+        wg_post_on = 0;
+        wg_why = 7;
+        wg_status = 0;
+        wg_len = 0;
+        return -1;
+    }
     var r: i64 = wg_fetch_inner(url, ulen, 0);
     wg_post_on = 0;
     return r;
@@ -1199,7 +1882,21 @@ pub fn wg_get_into(url: i64, ulen: i64, buf: i64, max: i64) -> i64 {
     wg_buf = buf;
     wg_cap = max;
     wg_post_on = 0;
-    var r: i64 = wg_fetch_inner(url, ulen, 0);
+    var r: i64 = 0;
+    var os: i64 = ofl_before(url, ulen, buf, max);
+    if os == 1 {
+        wg_len = ofl_got;
+        wg_status = 200;
+        wg_keep_final(url, ulen);
+    } else if os == -1 {
+        wg_why = 7;
+        wg_status = 0;
+        wg_len = 0;
+        r = -1;
+    } else {
+        r = wg_fetch_inner(url, ulen, 0);
+        ofl_after(url, ulen, wg_final, wg_final_len, r, wg_status, 0, wg_buf, wg_len);
+    }
     var got: i64 = wg_len;
     var st: i64 = wg_status;
     var why: i64 = wg_why;
@@ -1236,6 +1933,12 @@ pub fn wg_post_into(url: i64, ulen: i64, body: i64, blen: i64, ctype: i64, ctlen
             return -1;
         }
     }
+    if ofl_post_ok() != 0 {
+        wg_why = 7;
+        wg_get_last_status = 0;
+        wg_get_last_len = 0;
+        return -1;
+    }
     wg_buf = buf;
     wg_cap = max;
     wg_post_on = 1;
@@ -1269,11 +1972,31 @@ pub fn wg_why_text(out: i64) -> i64 {
     if wg_why == 4 { text = "refused, or the secure connection failed" as i64; }
     if wg_why == 5 { text = "no answer" as i64; }
     if wg_why == 6 { text = "the page is larger than what fits in memory (the first 2 MB are shown)" as i64; }
+    if wg_why == 7 { text = "it is not in the page kept in a file. Nothing is asked of a network while such a page is open; G loads this page from the network instead" as i64; }
+    if wg_why == 8 { text = "a page of the Web does not read this machine's files" as i64; }
+    if wg_why == 9 { text = "a page from this machine's disk asks nothing of a network: to go to the Web, open the address as a page of its own" as i64; }
+    if wg_why == 10 { text = "stopped (Esc)" as i64; }
+    if wg_why == 11 { text = "the page took more than five minutes: that is the limit" as i64; }
+    if wg_why == 13 { text = "the server's answer was cut off before its end" as i64; }
+    if wg_why == 14 { text = "sent on and on: five redirects are enough" as i64; }
+    if wg_why == 15 { text = "that place was not reached a moment ago in this load (its name was not answered, or it did not answer), and nothing more is asked of it until the page is asked for anew" as i64; }
     var i: i64 = 0;
     while p_mem_read8(text + i) != 0 && i < 200 {
         p_mem_write8(out + i, p_mem_read8(text + i));
         i = i + 1;
     }
+    // Why the secure connection failed, as the client of it says it
+    var w: i64 = wg_line + WGX_TLSWHY;
+    if wg_why == 4 && wg_line != 0 && p_mem_read8(w) != 0 && i < 150 {
+        p_mem_write8(out + i, 58); p_mem_write8(out + i + 1, 32);
+        i = i + 2;
+        while p_mem_read8(w) != 0 && i < 200 {
+            p_mem_write8(out + i, p_mem_read8(w));
+            i = i + 1;
+            w = w + 1;
+        }
+    }
     p_mem_write8(out + i, 0);
+
     return i;
 }

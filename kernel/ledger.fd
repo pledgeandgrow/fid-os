@@ -1,0 +1,670 @@
+// kernel/ledger.fd — a record of what the machine did
+//
+//   ledger              the last forty records, the oldest first
+//   ledger all          every record kept (256)
+//   ledger save [FILE]  the records not saved before appended to LEDGER.TXT
+//                       (or the file named) in the current folder
+//   ledger clear        the records forgotten
+//   ledger on | off     whether records are kept (on)
+//   ledger auto on|off  saved by itself before the machine is turned off or
+//                       started again (on; into LEDGER.TXT)
+//
+// A record is what the machine did, when, and who made it do it:
+//
+//   2026-12-11 02:31:14  TCP   10.0.2.2:443 opened          (fetch)
+//   2026-12-11 02:31:15  DNS   example.com                   (browse)
+//   2026-12-11 02:31:40  FILE  152 bytes written: NOTE.TXT   (edit)
+//   2026-12-11 02:32:01  USB   disk 0 attached, 64 MB        (-)
+//   2026-12-11 02:32:20  FAULT at 104a2c                     (run)
+//   2026-12-11 02:32:30  RUN   hello                         (spawn)
+//   2026-12-11 02:30:02  SYS   started                       (-)
+//   2026-12-11 02:33:10  USER  logged in with a code          (ADMIN)
+//   2026-12-11 02:33:25  USER  a wrong code at login          (ADMIN)
+//
+// Who: the word that began the command line typed at the shell, or the name
+// of a program beside the shell when one of its calls did it. A record made
+// by the kernel itself has none; one of a login has the name typed, as typed.
+//
+// Where the records come from: every connection the stream layer opens
+// (tcpstream.fd), every name asked of a name server (netproto.fd), every
+// file written whole on a volume (fs.fd) and every one written a piece at a
+// time on FAT32 (vfs.fd), a USB disk attached or taken out (filecmds.fd), a
+// fault in the kernel (isr.fd), a program started (user.fd), the start, and
+// each login, refused or let in, each logout, and a second factor made or
+// taken off (perm.fd).
+// Not recorded: a datagram sent, a file written in place by a command that
+// goes to a volume's own writer, what was read.
+//
+// The records are in memory, in a ring of 256 of nine pages of the pool
+// taken at the first use; they are lost when the machine goes off unless
+// saved. With `ledger auto` on (as it is) they are saved before the machine
+// is turned off or started again, when the volume mounted can be written to;
+// `panic` (privacy.fd) does not save them: it leaves nothing. A saved file
+// grows to 60 KB, then its oldest lines go first.
+//
+// The record of a connection says it was opened, not what went over it. A
+// program that is allowed the network can open a connection without its
+// name being asked here (it may give an address).
+//
+// What was run: QEMU on December 11, 2026, and on December 12 (the records
+// of a program's permission file, of a drop, and eleven of a login with a
+// second factor among them; docs/command-reference.md).
+
+module ledger;
+
+use layout;
+use console;
+use vm;
+use sched;
+use clock;
+use fs;
+
+const LDG_PAGES: i64 = 9;               // eight for the ring, one for who and the scratch
+const LDG_MAX: i64 = 256;
+const LDG_REC: i64 = 128;               // [0] kind, [8] time and date (the clock's two words),
+                                        // [12] the uptime, [16] who (31), [48] what (79)
+const LDG_WHO: i64 = 8 * 4096;          // in the ninth page: who (two slots of 32), then the scratch
+const LDG_SCRATCH: i64 = LDG_WHO + 64;
+
+const LDG_TCP: i64 = 1;
+const LDG_DNS: i64 = 2;
+const LDG_FILE: i64 = 3;
+const LDG_USB: i64 = 4;
+const LDG_FAULT: i64 = 5;
+const LDG_SYS: i64 = 6;
+const LDG_RUN: i64 = 7;
+const LDG_LOGIN: i64 = 8;
+
+pub var ledger_on: i64 = 1;
+pub var ledger_auto: i64 = 1;
+var ldg_base: i64 = 0;
+var ldg_seq: i64 = 0;                   // records ever made (the ring keeps the last 256)
+var ldg_saved: i64 = 0;                 // what was saved up to
+var ldg_lost: i64 = 0;                  // not kept: no pages for the ring
+var ldg_hold: i64 = 0;                  // 1 while the ledger's own file is written
+
+// The pages of the ledger, taken at the first use: 0 when the pool has none
+fn ldg_get() -> i64 {
+    if ldg_base != 0 { return ldg_base; }
+    var b: i64 = vm_alloc_pages(LDG_PAGES);
+    if b == 0 { return 0; }
+    var i: i64 = 0;
+    while i < LDG_PAGES * 4096 {
+        p_mem_write64(b + i, 0);
+        i = i + 8;
+    }
+    ldg_base = b;
+    return b;
+}
+
+// Who is doing, in a command of the shell: the first word of the line typed
+pub fn ledger_who_line(at: i64, len: i64) -> void {
+    var s: i64 = 0;
+    while s < len && p_mem_read8(at + s) == 32 { s = s + 1; }
+    var e: i64 = s;
+    while e < len && p_mem_read8(at + e) != 32 { e = e + 1; }
+    var b: i64 = ldg_get();
+    if b == 0 { return; }
+    var w: i64 = b + LDG_WHO;
+    var i: i64 = 0;
+    while i < 32 { p_mem_write8(w + i, 0); i = i + 1; }
+    i = 0;
+    while i < e - s && i < 31 {
+        p_mem_write8(w + i, p_mem_read8(at + s + i));
+        i = i + 1;
+    }
+}
+
+// Who is doing, kept (32 bytes at `out`) and put back: around a command a
+// script runs with sys.run, what the script does after it is its own again
+pub fn ledger_who_keep(out: i64) -> void {
+    var b: i64 = ldg_get();
+    if b == 0 { return; }
+    var i: i64 = 0;
+    while i < 32 {
+        p_mem_write8(out + i, p_mem_read8(b + LDG_WHO + i));
+        i = i + 1;
+    }
+}
+
+pub fn ledger_who_back(from: i64) -> void {
+    var b: i64 = ldg_get();
+    if b == 0 { return; }
+    var i: i64 = 0;
+    while i < 32 {
+        p_mem_write8(b + LDG_WHO + i, p_mem_read8(from + i));
+        i = i + 1;
+    }
+}
+
+// Who is doing, in a program beside the shell: its name
+pub fn ledger_who_proc(text: i64, len: i64) -> void {
+    var b: i64 = ldg_get();
+    if b == 0 { return; }
+    var w: i64 = b + LDG_WHO + 32;
+    var i: i64 = 0;
+    while i < 32 { p_mem_write8(w + i, 0); i = i + 1; }
+    if len > 31 { len = 31; }
+    i = 0;
+    while i < len {
+        p_mem_write8(w + i, p_mem_read8(text + i));
+        i = i + 1;
+    }
+}
+
+// A character placed at the end of the text at `dst` (`p` bytes long so far)
+fn ldg_putc(dst: i64, p: i64, c: i64) -> i64 {
+    p_mem_write8(dst + p, c);
+    return p + 1;
+}
+
+// The literal `lit` at the end of the text
+fn ldg_lit(dst: i64, p: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while p_mem_read8(lit + i) != 0 {
+        p_mem_write8(dst + p + i, p_mem_read8(lit + i));
+        i = i + 1;
+    }
+    return p + i;
+}
+
+// `len` bytes of `text` at the end (a character that is not printable is a ?)
+fn ldg_bytes(dst: i64, p: i64, text: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(text + i);
+        if c < 32 || c > 126 { c = 63; }
+        p_mem_write8(dst + p + i, c);
+        i = i + 1;
+    }
+    return p + len;
+}
+
+// What a record holds, up to its end (at most `max` characters)
+fn ldg_ztext(dst: i64, p: i64, text: i64, max: i64) -> i64 {
+    var i: i64 = 0;
+    while i < max && p_mem_read8(text + i) != 0 {
+        p_mem_write8(dst + p + i, p_mem_read8(text + i));
+        i = i + 1;
+    }
+    return p + i;
+}
+
+// The number, in `width` characters at least (spaces before it; zeros when `pad0`)
+fn ldg_dec(dst: i64, p: i64, v: i64, width: i64, pad0: i64) -> i64 {
+    if v < 0 { v = 0; }
+    var n: i64 = 1;
+    var t: i64 = v / 10;
+    while t > 0 { n = n + 1; t = t / 10; }
+    var w: i64 = width;
+    if w < n { w = n; }
+    var i: i64 = n;
+    while i < w {
+        if pad0 == 1 { p_mem_write8(dst + p, 48); } else { p_mem_write8(dst + p, 32); }
+        p = p + 1;
+        i = i + 1;
+    }
+    var x: i64 = v;
+    i = n;
+    while i > 0 {
+        p_mem_write8(dst + p + i - 1, 48 + (x % 10));
+        x = x / 10;
+        i = i - 1;
+    }
+    return p + n;
+}
+
+// An address as four numbers and three dots
+fn ldg_ip(dst: i64, p: i64, ip: i64) -> i64 {
+    p = ldg_dec(dst, p, (ip >> 24) & 0xFF, 1, 0);
+    p = ldg_putc(dst, p, 46);
+    p = ldg_dec(dst, p, (ip >> 16) & 0xFF, 1, 0);
+    p = ldg_putc(dst, p, 46);
+    p = ldg_dec(dst, p, (ip >> 8) & 0xFF, 1, 0);
+    p = ldg_putc(dst, p, 46);
+    return ldg_dec(dst, p, ip & 0xFF, 1, 0);
+}
+
+// The number as eight hexadecimal digits
+fn ldg_hex(dst: i64, p: i64, v: i64) -> i64 {
+    var sh: i64 = 28;
+    while sh >= 0 {
+        var d: i64 = (v >> sh) & 15;
+        if d < 10 {
+            p_mem_write8(dst + p, 48 + d);
+        } else {
+            p_mem_write8(dst + p, 87 + d);
+        }
+        p = p + 1;
+        sh = sh - 4;
+    }
+    return p;
+}
+
+// The record in the ring
+fn ldg_put(kind: i64, text: i64, len: i64) -> void {
+    var r: i64 = ldg_base + (ldg_seq % LDG_MAX) * LDG_REC;
+    ldg_seq = ldg_seq + 1;
+    p_mem_write64(r, kind);
+    p_mem_write64(r + 8, 0);
+    p_mem_write64(r + 16, 0);
+    p_mem_write64(r + 24, 0);
+    p_mem_write64(r + 32, 0);
+    p_mem_write64(r + 40, 0);
+    p_mem_write64(r + 48, 0);
+    p_mem_write64(r + 56, 0);
+    p_mem_write64(r + 64, 0);
+    p_mem_write64(r + 72, 0);
+    p_mem_write64(r + 80, 0);
+    p_mem_write64(r + 88, 0);
+    p_mem_write64(r + 96, 0);
+    p_mem_write64(r + 104, 0);
+    p_mem_write64(r + 112, 0);
+    p_mem_write64(r + 120, 0);
+    clk_stamp(r + 8);
+    p_mem_write32(r + 12, p_mem_read32(TICKS32));
+    // Who: a command of the shell's when the shell's context runs, else a program's
+    var w: i64 = ldg_base + LDG_WHO;
+    if p_mem_read32(SCHED_CURRENT_ADDR) != 0xFFFFFFFF { w = w + 32; }
+    var i: i64 = 0;
+    while i < 31 {
+        p_mem_write8(r + 16 + i, p_mem_read8(w + i));
+        i = i + 1;
+    }
+    if len < 0 { len = 0; }
+    if len > 79 { len = 79; }
+    i = 0;
+    while i < len {
+        p_mem_write8(r + 48 + i, p_mem_read8(text + i));
+        i = i + 1;
+    }
+}
+
+// A record, of the kind `kind` and the text (79 characters kept). May be
+// called from anywhere: the pages are taken here when there were none. A
+// record is not made while the ledger's own file is being written
+pub fn ledger_add(kind: i64, text: i64, len: i64) -> void {
+    if ledger_on == 0 || ldg_hold == 1 { return; }
+    if ldg_get() == 0 { ldg_lost = ldg_lost + 1; return; }
+    ldg_put(kind, text, len);
+}
+
+// The same where no page may be taken (a fault's handler): only when the
+// pages are there already
+pub fn ledger_add_quiet(kind: i64, text: i64, len: i64) -> void {
+    if ledger_on == 0 || ldg_base == 0 || ldg_hold == 1 { return; }
+    ldg_put(kind, text, len);
+}
+
+// A connection opened to `ip`:`port` (`opened` 1), or one that was not (0)
+pub fn ledger_conn(ip: i64, port: i64, opened: i64) -> void {
+    if ledger_on == 0 || ldg_hold == 1 { return; }
+    if ldg_get() == 0 { ldg_lost = ldg_lost + 1; return; }
+    var t: i64 = ldg_base + LDG_SCRATCH;
+    var p: i64 = ldg_ip(t, 0, ip);
+    p = ldg_putc(t, p, 58);
+    p = ldg_dec(t, p, port, 1, 0);
+    if opened == 1 {
+        p = ldg_lit(t, p, " opened" as i64);
+    } else {
+        p = ldg_lit(t, p, " not opened" as i64);
+    }
+    ldg_put(LDG_TCP, t, p);
+}
+
+// A name asked of a name server
+pub fn ledger_dns(name: i64, len: i64) -> void {
+    ledger_add(LDG_DNS, name, len);
+}
+
+// A file of `bytes` written on a volume
+pub fn ledger_file(name: i64, len: i64, bytes: i64) -> void {
+    if ledger_on == 0 || ldg_hold == 1 { return; }
+    if ldg_get() == 0 { ldg_lost = ldg_lost + 1; return; }
+    var t: i64 = ldg_base + LDG_SCRATCH;
+    var p: i64 = ldg_dec(t, 0, bytes, 1, 0);
+    p = ldg_lit(t, p, " bytes written: " as i64);
+    if len > 50 { len = 50; }
+    p = ldg_bytes(t, p, name, len);
+    ldg_put(LDG_FILE, t, p);
+}
+
+// A program started
+pub fn ledger_run(name: i64, len: i64) -> void {
+    ledger_add(LDG_RUN, name, len);
+}
+
+// A fault in the kernel, at the address `ip` (from the fault's own handler:
+// no page is taken for it)
+// A program that has a permission file was refused something (user.fd):
+// `what` is 0 the console, 1 the keyboard, 2 files, 3 memory, 4 the network
+pub fn ledger_deny(name: i64, nlen: i64, what: i64) -> void {
+    if ledger_on == 0 || ldg_base == 0 || ldg_hold == 1 { return; }
+    var t: i64 = ldg_base + LDG_SCRATCH;
+    if nlen > 40 { nlen = 40; }
+    var p: i64 = 0;
+    while p < nlen {
+        p_mem_write8(t + p, p_mem_read8(name + p));
+        p = p + 1;
+    }
+    p = ldg_lit(t, p, ": " as i64);
+    if what == 0 { p = ldg_lit(t, p, "the console" as i64); }
+    if what == 1 { p = ldg_lit(t, p, "the keyboard" as i64); }
+    if what == 2 { p = ldg_lit(t, p, "files" as i64); }
+    if what == 3 { p = ldg_lit(t, p, "memory" as i64); }
+    if what == 4 { p = ldg_lit(t, p, "the network" as i64); }
+    p = ldg_lit(t, p, " refused" as i64);
+    ldg_put(LDG_RUN, t, p);
+}
+
+// A volume's key sealed to the TPM, given back by it, or its sealing taken
+// off (luks.fd)
+pub fn ledger_disk(text: i64, len: i64) -> void {
+    ledger_add(LDG_SYS, text, len);
+}
+
+// A login (perm.fd): `what` (a literal) happened to the name typed, which is
+// the record's who, as it was typed (15 characters kept)
+pub fn ledger_login(name_at: i64, name_len: i64, what: i64) -> void {
+    if ledger_on == 0 || ldg_hold == 1 { return; }
+    if ldg_get() == 0 { ldg_lost = ldg_lost + 1; return; }
+    var t: i64 = ldg_base + LDG_SCRATCH;
+    var p: i64 = ldg_lit(t, 0, what);
+    ldg_put(LDG_LOGIN, t, p);
+    var r: i64 = ldg_base + ((ldg_seq - 1) % LDG_MAX) * LDG_REC;
+    var i: i64 = 0;
+    while i < 31 {
+        p_mem_write8(r + 16 + i, 0);
+        i = i + 1;
+    }
+    if name_len > 15 { name_len = 15; }
+    i = 0;
+    while i < name_len && p_mem_read8(name_at + i) >= 33 && p_mem_read8(name_at + i) != 127 {
+        p_mem_write8(r + 16 + i, p_mem_read8(name_at + i));
+        i = i + 1;
+    }
+}
+
+pub fn ledger_fault(ip: i64) -> void {
+    if ledger_on == 0 || ldg_base == 0 || ldg_hold == 1 { return; }
+    var t: i64 = ldg_base + LDG_SCRATCH;
+    var p: i64 = ldg_lit(t, 0, "at " as i64);
+    p = ldg_hex(t, p, ip);
+    ldg_put(LDG_FAULT, t, p);
+}
+
+// The kernel started: the first record, once (the time the first prompt came)
+pub fn ledger_start() -> void {
+    if ldg_seq != 0 || ldg_get() == 0 { return; }
+    var t: i64 = ldg_base + LDG_SCRATCH;
+    var p: i64 = ldg_lit(t, 0, "started; the shell's first prompt " as i64);
+    p = ldg_dec(t, p, p_mem_read32(TICKS32) / 1000, 1, 0);
+    p = ldg_lit(t, p, " s later" as i64);
+    ldg_put(LDG_SYS, t, p);
+}
+
+// A USB disk attached (`what` 1), taken out (2), or mounted by itself, read-only,
+// its partition being `part` (3)
+pub fn ledger_usb(disk: i64, part: i64, what: i64) -> void {
+    if ledger_on == 0 { return; }
+    if ldg_get() == 0 { ldg_lost = ldg_lost + 1; return; }
+    var t: i64 = ldg_base + LDG_SCRATCH;
+    var p: i64 = ldg_lit(t, 0, "disk " as i64);
+    p = ldg_dec(t, p, disk, 1, 0);
+    if what == 1 {
+        p = ldg_lit(t, p, " attached" as i64);
+    } else if what == 2 {
+        p = ldg_lit(t, p, " taken out" as i64);
+    } else {
+        p = ldg_lit(t, p, " part " as i64);
+        p = ldg_dec(t, p, part, 1, 0);
+        p = ldg_lit(t, p, " mounted by itself, read-only" as i64);
+    }
+    ldg_put(LDG_USB, t, p);
+}
+
+// The record as a line of text at `out` (160 bytes at the most): its length
+fn ldg_format(rec: i64, out: i64) -> i64 {
+    var time: i64 = p_mem_read16(rec + 8);
+    var date: i64 = p_mem_read16(rec + 10);
+    var p: i64 = 0;
+    if date != 0 {
+        p = ldg_dec(out, p, 1980 + (date >> 9), 4, 1);
+        p = ldg_putc(out, p, 45);
+        p = ldg_dec(out, p, (date >> 5) & 15, 2, 1);
+        p = ldg_putc(out, p, 45);
+        p = ldg_dec(out, p, date & 31, 2, 1);
+        p = ldg_putc(out, p, 32);
+        p = ldg_dec(out, p, time >> 11, 2, 1);
+        p = ldg_putc(out, p, 58);
+        p = ldg_dec(out, p, (time >> 5) & 63, 2, 1);
+        p = ldg_putc(out, p, 58);
+        p = ldg_dec(out, p, (time & 31) * 2, 2, 1);
+    } else {
+        // The clock says nothing: the time since the start
+        p = ldg_lit(out, p, "up " as i64);
+        p = ldg_dec(out, p, p_mem_read32(rec + 12) / 1000, 14, 0);
+        p = ldg_putc(out, p, 115);
+    }
+    p = ldg_putc(out, p, 32);
+    p = ldg_putc(out, p, 32);
+    var kind: i64 = p_mem_read64(rec);
+    if kind == LDG_TCP { p = ldg_lit(out, p, "TCP  " as i64); }
+    else if kind == LDG_DNS { p = ldg_lit(out, p, "DNS  " as i64); }
+    else if kind == LDG_FILE { p = ldg_lit(out, p, "FILE " as i64); }
+    else if kind == LDG_USB { p = ldg_lit(out, p, "USB  " as i64); }
+    else if kind == LDG_FAULT { p = ldg_lit(out, p, "FAULT" as i64); }
+    else if kind == LDG_SYS { p = ldg_lit(out, p, "SYS  " as i64); }
+    else if kind == LDG_LOGIN { p = ldg_lit(out, p, "USER " as i64); }
+    else { p = ldg_lit(out, p, "RUN  " as i64); }
+    p = ldg_putc(out, p, 32);
+    p = ldg_ztext(out, p, rec + 48, 79);
+    // The spaces after the text are not written
+    while p > 0 && p_mem_read8(out + p - 1) == 32 { p = p - 1; }
+    if p_mem_read8(rec + 16) != 0 {
+        p = ldg_lit(out, p, "  (" as i64);
+        p = ldg_ztext(out, p, rec + 16, 31);
+        while p > 0 && p_mem_read8(out + p - 1) == 32 { p = p - 1; }
+        p = ldg_putc(out, p, 41);
+    }
+    p = ldg_putc(out, p, 10);
+    return p;
+}
+
+// The line of one record, said
+fn ldg_say(rec: i64) -> void {
+    var t: i64 = ldg_base + LDG_SCRATCH + 192;
+    con_putn(t, ldg_format(rec, t));
+}
+
+// `count` records, the oldest first
+fn ldg_show(count: i64) -> void {
+    if ldg_base == 0 || ldg_seq == 0 {
+        con_puts("ledger: nothing recorded yet\n");
+        return;
+    }
+    var first: i64 = ldg_seq - LDG_MAX;
+    if first < 0 { first = 0; }
+    if ldg_seq - first > count { first = ldg_seq - count; }
+    var i: i64 = first;
+    while i < ldg_seq {
+        ldg_say(ldg_base + (i % LDG_MAX) * LDG_REC);
+        i = i + 1;
+    }
+    con_puts("  ");
+    print_dec(ldg_seq - first);
+    con_puts(" of ");
+    print_dec(ldg_seq);
+    con_puts(" records shown");
+    if ldg_seq > ldg_saved { con_puts("; not saved yet"); }
+    if ldg_lost > 0 {
+        con_puts("; ");
+        print_dec(ldg_lost);
+        con_puts(" were not kept (no memory)");
+    }
+    con_putc(10);
+}
+
+// The records not saved before appended to the file `name` (10 characters
+// at most here: LEDGER.TXT): what is in the file stays. 0, or -1 (no page
+// for the text, the volume mounted cannot be written to, or no room)
+pub fn ledger_save(name: i64, nlen: i64) -> i64 {
+    if ldg_base == 0 || ldg_saved >= ldg_seq { return 0; }
+    var buf: i64 = vm_alloc_pages(32);
+    if buf == 0 { return -1; }
+    var have: i64 = 0;
+    var kind: i64 = fs_lookup(name, nlen);
+    if kind == FS_DISK {
+        var size: i64 = p_mem_read64(LM_FS_SIZE);
+        var start: i64 = size - 60000;
+        if start < 0 { start = 0; }
+        var got: i64 = fs_read_at(kind, p_mem_read64(LM_FS_REF), size, start, buf, 60000);
+        if got > 0 {
+            var i: i64 = 0;
+            if start > 0 {
+                // From the first whole line
+                while i < got && p_mem_read8(buf + i) != 10 { i = i + 1; }
+                if i < got { i = i + 1; }
+            }
+            have = got - i;
+            var j: i64 = 0;
+            while j < have {
+                p_mem_write8(buf + j, p_mem_read8(buf + i + j));
+                j = j + 1;
+            }
+            // A file that does not end with a line's end gets one
+            if have > 0 && p_mem_read8(buf + have - 1) != 10 {
+                p_mem_write8(buf + have, 10);
+                have = have + 1;
+            }
+        }
+    }
+    var from: i64 = ldg_saved;
+    if from < ldg_seq - LDG_MAX { from = ldg_seq - LDG_MAX; }
+    var k: i64 = from;
+    while k < ldg_seq {
+        have = have + ldg_format(ldg_base + (k % LDG_MAX) * LDG_REC, buf + have);
+        k = k + 1;
+    }
+    ldg_hold = 1;
+    var r: i64 = fs_write_file(name, nlen, buf, have);
+    ldg_hold = 0;
+    var p: i64 = 0;
+    while p < 32 { vm_free_page(buf + p * 4096); p = p + 1; }
+    if r == 0 { ldg_saved = ldg_seq; }
+    return r;
+}
+
+// Before the machine is turned off or started again: the records saved when
+// `ledger auto` is on. (`panic` does not come here: it leaves nothing.)
+pub fn ledger_autosave() -> void {
+    if ledger_auto == 0 { return; }
+    if ledger_save("LEDGER.TXT" as i64, 10) != 0 {
+        con_puts("ledger: not saved (the volume mounted is read-only, or there is no room for it)\n");
+    }
+}
+
+// Whether the word at `at` (`len` bytes) is the literal
+fn ldg_is(at: i64, len: i64, lit: i64) -> i64 {
+    var n: i64 = 0;
+    while p_mem_read8(lit + n) != 0 { n = n + 1; }
+    if n != len { return 0; }
+    var i: i64 = 0;
+    while i < n {
+        if p_mem_read8(at + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+pub fn ledger_cmd(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = 7;
+    while s < input_len && input_get(s) == 32 { s = s + 1; }
+    var e: i64 = s;
+    while e < input_len && input_get(e) != 32 { e = e + 1; }
+    var word: i64 = INPUT_BUF_ADDR + s;
+    var wlen: i64 = e - s;
+    if wlen == 0 {
+        ldg_show(40);
+        return;
+    }
+    if ldg_is(word, wlen, "all" as i64) == 1 {
+        ldg_show(LDG_MAX);
+        return;
+    }
+    if ldg_is(word, wlen, "clear" as i64) == 1 {
+        ldg_seq = 0;
+        ldg_saved = 0;
+        ldg_lost = 0;
+        if ldg_base != 0 {
+            var i: i64 = 0;
+            while i < LDG_PAGES * 4096 {
+                p_mem_write64(ldg_base + i, 0);
+                i = i + 8;
+            }
+        }
+        con_puts("ledger: forgotten\n");
+        return;
+    }
+    if ldg_is(word, wlen, "on" as i64) == 1 {
+        ledger_on = 1;
+        con_puts("ledger: records are kept\n");
+        return;
+    }
+    if ldg_is(word, wlen, "off" as i64) == 1 {
+        ledger_on = 0;
+        con_puts("ledger: nothing more is recorded\n");
+        return;
+    }
+    if ldg_is(word, wlen, "auto" as i64) == 1 {
+        var a: i64 = e;
+        while a < input_len && input_get(a) == 32 { a = a + 1; }
+        var ae: i64 = a;
+        while ae < input_len && input_get(ae) != 32 { ae = ae + 1; }
+        if ldg_is(INPUT_BUF_ADDR + a, ae - a, "on" as i64) == 1 {
+            ledger_auto = 1;
+            con_puts("ledger: saved before the machine goes off\n");
+        } else if ldg_is(INPUT_BUF_ADDR + a, ae - a, "off" as i64) == 1 {
+            ledger_auto = 0;
+            con_puts("ledger: not saved by itself\n");
+        } else {
+            con_puts("ledger auto on | off\n");
+        }
+        return;
+    }
+    if ldg_is(word, wlen, "save" as i64) == 1 {
+        var f: i64 = e;
+        while f < input_len && input_get(f) == 32 { f = f + 1; }
+        var flen: i64 = input_len - f;
+        while flen > 0 && input_get(f + flen - 1) == 32 { flen = flen - 1; }
+        var name: i64 = "LEDGER.TXT" as i64;
+        var nlen: i64 = 10;
+        if flen > 0 {
+            name = INPUT_BUF_ADDR + f;
+            nlen = flen;
+            if p_mem_read8(name) == 47 {
+                con_puts("ledger save: a file of the volume mounted (a name without a slash)\n");
+                return;
+            }
+        }
+        if ldg_base == 0 || ldg_seq == 0 {
+            con_puts("ledger: nothing recorded yet\n");
+            return;
+        }
+        if ldg_saved >= ldg_seq {
+            con_puts("ledger: everything is saved\n");
+            return;
+        }
+        var r: i64 = ledger_save(name, nlen);
+        con_puts("ledger: ");
+        if r == 0 {
+            con_putn(name, nlen);
+            con_puts(" written\n");
+        } else {
+            con_puts("not saved (the volume mounted is read-only, there is no room, or no memory)\n");
+        }
+        return;
+    }
+    con_puts("ledger [all | save [FILE] | clear | on | off | auto on|off]\n");
+}

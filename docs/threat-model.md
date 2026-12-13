@@ -39,8 +39,20 @@ kernel checked page by page; what each program was granted asked at the
 system-call gate; the gate under 150,000 hostile calls; a fault on a program's
 behalf ends the program, not the kernel.
 
-**Not there:** no file permissions by user beyond the stick's login; a
-program's network and file access is checked by the gate, not confined after.
+**The permission file** (December 11, 2026; run in QEMU on December 12): a
+file beside a program, named as it is with `.CAP`, narrows what it may be
+given below what `grant` gives. A program whose file said only `network`
+printed nothing, and each thing it asked for was refused and written in the
+ledger under its name; a copy it made of itself was refused the same. With
+`console` in its file its lines came, and its file was refused. It gives
+nothing that `grant` does not give. A program whose file does not exist is
+not started, and nothing is written of it.
+
+**Not there:** no file permissions by user beyond the stick's login; the
+permission file is read from the volume when the program starts, so whoever
+can write the volume decides what a program is given, up to what `grant`
+gives; a program's network and file access is checked by the gate, not
+confined after.
 
 ### B. The network
 
@@ -55,9 +67,30 @@ program's network and file access is checked by the gate, not confined after.
   are stopped and every send is refused.
 - The card's **address changed in the card** (`macspoof`, or `privacy yes` in
   STARTUP.TXT), and the E1000 no longer takes every unicast frame.
+- **What a page may ask for** (`webget.fd`, December 11, 2026; run in QEMU on
+  December 12, read from the page's own text): a page of the Web is given no
+  file of the machine (`file://`), and a page of the disk, opened by its file
+  name, is answered by no network. The server saw no request for what the
+  disk page's script and picture asked of it.
 
 **Not there, and known:**
 
+- **A page's script asks the network for its own origin only** (since December
+  12, 2026: `wg_same_origin` in `webget.fd`; run in QEMU by the case `browser`).
+  Until then a page's script could read another origin with `fetch()` and send
+  what it read on, and open a `WebSocket` to it (both were run, then stopped).
+  Now a GET to another origin is sent without a body and without any of the
+  person's cookies, and its answer is not read
+  unless that server says any page may (`Access-Control-Allow-Origin`); a POST
+  to another origin is not sent; a socket is opened to the page's own origin
+  only, and not at all when `grant network` is off. A page of the Web reads
+  nothing of the disk (not by `file:///`, an image or a sheet) and has no
+  `sys`; a page of the disk asks nothing of a network. Esc stops a page being
+  loaded and a script that does not end; a load ends by itself after five
+  minutes; a server's answer that is cut off is an error, not half a page.
+  Still so: that GET is sent (with no cookie), so the local network and the
+  machine's own ports can be asked by a page's script, as by any browser's,
+  though nothing of what they answer is read.
 - Inbound packets are not filtered: the stack answers what it knows (ARP,
   ICMP echo, a TCP connection) and refuses the rest.
 - A TCP packet that is not a new connection leaves whatever its port.
@@ -180,7 +213,7 @@ frozen. What runs on a machine still cannot be tied to what was reviewed.
 2. Most kernel modules still share one ring-0 address space with `PhysMem` (20 modules isolated to `nothing` so far) (D).
 3. Boot security and TPM measurement have been verified in QEMU only, never on real hardware; `STARTUP.TXT` is not signed or measured (E).
 4. The RAM wipe is partial; LUKS1 and `toram crypt` exist, but there is no LUKS2/BitLocker decryption or automated encrypted system-disk installer (C).
-5. Remaining stubs and limits: the desktop's lock is the desktop's (a restart is not stopped); `usbnet` is a stub; `wifi` finds its device and no more; USB Bluetooth and USB printer drivers have not been tested on real hardware; the browser has a unique handmade fingerprint; nothing has had an outside security audit. Each is in `docs/command-reference.md`.
+5. Remaining stubs and limits: the desktop's lock is the desktop's (a restart is not stopped); `usbnet` is a stub; `wifi` finds its device and no more; USB Bluetooth and USB printer drivers have not been tested on real hardware; the browser has no same-origin policy (a page's script reads what any site answers, and reaches the local network) and a unique handmade fingerprint; nothing has had an outside security audit. Each is in `docs/command-reference.md`.
 6. No review from outside; reproducible builds shown on one machine only, and
    the compiler that builds the kernel has changes that are not committed.
 

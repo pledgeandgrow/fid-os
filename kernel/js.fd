@@ -2,6 +2,11 @@
 //
 //   js <code>            evaluate JS expression/program in the shell and print result/log
 //   js -f <file.js>      load and run a JS file from the mounted volume
+//   js -f <file.js> a b  the same; sys.args in it is ["a", "b"]
+//
+// A script of the shell's has the object `sys` (below: The shell's
+// scripting), and may take 1,000,000 steps (a page of the browser's:
+// 80,000). Esc stops one.
 //
 // Browser API:
 //   js_reset(url, ulen)          initialize a fresh JS environment for a page
@@ -30,8 +35,12 @@ use rng;
 use webget;
 use webdoc;
 use websocket;
+use keyboard;
+use isr;
+use shell;
+use ledger;
 
-const JS_MEM_PAGES: i64 = 36;      // 144 KB arena
+const JS_MEM_PAGES: i64 = 37;      // 148 KB arena
 const JS_STR_BASE: i64 = 0;        // 16 KB string pool
 const JS_STR_CAP: i64 = 16384;
 const JS_VAR_BASE: i64 = 16384;    // 256 vars x 64 B = 16 KB
@@ -53,9 +62,10 @@ const JS_LOG_CAP: i64 = 4090;
 const JS_ALERT_BASE: i64 = 118784; // 512 B alert buffer
 const JS_URL_BASE: i64 = 119296;   // 512 B page URL buffer
 const JS_TMP_BASE: i64 = 119808;   // 3072 B scratch
-const JS_FETCH_BASE: i64 = 122880; // 8 KB fetch() scratch
+const JS_FETCH_BASE: i64 = 122880; // 6 KB fetch() scratch; at +6000 the script's arguments (8 of 16 bytes, 896 bytes of them)
 const JS_ARG_BASE: i64 = 131072;   // 16 KB nested call-arg stack (32 frames x 128 B)
 const JS_ARG_MAX: i64 = 32;
+const JS_ABS_BASE: i64 = 147456;   // 2 KB: where an address a script asks for is made absolute (2048 at most)
 
 // Value tags
 const JT_UNDEF: i64 = 0;
@@ -70,6 +80,7 @@ const JT_DOM: i64 = 8;
 const JT_WS: i64 = 9;
 
 const JS_MAX_STEPS: i64 = 80000;
+const JS_SHELL_STEPS: i64 = 1000000;   // the `js` command's own
 const JS_MAX_DEPTH: i64 = 20;
 
 var js_m: i64 = 0;
@@ -80,6 +91,8 @@ var js_narrs: i64 = 0;
 var js_nobjs: i64 = 0;
 var js_src_used: i64 = 0;
 var js_log_n: i64 = 0;
+var js_log_full: i64 = 0;   // 1: said that the console's room is full
+var js_unread: i64 = 0;    // what a script was not run for (js_unreadable)
 var js_alert_n: i64 = 0;
 var js_url_n: i64 = 0;
 var js_ws_cb0: i64 = -1;
@@ -107,7 +120,11 @@ var js_arg_sp: i64 = 0;
 // a script's expression nesting takes 13 KB here. js_run_buf changes over
 // when not already on those pages (browse and cmd_js already are), and
 // js_step refuses a level that would pass their floor.
-var js_fail: i64 = 0;                 // 1: step limit, 2: stack full, 3: no stack
+var js_fail: i64 = 0;                 // 1: step limit, 2: stack full, 3: no stack, 4: Esc
+pub var js_max_steps: i64 = 80000;    // what js_steps may come to (the command's own says more)
+var js_shell: i64 = 0;                // 1 while the `js` command runs a script (then there is `sys`, and Esc)
+var js_in_run: i64 = 0;               // 1 while sys.run has the line (no script runs a script)
+var js_args_n: i64 = 0;               // what came after the script's name (at most 8 words)
 var js_arg_len: i64 = 0;
 
 // Expression evaluation result registers
@@ -188,9 +205,21 @@ fn js_is_doubled(c: i64) -> i64 {
 fn js_step() -> i64 {
     if js_aborted != 0 { return 0; }
     js_steps = js_steps + 1;
-    if js_steps > JS_MAX_STEPS {
+    if js_steps > js_max_steps {
         js_aborted = 1; js_fail = 1;
         return 0;
+    }
+    // Esc stops a script, the shell's or a page's: looked for every 4096 steps
+    if (js_steps & 4095) == 0 {
+        var raw: i64 = kbd_poll_scancode();
+        while raw >= 0 {
+            var m: i64 = kbd_process_modifiers(raw);
+            if m == 0x01 {
+                js_aborted = 1; js_fail = 4;
+                return 0;
+            }
+            raw = kbd_poll_scancode();
+        }
     }
     var floor: i64 = big_floor();
     if big_depth > 0 && floor != 0 && p_get_rsp() < floor {
@@ -241,10 +270,21 @@ fn js_str_new(src: i64, len: i64) -> i64 {
     if n < 0 { n = 0; }
     if n > 2048 { n = 2048; }
     if js_str_len + n + 1 >= JS_STR_CAP {
-        // Full: the rest of the string is dropped. (The arena is not started
-        // over: the strings made before are still in use)
+        // Full: the script is stopped, and the console says so (until
+        // December 12, 2026 the rest of the string was dropped, and the
+        // script went on with empty strings and said nothing). The arena is
+        // not started over: the strings made before are still in use.
+        // Nothing is written past its end: what the engine makes after the
+        // stop (a list joined, a value turned to text) is an empty string
+        if js_str_len + 1 >= JS_STR_CAP {
+            js_aborted = 1;
+            js_fail = 5;
+            return 0;
+        }
         n = JS_STR_CAP - js_str_len - 1;
         if n < 0 { n = 0; }
+        js_aborted = 1;
+        js_fail = 5;
     }
     var off: i64 = js_str_len;
     var i: i64 = 0;
@@ -357,11 +397,34 @@ fn js_str_concat(p1: i64, p2: i64) -> i64 {
 
 fn js_log_append(ptr: i64, len: i64) -> void {
     var i: i64 = 0;
-    while i < len && js_log_n < JS_LOG_CAP {
+    // The last 64 bytes are kept for one line that says the rest is not shown
+    while i < len && js_log_n < JS_LOG_CAP - 64 {
         p_mem_write8(js_m + JS_LOG_BASE + js_log_n, js_c(ptr + i));
         js_log_n = js_log_n + 1;
         i = i + 1;
     }
+    if i < len && js_log_full == 0 {
+        js_log_full = 1;
+        var note: i64 = "js: the console is full (4 KB): what comes later is not shown\n" as i64;
+        var k: i64 = 0;
+        // On a line of its own: a line that was cut is ended first
+        if js_log_n > 0 && p_mem_read8(js_m + JS_LOG_BASE + js_log_n - 1) != 10 {
+            p_mem_write8(js_m + JS_LOG_BASE + js_log_n, 10);
+            js_log_n = js_log_n + 1;
+        }
+        while p_mem_read8(note + k) != 0 && js_log_n < JS_LOG_CAP {
+            p_mem_write8(js_m + JS_LOG_BASE + js_log_n, p_mem_read8(note + k));
+            js_log_n = js_log_n + 1;
+            k = k + 1;
+        }
+    }
+}
+
+// A line for the console log: a literal, of whatever length
+fn js_log_text(text: i64) -> void {
+    var n: i64 = 0;
+    while p_mem_read8(text + n) != 0 { n = n + 1; }
+    js_log_append(text, n);
 }
 
 // ─── Variables, Arrays, Objects, Functions ────────────────────────────────
@@ -584,6 +647,78 @@ fn js_json_parse_str(src: i64, slen: i64) -> void {
     js_src = s_src; js_slen = s_len; js_pos = s_pos;
 }
 
+// ─── What this engine does not read ───────────────────────────────────────
+// A script is looked over before it is run. Written with what this engine
+// does not have (an arrow function, a template string, the three dots of a
+// rest or of a spread, a class), it is not run, and the console says why.
+// Until December 12, 2026 it was run all the same, read as something else:
+// the body of an arrow function as a list of values, and so on; one such
+// misreading (a default value among a function's parameters) kept a page of
+// the Web from coming back for ever. Not run is honest; read wrong is not.
+// What is not seen here (a list gone through with `of`, a value taken apart,
+// a getter, `async`) is still read as something else.
+// 0 what is read; 1 an arrow function; 2 a template string; 3 three dots;
+// 4 a class
+fn js_unreadable(src: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(src + i);
+        // A string: gone through to its end (a template string: said at once)
+        if c == 34 || c == 39 || c == 96 {
+            if c == 96 { return 2; }
+            i = i + 1;
+            while i < len && p_mem_read8(src + i) != c {
+                if p_mem_read8(src + i) == 92 { i = i + 1; }
+                i = i + 1;
+            }
+            i = i + 1;
+            continue;
+        }
+        // A comment
+        if c == 47 && i + 1 < len {
+            var d: i64 = p_mem_read8(src + i + 1);
+            if d == 47 {
+                while i < len && p_mem_read8(src + i) != 10 { i = i + 1; }
+                continue;
+            }
+            if d == 42 {
+                i = i + 2;
+                while i + 1 < len && !(p_mem_read8(src + i) == 42 && p_mem_read8(src + i + 1) == 47) { i = i + 1; }
+                i = i + 2;
+                continue;
+            }
+        }
+        if c == 61 && i + 1 < len && p_mem_read8(src + i + 1) == 62 { return 1; }
+        if c == 46 && i + 2 < len && p_mem_read8(src + i + 1) == 46 && p_mem_read8(src + i + 2) == 46 { return 3; }
+        if (c == 99 || c == 67) && i + 5 < len && js_eq_lit(src + i, 5, "class" as i64) == 1 {
+            // The word `class`, not the end of a longer one or a name after a
+            // dot: a declaration when an identifier, `extends` or `{` follows
+            var before: i64 = 0;
+            if i > 0 { before = p_mem_read8(src + i - 1); }
+            if js_is_alnum(before) == 0 && before != 46 {
+                var k: i64 = i + 5;
+                while k < len && js_is_ws(p_mem_read8(src + k)) == 1 { k = k + 1; }
+                if k > i + 5 && k < len {
+                    var e: i64 = p_mem_read8(src + k);
+                    if js_is_alpha(e) == 1 || e == 123 { return 4; }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// What was found, as a line for the console
+fn js_unread_text() -> i64 {
+    var t: i64 = "js: not run: written in a JavaScript this engine does not read\n" as i64;
+    if js_unread == 1 { t = "js: not run: written with an arrow function (=>), which this engine does not read\n" as i64; }
+    if js_unread == 2 { t = "js: not run: written with a template string (between backticks), which this engine does not read\n" as i64; }
+    if js_unread == 3 { t = "js: not run: written with three dots (a rest or a spread: ...), which this engine does not read\n" as i64; }
+    if js_unread == 4 { t = "js: not run: written with a class, which this engine does not read\n" as i64; }
+    return t;
+}
+
 // ─── Function Calls & Skipping Blocks ─────────────────────────────────────
 
 fn js_skip_balanced(open_c: i64, close_c: i64) -> void {
@@ -662,25 +797,73 @@ fn js_parse_func_lit(name: i64, nlen: i64) -> i64 {
     p_mem_write8(fr + 31, nl);
     p_mem_write64(fr + 48, 0);
 
-    // Parameter list `(a, b, ...)`
-    js_skip();
+    // Parameter list `(a, b, ...)`. A parameter may have a default value
+    // (`i = 10`), be the rest (`...i`), or be taken apart (`{ a, b }`,
+    // `[ a, b ]`): the plain names are what is kept (four at most), and the
+    // list is gone through to its end whatever it holds. (Until December 12,
+    // 2026 a default value kept the reading at its `=` for ever: no step was
+    // counted there and the keyboard was not looked at, so a page of the Web
+    // with one such function did not come back, and Esc did not stop it)
     var np: i64 = 0;
     if js_peek() == 40 {
         js_pos = js_pos + 1;
+        var depth: i64 = 0;
+        var at_name: i64 = 1;        // a plain name may begin here
         while js_pos < js_slen {
+            var was: i64 = js_pos;
             js_skip();
-            if js_peek() == 41 { js_pos = js_pos + 1; break; }
-            var p0: i64 = js_pos;
-            while js_pos < js_slen && js_is_alnum(js_peek()) == 1 { js_pos = js_pos + 1; }
-            var pl: i64 = js_pos - p0;
-            if pl > 0 && np < 4 {
-                if pl > 14 { pl = 14; }
-                var j: i64 = 0; while j < pl { p_mem_write8(fr + 56 + np * 16 + j, js_c(js_src + p0 + j)); j = j + 1; }
-                p_mem_write8(fr + 56 + np * 16 + 15, pl);
-                np = np + 1;
+            if js_pos != was { continue; }
+            var ch: i64 = js_peek();
+            if ch == 41 && depth == 0 {
+                js_pos = js_pos + 1;
+                break;
             }
-            js_skip();
-            if js_peek() == 44 { js_pos = js_pos + 1; }
+            if ch == 41 || ch == 125 || ch == 93 {
+                // The list's own end came first, or the source does not hold
+                // together: no more is read of it
+                if depth == 0 { break; }
+                depth = depth - 1;
+                js_pos = js_pos + 1;
+                continue;
+            }
+            if ch == 40 || ch == 123 || ch == 91 {
+                depth = depth + 1;
+                js_pos = js_pos + 1;
+                at_name = 0;
+                continue;
+            }
+            if ch == 44 {
+                if depth == 0 { at_name = 1; }
+                js_pos = js_pos + 1;
+                continue;
+            }
+            if ch == 34 || ch == 39 || ch == 96 {
+                js_pos = js_pos + 1;
+                while js_pos < js_slen && js_peek() != ch {
+                    if js_peek() == 92 { js_pos = js_pos + 1; }
+                    js_pos = js_pos + 1;
+                }
+                if js_pos < js_slen { js_pos = js_pos + 1; }
+                at_name = 0;
+                continue;
+            }
+            if depth == 0 && at_name == 1 && js_is_alpha(ch) == 1 {
+                var p0: i64 = js_pos;
+                while js_pos < js_slen && js_is_alnum(js_peek()) == 1 { js_pos = js_pos + 1; }
+                var pl: i64 = js_pos - p0;
+                if pl > 0 && np < 4 {
+                    if pl > 14 { pl = 14; }
+                    var j: i64 = 0;
+                    while j < pl { p_mem_write8(fr + 56 + np * 16 + j, js_c(js_src + p0 + j)); j = j + 1; }
+                    p_mem_write8(fr + 56 + np * 16 + 15, pl);
+                    np = np + 1;
+                }
+                at_name = 0;
+                continue;
+            }
+            // The sign of a default value and what follows it, the dots of the
+            // rest: stepped over, one character at a time
+            js_pos = js_pos + 1;
         }
     }
     p_mem_write64(fr + 48, np);
@@ -796,7 +979,7 @@ fn js_builtin_fetch(arg_t: i64, arg_p: i64, argc: i64) -> void {
     if argc < 1 { return; }
     var ustr: i64 = js_to_str(p_mem_read64(arg_t), p_mem_read64(arg_p));
     var uptr: i64 = js_str_ptr(ustr); var ulen: i64 = js_str_sz(ustr);
-    var abs: i64 = js_m + JS_TMP_BASE + 1500;
+    var abs: i64 = js_m + JS_ABS_BASE;
     var alen: i64 = ulen;
     if js_url_n > 0 {
         var r0: i64 = wg_resolve(js_m + JS_URL_BASE, js_url_n, uptr, ulen, abs);
@@ -815,27 +998,200 @@ fn js_builtin_fetch(arg_t: i64, arg_p: i64, argc: i64) -> void {
             body_p = js_str_ptr(bs); body_l = js_str_sz(bs);
         }
     }
+    // A page's script reads its own origin only, as in every browser (webget.fd
+    // says which): what it asks of another origin is a GET without a body,
+    // and is read only when that server says any page may read it
+    var other: i64 = 0;
+    if js_shell == 0 && wg_same_origin(uptr, alen) == 0 { other = 1; }
     var fbuf: i64 = js_m + JS_FETCH_BASE;
     var res: i64 = -1;
-    if is_post == 1 {
-        res = wg_post_into(uptr, alen, body_p, body_l, 0, 0, fbuf, 8000);
+    wg_get_last_status = 0;
+    wg_get_last_len = 0;
+    // The network as a program has it: not at all when `grant network` is off
+    // (then what comes back is as a server's that said nothing)
+    if other == 1 && is_post == 1 {
+        js_log_text("fetch: not sent: a page's script sends nothing to another origin\n" as i64);
+    } else if allow_network == 0 {
+        wg_get_last_status = 0;
+        wg_get_last_len = 0;
     } else {
-        res = wg_get_into(uptr, alen, fbuf, 8000);
+    // A person waits for this as for a page's: Esc and the time cut the waiting
+    wg_xorigin = other;
+    wg_wait_begin();
+    if is_post == 1 {
+        res = wg_post_into(uptr, alen, body_p, body_l, 0, 0, fbuf, 6000);
+    } else {
+        res = wg_get_into(uptr, alen, fbuf, 6000);
     }
+    wg_wait_end();
+    wg_xorigin = 0;
+}
     var ro: i64 = js_obj_new();
     if ro < 0 { return; }
     var ok: i64 = 0;
     if res == 0 && wg_get_last_status >= 200 && wg_get_last_status < 300 { ok = 1; }
+    var bl: i64 = wg_get_last_len;
+    // The answer of another origin is this page's only when it says so
+    if other == 1 && wg_get_last_status > 0 && wg_acao_ok() == 0 {
+        js_log_text("fetch: another origin answered, but not for this page (no Access-Control-Allow-Origin for it)\n" as i64);
+        ok = 0;
+        bl = 0;
+    }
     js_obj_set(ro, "ok" as i64, 2, JT_BOOL, ok);
     js_obj_set(ro, "status" as i64, 6, JT_NUM, wg_get_last_status);
-    var bl: i64 = wg_get_last_len;
     if bl > 2000 { bl = 2000; }
     var bstr: i64 = js_str_new(fbuf, bl);
     js_obj_set(ro, "_body" as i64, 5, JT_STR, bstr);
     js_rv_t = JT_OBJ; js_rv_p = ro;
 }
 
+// ─── The shell's scripting: the `sys` object (the `js` command only) ─────
+//
+//   sys.run("ls -l")          a command line as the prompt takes it (240
+//                             bytes at most): what it said, as a string
+//                             (2000 bytes at most)
+//   sys.read("NAME")          the first 2000 bytes of a file (null: none)
+//   sys.write("NAME", text)   a file written whole: 0, or -1. The name as
+//                             the shell's files are named: with a slash, a
+//                             file of the memory's; else one of the volume
+//   sys.args                  what came after the script's name on the line,
+//                             as an array of strings
+//   sys.time()                the uptime, in milliseconds
+//
+// `fetch` is there for the Web. As a program is, a script is refused files
+// when `grant files` is off and the network when `grant network` is off; and
+// what it writes is in the ledger. Not js, nor the browser: no script runs a
+// script. What a script's strings take is never given back (16 KB for them
+// all): keep what comes back small, and make several scripts of a big job.
+
+// Whether a line of sys.run names js or the browser: its words are looked at
+fn js_sys_refuses(cmd: i64, len: i64) -> i64 {
+    var at: i64 = 0;
+    while at < len {
+        while at < len && p_mem_read8(cmd + at) <= 32 { at = at + 1; }
+        var e: i64 = at;
+        while e < len && p_mem_read8(cmd + e) > 32 { e = e + 1; }
+        if e > at {
+            if js_eq_lit(cmd + at, e - at, "js" as i64) == 1 { return 1; }
+            if js_eq_lit(cmd + at, e - at, "browse" as i64) == 1 { return 1; }
+        }
+        at = e;
+    }
+    return 0;
+}
+
+fn js_sys_run(cmd: i64, len: i64) -> void {
+    js_rv_t = JT_UNDEF; js_rv_p = 0;
+    if len < 1 || len > 240 || js_in_run == 1 {
+        js_log_append("sys.run: a line of 1 to 240 bytes, and not while another runs\n" as i64, 64);
+        return;
+    }
+    if js_sys_refuses(cmd, len) == 1 {
+        js_log_append("sys.run: js and browse are not run from a script\n" as i64, 50);
+        return;
+    }
+    js_in_run = 1;
+    // The line the script's own name is on (the prompt's buffer of 256
+    // bytes) is kept and put back: every command copies its line there
+    var i: i64 = 0;
+    while i < 256 {
+        p_mem_write8(js_m + JS_FETCH_BASE + i, p_mem_read8(INPUT_BUF_ADDR + i));
+        i = i + 1;
+    }
+    // What the command does is the command's in the ledger; the script's
+    // name is put back for what the script does after
+    ledger_who_keep(js_m + JS_FETCH_BASE + 300);
+    capture_start();
+    shell_run_line(cmd, len);
+    capture_stop();
+    ledger_who_back(js_m + JS_FETCH_BASE + 300);
+    i = 0;
+    while i < 256 {
+        p_mem_write8(INPUT_BUF_ADDR + i, p_mem_read8(js_m + JS_FETCH_BASE + i));
+        i = i + 1;
+    }
+    js_in_run = 0;
+    var n: i64 = capture_get_len();
+    if n > 2000 { n = 2000; }
+    js_rv_t = JT_STR; js_rv_p = js_str_new(CAPTURE_BUF, n);
+}
+
+fn js_sys_read(name: i64, nlen: i64) -> void {
+    js_rv_t = JT_UNDEF; js_rv_p = 0;
+    if allow_files == 0 {
+        js_log_append("sys.read: files are not given (grant files is off)\n" as i64, 52);
+        return;
+    }
+    var kind: i64 = fs_lookup(name, nlen);
+    if kind == FS_NONE { js_rv_t = JT_NULL; js_rv_p = 0; return; }
+    var size: i64 = p_mem_read64(LM_FS_SIZE);
+    var want: i64 = size;
+    if want > 2000 { want = 2000; }
+    var save: i64 = user_lock;
+    user_lock = 1;
+    var got: i64 = fs_read_at(kind, p_mem_read64(LM_FS_REF), size, 0, js_m + JS_FETCH_BASE, want);
+    user_lock = save;
+    if got <= 0 { js_rv_t = JT_NULL; js_rv_p = 0; return; }
+    js_rv_t = JT_STR; js_rv_p = js_str_new(js_m + JS_FETCH_BASE, got);
+}
+
+fn js_sys_write(name: i64, nlen: i64, text: i64, tlen: i64) -> void {
+    js_rv_t = JT_NUM; js_rv_p = -1;
+    if allow_files == 0 {
+        js_log_append("sys.write: files are not given (grant files is off)\n" as i64, 52);
+        return;
+    }
+    var save: i64 = user_lock;
+    user_lock = 1;
+    var r: i64 = fs_write_file(name, nlen, text, tlen);
+    user_lock = save;
+    js_rv_p = r;
+}
+
+// The words after the script's name (put at the fetch room's end by the
+// command: 8 of (offset, length), then their bytes) as an array
+fn js_sys_args() -> i64 {
+    var ai: i64 = js_arr_new();
+    if ai < 0 { return -1; }
+    var i: i64 = 0;
+    while i < js_args_n {
+        var off: i64 = p_mem_read64(js_m + JS_FETCH_BASE + 6000 + i * 16);
+        var sp: i64 = js_str_new(js_m + JS_FETCH_BASE + 6200 + off, p_mem_read64(js_m + JS_FETCH_BASE + 6000 + i * 16 + 8));
+        js_arr_push(ai, JT_STR, sp);
+        i = i + 1;
+    }
+    return ai;
+}
+
 fn js_call_method(ot: i64, op: i64, mptr: i64, mlen: i64, arg_t: i64, arg_p: i64, argc: i64) -> i64 {
+    // 0. sys.* (the shell's scripting)
+    if ot == JT_DOM && op == -6 {
+        if js_eq_lit(mptr, mlen, "run" as i64) == 1 && argc >= 1 {
+            var rs: i64 = js_to_str(p_mem_read64(arg_t), p_mem_read64(arg_p));
+            js_sys_run(js_str_ptr(rs), js_str_sz(rs));
+            return 1;
+        }
+        if js_eq_lit(mptr, mlen, "read" as i64) == 1 && argc >= 1 {
+            var rs2: i64 = js_to_str(p_mem_read64(arg_t), p_mem_read64(arg_p));
+            js_sys_read(js_str_ptr(rs2), js_str_sz(rs2));
+            return 1;
+        }
+        if js_eq_lit(mptr, mlen, "write" as i64) == 1 && argc >= 2 {
+            var rs3: i64 = js_to_str(p_mem_read64(arg_t), p_mem_read64(arg_p));
+            var ts: i64 = js_to_str(p_mem_read64(arg_t + 8), p_mem_read64(arg_p + 8));
+            js_sys_write(js_str_ptr(rs3), js_str_sz(rs3), js_str_ptr(ts), js_str_sz(ts));
+            return 1;
+        }
+        if js_eq_lit(mptr, mlen, "args" as i64) == 1 {
+            var ai: i64 = js_sys_args();
+            if ai < 0 { js_rv_t = JT_NULL; js_rv_p = 0; } else { js_rv_t = JT_ARR; js_rv_p = ai; }
+            return 1;
+        }
+        if js_eq_lit(mptr, mlen, "time" as i64) == 1 {
+            js_rv_t = JT_NUM; js_rv_p = timer_ticks32();
+            return 1;
+        }
+    }
     // 1. console.log(...)
     if ot == JT_DOM && op == -2 {
         if js_eq_lit(mptr, mlen, "log" as i64) == 1 || js_eq_lit(mptr, mlen, "warn" as i64) == 1 || js_eq_lit(mptr, mlen, "error" as i64) == 1 {
@@ -1123,9 +1479,10 @@ fn js_lv_store(kind: i64, a: i64, b: i64, t: i64, p: i64) -> void {
         return;
     }
     if kind == 6 {
-        // document.cookie = "k=v; ..."
+        // document.cookie = "k=v; ...". Not for a page of the disk or one kept
+        // in a file: a cookie is a thing of a network (webget.fd)
         var sp3: i64 = js_to_str(t, p);
-        if js_url_n > 0 {
+        if js_url_n > 0 && wg_net_refused() == 0 {
             wg_cookie_set_url(js_m + JS_URL_BASE, js_url_n, js_str_ptr(sp3), js_str_sz(sp3));
         }
         return;
@@ -1260,6 +1617,8 @@ fn js_primary() -> void {
         if js_eq_lit(ip, il, "Math" as i64) == 1 { js_rv_t = JT_DOM; js_rv_p = -3; return; }
         if js_eq_lit(ip, il, "JSON" as i64) == 1 { js_rv_t = JT_DOM; js_rv_p = -4; return; }
         if js_eq_lit(ip, il, "window" as i64) == 1 { js_rv_t = JT_DOM; js_rv_p = -5; return; }
+        // The shell's own object: only in a script of the shell's
+        if js_shell == 1 && js_eq_lit(ip, il, "sys" as i64) == 1 { js_rv_t = JT_DOM; js_rv_p = -6; return; }
 
         // Global built-in function calls (`alert`, `fetch`, `parseInt`, `String`, `Number`, `Boolean`)
         var save_p: i64 = js_pos;
@@ -1294,7 +1653,27 @@ fn js_primary() -> void {
                     js_rv_t = JT_BOOL; js_rv_p = js_to_bool(p_mem_read64(at), p_mem_read64(ap));
                 } else if is_bi == 6 && argc >= 1 {
                     var us: i64 = js_to_str(p_mem_read64(at), p_mem_read64(ap));
-                    var wh: i64 = ws_connect(js_str_ptr(us), js_str_sz(us));
+                    var wh: i64 = -1;
+                    var wsurl: i64 = js_str_ptr(us);
+                    var wslen: i64 = js_str_sz(us);
+                    var abs2: i64 = js_m + JS_ABS_BASE;
+                    if js_url_n > 0 {
+                        var r1: i64 = wg_resolve(js_m + JS_URL_BASE, js_url_n, wsurl, wslen, abs2);
+                        if r1 > 0 { wsurl = abs2; wslen = r1; }
+                    }
+                    // A page of the disk asks nothing of a network, nor does one
+                    // kept in a file (webget.fd); a page's script opens a socket to
+                    // its own origin only (as in every browser); and the network is
+                    // not had when `grant network` is off
+                    if wg_net_refused() != 0 {
+                        js_log_text("WebSocket: not opened: this page asks nothing of a network\n" as i64);
+                    } else if js_shell == 0 && wg_same_origin(wsurl, wslen) == 0 {
+                        js_log_text("WebSocket: not opened: another origin\n" as i64);
+                    } else if allow_network == 0 {
+                        js_log_text("WebSocket: not opened: the network is not given (grant network is off)\n" as i64);
+                    } else {
+                        wh = ws_connect(wsurl, wslen);
+                    }
                     if wh >= 0 { js_rv_t = JT_WS; js_rv_p = wh; } else { js_rv_t = JT_NULL; js_rv_p = 0; }
                 }
                 js_arg_sp = js_arg_sp - 1;
@@ -1360,7 +1739,13 @@ fn js_postfix() -> void {
             }
             // Property read + lvalue setup
             js_lv_kind = 0;
-            if ot == JT_STR && js_eq_lit(mp, ml, "length" as i64) == 1 {
+            if ot == JT_DOM && op == -6 {
+                // sys.args: the words after the script's name, as an array
+                if js_eq_lit(mp, ml, "args" as i64) == 1 {
+                    var ai: i64 = js_sys_args();
+                    if ai < 0 { js_rv_t = JT_UNDEF; js_rv_p = 0; } else { js_rv_t = JT_ARR; js_rv_p = ai; }
+                } else { js_rv_t = JT_UNDEF; js_rv_p = 0; }
+            } else if ot == JT_STR && js_eq_lit(mp, ml, "length" as i64) == 1 {
                 js_rv_t = JT_NUM; js_rv_p = js_str_sz(op);
             } else if ot == JT_ARR && js_eq_lit(mp, ml, "length" as i64) == 1 {
                 js_rv_t = JT_NUM; js_rv_p = p_mem_read64(js_m + JS_ARR_BASE + op * JS_ARR_REC);
@@ -1372,7 +1757,7 @@ fn js_postfix() -> void {
                 if js_eq_lit(mp, ml, "cookie" as i64) == 1 {
                     var cb: i64 = js_m + JS_TMP_BASE;
                     var cl: i64 = 0;
-                    if js_url_n > 0 { cl = wg_cookie_for_url(js_m + JS_URL_BASE, js_url_n, 1, cb, 1000); }
+                    if js_url_n > 0 && wg_net_refused() == 0 { cl = wg_cookie_for_url(js_m + JS_URL_BASE, js_url_n, 1, cb, 1000); }
                     js_rv_t = JT_STR; js_rv_p = js_str_new(cb, cl);
                     js_lv_kind = 6; js_lv_a = 0; js_lv_b = 0;
                 } else if js_eq_lit(mp, ml, "title" as i64) == 1 {
@@ -1892,6 +2277,7 @@ pub fn js_reset(url: i64, ulen: i64) -> void {
     js_nobjs = 0;
     js_src_used = 0;
     js_log_n = 0;
+    js_log_full = 0;
     js_alert_n = 0;
     js_dirty = 0;
     js_ws_cb0 = -1; js_ws_cb1 = -1; js_ws_cb2 = -1; js_ws_cb3 = -1;
@@ -1916,6 +2302,13 @@ fn js_run_buf(buf: i64, len: i64) -> i64 {
     if js_alloc() != 0 || len <= 0 { return -1; }
     var top: i64 = big_top();
     js_fail = 0;
+    // Looked over first: not run when it is written with what this engine
+    // does not read (the part of that name)
+    js_unread = js_unreadable(buf, len);
+    if js_unread != 0 {
+        js_fail = 6;
+        return -1;
+    }
     if top == 0 { js_fail = 3; return -1; }
     js_src = buf;
     js_slen = len;
@@ -1952,9 +2345,12 @@ fn js_run_buf(buf: i64, len: i64) -> i64 {
 // What stopped a script goes into the page's console log, where the browser
 // shows it
 fn js_note_fail() -> void {
-    if js_fail == 1 { js_log_append("js: stopped: the step limit (80000) was reached\n" as i64, 48); }
+    if js_fail == 4 { js_log_append("js: stopped: Esc\n" as i64, 18); }
+    else if js_fail == 1 { js_log_append("js: stopped: the step limit (80000) was reached\n" as i64, 48); }
     else if js_fail == 2 { js_log_append("js: stopped: nested too deeply for its stack\n" as i64, 45); }
     else if js_fail == 3 { js_log_append("js: not run: no memory for its stack\n" as i64, 37); }
+    else if js_fail == 5 { js_log_text("js: stopped: the page's room for strings is full\n" as i64); }
+    else if js_fail == 6 { js_log_text(js_unread_text()); }
 }
 
 // Append script source into persistent page arena and execute
@@ -1963,8 +2359,10 @@ pub fn js_exec(code: i64, clen: i64) -> i64 {
     js_fail = 0;
     var n: i64 = clen;
     if js_src_used + n + 2 > JS_SRC_CAP {
-        n = JS_SRC_CAP - js_src_used - 2;
-        if n <= 0 { return -1; }
+        // Not run cut: the page's room for scripts is full (until December
+        // 12, 2026 the first part of it ran, and nothing said so)
+        js_log_text("js: not run: the room for scripts (16 KB a page) is full\n" as i64);
+        return -1;
     }
     var dst: i64 = js_m + JS_SRC_BASE + js_src_used;
     var i: i64 = 0;
@@ -1992,33 +2390,92 @@ fn js_cmd_body() -> void {
     var s: i64 = 2;
     while s < input_len && input_get(s) == 32 { s = s + 1; }
     if s >= input_len {
-        con_puts("usage: js <code>  or  js -f <file.js>\n");
+        con_puts("usage: js <code>  or  js -f <file.js> [words for the script]\n");
+        con_puts("  in a file there is sys: sys.run(line), sys.read(file), sys.write(file, text),\n");
+        con_puts("  sys.args (the words after the file's name) and sys.time(); 1000000 steps at most, Esc stops\n");
+        js_shell = 0;
+        js_max_steps = JS_MAX_STEPS;
         return;
     }
     js_reset(0, 0);
+    // A script of the shell's: more steps, `sys`, and Esc stops it
+    js_shell = 1;
+    js_max_steps = JS_SHELL_STEPS;
+    js_in_run = 0;
+    js_args_n = 0;
     if input_len - s > 3 && input_get(s) == 45 && input_get(s + 1) == 102 && input_get(s + 2) == 32 {
         var f0: i64 = s + 3;
         while f0 < input_len && input_get(f0) == 32 { f0 = f0 + 1; }
-        var fl: i64 = input_len - f0;
-        while fl > 0 && input_get(f0 + fl - 1) == 32 { fl = fl - 1; }
+        // The file's name ends at the first space; what follows is the script's arguments (sys.args)
+        var fl: i64 = 0;
+        while f0 + fl < input_len && input_get(f0 + fl) != 32 { fl = fl + 1; }
+        var ax: i64 = f0 + fl;
+        var room: i64 = 0;
+        while ax < input_len && js_args_n < 8 {
+            while ax < input_len && input_get(ax) == 32 { ax = ax + 1; }
+            var ae: i64 = ax;
+            while ae < input_len && input_get(ae) != 32 { ae = ae + 1; }
+            if ae - ax > 896 - room { ae = ax + 896 - room; }
+            if ae > ax {
+                p_mem_write64(js_m + JS_FETCH_BASE + 6000 + js_args_n * 16, room);
+                p_mem_write64(js_m + JS_FETCH_BASE + 6000 + js_args_n * 16 + 8, ae - ax);
+                var ak: i64 = 0;
+                while ak < ae - ax {
+                    p_mem_write8(js_m + JS_FETCH_BASE + 6200 + room + ak, input_get(ax + ak));
+                    ak = ak + 1;
+                }
+                room = room + ae - ax;
+                js_args_n = js_args_n + 1;
+            }
+            ax = ae;
+        }
         var fbuf: i64 = vm_alloc_pages(4);
-        if fbuf == 0 { con_puts("js: out of memory\n"); return; }
+        if fbuf == 0 {
+            js_shell = 0;
+            js_max_steps = JS_MAX_STEPS;
+            con_puts("js: out of memory\n");
+            return;
+        }
         user_lock = 1;
         var got: i64 = fs_read(INPUT_BUF_ADDR + f0, fl, fbuf, 16384);
         user_lock = 0;
         if got < 0 {
             var p: i64 = 0; while p < 4 { vm_free_page(fbuf + p * 4096); p = p + 1; }
+            js_shell = 0;
+            js_max_steps = JS_MAX_STEPS;
             con_puts("js: file not found\n");
             return;
         }
+        // The ledger has the script (and how many words came after its name)
+        var lt: i64 = js_m + JS_FETCH_BASE + 300;
+        var lp: i64 = 0;
+        while lp < 7 { p_mem_write8(lt + lp, p_mem_read8("script " as i64 + lp)); lp = lp + 1; }
+        var q: i64 = 0;
+        while q < fl && lp < 200 { p_mem_write8(lt + lp, input_get(f0 + q)); lp = lp + 1; q = q + 1; }
+        if js_args_n > 0 {
+            p_mem_write8(lt + lp, 32); lp = lp + 1;
+            p_mem_write8(lt + lp, 40); lp = lp + 1;
+            if js_args_n >= 10 { p_mem_write8(lt + lp, 48 + js_args_n / 10); lp = lp + 1; }
+            p_mem_write8(lt + lp, 48 + js_args_n % 10); lp = lp + 1;
+            p_mem_write8(lt + lp, 32); lp = lp + 1;
+            var wz: i64 = 0;
+            while wz < 5 { p_mem_write8(lt + lp, p_mem_read8("words" as i64 + wz)); lp = lp + 1; wz = wz + 1; }
+            p_mem_write8(lt + lp, 41); lp = lp + 1;
+        }
+        ledger_run(lt, lp);
         js_exec(fbuf, got);
         var p2: i64 = 0; while p2 < 4 { vm_free_page(fbuf + p2 * 4096); p2 = p2 + 1; }
     } else {
         js_exec(INPUT_BUF_ADDR + s, input_len - s);
     }
-    if js_fail == 1 { con_puts("js: stopped: the step limit (80000) was reached\n"); return; }
+    js_shell = 0;
+    js_max_steps = JS_MAX_STEPS;
+    if js_fail == 1 { con_puts("js: stopped: the step limit (1000000) was reached\n"); return; }
     if js_fail == 2 { con_puts("js: stopped: nested too deeply for its stack\n"); return; }
     if js_fail == 3 { con_puts("js: not run: no memory for its stack\n"); return; }
+    if js_fail == 4 { con_puts("js: stopped: Esc\n"); return; }
+    if js_fail == 5 { con_puts("js: stopped: the page's room for strings is full\n"); return; }
+    if js_fail == 6 { con_putz(js_unread_text()); return; }
     if js_log_n > 0 {
         con_putn(js_m + JS_LOG_BASE, js_log_n);
     }

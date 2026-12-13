@@ -822,7 +822,14 @@ mapped passed a range check; `legacy_range_ok` now walks the tables).
   the chip's own window. Written for the Lenovo; not verified.
 - `tcpstream.fd`: a socket's data as a stream — `ts_read_line`,
   `ts_read_exact`, `ts_send` (which waits for the other side's
-  acknowledgement) — on the TCP socket table.
+  acknowledgement) — on the TCP socket table. A caller that has a
+  person waiting may have its waits cut (`ts_watch`, since
+  December 12, 2026): from the moment Esc is seen or the deadline
+  (`ts_deadline`, in ticks) is past, every wait answers at once,
+  and `ts_stop` says which. `ts_line_end` says how the last line
+  ended: at its CR and LF, cut (longer than the room given: the
+  rest of it is left out, so the next line is a line), or by the
+  stream's end.
 - `smtp.fd`: `mail to text`, `mailf file to subject`, `mailauth user
   password` (AUTH PLAIN); `smtp ip port` names the relay (10.0.2.2:2525).
 - `smpp.fd`: `sms from to text` as UCS-2 (data coding 8), `smpp ip port`
@@ -853,6 +860,101 @@ mapped passed a range check; `legacy_range_ok` now walks the tables).
   again, 0-RTT, client certificates, a second Hello; and the TCP layer
   sends each buffer as one segment, so the client hands it a thousand
   bytes at a time.
+
+### The browser (`browser.fd`, `webdoc.fd`, `webget.fd`, `js.fd`, `websocket.fd`)
+
+`browse [address]` brings a page into memory (`webget.fd`: `http://` on a
+stream of `tcpstream.fd`, `https://` through `tlsclient.fd`, or a file of
+the volume mounted), lays it out (`webdoc.fd`: HTML, a part of CSS —
+lists, tables, forms, boxes, flex and grid, colours and sizes; JPEG and
+PNG images) and draws it on the framebuffer in one bitmap font (ASCII,
+Latin-1 and the Euro). Six tabs at most, thirty-two pages remembered in
+each, forms sent as GET or POST, and the console of a page's scripts.
+`browse -l <address>` lists the layout on the console instead of the
+screen, as laid out for a screen of 1920 by 1200 (each run of text with its
+place), which is how the suite sees it.
+
+What a page may not do (December 11 and 12, 2026; run in QEMU by the case
+`browser`): a page of the Web reads nothing of this machine's disk and
+asks nothing of the shell — the object `sys`, which runs a command and
+reads and writes files, is given to scripts typed at the prompt only; a
+page of the disk asks nothing of a network. A page's script asks of the
+network its own origin only (`wg_same_origin`: the scheme, the host and
+the port): what it asks of another origin is a GET without a body and
+without any of the person's cookies, and is not read unless that server
+says any page may (`Access-Control-Allow-
+Origin`); a POST to another origin is not sent; a socket (`WebSocket`) is
+opened to the page's own origin only, and not at all when `grant network`
+is off. Until December 12, 2026 a page's script read another origin with
+`fetch()` and sent what it read on, and opened a socket to it.
+
+What a person can rely on: Esc stops a page that is being loaded, and a
+script of the page's that does not end; a load that takes five minutes
+ends by itself (`wg_wait_begin`; `ts_watch` in `tcpstream.fd`); the page
+then says which of the two cut it. A server's answer that is cut off — a
+head without its empty last line, a body shorter than its length, chunks
+without the last one — is an error and not half a page; an interim answer
+(`100 Continue`) is stepped over; a header line longer than 8 KB is left
+out whole; five redirects are enough, and each is resolved against the
+address of the page that sent it. The jar of cookies keeps 128 cookies
+(a name of 255 bytes, a value of 1,600), knows `Path`, `Secure` (not sent
+over `http://`), `Max-Age` and `Expires` (until December 12, 2026 no
+`Expires` date was read, and a cookie that had ended was kept), and lives
+in the memory: nothing of it is kept when the machine is started again. A
+place that is not reached — a server that is down, a name no one answers —
+is asked for once in a load: the other sheets, scripts and pictures a page
+names there are not asked for again (`wg_nx_note`; until December 12, 2026
+each was asked for in turn, seconds apiece, and a page that named twenty
+did not come for minutes). The names that mean this machine (`localhost`)
+are 127.0.0.1 and are not asked of a name server (`np_resolve`, RFC 6761).
+
+What a page's scripts are told (since December 12, 2026; until then each
+of these passed in silence): when the page's room for strings is full, the
+script stops and the console says so (it went on with empty strings); a
+script that does not fit the page's room for scripts is not run, and the
+console says so (its first part ran); when the console's 4 KB is full, its
+last line says so. A page may hold 128 script elements (16 until then: a
+page of twenty ran sixteen). A script written with what the engine does
+not have — an arrow function, a template string, the three dots of a rest
+or of a spread, a class — is not run, and the console says which
+(`js_unreadable`). Until December 12, 2026 it was run all the same and
+read as something else (the body of an arrow function as a list of
+values), and one such misreading kept a page from coming back for ever,
+with Esc powerless: a function with a default value among its parameters
+(`i = 10`), which every page of today's Web has. A script or a sheet
+whose answer is not a success is not run, not applied (a page of error
+was read as a script). In a listing (`browse
+-l`) a sheet, a script or a picture that was not fetched is named, with
+why and how long the asking took.
+
+What keeps it from the Web as it is:
+
+- Its JavaScript is a subset for small scripts: whole numbers only (no
+  fractions, no `NaN`), no exceptions, no timers, no closures that outlive
+  the call they were made in, no regular expressions, no promises; for a
+  page 80,000 steps and 20 calls deep, 256 variables, 64 functions, 32
+  arrays of 32, 32 objects of 16 members, strings of 2,048 bytes in an
+  arena of 16 KB that is never given back, 16 KB of source, and 6,000
+  bytes for what `fetch` brings back. The scripts of a page of today's
+  Web end at these bounds at once; those written with an arrow function,
+  a class, a template string or `...` are not run at all, and are said
+  not to be; the rest of today's syntax (a list gone through with `of`, a
+  value taken apart, a getter, `async`) is still read as something else.
+- One font and no characters beyond Latin-1: a page in Greek, Cyrillic,
+  Arabic or Chinese cannot be read. No frames; no SVG, GIF, WebP or AVIF;
+  video as MJPEG only.
+- A page of 2 MB at most, 65,536 entries of layout, 1 MB of text, 2,048
+  links, 12 images loaded (1 MB each), 1,024 rules from 16 sheets, 64
+  fields whose values are 140 bytes, an address typed of 480 bytes.
+- HTTP/1.1 and nothing compressed (`Accept-Encoding: identity`); TLS 1.3
+  with X25519 only (no second Hello, no TLS 1.2), eight certificates in
+  24 KB, every trusted root RSA and 36 of them at most — and none is
+  shipped: `ROOTS.PEM` is whoever builds the volume's to put there; names
+  are resolved by UDP with no way back to TCP, and an address of IPv6 is
+  not read.
+- It is kernel code: a fault made by a page is a kernel fault (the
+  shell's guards end the command; the fuzzer's `html` and `css` targets
+  look for a write outside what was given), not a tab that closes.
 
 ## 11. Devices
 
@@ -927,7 +1029,7 @@ in `fractal-vision.md`.
   `shell` under QEMU and checks COM1; `shell-input` types at the shell,
   `shell-user` runs three ring-3 programs there, `shell-spawn` one beside
   it. The compiler repository runs the same script as its own test.
-- `scripts/qemu-regress.sh`: the regression, thirty-eight cases, each one boot
+- `scripts/qemu-regress.sh`: the regression, thirty-nine cases, each one boot
   in QEMU with its own devices (a FAT32 disk or an ext4 one; a network
   card, with the local test servers or with ports forwarded to the host;
   a USB controller with and without a hub; `-cpu max` for SMEP and SMAP;
@@ -937,8 +1039,9 @@ in `fractal-vision.md`.
   `qemu:`); a failing case lists every check it failed. `fuzz` runs the
   fuzzer in both memory layouts, `smap` the file, mail and SMS calls with
   SMAP on, S3 sleep woken from the monitor, a volume filled to its end and
-  written into (`fatfull`), a soak of half an hour. About an hour and a
-  quarter for all thirty-eight on an idle machine (the
+  written into (`fatfull`), the browser on pages of its own and on pages
+  made hostile (`browser`), a soak of half an hour. About an hour and a
+  quarter for all thirty-nine on an idle machine (the
   emulator's serial port is the limit), more on a busy one; `-l` lists
   the cases, and names run only those.
 - `scripts/stable-check.sh`: what *stable* means, as a script. A tree is
@@ -1079,4 +1182,8 @@ Two habits came out of that day and are worth keeping:
   pages of at most 16 MB served; no routing but through one gateway.
 - The sound controller plays only; the USB driver knows keyboards, mice,
   sticks and hubs only.
+- The browser is a text browser with a subset of JavaScript and one
+  bitmap font: its bounds, and what keeps it from the Web as it is,
+  are at the end of section 10. It runs in the kernel: what stops a
+  hostile page is the bounds of its tables, not a separation of memory.
 - Nothing on hardware other than QEMU.

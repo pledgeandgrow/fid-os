@@ -317,13 +317,32 @@ a program refused.
 Two ways to run one:
 
 - `run N` runs a built-in program in the foreground: the shell waits.
-- `spawn N` (or `spawn /file`) starts one beside the shell, as a
+- `spawn N` (or `spawn FILE`) starts one beside the shell, as a
   *process*: up to four at a time, each a thread of the scheduler's, so
   the timer moves from one to the other as from any thread. `jobs` lists
   them with how each ended, `end N` stops one. A process has its own open
   files and capabilities; it has no keyboard (the shell's is the user's).
-- `elf /file` runs an ELF program in the foreground, `spawn /file` beside
-  the shell; `run /file` a flat binary linked at 0x10000.
+- `elf FILE` runs an ELF program in the foreground, `spawn FILE` beside
+  the shell; `run FILE` a flat binary linked at 0x10000. FILE is a file of
+  the mounted volume, named without a slash (`run HELLO.BIN`); a name
+  under `/` is a memory file or `/proc`, never a file of the disk.
+
+What one program may be given, beyond `grant`: a file beside the program,
+named as the program with `.CAP` for its extension (`HELLO.BIN` has
+`HELLO.CAP`; December 11, 2026), says in words what it may be given —
+`console`, `files`, `readonly`, `memory`, `network`, or `all`. What the file
+does not name is not given, whatever `grant` says; `grant app NAME console
+files` writes it. A program without a file is given what `grant` gives every
+program. **Run in QEMU on December 12, 2026**: beside the shell, a program
+whose file said `network` alone printed nothing while another program with
+the console ran in the foreground after it, and its copy (fork) neither, and
+the ledger said of it `the console refused` and `files refused`; with
+`console` written by `grant app` its three lines came and the file it asked
+for was refused; in the foreground, the same program with `network` alone
+printed nothing and the ledger said the console was refused, and with
+`console files` its line came. (A claim here that this had run on December 11
+was wrong: that boot named the file `/HELLO.BIN`, which is no file of the
+disk, and the shell had said no such file.)
 
 What a program may do to its pages: an ELF program's segments are mapped
 as their flags say, code executable and not writable, data writable and
