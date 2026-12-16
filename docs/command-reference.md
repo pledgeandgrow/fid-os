@@ -35,7 +35,7 @@ module that defines it and the function's length.
 |---------|----------------------------------|
 | `mv`, `ren` (`mv <old> <new>`) | Renames a file or folder, or moves it into another folder, on the volume mounted: FAT32 with long names, exFAT, or ext4 (through the ext4 writer of the second session). Refused on a volume mounted read-only, when the target exists, and when a folder would go into its own child. |
 | `rmdir /s` (`rmdir /s <folder>`) | Deletes a folder with everything in it. No question is asked. |
-| `df` | The room on the volume mounted and in memory. |
+| `df` | The room on the volume mounted and in memory. On FAT32 the free clusters are counted through the FAT once and the count kept until the FAT changes (a file made, written or removed), among the volume's own clusters only: until December 13, 2026 the entries a FAT has past the last cluster were taken for room (1.42 MB said free on the suite's volume of 40 MB, which has 1.10). |
 | `exfat ok` | Marks an exFAT volume that was not put away cleanly, so that it can be written to. |
 | `format` (`format <disk> <part> <fat32\|exfat> YES [name]`) | Writes a partition table (when `part` is 0: the whole disk) and an empty FAT32 or exFAT volume. Everything on that partition is lost. Esc aborts. With `part` 0 the volume is the first partition of the table made (from block 2048), and `mount <disk> 1 rw` mounts it: until December 12, 2026 the command's last line said partition 0, which `mount` refused. Run in QEMU that day, on an encrypted volume of 94 MB: FAT32 made, mounted, a file written and read back. |
 | `umount` | Puts the volume away cleanly and unmounts it. |

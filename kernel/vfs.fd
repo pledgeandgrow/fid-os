@@ -106,6 +106,7 @@ fn f_pages() -> i64 {
         FAT_NAME_SCRATCH = state + 48;
         FAT_DUMMY_NAME = state + 80;
         if fw_fat_page == 0 { fw_fat_page = vm_alloc_page(); }
+        fat_rc_buf = vm_alloc_page();
     }
     if f_path == 0 {
         f_path = vm_alloc_page();
@@ -127,10 +128,41 @@ pub fn vfs_pages() -> i64 {
 
 // Read what the volume is from its first block. Returns 0, or -1 if
 // nothing is mounted or it is not a FAT32 volume this code handles.
+// ─── What is kept of the FAT between two commands ────────────────────────
+//
+// A sector of the FAT read last (a file is read a cluster at a time, and
+// 128 of its entries share a sector), and the count of the free clusters
+// counted last (the file manager asks for it at every key). Neither may
+// outlive a change of the FAT on the disk, so all that is kept is dropped
+// at one function, fat_fat_changed, called by every writer of the FAT —
+// the writer of files (fw_fat_flush), an entry written outside it
+// (fat32_write_fat), a chain given back (fat_free_flush) — and when a
+// volume is mounted (fat32_init). A number counted up there is the FAT's
+// generation: a reader that keeps its place in a chain (fs.fd) keeps it
+// too, and forgets its place when the FAT has changed since.
+
+pub var fat_gen: i64 = 0;         // counted up at every change of the FAT
+var fat_rc_buf: i64 = 0;          // a page: the FAT's sector read last in its first 512 bytes
+var fat_rc_sec: i64 = -1;         // that sector's number (-1: none kept)
+var fat_free_kept: i64 = -1;      // the free clusters counted last (-1: none kept)
+
+// The FAT's generation
+pub fn fat32_generation() -> i64 {
+    return fat_gen;
+}
+
+// The FAT may have changed on the disk: nothing kept of it stands
+pub fn fat_fat_changed() -> void {
+    fat_gen = fat_gen + 1;
+    fat_rc_sec = -1;
+    fat_free_kept = -1;
+}
+
 pub fn fat32_init() -> i64 {
     p_mem_write8(FAT_INITIALIZED, 0);
     fat_free_hint = 2;
     fw_fat_forget();
+    fat_fat_changed();
     if f_pages() != 0 { return -1; }
     if blk_mounted() < 0 { return -1; }
     if blk_mounted_read(0, FAT32_BUF) != 0 { return -1; }
@@ -277,7 +309,8 @@ fn fat_cluster_size() -> i64 { return p_mem_read32(FAT_SECTORS_PER_CLUSTER) * 51
 
 // The FAT entry for a cluster: the next cluster of the chain, or an
 // end-of-chain marker (>= 0x0FFFFFF8). Also returns one if the FAT cannot
-// be read, which ends the chain. Replaces FAT32_BUF.
+// be read, which ends the chain. Replaces FAT32_BUF when no page was had
+// for the sector read last (fat_rc_buf); otherwise that page is replaced.
 pub fn fat32_read_fat(cluster: i64) -> i64 {
     var bps: i64 = p_mem_read32(FAT_BYTES_PER_SECTOR);
     var reserved: i64 = p_mem_read32(FAT_RESERVED_SECTORS);
@@ -285,12 +318,24 @@ pub fn fat32_read_fat(cluster: i64) -> i64 {
     var fat_sector: i64 = reserved + (fat_offset / bps);
     var entry_offset: i64 = fat_offset % bps;
 
-    if blk_mounted_read(fat_sector, FAT32_BUF) != 0 { return 0xFFFFFFFF; }
-    var entry: i64 = p_mem_read32(FAT32_BUF + entry_offset);
+    // The sector read last is this one: nothing is read (fat_fat_changed
+    // drops it whenever the FAT may have changed). A sector is said to be
+    // kept before it is read, not after: a change of the FAT between the
+    // two would otherwise leave an old sector kept as a good one — dropped
+    // it is then, and the next entry asked is read again.
+    var buf: i64 = fat_rc_buf;
+    if buf == 0 { buf = FAT32_BUF; }
+    if buf != fat_rc_buf || fat_rc_sec != fat_sector {
+        if buf == fat_rc_buf { fat_rc_sec = fat_sector; }
+        if blk_mounted_read(fat_sector, buf) != 0 {
+            if buf == fat_rc_buf { fat_rc_sec = -1; }
+            return 0xFFFFFFFF;
+        }
+    }
+    var entry: i64 = p_mem_read32(buf + entry_offset);
     return entry & 0x0FFFFFFF;
 }
 
-// Read a whole cluster into buf (cluster_size bytes). Replaces FAT32_BUF.
 pub fn fat32_read_cluster(cluster: i64, buf: i64) -> i64 {
     var spc: i64 = p_mem_read32(FAT_SECTORS_PER_CLUSTER);
     var sector: i64 = fat32_cluster_to_sector(cluster);
@@ -1097,6 +1142,7 @@ pub fn fat32_writable() -> i64 {
 // writer keeps in memory, if any, is no longer the disk's.)
 pub fn fat32_write_fat(cluster: i64, value: i64) -> i64 {
     fw_fat_forget();
+    fat_fat_changed();
     var reserved: i64 = p_mem_read32(FAT_RESERVED_SECTORS);
     var bps: i64 = p_mem_read32(FAT_BYTES_PER_SECTOR);
     var fat_offset: i64 = cluster * 4;
@@ -1221,6 +1267,7 @@ fn fw_copy(from: i64, to: i64, n: i64) -> void {
 fn fw_fat_flush() -> i64 {
     if fw_fat_page == 0 || fw_fat_sec < 0 { return 0; }
     if fw_fat_from <= fw_fat_to {
+        fat_fat_changed();
         var num_fats: i64 = p_mem_read32(FAT_NUM_FATS);
         var spf: i64 = p_mem_read32(FAT_SECTORS_PER_FAT);
         var copy: i64 = 0;
@@ -1484,8 +1531,66 @@ fn fat_alloc_chain(n: i64) -> i64 {
     return first;
 }
 
-// Free a chain (bounded, in case the FAT is a loop). Replaces FAT32_BUF.
+// The FAT's sector in FAT32_BUF written in every copy of the FAT, its
+// entries from `from` to `to` changed (in the other copies those entries
+// are written into the sector as it is on the disk). 0, or -1
+fn fat_free_flush(sector: i64, from: i64, to: i64) -> i64 {
+    if sector < 0 || from > to { return 0; }
+    fat_fat_changed();
+    if blk_mounted_write(sector, FAT32_BUF) != 0 { return -1; }
+    var num_fats: i64 = p_mem_read32(FAT_NUM_FATS);
+    var spf: i64 = p_mem_read32(FAT_SECTORS_PER_FAT);
+    var copy: i64 = 1;
+    while copy < num_fats {
+        var s: i64 = sector + copy * spf;
+        if blk_mounted_read(s, fat_rc_buf + 512) != 0 { return -1; }
+        var i: i64 = from;
+        while i <= to {
+            p_mem_write32(fat_rc_buf + 512 + i * 4, p_mem_read32(FAT32_BUF + i * 4));
+            i = i + 1;
+        }
+        if blk_mounted_write(s, fat_rc_buf + 512) != 0 { return -1; }
+        copy = copy + 1;
+    }
+    return 0;
+}
+
+// Free a chain (bounded, in case the FAT is a loop): the FAT read and
+// written a sector at a time, 128 entries in each (a file of 2048 clusters:
+// 16 sectors read and written, where 2048 entries were read and written one
+// at a time, three commands each). Without the page for the other copies'
+// sector, entry by entry (fat_free_chain_each). Replaces FAT32_BUF.
 fn fat_free_chain(first: i64) -> void {
+    if fat_rc_buf == 0 { fat_free_chain_each(first); return; }
+    fw_fat_forget();
+    var reserved: i64 = p_mem_read32(FAT_RESERVED_SECTORS);
+    var c: i64 = first;
+    var guard: i64 = 0;
+    var sector: i64 = -1;          // the sector in FAT32_BUF (-1: none)
+    var from: i64 = 128;
+    var to: i64 = -1;
+    while c >= 2 && c < FAT_END && guard < 65536 {
+        var s: i64 = reserved + c / 128;
+        if s != sector {
+            if fat_free_flush(sector, from, to) != 0 { return; }
+            if blk_mounted_read(s, FAT32_BUF) != 0 { return; }
+            sector = s;
+            from = 128;
+            to = -1;
+        }
+        var at: i64 = c % 128;
+        var nxt: i64 = p_mem_read32(FAT32_BUF + at * 4) & 0x0FFFFFFF;
+        p_mem_write32(FAT32_BUF + at * 4, 0);
+        if at < from { from = at; }
+        if at > to { to = at; }
+        c = nxt;
+        guard = guard + 1;
+    }
+    fat_free_flush(sector, from, to);
+}
+
+// The same, an entry at a time on the disk. Replaces FAT32_BUF.
+fn fat_free_chain_each(first: i64) -> void {
     var c: i64 = first;
     var guard: i64 = 0;
     while c >= 2 && c < FAT_END && guard < 65536 {
@@ -1877,13 +1982,17 @@ pub fn fat32_total_clusters() -> i64 {
 }
 
 // How many of them are free: counted through the FAT, 64 sectors at a
-// time into pages that are given back. Replaces FAT32_BUF; -1 when the FAT
-// cannot be read.
+// time into pages that are given back — the volume's own clusters only (a
+// FAT is sized in whole sectors and has entries past the last cluster) —
+// and kept until the FAT changes (fat_fat_changed): the file manager asks
+// at every key. Replaces nothing. -1 when the FAT cannot be read.
 pub fn fat32_free_clusters() -> i64 {
+    if fat_free_kept >= 0 { return fat_free_kept; }
     var buf: i64 = vm_alloc_pages(8);
     if buf == 0 { return -1; }
     var reserved: i64 = p_mem_read32(FAT_RESERVED_SECTORS);
     var spf: i64 = p_mem_read32(FAT_SECTORS_PER_FAT);
+    var limit: i64 = fat_cluster_limit();
     var free: i64 = 0;
     var at: i64 = 0;
     var bad: i64 = 0;
@@ -1892,7 +2001,9 @@ pub fn fat32_free_clusters() -> i64 {
         if n > 64 { n = 64; }
         if blk_mounted_read_many(reserved + at, n, buf) != n { bad = 1; }
         var i: i64 = 0;
-        while i < n * 128 {
+        var most: i64 = n * 128;
+        if at * 128 + most > limit { most = limit - at * 128; }
+        while i < most {
             if (p_mem_read32(buf + i * 4) & 0x0FFFFFFF) == 0 { free = free + 1; }
             i = i + 1;
         }
@@ -1901,6 +2012,7 @@ pub fn fat32_free_clusters() -> i64 {
     var k: i64 = 0;
     while k < 8 { vm_free_page(buf + k * 4096); k = k + 1; }
     if bad == 1 { return -1; }
+    fat_free_kept = free;
     return free;
 }
 

@@ -623,11 +623,42 @@ mapped passed a range check; `legacy_range_ok` now walks the tables).
   (`fat_cluster_limit`): a FAT is sized in whole sectors and has entries
   past the last cluster the volume has room for, which were taken for
   free ones — so a volume filled to its end left the clusters given back
-  unused until it was mounted again (the case `fatfull`). The volume's
+  unused until it was mounted again (the case `fatfull`).
+  Since December 13, 2026 less is asked of the disk for the same work, and
+  nothing kept of the FAT outlives a change of it. The sector of the FAT
+  read last is kept for the next entry asked (`fat_rc_buf`, `fat_rc_sec`):
+  128 entries share a sector and a file is read a cluster at a time, so
+  reading a megabyte asked for 2047 FAT sectors and asks for 16. A chain is
+  given back a sector of the FAT at a time, in every copy of it
+  (`fat_free_chain`, `fat_free_flush`): removing a megabyte asked for 4096
+  reads and 2049 writes of one sector and asks for 19 reads and 18 writes
+  (without the page for the other copies' sector, entry by entry as
+  before, `fat_free_chain_each`). The count of the free clusters is kept
+  from the last counting (`fat_free_kept`) — the file manager asks for it
+  at every key — and takes the volume's own clusters only: `df` said 1.42
+  MB free on the suite's volume of 40 MB, which has 1.10. All of it is
+  dropped at one function, `fat_fat_changed`, called by every writer of the
+  FAT (`fw_fat_flush`, `fat32_write_fat`, `fat_free_flush`) and when a
+  volume is mounted (`fat32_init`). A number counted up there is the FAT's
+  generation, which the reader that keeps its place in a chain keeps too
+  (`fs.fd`: `fs_c_gen`): a file made where another was, with the same first
+  cluster, read on from that other's chain (it did: shown on the host with
+  the functions as they were). In QEMU, by the kernel's clock: a megabyte
+  read with `sha256` 5.5 s, now 3.1; copied 7.9 s, now 6.3; removed 14.2 s,
+  now 0.11. What is left is a cluster to a command — the megabyte's data is
+  2049 commands — and in the emulator a sector costs about 1.2 ms whatever
+  the command holds. On the host with the functions as they are (`fid
+  run`), 96 checks: a chain given back (one and two copies of the FAT, out
+  of order, a loop, a write that fails, after the writer of files, without
+  the page), the sector kept (dropped even by a change that falls in the
+  reading of it), the count, the generation, the reader's place; on the tree
+  as it was, 7 of 74 fail.
+  The volume's
   boot sector must be the first block of what is mounted, with 512-byte
   sectors and 1 to 8 sectors per cluster;
   `fat32_init` refuses anything else. Everything goes through one cluster
-  buffer, so any read replaces what it holds. A file marked read-only on
+  buffer, so any read replaces what it holds — all but the FAT's sector kept
+  for the next entry asked, which is in a page of its own. A file marked read-only on
   the disk is left alone, and nothing is written on a volume mounted
   read-only.
 - `ext4.fd`: ext2, ext3 and ext4 volumes, read-only. The superblock a
@@ -808,7 +839,8 @@ mapped passed a range check; `legacy_range_ok` now walks the tables).
   goes to the gateway. What comes in over UDP is kept (seven datagrams of
   up to 512 bytes, the oldest dropped when all wait) until `udp_take`
   asks for a port. The card is asked for frames while the shell waits for
-  a key (`net_idle_poll`), so what comes unasked is handled.
+  a key (`net_idle_poll`), so what comes unasked is handled — and since
+  December 13, 2026 while the browser shows a page (`br_getkey`).
 - `netproto.fd`: the conversations. `dhcp` is the whole exchange
   (discover, offer, request, acknowledge; each again every second, four
   seconds at most) and sets the address, mask, gateway, name server and
@@ -891,7 +923,18 @@ is off. Until December 12, 2026 a page's script read another origin with
 What a person can rely on: Esc stops a page that is being loaded, and a
 script of the page's that does not end; a load that takes five minutes
 ends by itself (`wg_wait_begin`; `ts_watch` in `tcpstream.fd`); the page
-then says which of the two cut it. A server's answer that is cut off — a
+then says which of the two cut it, and its server is told at once —
+the kernel's FIN, then a reset for what the server sends after — while
+the page stays shown: since December 13, 2026 the card is asked for
+what it brought in whenever the browser waits for a key (`br_getkey`
+in `browser.fd`), as it is while the shell waits for one. Before, a
+server whose page was cut went on sending into the card and was
+answered nothing until the browser was left (the bytes waited in the
+card, and the resets went out together at the moment it was left: seen
+on the emulator's wire). Not while a film or a sound of a page plays:
+`mediaplay.fd` waits for its next frame without asking the card (the
+media is fetched whole before it plays). A server's answer that is cut
+off — a
 head without its empty last line, a body shorter than its length, chunks
 without the last one — is an error and not half a page; an interim answer
 (`100 Continue`) is stepped over; a header line longer than 8 KB is left

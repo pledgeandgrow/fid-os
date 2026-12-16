@@ -10,6 +10,8 @@ User-Agent, Accept-Encoding, Origin, Referer, Content-Type) and the first
 
 Besides the files of the pages directory:
   /x/drip          a head, then one byte every two seconds for four minutes
+  /x/wentaway      how many pages' clients went away (a write that raised):
+                   scripts/tests/driptold.py asks while a page is still shown
   /x/hang          nothing at all for four minutes
   /x/bigheader     a head with one header line of 6000 bytes
   /x/manyheaders   a head with 300 header lines
@@ -48,6 +50,10 @@ LOG = sys.argv[3]
 LOCK = threading.Lock()
 T0 = time.time()
 SECRET = 'TOP-SECRET-OF-ANOTHER-ORIGIN-12345'
+# How many pages' clients the server has said went away (a write that
+# raised). /x/wentaway says it: the case `browser` of the suite asks while
+# the page cut by Esc is still shown (scripts/tests/driptold.py)
+WENTAWAY = 0
 
 
 def log(line):
@@ -91,6 +97,7 @@ class Handler(BaseHTTPRequestHandler):
         self.any()
 
     def any(self):
+        global WENTAWAY
         path = self.path
         body = b''
         n = int(self.headers.get('Content-Length') or 0)
@@ -107,6 +114,7 @@ class Handler(BaseHTTPRequestHandler):
             self.route(path, body)
         except (BrokenPipeError, ConnectionResetError):
             log('   (the client went away: %s)' % path)
+            WENTAWAY += 1
         except Exception as e:  # said, never fatal: the server goes on
             log('   (the server failed on %s: %r)' % (path, e))
 
@@ -114,6 +122,8 @@ class Handler(BaseHTTPRequestHandler):
         p = path.split('?')[0]
         if not p.startswith('/x/'):
             return self.static(p)
+        if p == '/x/wentaway':
+            return self.reply('WENTAWAY %d' % WENTAWAY)
         if p == '/x/drip':
             self.raw(b'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 4000\r\nConnection: close\r\n\r\nDRIP-')
             for i in range(120):

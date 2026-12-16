@@ -1249,12 +1249,19 @@ EOF
 #              function, a template string, three dots, a class), where the
 #              same signs inside strings are run
 #   p-dead     twelve scripts of a place nothing answers: asked for once
-#   x/drip     a page that never ends, and Esc: the shell answers after it
+#   x/drip     a page that never ends, and Esc: the shell answers after it,
+#              and the server is told at once: while the page cut is still
+#              shown, a program of the host asks the server whether it has
+#              said the client went away (scripts/tests/driptold.py, `@run`).
+#              Until December 13, 2026 it was told only when the browser was
+#              left (nothing asked the card while a page was shown), and the
+#              check of the server's log at the end of the case passed or
+#              failed by a second.
 browser_prep() {
   "$PY" -I -B scripts/mkdisk.py "$WORK/brdisk.img" scripts/tests/br/disk/SECRET.TXT=SECRET.TXT scripts/tests/br/disk/LOCAL.HTM=LOCAL.HTM > "$WORK/brdisk.mk.log" 2>&1
 }
 browser_args() { echo "-drive file=brdisk.img,format=raw,if=ide -netdev user,id=n0 -device e1000,netdev=n0"; }
-browser_cmds() { cat <<'EOF'
+browser_cmds() { cat <<EOF
 mount ata0 0 rw
 browse -l http://10.0.2.2:18641/p-ok.html
 browse -l http://10.0.2.2:18641/p-sys.html
@@ -1281,7 +1288,7 @@ resolve localhost
 ~browse http://10.0.2.2:18641/x/drip
 @sleep 12
 @sendkey esc
-@sleep 4
+@run python3 $(clients)/driptold.py 30
 @sendkey esc
 @sleep 2
 jobs
@@ -1357,10 +1364,12 @@ has:not fetched, a script http://10.0.2.99:18641/d/12.js: that place was not rea
 line:K1 the page's own script ran
 line:localhost is 127.0.0.1
 has:the client went away: /x/drip
+has:drip: the server was told the client went away
 line:Programs beside the shell:
 line:  none
 line:SECRET.TXT             58 B
 line:LOCAL.HTM             455 B
+nore:drip: the server was not told
 nore:U4 never
 nore:U5 never
 nore:U6 never
@@ -1670,6 +1679,10 @@ cutboot_after() {
 # the last cluster were taken for free ones: the small file was refused.)
 # Then the first copy is removed and another written in its place. The image
 # goes back as the guest left it, and scripts/tests/fatfull.py looks at it.
+# df is asked three times (December 13, 2026): the free clusters are counted
+# once and the count kept until the FAT changes, among the volume's own
+# clusters only — 2248 x 512 bytes is 1.09 MB, where 1.42 MB was said while
+# the entries a FAT has past the last cluster were taken for room.
 fatfull_prep() {
   [ -f "$WORK/fulldisk.img" ] && return 0
   "$PY" -I -B scripts/mkfull.py "$WORK/fulldisk.img" > "$WORK/fulldisk.log" 2>&1 || { tail -3 "$WORK/fulldisk.log"; return 1; }
@@ -1678,10 +1691,13 @@ fatfull_args() { echo "-drive file=fulldisk.img,format=raw,if=ide"; }
 fatfull_keep() { :; }
 fatfull_cmds() { cat <<'EOF'
 mount ata0 0 rw
+df
 cp A.BIN LAST.BIN
 cp A.BIN OVER.BIN
 cp S.BIN H.BIN
+df
 rm LAST.BIN
+df
 cp A.BIN AGAIN.BIN
 sha256 H.BIN
 sha256 AGAIN.BIN
@@ -1690,6 +1706,9 @@ EOF
 }
 fatfull_want() { cat <<EOF
 has:Mounted: partition 0 of ata0, FAT32, writable
+has:FAT32 volume: of 39.99 MB, free 1.09 MB
+has:FAT32 volume: of 39.99 MB, free 0 KB
+has:FAT32 volume: of 39.99 MB, free 1.00 MB
 has:cp: copied 1048576 B
 has:cp: write failed
 has:cp: copied 102400 B
@@ -1699,6 +1718,17 @@ nore:panic
 EOF
 }
 fatfull_after() {
+  # The room df shows, each said once: a count kept past a change of the FAT
+  # would say the room of the moment before. Silence is a pass
+  local log="$1" n
+  n=$(grep -c "^FAT32 volume: of 39.99 MB, free " "$log")
+  [ "$n" = 3 ] || echo "df said the room $n times, not 3"
+  n=$(grep -c "^FAT32 volume: of 39.99 MB, free 1.09 MB" "$log")
+  [ "$n" = 1 ] || echo "1.09 MB free was said $n times, not 1 (after the mount)"
+  n=$(grep -c "^FAT32 volume: of 39.99 MB, free 0 KB" "$log")
+  [ "$n" = 1 ] || echo "0 KB free was said $n times, not 1 (after LAST.BIN and H.BIN)"
+  n=$(grep -c "^FAT32 volume: of 39.99 MB, free 1.00 MB" "$log")
+  [ "$n" = 1 ] || echo "1.00 MB free was said $n times, not 1 (after LAST.BIN was removed)"
   found=$("$PY" -I -B scripts/tests/fatfull.py "$WORK/fatfull/fulldisk.img" "$WORK/fulldisk.img.sha") || { printf '%s\n' "$found"; return 1; }
 }
 
