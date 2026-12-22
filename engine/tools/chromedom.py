@@ -91,22 +91,15 @@ SCRIPT = r"""<script data-fides="probe" nonce="__NONCE__">(function () {
   // the rules it meets (`--rules`). The nesting selector of a nested rule
   // stands for the list of its rule, as :is() does.
   var RULES = [];
-  // A selector with a pseudo-element meets its originating element as
-  // querySelectorAll() finds it (matches() says no to it: the element is
-  // no pseudo-element)
-  var PE = /::|(?:^|[^:]):(?:before|after|first-line|first-letter)(?![\w-])/;
-  function queryAll(sel) {
-    var list = [];
-    function run(root) {
-      var nl, ts, i;
-      try { nl = root.querySelectorAll(sel); } catch (e) { return; }
-      for (i = 0; i < nl.length; i++) list.push(nl[i]);
-      // the content of a template is a tree of its own
-      try { ts = root.querySelectorAll('template'); } catch (e) { return; }
-      for (i = 0; i < ts.length; i++) if (ts[i].content) run(ts[i].content);
-    }
-    run(document);
-    return list;
+  // A selector with a pseudo-element stands for the element it comes from.
+  // For the comparison the pseudo-element is taken out of the selector and
+  // :where(*) put in its place (matches() says no to it, since the element is
+  // no pseudo-element; querySelectorAll() would say which elements can have
+  // such a box, which is for the boxes to tell)
+  var PE = /::[\w-]+|(^|[^:]):(before|after|first-line|first-letter)(?![\w-])/;
+  function stripPe(sel) {
+    return sel.replace(/::[\w-]+(\([^)]*\))?/g, ':where(*)')
+              .replace(/(^|[^:]):(before|after|first-line|first-letter)(?![\w-])(\([^)]*\))?/g, '$1:where(*)');
   }
   function nest(sel, parent) {
     if (parent) return sel.split('&').join(':is(' + parent + ')');
@@ -123,7 +116,7 @@ SCRIPT = r"""<script data-fides="probe" nonce="__NONCE__">(function () {
       if (r.type === 1) {
         sel = nest(r.selectorText, parentSel);
         idx = RULES.length;
-        RULES.push({ sel: sel, parent: parentIdx, pe: PE.test(sel) });
+        RULES.push({ sel: sel, match: PE.test(sel) ? stripPe(sel) : sel, parent: parentIdx });
       }
       if (r.cssRules) { try { collect(r.cssRules, idx, sel); } catch (e) {} }
       else if (r.cssNestedRules) collect(r.cssNestedRules, idx, sel);
@@ -132,20 +125,11 @@ SCRIPT = r"""<script data-fides="probe" nonce="__NONCE__">(function () {
   }
   // (the sheets are read when the page has loaded: the probe stands before them in the head)
   function collectSheets() {
-    var si, q, els, i;
+    var si;
     for (si = 0; si < document.styleSheets.length; si++) { try { collect(document.styleSheets[si].cssRules, -1, ''); } catch (e) {} }
-    for (q = 0; q < RULES.length; q++) {
-      if (!RULES[q].pe) continue;
-      els = queryAll(RULES[q].sel);
-      for (i = 0; i < els.length; i++) {
-        if (!els[i].__fidesRules) els[i].__fidesRules = [];
-        els[i].__fidesRules.push(q);
-      }
-    }
   }
   function meets(n, q) {
-    if (RULES[q].pe) return !!(n.__fidesRules && n.__fidesRules.indexOf(q) >= 0);
-    try { return n.matches(RULES[q].sel); } catch (e) { return false; }
+    try { return n.matches(RULES[q].match); } catch (e) { return false; }
   }
   function walk(n, d) {
     var k = n.nodeType, line, i, a, cs, q;

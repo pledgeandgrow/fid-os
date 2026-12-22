@@ -3605,8 +3605,6 @@ bnew_prep() {
 }
 bnew_args() { echo "-drive file=bnewdisk.img,format=raw,if=ide -netdev user,id=n0 -device e1000,netdev=n0"; }
 bnew_keep() { :; }
-# (The pointer goes to the corner, then to 45, 104: the link "h3". A move of
-# over 4 is made 1.6 times as long on this screen, mouse.fd: mouse_far)
 bnew_cmds() { cat <<EOF
 mount ata0 0 rw
 adblock
@@ -3631,11 +3629,7 @@ browse -l http://10.0.2.2:18641/iconj.html
 @sleep 8
 @sendkey b
 @sleep 8
-@mouse_move -127 -127
-@mouse_move -127 -127
-@mouse_move -127 -127
-@mouse_move -127 -127
-@mouse_move 30 67
+@sendkey tab
 @sleep 2
 @sendkey ctrl-s
 @sleep 4

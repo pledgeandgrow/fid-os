@@ -45,7 +45,7 @@ WORDS = [
     ('NTH_LAST_OF_TYPE', 'nth-last-of-type'), ('IS', 'is'), ('WHERE', 'where'), ('HAS', 'has'),
     ('ENABLED', 'enabled'), ('OPTIONAL', 'optional'), ('READ_ONLY', 'read-only'), ('READ_WRITE', 'read-write'),
     ('PLACEHOLDER_SHOWN', 'placeholder-shown'), ('DEFAULT', 'default'), ('INDETERMINATE', 'indeterminate'),
-    ('DEFINED', 'defined'), ('WEBKIT_ANY', '-webkit-any'), ('MOZ_ANY', '-moz-any'),
+    ('DEFINED', 'defined'), ('WEBKIT_ANY', '-webkit-any'), ('WEBKIT_AUTOFILL', '-webkit-autofill'), ('MOZ_ANY', '-moz-any'),
     ('NTH_COL', 'nth-col'), ('NTH_LAST_COL', 'nth-last-col'),
     ('HOVER', 'hover'), ('ACTIVE', 'active'), ('FOCUS', 'focus'), ('FOCUS_WITHIN', 'focus-within'),
     ('FOCUS_VISIBLE', 'focus-visible'), ('TARGET_WITHIN', 'target-within'), ('AUTOFILL', 'autofill'), ('MODAL', 'modal'),
