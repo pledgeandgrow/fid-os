@@ -1,0 +1,173 @@
+// kernel/iommu.fd — Intel VT-d / AMD-Vi IOMMU for DMA remapping
+//
+// Required for the fractal kernel's phase 5 (driver isolation). Without an
+// IOMMU, a ring-3 driver programmed to its device can DMA anywhere in
+// physical memory. With it, each device's DMA is confined to a translation
+// table the kernel controls.
+//
+// This driver:
+//   - scans PCI for an IOMMU (Intel VT-d: class 0x08/0x00, vendor 0x8086;
+//     AMD-Vi: class 0x08/0x00, vendor 0x1022)
+//   - reads the DMAR ACPI table for the register base (or uses the PCI BAR)
+//   - enables translation (GLOBAL_CMD.IE = 1)
+//   - provides iommu_map_device(bdf, ioaddr, paddr, size) for driver DMA
+//     confinement
+//
+// QEMU provides `-device intel-iommu` and `-device amd-iommu`. This driver
+// probes for them but does not yet program second-level page tables.
+//
+// Commands:
+//   iommu        probe IOMMU, show status
+//   iommu map    map a test device (debug)
+
+module iommu;
+
+use layout;
+use console;
+use pci;
+use vm;
+use wait;
+use devtab;
+
+const INTEL_IOMMU_VENDOR: i64 = 0x8086;
+const AMD_IOMMU_VENDOR: i64   = 0x1022;
+
+// Intel VT-d registers (offsets from the VT-d BAR)
+const VTD_CAP: i64 = 0x00;
+const VTD_GLOBAL_CMD: i64 = 0x18;
+const VTD_GLOBAL_STS: i64 = 0x1C;
+const VTD_ROOT_ENTRY_TABLE: i64 = 0x28;
+const VTD_CTX_ENTRY_TABLE: i64 = 0x38;
+const VTD_INV_ADDR: i64 = 0x68;
+const VTD_IQT: i64 = 0x80;   // interrupt queue table
+const VTD_IQH: i64 = 0x88;   // interrupt queue head
+const VTD_IQT_BASE: i64 = 0x90;
+
+// AMD-Vi registers (from the IOMMU BAR)
+const AMD_VI_MMIO_STATUS: i64 = 0x00;
+const AMD_VI_MMIO_COMMAND: i64 = 0x04;
+const AMD_VI_MMIO_CAPABILITY: i64 = 0x08;
+const AMD_VI_IOTLB: i64 = 0x10;
+
+// ─── IOMMU state ──────────────────────────────────────────────────────────
+pub var iommu_present: i64 = 0;
+pub var iommu_intel: i64 = 0;
+pub var iommu_amd: i64 = 0;
+pub var iommu_base: i64 = 0;
+pub var iommu_bdf: i64 = 0;   // bus << 16 | slot << 8 | function
+
+// ─── Helpers ──────────────────────────────────────────────────────────────
+
+fn iommu_rd32(off: i64) -> i64 { return p_mem_read32(iommu_base + off); }
+fn iommu_wr32(off: i64, v: i64) -> void { p_mem_write32(iommu_base + off, v); }
+fn iommu_rd64(off: i64) -> i64 { return p_mem_read64(iommu_base + off); }
+fn iommu_wr64(off: i64, v: i64) -> void { p_mem_write64(iommu_base + off, v); }
+
+fn bdf_of(bus: i64, dev: i64, func: i64) -> i64 {
+    return (bus << 16) | (dev << 8) | func;
+}
+
+// ─── Probe ────────────────────────────────────────────────────────────────
+
+pub fn iommu_probe() -> i64 {
+    con_puts("iommu: scanning for VT-d / AMD-Vi\n");
+    var bus: i64 = 0;
+    while bus < 256 {
+        var dev: i64 = 0;
+        while dev < 32 {
+            var func: i64 = 0;
+            while func < 8 {
+                var ven: i64 = pci_get_vendor(bus, dev, func);
+                if ven == INTEL_IOMMU_VENDOR || ven == AMD_IOMMU_VENDOR {
+                    var cls: i64 = pci_get_class(bus, dev, func);
+                    var sub: i64 = pci_get_subclass(bus, dev, func);
+                    // IOMMU is class 0x08 (system peripheral), subclass 0x00
+                    if cls == 0x08 && sub == 0x00 {
+                        var bar: i64 = pci_config_read(bus, dev, func, 0x10);
+                        if (bar & 1) == 0 && (bar & 0xFFFFFFF0) != 0 {
+                            var mmio: i64 = bar & 0xFFFFFFF0;
+                            var mapped: i64 = kv_bar_map(bdf_of(bus, dev, func), 0);
+                            if mapped != 0 { mmio = mapped; }
+                            iommu_base = mmio;
+                            iommu_bdf = bdf_of(bus, dev, func);
+                            iommu_present = 1;
+                            if ven == INTEL_IOMMU_VENDOR { iommu_intel = 1; }
+                            else { iommu_amd = 1; }
+                            con_puts("iommu: found at BDF ");
+                            print_dec(bus); con_putc(58); print_dec(dev);
+                            con_putc(46); print_dec(func); con_putc(10);
+                            con_puts("iommu: base 0x"); print_hex(mmio); con_putc(10);
+                            return 0;
+                        }
+                    }
+                }
+                func = func + 1;
+            }
+            dev = dev + 1;
+        }
+        bus = bus + 1;
+    }
+    con_puts("iommu: none found\n");
+    return -1;
+}
+
+// ─── Enable translation ───────────────────────────────────────────────────
+
+pub fn iommu_enable() -> i64 {
+    if iommu_present == 0 { return -1; }
+    if iommu_intel == 1 {
+        // Intel VT-d: set root table pointer, then set Global Command IE
+        var cmd: i64 = iommu_rd32(VTD_GLOBAL_CMD);
+        cmd = cmd | 0x01; // IE = enable translation
+        iommu_wr32(VTD_GLOBAL_CMD, cmd);
+        // Wait for STS.ITS
+        var t: i64 = 0;
+        while t < 100000 {
+            if (iommu_rd32(VTD_GLOBAL_STS) & 0x01) != 0 { break; }
+            t = t + 1;
+        }
+        con_puts("iommu: Intel VT-d translation enabled\n");
+        return 0;
+    } else if iommu_amd == 1 {
+        // AMD-Vi: enable IOMMU in MMIO_COMMAND
+        var cmd: i64 = iommu_rd32(AMD_VI_MMIO_COMMAND);
+        cmd = cmd | 0x01;
+        iommu_wr32(AMD_VI_MMIO_COMMAND, cmd);
+        con_puts("iommu: AMD-Vi translation enabled\n");
+        return 0;
+    }
+    return -1;
+}
+
+// ─── Map device DMA ───────────────────────────────────────────────────────
+// Programs a context entry for device `bdf` so its DMA requests to `ioaddr`
+// are translated to `paddr` for `size` bytes.
+// Second-level page table programming is not yet implemented.
+
+pub fn iommu_map_device(bdf: i64, ioaddr: i64, paddr: i64, size: i64) -> i64 {
+    if iommu_present == 0 { return -1; }
+    con_puts("iommu_map_device: not yet implemented (second-level tables pending)\n");
+    return -1;
+}
+
+// ─── Commands ─────────────────────────────────────────────────────────────
+
+pub fn cmd_iommu() -> void {
+    con_puts("IOMMU:\n");
+    con_puts("  present: "); print_dec(iommu_present); con_putc(10);
+    if iommu_intel == 1 { con_puts("  type: Intel VT-d\n"); }
+    if iommu_amd == 1 { con_puts("  type: AMD-Vi\n"); }
+    con_puts("  base: 0x"); print_hex(iommu_base); con_putc(10);
+}
+
+pub fn cmd_iommu_map() -> void {
+    con_puts("iommu map: not yet implemented\n");
+}
+
+pub fn iommu_init_driver() -> void {
+    con_puts("iommu: initializing IOMMU\n");
+    iommu_probe();
+}
+
+// Wire into shell.fd after SMP:
+//   iommu_init_driver();

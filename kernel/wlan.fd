@@ -1,0 +1,909 @@
+// kernel/wlan.fd — the 802.11 station: scan, join, WPA2, data
+//
+// What a Wi-Fi chip's driver leaves to the system (Linux's mac80211 and
+// wpa_supplicant), written once for every radio:
+//
+//   scan         a probe request to every network; the beacons and probe
+//                responses heard are kept: SSID, BSSID, channel, WPA2 or open
+//   join         open-system authentication, then association: the SSID,
+//                the rates, and for WPA2 the RSN element (CCMP pairwise and
+//                group, PSK)
+//   WPA2-PSK     the 4-way handshake as the supplicant (IEEE 802.11-2016
+//                12.7.6): message 1 gives the ANonce; the PTK is derived, and
+//                message 2 carries our SNonce and RSN element under the KCK's
+//                MIC; message 3 is checked (its MIC, its replay counter, the
+//                RSN element), the GTK unwrapped from its key data under the
+//                KEK; message 4 answers, and the keys are in
+//   data         an Ethernet frame from the stack becomes an 802.11 data frame
+//                to the access point (ToDS; LLC/SNAP before its type),
+//                protected with CCMP under the TK; a frame from the access
+//                point (FromDS) is checked (CCMP's MIC, its PN against
+//                replays, under the TK or, group-addressed, the GTK) and
+//                given to the stack as an Ethernet frame again
+//
+// The cryptography is wpa.fd's. The passphrase becomes the PMK by PBKDF2
+// (4096 rounds of HMAC-SHA1: some 1.7 s here).
+//
+// The radio is below a line of four calls (wr_send, wr_take, wr_name,
+// wr_ready): what a chip's driver gives. The one radio there is today is a
+// simulated one, "wlansim": the second serial port (COM2), on which
+// scripts/tests/wifisim.py plays two access points (framing "WF", a
+// little-endian length, one MPDU without its FCS). The chips of the
+// laptops of 2015 on — Intel's iwlwifi (7260 to AX211/BE200), MediaTek's
+// MT7921/MT7922, Realtek's rtw88/rtw89, Qualcomm's ath10k/ath11k — each
+// need a driver of their own below this line: their registers, their
+// firmware (loaded through fwload.fd), their way of handing frames over.
+// None is written: the device table names them, `wifi` says none drives
+// them.
+//
+// Not done: WPA3-SAE (its group arithmetic), 802.11r/w, the group key
+// handshake when the access point changes the GTK (the connection is kept
+// until a frame under the new key fails: then `wifi connect` again), QoS,
+// power save, roaming. WEP and TKIP are refused.
+
+module wlan;
+
+use layout;
+use console;
+use wpa;
+use crypt;
+use kv;
+use sched;
+use wifi;
+
+// ─── LM_WIFI ──────────────────────────────────────────────────────────────
+const WL_IN: i64 = LM_WIFI;                 // 8 KB: bytes from the radio, waiting to be framed
+const WL_MPDU: i64 = LM_WIFI + 0x2000;      // 4 KB: the frame taken
+const WL_OUT: i64 = LM_WIFI + 0x3000;       // 4 KB: a frame built (from its framing on)
+const WL_BSS: i64 = LM_WIFI + 0x4000;       // 32 networks × 128 bytes
+const WL_KEYS: i64 = LM_WIFI + 0x5000;      // the keys, the nonces, the state
+const WL_ETH: i64 = LM_WIFI + 0x6000;       // 2 KB: a frame for the stack
+const WL_EAPOL: i64 = LM_WIFI + 0x6800;     // 512: an EAPOL frame built
+const WL_PLAIN: i64 = LM_WIFI + 0x7000;     // 4 KB: a body decrypted
+const WL_KD: i64 = LM_WIFI + 0x8000;        // 1 KB: key data unwrapped
+const WL_BSS_MAX: i64 = 32;
+// In WL_KEYS
+const K_PMK: i64 = WL_KEYS;                 // 32
+const K_PTK: i64 = WL_KEYS + 0x40;          // 48: KCK, KEK, TK
+const K_GTK: i64 = WL_KEYS + 0x80;          // 16
+const K_ANONCE: i64 = WL_KEYS + 0xA0;       // 32
+const K_SNONCE: i64 = WL_KEYS + 0xC0;       // 32
+const K_MAC: i64 = WL_KEYS + 0xE0;          // 6: ours
+const K_BSSID: i64 = WL_KEYS + 0xE8;        // 6
+const K_SSID: i64 = WL_KEYS + 0xF0;         // 33
+const K_PASS: i64 = WL_KEYS + 0x118;        // 64
+const K_MIC: i64 = WL_KEYS + 0x160;         // 16
+const K_BCAST: i64 = WL_KEYS + 0x170;       // 6 bytes of ff
+const K_TMP: i64 = WL_KEYS + 0x180;         // 64
+
+// The RSN element sent: version 1, CCMP group, one pairwise (CCMP), one
+// AKM (PSK), capabilities 0
+const WL_RSN_LEN: i64 = 22;
+
+// States
+const WS_IDLE: i64 = 0;
+const WS_AUTH: i64 = 1;
+const WS_ASSOC: i64 = 2;
+const WS_HANDSHAKE: i64 = 3;
+const WS_UP: i64 = 4;
+
+pub var wl_state: i64 = 0;
+var wl_secure: i64 = 0;
+var wl_in_len: i64 = 0;
+pub var wl_mpdu_len: i64 = 0;
+var wl_seq: i64 = 0;
+var wl_tx_pn: i64 = 0;
+var wl_rx_pn: i64 = 0;
+var wl_rx_gpn: i64 = 0;
+var wl_gtk_id: i64 = 1;
+var wl_replay: i64 = -1;          // the last replay counter taken from the access point
+var wl_aid: i64 = 0;
+var wl_bss_count: i64 = 0;
+var wl_why: i64 = 0;              // why the last join stopped (wl_say_why)
+var wl_status: i64 = 0;           // the status or reason the access point gave
+var wl_frame_len: i64 = 0;
+var wl_tx_ok: i64 = 0;
+var wl_rx_ok: i64 = 0;
+var wl_rx_bad: i64 = 0;
+var wl_replays: i64 = 0;
+var wl_radio: i64 = 0;            // 0 none yet, 1 wlansim (COM2), -1 none answers
+pub var wl_radio_impl: i64 = 0;   // 0: none, 1: iwlwifi (Intel), 2: mt76, 3: rtw89, 4: ath10k
+var wl_garbage: i64 = 0;
+var wl_ready: i64 = 0;            // 1: the stack may send through us
+
+// ─── Small things ─────────────────────────────────────────────────────────
+
+fn wl_copy(dst: i64, src: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(dst + i, p_mem_read8(src + i));
+        i = i + 1;
+    }
+}
+
+fn wl_zero(at: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(at + i, 0);
+        i = i + 1;
+    }
+}
+
+fn wl_same(a: i64, b: i64, n: i64) -> i64 {
+    var i: i64 = 0;
+    while i < n {
+        if p_mem_read8(a + i) != p_mem_read8(b + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn wl_be16(a: i64) -> i64 { return (p_mem_read8(a) << 8) | p_mem_read8(a + 1); }
+fn wl_put_be16(a: i64, v: i64) -> void { p_mem_write8(a, (v >> 8) & 0xFF); p_mem_write8(a + 1, v & 0xFF); }
+fn wl_le16(a: i64) -> i64 { return p_mem_read8(a) | (p_mem_read8(a + 1) << 8); }
+fn wl_put_le16(a: i64, v: i64) -> void { p_mem_write8(a, v & 0xFF); p_mem_write8(a + 1, (v >> 8) & 0xFF); }
+
+// Bytes written from their hex text: how many
+fn wl_hex_put(at: i64, hex: i64) -> i64 {
+    var n: i64 = 0;
+    while p_mem_read8(hex + n * 2) != 0 {
+        p_mem_write8(at + n, wl_nib(p_mem_read8(hex + n * 2)) * 16 + wl_nib(p_mem_read8(hex + n * 2 + 1)));
+        n = n + 1;
+    }
+    return n;
+}
+
+fn wl_nib(c: i64) -> i64 {
+    if c >= 97 { return c - 87; }
+    if c >= 65 { return c - 55; }
+    return c - 48;
+}
+
+fn wl_rsn_put(at: i64) -> void {
+    wl_hex_put(at, "30140100000fac040100000fac040100000fac020000" as i64);
+}
+
+fn wl_ticks() -> i64 { return p_mem_read32(LM_SCHED_STATE + 20); }
+
+// ─── The radio: wlansim on COM2 ──────────────────────────────────────────
+
+const COM2: i64 = 0x2F8;
+
+fn wr_init() -> void {
+    if wl_radio != 0 { return; }
+    // 8 bits, no parity, one stop; FIFOs on and cleared; no interrupts
+    p_outb(COM2 + 1, 0);
+    p_outb(COM2 + 3, 0x80);
+    p_outb(COM2, 1);
+    p_outb(COM2 + 1, 0);
+    p_outb(COM2 + 3, 0x03);
+    p_outb(COM2 + 2, 0xC7);
+    p_outb(COM2 + 4, 0x0B);
+    // A port that is not there reads all ones
+    if p_inb(COM2 + 5) == 0xFF { wl_radio = -1; return; }
+    wl_radio = 1;
+    wl_in_len = 0;
+}
+
+fn wr_ready() -> i64 {
+    if wl_radio_impl == 1 { return iwlwifi_wr_ready(); }
+    if wl_radio == 1 { return 1; }
+    return 0;
+}
+
+fn wr_putc(c: i64) -> void {
+    var n: i64 = 0;
+    while (p_inb(COM2 + 5) & 0x20) == 0 && n < 100000 { n = n + 1; }
+    p_outb(COM2, c & 0xFF);
+}
+
+// One MPDU (len bytes at `f`) to the air
+fn wr_send(f: i64, len: i64) -> void {
+    if wl_radio_impl == 1 { iwlwifi_wr_send(f, len); return; }
+    if wl_radio != 1 { return; }
+    wr_putc(0x57);
+    wr_putc(0x46);
+    wr_putc(len & 0xFF);
+    wr_putc((len >> 8) & 0xFF);
+    var i: i64 = 0;
+    while i < len {
+        wr_putc(p_mem_read8(f + i));
+        i = i + 1;
+    }
+}
+
+// The next MPDU heard, at WL_MPDU (wl_mpdu_len bytes): 1, or 0 none yet
+fn wr_take() -> i64 {
+    if wl_radio_impl == 1 { return iwlwifi_wr_take(); }
+    if wl_radio != 1 { return 0; }
+    // What the port has, into the buffer
+    var n: i64 = 0;
+    while (p_inb(COM2 + 5) & 1) != 0 && wl_in_len < 8192 && n < 8192 {
+        p_mem_write8(WL_IN + wl_in_len, p_inb(COM2));
+        wl_in_len = wl_in_len + 1;
+        n = n + 1;
+    }
+    // A frame: the mark, its length, itself
+    var at: i64 = 0;
+    while at + 1 < wl_in_len && !(p_mem_read8(WL_IN + at) == 0x57 && p_mem_read8(WL_IN + at + 1) == 0x46) {
+        at = at + 1;
+    }
+    if at > 0 {
+        wl_garbage = wl_garbage + at;
+        wl_shift(at);
+    }
+    if wl_in_len < 4 { return 0; }
+    var len: i64 = wl_le16(WL_IN + 2);
+    if len < 10 || len > 4000 {
+        // Not a frame: past this mark
+        wl_shift(2);
+        return 0;
+    }
+    if wl_in_len < 4 + len { return 0; }
+    wl_copy(WL_MPDU, WL_IN + 4, len);
+    wl_mpdu_len = len;
+    wl_shift(4 + len);
+    return 1;
+}
+
+fn wl_shift(n: i64) -> void {
+    var i: i64 = 0;
+    while i + n < wl_in_len {
+        p_mem_write8(WL_IN + i, p_mem_read8(WL_IN + i + n));
+        i = i + 1;
+    }
+    wl_in_len = wl_in_len - n;
+    if wl_in_len < 0 { wl_in_len = 0; }
+}
+
+// ─── Frames out ──────────────────────────────────────────────────────────
+
+// A management frame's header at `f`: subtype, to `a1`, BSSID `a3`
+fn wl_mgmt_hdr(f: i64, sub: i64, a1: i64, a3: i64) -> void {
+    p_mem_write8(f, sub << 4);
+    p_mem_write8(f + 1, 0);
+    wl_put_le16(f + 2, 0);
+    wl_copy(f + 4, a1, 6);
+    wl_copy(f + 10, K_MAC, 6);
+    wl_copy(f + 16, a3, 6);
+    wl_seq = (wl_seq + 1) & 0xFFF;
+    wl_put_le16(f + 22, wl_seq << 4);
+}
+
+fn wl_probe() -> void {
+    var f: i64 = WL_OUT;
+    wl_mgmt_hdr(f, 4, K_BCAST, K_BCAST);
+    // A wildcard SSID, the rates
+    p_mem_write8(f + 24, 0);
+    p_mem_write8(f + 25, 0);
+    wl_hex_put(f + 26, "010882848b960c121824" as i64);
+    wr_send(f, 36);
+}
+
+fn wl_auth_send() -> void {
+    var f: i64 = WL_OUT;
+    wl_mgmt_hdr(f, 11, K_BSSID, K_BSSID);
+    wl_put_le16(f + 24, 0);         // open system
+    wl_put_le16(f + 26, 1);         // its first frame
+    wl_put_le16(f + 28, 0);
+    wr_send(f, 30);
+}
+
+fn wl_assoc_send() -> void {
+    var f: i64 = WL_OUT;
+    wl_mgmt_hdr(f, 0, K_BSSID, K_BSSID);
+    wl_put_le16(f + 24, 0x0001 | (wl_secure << 4));  // ESS, Privacy when WPA2
+    wl_put_le16(f + 26, 10);                          // the listen interval
+    var at: i64 = f + 28;
+    var sl: i64 = 0;
+    while sl < 32 && p_mem_read8(K_SSID + sl) != 0 { sl = sl + 1; }
+    p_mem_write8(at, 0);
+    p_mem_write8(at + 1, sl);
+    wl_copy(at + 2, K_SSID, sl);
+    at = at + 2 + sl;
+    wl_hex_put(at, "010882848b960c121824" as i64);
+    at = at + 10;
+    if wl_secure == 1 {
+        wl_rsn_put(at);
+        at = at + WL_RSN_LEN;
+    }
+    wr_send(f, at - f);
+}
+
+fn wl_deauth_send(reason: i64) -> void {
+    var f: i64 = WL_OUT;
+    wl_mgmt_hdr(f, 12, K_BSSID, K_BSSID);
+    wl_put_le16(f + 24, reason);
+    wr_send(f, 26);
+}
+
+// A data frame to the access point: LLC/SNAP, `ethertype`, `len` bytes at
+// `data`, to `da`; protected when the keys are in and `protect` is 1
+fn wl_data_send(da: i64, ethertype: i64, data: i64, len: i64, protect: i64) -> i64 {
+    var f: i64 = WL_OUT;
+    p_mem_write8(f, 0x08);
+    var fc1: i64 = 0x01;
+    if protect == 1 { fc1 = fc1 | 0x40; }
+    p_mem_write8(f + 1, fc1);
+    wl_put_le16(f + 2, 0);
+    wl_copy(f + 4, K_BSSID, 6);
+    wl_copy(f + 10, K_MAC, 6);
+    wl_copy(f + 16, da, 6);
+    wl_seq = (wl_seq + 1) & 0xFFF;
+    wl_put_le16(f + 22, wl_seq << 4);
+    var body: i64 = f + 24;
+    var plain: i64 = body;
+    if protect == 1 { plain = body + 8; }
+    wl_hex_put(plain, "aaaa03000000" as i64);
+    wl_put_be16(plain + 6, ethertype);
+    wl_copy(plain + 8, data, len);
+    var blen: i64 = 8 + len;
+    if protect == 1 {
+        wl_tx_pn = wl_tx_pn + 1;
+        blen = ccmp_encrypt(K_PTK + 32, f, 24, wl_tx_pn, 0, plain, blen, body);
+        if blen < 0 { return -1; }
+    }
+    wr_send(f, 24 + blen);
+    return 0;
+}
+
+// ─── Frames in ───────────────────────────────────────────────────────────
+
+fn wl_hdr_len(f: i64) -> i64 {
+    var fc0: i64 = p_mem_read8(f);
+    var fc1: i64 = p_mem_read8(f + 1);
+    var n: i64 = 24;
+    if ((fc0 >> 2) & 3) == 2 {
+        if (fc1 & 3) == 3 { n = n + 6; }
+        if (fc0 & 0x80) != 0 {
+            n = n + 2;
+            if (fc1 & 0x80) != 0 { n = n + 4; }
+        }
+    }
+    return n;
+}
+
+// The elements of a beacon or probe response, kept in the table of
+// networks: SSID, channel, WPA2 or open
+fn wl_heard(f: i64, len: i64) -> void {
+    if len < 36 { return; }
+    var bssid: i64 = f + 16;
+    var k: i64 = 0;
+    var slot: i64 = -1;
+    while k < wl_bss_count {
+        if wl_same(WL_BSS + k * 128, bssid, 6) == 1 { slot = k; }
+        k = k + 1;
+    }
+    if slot < 0 {
+        if wl_bss_count >= WL_BSS_MAX { return; }
+        slot = wl_bss_count;
+        wl_bss_count = wl_bss_count + 1;
+        wl_zero(WL_BSS + slot * 128, 128);
+    }
+    var b: i64 = WL_BSS + slot * 128;
+    wl_copy(b, bssid, 6);
+    var cap: i64 = wl_le16(f + 24 + 10);
+    var rsn: i64 = 0;
+    var at: i64 = f + 36;
+    var end: i64 = f + len;
+    while at + 2 <= end {
+        var id: i64 = p_mem_read8(at);
+        var n: i64 = p_mem_read8(at + 1);
+        if at + 2 + n > end { at = end; } else {
+            if id == 0 && n <= 32 {
+                p_mem_write8(b + 8, n);
+                wl_copy(b + 9, at + 2, n);
+                p_mem_write8(b + 9 + n, 0);
+            }
+            if id == 3 && n >= 1 { p_mem_write64(b + 56, p_mem_read8(at + 2)); }
+            if id == 48 { rsn = 1; }
+            at = at + 2 + n;
+        }
+    }
+    // Flags: 1 WPA2, 2 privacy without RSN (WEP or WPA1: refused)
+    var flags: i64 = 0;
+    if rsn == 1 { flags = 1; }
+    if rsn == 0 && (cap & 0x10) != 0 { flags = 2; }
+    p_mem_write64(b + 48, flags);
+    p_mem_write64(b + 64, wl_ticks());
+    p_mem_write64(b + 72, p_mem_read64(b + 72) + 1);
+}
+
+// The 4-way handshake: an EAPOL-Key frame from the access point (`e`,
+// `len` bytes from its version byte)
+fn wl_eapol(e: i64, len: i64) -> void {
+    if wl_secure == 0 { return; }
+    if len < 99 || p_mem_read8(e + 1) != 3 || p_mem_read8(e + 4) != 2 { return; }
+    var info: i64 = wl_be16(e + 5);
+    if (info & 7) != 2 { return; }             // HMAC-SHA1 and AES key wrap only
+    if (info & 0x08) == 0 { return; }          // a group key handshake: not done
+    var replay: i64 = 0;
+    var i: i64 = 0;
+    while i < 8 {
+        replay = (replay << 8) | p_mem_read8(e + 9 + i);
+        i = i + 1;
+    }
+    var kdl: i64 = wl_be16(e + 97);
+    if 99 + kdl > len { return; }
+    if (info & 0x0100) == 0 && (info & 0x0080) != 0 {
+        // Message 1: the ANonce; our SNonce; the PTK; message 2
+        if wl_replay >= 0 && replay <= wl_replay && wl_state == WS_HANDSHAKE && wl_same(K_ANONCE, e + 17, 32) == 0 { return; }
+        wl_replay = replay;
+        wl_copy(K_ANONCE, e + 17, 32);
+        cr_random(K_SNONCE, 32);
+        wpa_ptk(K_PMK, K_BSSID, K_MAC, K_ANONCE, K_SNONCE, K_PTK);
+        wl_state = WS_HANDSHAKE;
+        wl_eapol_reply(e + 9, 0x010A, K_SNONCE, 1);
+        return;
+    }
+    if (info & 0x0100) != 0 && (info & 0x0080) != 0 && (info & 0x0040) != 0 {
+        // Message 3: its MIC, its replay counter, its key data
+        if wl_state != WS_HANDSHAKE && wl_state != WS_UP { return; }
+        if replay <= wl_replay { wl_replays = wl_replays + 1; return; }
+        wl_copy(K_MIC, e + 81, 16);
+        wl_zero(e + 81, 16);
+        wpa_mic(K_PTK, e, 99 + kdl, K_TMP);
+        wl_copy(e + 81, K_MIC, 16);
+        if wl_same(K_TMP, K_MIC, 16) == 0 { wl_why = 7; return; }
+        if wl_same(K_ANONCE, e + 17, 32) == 0 { wl_why = 8; return; }
+        wl_replay = replay;
+        if (info & 0x1000) == 0 || kdl < 24 || kdl > 512 { wl_why = 9; return; }
+        if wpa_unwrap(K_PTK + 16, e + 99, kdl, WL_KD) != 0 { wl_why = 9; return; }
+        // In it: the RSN element the access point sent in its beacon (not
+        // compared: one access point only is heard), and the GTK's KDE
+        // (dd, its length, 00-0f-ac 01, the key's number, 0, the key)
+        var at: i64 = 0;
+        var got: i64 = 0;
+        while at + 2 <= kdl - 8 && got == 0 {
+            var id: i64 = p_mem_read8(WL_KD + at);
+            var n: i64 = p_mem_read8(WL_KD + at + 1);
+            if id == 0xDD && n >= 6 + 16 && p_mem_read8(WL_KD + at + 2) == 0x00 && p_mem_read8(WL_KD + at + 3) == 0x0F && p_mem_read8(WL_KD + at + 4) == 0xAC && p_mem_read8(WL_KD + at + 5) == 1 {
+                wl_gtk_id = p_mem_read8(WL_KD + at + 6) & 3;
+                wl_copy(K_GTK, WL_KD + at + 8, 16);
+                got = 1;
+            }
+            if id == 0 && n == 0 { at = kdl; } else { at = at + 2 + n; }
+        }
+        if got == 0 { wl_why = 10; return; }
+        // The group's PN, from the key's RSC
+        wl_rx_gpn = p_mem_read8(e + 65) | (p_mem_read8(e + 66) << 8) | (p_mem_read8(e + 67) << 16) | (p_mem_read8(e + 68) << 24) | (p_mem_read8(e + 69) << 32) | (p_mem_read8(e + 70) << 40);
+        if wl_rx_gpn > 0 { wl_rx_gpn = wl_rx_gpn - 1; }
+        wl_eapol_reply(e + 9, 0x030A, 0, 0);
+        wl_tx_pn = 0;
+        wl_rx_pn = 0;
+        wl_state = WS_UP;
+        wl_ready = 1;
+        return;
+    }
+}
+
+// Message 2 (with `nonce` and our RSN element) or 4: the replay counter of
+// the message answered, the key information, the MIC under the KCK
+fn wl_eapol_reply(replay_at: i64, info: i64, nonce: i64, with_rsn: i64) -> void {
+    var e: i64 = WL_EAPOL;
+    wl_zero(e, 160);
+    var kdl: i64 = 0;
+    if with_rsn == 1 { kdl = WL_RSN_LEN; }
+    p_mem_write8(e, 1);
+    p_mem_write8(e + 1, 3);
+    wl_put_be16(e + 2, 95 + kdl);
+    p_mem_write8(e + 4, 2);
+    wl_put_be16(e + 5, info);
+    wl_put_be16(e + 7, 0);
+    wl_copy(e + 9, replay_at, 8);
+    if nonce != 0 { wl_copy(e + 17, nonce, 32); }
+    wl_put_be16(e + 97, kdl);
+    if with_rsn == 1 { wl_rsn_put(e + 99); }
+    wpa_mic(K_PTK, e, 99 + kdl, K_TMP);
+    wl_copy(e + 81, K_TMP, 16);
+    wl_data_send(K_BSSID, 0x888E, e, 99 + kdl, 0);
+}
+
+// A data frame from the access point: checked, decrypted, made Ethernet
+// again at WL_ETH. 1 when there is a frame for the stack, else 0
+fn wl_data_in(f: i64, len: i64) -> i64 {
+    var fc0: i64 = p_mem_read8(f);
+    var fc1: i64 = p_mem_read8(f + 1);
+    if (fc1 & 3) != 2 { return 0; }                     // FromDS only
+    if (fc0 & 0x40) != 0 { return 0; }                  // null data
+    if wl_same(f + 10, K_BSSID, 6) == 0 { return 0; }
+    var to_us: i64 = wl_same(f + 4, K_MAC, 6);
+    var group: i64 = p_mem_read8(f + 4) & 1;
+    if to_us == 0 && group == 0 { return 0; }
+    var hl: i64 = wl_hdr_len(f);
+    if len < hl + 8 { return 0; }
+    var body: i64 = f + hl;
+    var blen: i64 = len - hl;
+    if (fc1 & 0x40) != 0 {
+        if wl_state != WS_UP { return 0; }
+        var pn: i64 = ccmp_pn(body);
+        var keyid: i64 = (p_mem_read8(body + 3) >> 6) & 3;
+        var n: i64 = -1;
+        if group == 1 {
+            if keyid != wl_gtk_id { wl_rx_bad = wl_rx_bad + 1; return 0; }
+            n = ccmp_decrypt(K_GTK, f, hl, body, blen, WL_PLAIN);
+            if n < 0 { wl_rx_bad = wl_rx_bad + 1; return 0; }
+            if pn <= wl_rx_gpn { wl_replays = wl_replays + 1; return 0; }
+            wl_rx_gpn = pn;
+        } else {
+            n = ccmp_decrypt(K_PTK + 32, f, hl, body, blen, WL_PLAIN);
+            if n < 0 { wl_rx_bad = wl_rx_bad + 1; return 0; }
+            if pn <= wl_rx_pn { wl_replays = wl_replays + 1; return 0; }
+            wl_rx_pn = pn;
+        }
+        body = WL_PLAIN;
+        blen = n;
+    } else {
+        wl_copy(WL_PLAIN, body, blen);
+        body = WL_PLAIN;
+    }
+    // LLC/SNAP and the type
+    wl_hex_put(K_TMP + 32, "aaaa03000000" as i64);
+    if blen < 8 || wl_same(body, K_TMP + 32, 6) == 0 { return 0; }
+    var et: i64 = wl_be16(body + 6);
+    if et == 0x888E {
+        wl_eapol(body + 8, blen - 8);
+        return 0;
+    }
+    // Only EAPOL in the clear on a WPA2 network
+    if wl_secure == 1 && (fc1 & 0x40) == 0 { wl_rx_bad = wl_rx_bad + 1; return 0; }
+    if wl_state != WS_UP { return 0; }
+    if blen - 8 > 1500 { return 0; }
+    wl_copy(WL_ETH, f + 4, 6);
+    wl_copy(WL_ETH + 6, f + 16, 6);
+    wl_put_be16(WL_ETH + 12, et);
+    wl_copy(WL_ETH + 14, body + 8, blen - 8);
+    wl_frame_len = 14 + blen - 8;
+    wl_rx_ok = wl_rx_ok + 1;
+    return 1;
+}
+
+// Everything heard, taken: management frames to the join's state, data to
+// the stack. 1 when a frame for the stack is at WL_ETH
+fn wl_pump() -> i64 {
+    var n: i64 = 0;
+    while n < 64 {
+        if wr_take() == 0 { return 0; }
+        n = n + 1;
+        var f: i64 = WL_MPDU;
+        var len: i64 = wl_mpdu_len;
+        var fc0: i64 = p_mem_read8(f);
+        var ty: i64 = (fc0 >> 2) & 3;
+        var sub: i64 = (fc0 >> 4) & 0xF;
+        if ty == 0 && len >= 24 {
+            if sub == 8 || sub == 5 { wl_heard(f, len); }
+            var for_us: i64 = wl_same(f + 4, K_MAC, 6);
+            var from_ap: i64 = wl_same(f + 10, K_BSSID, 6);
+            if for_us == 1 && from_ap == 1 && len >= 26 {
+                if sub == 11 && wl_state == WS_AUTH && len >= 30 {
+                    wl_status = wl_le16(f + 28);
+                    if wl_le16(f + 26) == 2 && wl_status == 0 { wl_state = WS_ASSOC; wl_assoc_send(); }
+                    else { wl_why = 3; wl_state = WS_IDLE; }
+                }
+                if (sub == 1 || sub == 3) && wl_state == WS_ASSOC && len >= 30 {
+                    wl_status = wl_le16(f + 26);
+                    if wl_status == 0 {
+                        wl_aid = wl_le16(f + 28) & 0x3FFF;
+                        if wl_secure == 1 {
+                            wl_state = WS_HANDSHAKE;
+                            wl_replay = -1;
+                        } else {
+                            wl_state = WS_UP;
+                            wl_ready = 1;
+                        }
+                    } else { wl_why = 4; wl_state = WS_IDLE; }
+                }
+                if (sub == 12 || sub == 10) && wl_state != WS_IDLE {
+                    wl_status = wl_le16(f + 24);
+                    wl_why = 5;
+                    wl_state = WS_IDLE;
+                    wl_ready = 0;
+                }
+            }
+        }
+        if ty == 2 {
+            if wl_data_in(f, len) == 1 { return 1; }
+        }
+    }
+    return 0;
+}
+
+// ─── Joining ─────────────────────────────────────────────────────────────
+
+fn wl_setup() -> void {
+    wr_init();
+    var i: i64 = 0;
+    while i < 6 {
+        p_mem_write8(K_BCAST + i, 0xFF);
+        i = i + 1;
+    }
+    // Our address: local, the same each start (02:fd:57:4c:41:4e, "WLAN")
+    wl_hex_put(K_MAC, "02fd574c414e" as i64);
+}
+
+// Probe and listen for `ms`
+fn wl_scan(ms: i64) -> void {
+    wl_setup();
+    if wr_ready() == 0 { return; }
+    wl_probe();
+    var dl: i64 = kv_wait_begin(ms);
+    var more: i64 = 1;
+    while more == 1 {
+        wl_pump();
+        if kv_wait_step(dl) != 0 { more = 0; }
+    }
+}
+
+// The table's network of SSID `s` (n letters): its record, or -1
+fn wl_find(s: i64, n: i64) -> i64 {
+    var k: i64 = 0;
+    while k < wl_bss_count {
+        var b: i64 = WL_BSS + k * 128;
+        if p_mem_read8(b + 8) == n && wl_same(b + 9, s, n) == 1 { return b; }
+        k = k + 1;
+    }
+    return -1;
+}
+
+// Join SSID `s` (n letters) with passphrase `p` (pn letters; 0 for an open
+// network): 0 joined, -1 not (wl_why)
+pub fn wlan_connect(s: i64, n: i64, p: i64, pn: i64) -> i64 {
+    wl_why = 0;
+    wl_status = 0;
+    wl_setup();
+    if wr_ready() == 0 { wl_why = 1; return -1; }
+    if kv_nic_in_use() == 1 && wl_ready == 0 && wl_state == WS_IDLE {
+        // The stack runs through another card: this one cannot be its
+        if p_mem_read8(kv_nic_name()) != 119 { wl_why = 11; return -1; }
+    }
+    var b: i64 = wl_find(s, n);
+    if b < 0 {
+        wl_scan(1000);
+        b = wl_find(s, n);
+    }
+    if b < 0 { wl_why = 2; return -1; }
+    var flags: i64 = p_mem_read64(b + 48);
+    if flags == 2 { wl_why = 6; return -1; }
+    wl_secure = flags & 1;
+    if wl_secure == 1 && (pn < 8 || pn > 63) { wl_why = 12; return -1; }
+    wl_copy(K_BSSID, b, 6);
+    wl_zero(K_SSID, 33);
+    wl_copy(K_SSID, s, n);
+    if wl_secure == 1 {
+        con_puts("wifi: the key from the passphrase (PBKDF2, 4096 rounds)...\n");
+        wpa_pmk(p, pn, s, n, K_PMK);
+    }
+    wl_ready = 0;
+    wl_state = WS_AUTH;
+    wl_replay = -1;
+    wl_auth_send();
+    // Authentication, association, the handshake: 8 s at most; a frame
+    // the access point did not answer is sent again each second
+    var dl: i64 = kv_wait_begin(8000);
+    var last: i64 = wl_ticks();
+    var sent_state: i64 = WS_AUTH;
+    while wl_state != WS_UP && wl_state != WS_IDLE {
+        wl_pump();
+        if wl_state != sent_state { sent_state = wl_state; last = wl_ticks(); }
+        if wl_ticks() - last > 1000 {
+            last = wl_ticks();
+            if wl_state == WS_AUTH { wl_auth_send(); }
+            if wl_state == WS_ASSOC { wl_assoc_send(); }
+        }
+        if kv_wait_step(dl) != 0 {
+            if wl_why == 0 { wl_why = 20 + wl_state; }
+            wl_state = WS_IDLE;
+        }
+    }
+    if wl_state != WS_UP { return -1; }
+    return 0;
+}
+
+pub fn wlan_disconnect() -> void {
+    if wl_state != WS_IDLE { wl_deauth_send(3); }
+    wl_state = WS_IDLE;
+    wl_ready = 0;
+    wl_zero(K_PTK, 48);
+    wl_zero(K_GTK, 16);
+    wl_zero(K_PMK, 32);
+}
+
+fn wl_say_why() -> void {
+    if wl_why == 1 { con_puts("no radio: no Wi-Fi chip this system drives, and no simulated one on COM2"); return; }
+    if wl_why == 2 { con_puts("no such network heard (wifi scan)"); return; }
+    if wl_why == 3 { con_puts("the access point refused the authentication (status "); print_dec(wl_status); con_puts(")"); return; }
+    if wl_why == 4 { con_puts("the access point refused the association (status "); print_dec(wl_status); con_puts(")"); return; }
+    if wl_why == 5 { con_puts("the access point sent us away (reason "); print_dec(wl_status); if wl_status == 15 { con_puts(": the 4-way handshake timed out, a wrong passphrase?"); } con_puts(")"); return; }
+    if wl_why == 6 { con_puts("WEP or WPA1: not supported"); return; }
+    if wl_why == 7 { con_puts("message 3's MIC is wrong"); return; }
+    if wl_why == 8 { con_puts("message 3's ANonce is not message 1's"); return; }
+    if wl_why == 9 { con_puts("message 3's key data could not be unwrapped"); return; }
+    if wl_why == 10 { con_puts("message 3 carried no group key"); return; }
+    if wl_why == 11 { con_puts("the network runs through another card already (nic): restart with that one unplugged"); return; }
+    if wl_why == 12 { con_puts("a WPA2 passphrase is 8 to 63 characters"); return; }
+    if wl_why == 21 { con_puts("no answer to the authentication"); return; }
+    if wl_why == 22 { con_puts("no answer to the association"); return; }
+    if wl_why == 23 { con_puts("the 4-way handshake did not end (a wrong passphrase?)"); return; }
+    con_puts("?");
+}
+
+// ─── The driver the stack sees (kv.fd) ───────────────────────────────────
+
+fn wl_k_start() -> i64 {
+    if wl_state != WS_UP { return -1; }
+    kv_mac_give(K_MAC);
+    return 0;
+}
+
+fn wl_k_send(dst_mac: i64, ethertype: i64, data: i64, data_len: i64) -> i64 {
+    if wl_state != WS_UP { return -1; }
+    if data_len < 0 || data_len > 1500 { return -1; }
+    if wl_data_send(dst_mac, ethertype, data, data_len, wl_secure) != 0 { return -1; }
+    wl_tx_ok = wl_tx_ok + 1;
+    return 14 + data_len;
+}
+
+fn wl_k_poll() -> i64 {
+    if wl_radio != 1 { return -1; }
+    if wl_pump() == 1 { return 0; }
+    return -1;
+}
+
+fn wl_k_rx_buf() -> i64 { return WL_ETH; }
+fn wl_k_rx_len() -> i64 { return wl_frame_len; }
+fn wl_k_irq() -> i64 { return -1; }
+fn wl_k_ack() -> i64 { return 0; }
+fn wl_k_mac(mac: i64) -> i64 { return -1; }
+fn wl_k_stop() -> i64 { return 0; }
+fn wl_k_resume() -> i64 { return 0; }
+fn wl_k_status() -> i64 { wl_show(); return 0; }
+
+pub fn wlan_register() -> i64 {
+    var r: i64 = kv_nic_begin(KV_DRV_WLAN, "wlan" as i64, 0);
+    if r != 0 { return r; }
+    kv_nic_op(KV_OP_START, p_mem_read64(wl_k_start as i64));
+    kv_nic_op(KV_OP_SEND, p_mem_read64(wl_k_send as i64));
+    kv_nic_op(KV_OP_POLL, p_mem_read64(wl_k_poll as i64));
+    kv_nic_op(KV_OP_RX_BUF, p_mem_read64(wl_k_rx_buf as i64));
+    kv_nic_op(KV_OP_RX_LEN, p_mem_read64(wl_k_rx_len as i64));
+    kv_nic_op(KV_OP_IRQ, p_mem_read64(wl_k_irq as i64));
+    kv_nic_op(KV_OP_ACK, p_mem_read64(wl_k_ack as i64));
+    kv_nic_op(KV_OP_SET_MAC, p_mem_read64(wl_k_mac as i64));
+    kv_nic_op(KV_OP_STOP, p_mem_read64(wl_k_stop as i64));
+    kv_nic_op(KV_OP_RESUME, p_mem_read64(wl_k_resume as i64));
+    kv_nic_op(KV_OP_STATUS, p_mem_read64(wl_k_status as i64));
+    return kv_nic_end();
+}
+
+// ─── `wifi` ──────────────────────────────────────────────────────────────
+
+fn wl_mac_say(m: i64) -> void {
+    var i: i64 = 0;
+    while i < 6 {
+        if i > 0 { con_putc(58); }
+        print_hex8(p_mem_read8(m + i));
+        i = i + 1;
+    }
+}
+
+fn wl_show() -> void {
+    con_puts("radio: ");
+    if wl_radio == 1 { con_puts("wlansim (COM2)"); }
+    else if wl_radio == -1 { con_puts("none (no chip this system drives; no simulated one on COM2)"); }
+    else { con_puts("not looked for yet"); }
+    con_puts("\n  state: ");
+    if wl_state == WS_UP {
+        con_puts("joined ");
+        wl_puts_z(K_SSID);
+        con_puts(" (");
+        wl_mac_say(K_BSSID);
+        con_puts("), ");
+        if wl_secure == 1 { con_puts("WPA2-PSK, CCMP"); } else { con_puts("open"); }
+        con_puts(", AID ");
+        print_dec(wl_aid);
+    } else if wl_state == WS_IDLE {
+        con_puts("not joined");
+    } else {
+        con_puts("joining (step ");
+        print_dec(wl_state);
+        con_puts(")");
+    }
+    con_puts("\n  our address ");
+    wl_mac_say(K_MAC);
+    con_puts("; frames: sent ");
+    print_dec(wl_tx_ok);
+    con_puts(", received ");
+    print_dec(wl_rx_ok);
+    con_puts(", refused ");
+    print_dec(wl_rx_bad);
+    con_puts(", replays refused ");
+    print_dec(wl_replays);
+    con_putc(10);
+}
+
+fn wl_puts_z(a: i64) -> void {
+    var i: i64 = 0;
+    while i < 40 && p_mem_read8(a + i) != 0 {
+        con_putc(p_mem_read8(a + i));
+        i = i + 1;
+    }
+}
+
+fn wl_word(arg: i64, alen: i64, lit: i64, n: i64) -> i64 {
+    if alen < n { return 0; }
+    if alen > n && p_mem_read8(arg + n) != 32 { return 0; }
+    var i: i64 = 0;
+    while i < n {
+        if p_mem_read8(arg + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// `wifi`, `wifi scan`, `wifi connect <ssid> [passphrase]`, `wifi disconnect`
+// (an SSID with spaces in it is written between double quotes)
+pub fn cmd_wlan(arg: i64, alen: i64) -> void {
+    con_putc(10);
+    if wl_word(arg, alen, "scan" as i64, 4) == 1 {
+        wl_scan(1200);
+        if wr_ready() == 0 { con_puts("wifi: "); wl_why = 1; wl_say_why(); con_putc(10); return; }
+        con_puts("wifi: ");
+        print_dec(wl_bss_count);
+        con_puts(" network(s) heard\n");
+        var k: i64 = 0;
+        while k < wl_bss_count {
+            var b: i64 = WL_BSS + k * 128;
+            con_puts("  ");
+            wl_puts_z(b + 9);
+            con_puts("  ");
+            wl_mac_say(b);
+            con_puts("  channel ");
+            print_dec(p_mem_read64(b + 56));
+            var fl: i64 = p_mem_read64(b + 48);
+            if fl == 1 { con_puts("  WPA2"); } else if fl == 2 { con_puts("  WEP/WPA1 (not supported)"); } else { con_puts("  open"); }
+            con_putc(10);
+            k = k + 1;
+        }
+        return;
+    }
+    if wl_word(arg, alen, "connect" as i64, 7) == 1 {
+        var at: i64 = 8;
+        if at >= alen { con_puts("wifi connect <network> [passphrase]\n"); return; }
+        var s: i64 = arg + at;
+        var sn: i64 = 0;
+        if p_mem_read8(s) == 34 {
+            s = s + 1;
+            while at + 1 + sn < alen && p_mem_read8(s + sn) != 34 { sn = sn + 1; }
+            at = at + sn + 2;
+        } else {
+            while at + sn < alen && p_mem_read8(s + sn) != 32 { sn = sn + 1; }
+            at = at + sn;
+        }
+        while at < alen && p_mem_read8(arg + at) == 32 { at = at + 1; }
+        var p: i64 = arg + at;
+        var pn: i64 = alen - at;
+        if pn < 0 { pn = 0; }
+        if sn < 1 || sn > 32 { con_puts("wifi: a network's name is 1 to 32 characters\n"); return; }
+        if wlan_connect(s, sn, p, pn) == 0 {
+            con_puts("wifi: joined ");
+            con_putn(s, sn);
+            if wl_secure == 1 { con_puts(" (WPA2: the 4-way handshake done, the keys in)"); }
+            con_puts("; dhcp gives an address\n");
+        } else {
+            con_puts("wifi: not joined: ");
+            wl_say_why();
+            con_putc(10);
+        }
+        return;
+    }
+    if wl_word(arg, alen, "disconnect" as i64, 10) == 1 {
+        wlan_disconnect();
+        con_puts("wifi: left the network\n");
+        return;
+    }
+    // The chip on the bus (wifi.fd), then the station
+    cmd_wifi();
+    con_puts("802.11 station: ");
+    wl_setup();
+    wl_show();
+}

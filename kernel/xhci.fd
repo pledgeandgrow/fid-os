@@ -102,7 +102,7 @@ const EP_BULK_IN: i64 = 6;
 const EP_INTERRUPT_IN: i64 = 7;
 // Completion codes
 const CC_SUCCESS: i64 = 1;
-const CC_SHORT: i64 = 10;
+const CC_SHORT: i64 = 13;           // a short packet (10 until December 20, 2026, which is another code)
 const CC_RING_UNDERRUN: i64 = 14;
 const CC_RING_OVERRUN: i64 = 15;
 // Port status bits
@@ -249,7 +249,9 @@ pub fn xhci_poll() -> void {
                 x_ev3 = d3;
                 x_answered = 1;
             }
-            if kind == EV_TRANSFER {
+            // (A transfer on an endpoint a driver of its own opened is kept
+            // in that endpoint's record: x_ep_event)
+            if kind == EV_TRANSFER && x_ep_event(slot, ep, code, d2 & 0xFFFFFF) == 0 {
                 if slot >= 1 && slot <= XHCI_MAX_SLOTS {
                     if ep == 1 {
                         // The control endpoint: the transfer is over
@@ -262,6 +264,22 @@ pub fn xhci_poll() -> void {
                         // (A ring's underrun or overrun is told of with a
                         // transfer event: not the end of anything)
                         var srole: i64 = p_mem_read64(x_slot(slot));
+                        if (srole & 0xFF) == 7 {
+                            var nt: i64 = x_slot(slot);
+                            if ep == p_mem_read8(nt + 121) {
+                                // The network's transfer in: kept, as a report is
+                                if code != CC_RING_UNDERRUN && code != CC_RING_OVERRUN {
+                                    var asked: i64 = p_mem_read64(nt + 48);
+                                    // (What did not come is in the third word, under the code)
+                                    var rest: i64 = d2 & 0xFFFFFF;
+                                    p_mem_write8(nt + 4, 0);
+                                    p_mem_write64(nt + 56, 1 | (code << 8) | ((asked - rest) << 16));
+                                }
+                            } else if code != CC_RING_UNDERRUN && code != CC_RING_OVERRUN {
+                                x_done = 1;
+                                x_code = code;
+                            }
+                        }
                         if srole == 3 || srole == 5 {
                             if code != CC_RING_UNDERRUN && code != CC_RING_OVERRUN {
                                 x_done = 1;
@@ -271,7 +289,7 @@ pub fn xhci_poll() -> void {
                     }
                     if ep == 3 {
                         // A keyboard's or a mouse's report
-                        if p_mem_read64(x_slot(slot)) != 3 {
+                        if p_mem_read64(x_slot(slot)) != 3 && p_mem_read8(x_slot(slot)) != 7 {
                             // Kept: that it came, how it went, and its length
                             // (what was asked for, less what did not)
                             var t: i64 = x_slot(slot);
@@ -386,8 +404,11 @@ fn x_control(slot: i64, s0: i64, s1: i64, buf: i64, len: i64, from_device: i64) 
     var c: i64 = p_mem_read64(t + 72);
     // The setup stage says which way the data will go. (Each entry's middle
     // word says how much data it is about.)
-    var trt: i64 = 2;
-    if len > 0 { trt = 0; }
+    // (Its transfer type: 0 no data, 2 data out, 3 data in. Until December
+    // 20, 2026 the first two were the wrong way round: no request with data
+    // out had been made, and a request without data went as "out")
+    var trt: i64 = 0;
+    if len > 0 { trt = 2; }
     if len > 0 && from_device == 1 { trt = 3; }
     // The first is chained to the next; the last says it is the end (its
     // completion is the one waited for)
@@ -398,8 +419,10 @@ fn x_control(slot: i64, s0: i64, s1: i64, buf: i64, len: i64, from_device: i64) 
         last = setup + 32;
     }
     // The status stage goes the other way from the data
+    // (In for a request without data or with data out; out after data in.
+    // Until December 20, 2026 it went the same way as the data)
     var status_in: i64 = 1;
-    if len > 0 && from_device == 0 { status_in = 0; }
+    if len > 0 && from_device == 1 { status_in = 0; }
     x_trb(last, 0, 0, 0, c | (status_in << 16) | (1 << 5) | (TRB_STATUS << 10));
     p_mem_write64(t + 64, p_mem_read64(t + 64) + count);
     x_done = 0;
@@ -424,6 +447,335 @@ fn x_arm(slot: i64) -> void {
     p_mem_write8(t + 4, 1);
     // Rung by the endpoint's number: endpoint 1 in is 3
     p_mem_write32(x_bell(slot), 3);
+}
+
+// ─── A network adapter (usbnet.fd drives it) ─────────────────────────────
+//
+// A USB network adapter shows itself by its interfaces, in one of its
+// configurations (many have two: Realtek's RTL8153 a vendor one and a CDC
+// one; QEMU's usb-net an RNDIS one and a CDC one):
+//   CDC-ECM   a communication interface of class 2, subclass 6, and a data
+//             interface (class 0x0A) whose alternate setting 1 has a bulk
+//             endpoint in and one out: Ethernet frames as they are
+//   CDC-NCM   the same with subclass 0x0D: frames packed in blocks (NTB)
+//   RNDIS     a communication interface of class 0xE0/1/3, 0xEF/4/1 or
+//             2/2/0xFF, and a data interface with its bulk endpoints in its
+//             setting 0: frames behind a header of 44 bytes, and the
+//             adapter spoken to by messages on the control endpoint
+// Every configuration is looked at; what each offers is written at
+// LM_USBNET, where usbnet.fd reads it (one adapter: the first):
+//   [0x000] 1: an adapter   [0x008] its slot   [0x010] vendor << 16 | product
+//   [0x018] how many ways   [0x020 + 64 k] way k: [0] the kind (1 ECM,
+//   2 NCM, 3 RNDIS, 4 Realtek's vendor mode, not driven), [8] the
+//   configuration's value, [16] the communication interface, [24] the data
+//   interface, [32] its setting, [40] bulk in: address | packet size << 8,
+//   [48] bulk out: the same, [56] the string of the address (ECM, NCM)
+//   [0x200] the way chosen (k)   [0x208] the endpoints' DCIs (in << 8 | out)
+const XN_TAB: i64 = LM_USBNET;
+// Every device brought up, for the bus registry (bus.fd: `buses`, `hcl`):
+// 32 records of 16 bytes at LM_KVBUS + 0x3000. [0] vendor | product << 16 |
+// the device's class << 32 | its first interface's class << 40, subclass
+// << 48, protocol << 56; [8] the role taken | slot << 8 (0: none: no
+// driver here took it)
+pub const XHCI_SEEN: i64 = LM_KVBUS + 0x3000;
+pub var xhci_seen_n: i64 = 0;
+
+fn x_seen(slot: i64, role: i64) -> void {
+    // The device's description (18 bytes) and the first 18 of its
+    // configuration (the first interface follows the configuration's 9)
+    var w0: i64 = 0;
+    if x_control(slot, 0x01000680, 0x00120000, x_data, 18, 1) == CC_SUCCESS {
+        w0 = (p_mem_read8(x_data + 8) | (p_mem_read8(x_data + 9) << 8)) |
+             ((p_mem_read8(x_data + 10) | (p_mem_read8(x_data + 11) << 8)) << 16) |
+             (p_mem_read8(x_data + 4) << 32);
+        if x_control(slot, 0x02000680, 0x00120000, x_data, 18, 1) == CC_SUCCESS && p_mem_read8(x_data + 10) == 4 {
+            w0 = w0 | (p_mem_read8(x_data + 14) << 40) | (p_mem_read8(x_data + 15) << 48) | (p_mem_read8(x_data + 16) << 56);
+        }
+    }
+    var i: i64 = 0;
+    var at: i64 = -1;
+    while i < xhci_seen_n {
+        if ((p_mem_read64(XHCI_SEEN + i * 16 + 8) >> 8) & 0xFF) == slot { at = i; }
+        i = i + 1;
+    }
+    if at < 0 {
+        if xhci_seen_n >= 32 { return; }
+        at = xhci_seen_n;
+        xhci_seen_n = xhci_seen_n + 1;
+    }
+    p_mem_write64(XHCI_SEEN + at * 16, w0);
+    p_mem_write64(XHCI_SEEN + at * 16 + 8, (role & 0xFF) | (slot << 8));
+}
+
+pub var xhci_net_slot: i64 = 0;
+pub var xhci_net_prefer: i64 = 0;    // 0 ECM, then NCM, then RNDIS; 3: RNDIS first
+
+fn x_rd16(a: i64) -> i64 { return p_mem_read8(a) | (p_mem_read8(a + 1) << 8); }
+
+// Configuration `ci` of the device in slot `slot` read into x_data and
+// looked through: its ways, added to the table. Returns how many were added
+fn x_net_config(slot: i64, ci: i64, vid: i64) -> i64 {
+    if x_control(slot, 0x02000680 | (ci << 16), 0x00090000, x_data, 9, 1) != CC_SUCCESS { return 0; }
+    var total: i64 = x_rd16(x_data + 2);
+    if total < 18 || total > 2048 { return 0; }
+    if x_control(slot, 0x02000680 | (ci << 16), total << 16, x_data, total, 1) != CC_SUCCESS { return 0; }
+    var cfgval: i64 = p_mem_read8(x_data + 5);
+    var mode: i64 = 0;
+    var comm: i64 = 0;
+    var mac_idx: i64 = 0;
+    var data_if: i64 = -1;
+    var data_alt: i64 = 0;
+    var bin: i64 = 0;
+    var bout: i64 = 0;
+    var cur_if: i64 = 0;
+    var cur_alt: i64 = 0;
+    var cur_cls: i64 = 0;
+    var cand_in: i64 = 0;
+    var cand_out: i64 = 0;
+    var at: i64 = 0;
+    while at + 2 <= total {
+        var dlen: i64 = p_mem_read8(x_data + at);
+        var dtype: i64 = p_mem_read8(x_data + at + 1);
+        if dlen < 2 { at = total; } else {
+            if dtype == 4 && at + 9 <= total {
+                cur_if = p_mem_read8(x_data + at + 2);
+                cur_alt = p_mem_read8(x_data + at + 3);
+                cur_cls = p_mem_read8(x_data + at + 5);
+                var sub: i64 = p_mem_read8(x_data + at + 6);
+                var pro: i64 = p_mem_read8(x_data + at + 7);
+                cand_in = 0;
+                cand_out = 0;
+                if mode == 0 {
+                    if cur_cls == 2 && sub == 6 { mode = 1; comm = cur_if; }
+                    if cur_cls == 2 && sub == 0x0D { mode = 2; comm = cur_if; }
+                    if (cur_cls == 0xE0 && sub == 1 && pro == 3) || (cur_cls == 0xEF && sub == 4 && pro == 1) || (cur_cls == 2 && sub == 2 && pro == 0xFF) {
+                        mode = 3;
+                        comm = cur_if;
+                    }
+                    if cur_cls == 0xFF && vid == 0x0BDA { mode = 4; comm = cur_if; data_if = cur_if; }
+                }
+            }
+            // The Ethernet functional descriptor (CS_INTERFACE, subtype 0x0F)
+            if dtype == 0x24 && at + 4 <= total && p_mem_read8(x_data + at + 2) == 0x0F {
+                mac_idx = p_mem_read8(x_data + at + 3);
+            }
+            if dtype == 5 && at + 7 <= total && (cur_cls == 0x0A || (mode == 4 && cur_cls == 0xFF)) && bin == 0 {
+                var addr: i64 = p_mem_read8(x_data + at + 2);
+                var kind: i64 = p_mem_read8(x_data + at + 3) & 3;
+                var mps: i64 = x_rd16(x_data + at + 4) & 0x7FF;
+                if kind == 2 {
+                    if (addr & 0x80) != 0 { cand_in = addr | (mps << 8); } else { cand_out = addr | (mps << 8); }
+                    if cand_in != 0 && cand_out != 0 {
+                        bin = cand_in;
+                        bout = cand_out;
+                        data_if = cur_if;
+                        data_alt = cur_alt;
+                    }
+                }
+            }
+            at = at + dlen;
+        }
+    }
+    if mode == 0 || bin == 0 { return 0; }
+    var n: i64 = p_mem_read64(XN_TAB + 0x18);
+    if n >= 4 { return 0; }
+    var w: i64 = XN_TAB + 0x20 + n * 64;
+    p_mem_write64(w, mode);
+    p_mem_write64(w + 8, cfgval);
+    p_mem_write64(w + 16, comm);
+    p_mem_write64(w + 24, data_if);
+    p_mem_write64(w + 32, data_alt);
+    p_mem_write64(w + 40, bin);
+    p_mem_write64(w + 48, bout);
+    p_mem_write64(w + 56, mac_idx);
+    p_mem_write64(XN_TAB + 0x18, n + 1);
+    return 1;
+}
+
+// The bulk endpoints of way `k` given to the controller (its rings: the
+// slot's second ring in, a ring of its own out), the configuration set,
+// and for ECM and NCM the data interface's setting chosen. 0, or -1
+pub fn xhci_net_use(k: i64) -> i64 {
+    var slot: i64 = xhci_net_slot;
+    if slot < 1 { return -1; }
+    if k < 0 || k >= p_mem_read64(XN_TAB + 0x18) { return -1; }
+    var w: i64 = XN_TAB + 0x20 + k * 64;
+    var t: i64 = x_slot(slot);
+    var ctx: i64 = p_mem_read64(t + 8);
+    var dev: i64 = p_mem_read64(t + 16);
+    var bin: i64 = p_mem_read64(w + 40);
+    var bout: i64 = p_mem_read64(w + 48);
+    var dci_out: i64 = 2 * (bout & 0x0F);
+    var dci_in: i64 = 2 * (bin & 0x0F) + 1;
+    var old: i64 = p_mem_read64(XN_TAB + 0x208);
+    if x_control(slot, 0x00000900 | (p_mem_read64(w + 8) << 16), 0, 0, 0, 0) != CC_SUCCESS { return -1; }
+    if p_mem_read64(t + 96) == 0 {
+        var r2: i64 = x_page();
+        if r2 == 0 { return -1; }
+        p_mem_write64(t + 96, r2);
+    }
+    var ring2: i64 = p_mem_read64(t + 96);
+    var ring1: i64 = p_mem_read64(t + 32);
+    x_clear(ring2);
+    x_clear(ring1);
+    p_mem_write64(t + 104, 0);
+    p_mem_write64(t + 112, 1);
+    p_mem_write64(t + 80, 0);
+    p_mem_write64(t + 88, 1);
+    p_mem_write8(t + 120, dci_out);
+    p_mem_write8(t + 121, dci_in);
+    x_clear(ctx);
+    var i: i64 = 0;
+    while i < 32 {
+        p_mem_write8(ctx + 32 + i, p_mem_read8(dev + i));
+        i = i + 1;
+    }
+    var most: i64 = dci_out;
+    if dci_in > most { most = dci_in; }
+    var entries: i64 = p_mem_read32(ctx + 32);
+    p_mem_write32(ctx + 32, (entries & 0xF8FFFFFF) | ((most + 1) << 27));
+    // Endpoints given before are dropped and added again: their rings start anew
+    var drop: i64 = 0;
+    if old != 0 { drop = (1 << (old & 0xFF)) | (1 << ((old >> 8) & 0xFF)); }
+    p_mem_write32(ctx, drop);
+    p_mem_write32(ctx + 4, 1 | (1 << dci_out) | (1 << dci_in));
+    var out_ctx: i64 = ctx + 32 + 32 * dci_out;
+    var in_ctx: i64 = ctx + 32 + 32 * dci_in;
+    p_mem_write32(out_ctx + 4, (3 << 1) | (EP_BULK_OUT << 3) | (((bout >> 8) & 0x7FF) << 16));
+    p_mem_write32(out_ctx + 8, ring2 | 1);
+    p_mem_write32(out_ctx + 12, ring2 >> 32);
+    p_mem_write32(out_ctx + 16, 1024);
+    p_mem_write32(in_ctx + 4, (3 << 1) | (EP_BULK_IN << 3) | (((bin >> 8) & 0x7FF) << 16));
+    p_mem_write32(in_ctx + 8, ring1 | 1);
+    p_mem_write32(in_ctx + 12, ring1 >> 32);
+    p_mem_write32(in_ctx + 16, 1024);
+    if x_command(ctx, ctx >> 32, 0, CR_CONFIGURE, slot) != CC_SUCCESS { return -1; }
+    p_mem_write64(XN_TAB + 0x208, (dci_in << 8) | dci_out);
+    // The data interface's setting with the endpoints (ECM, NCM)
+    var mode: i64 = p_mem_read64(w);
+    if mode == 1 || mode == 2 {
+        if x_control(slot, 0x00000B01 | (p_mem_read64(w + 32) << 16), p_mem_read64(w + 24), 0, 0, 0) != CC_SUCCESS { return -1; }
+    }
+    p_mem_write64(t, 7);
+    p_mem_write64(t + 56, 0);
+    p_mem_write8(t + 4, 0);
+    p_mem_write64(XN_TAB + 0x200, k);
+    return 0;
+}
+
+// A device of no other role: is it a network adapter? 1 if so (its ways
+// listed, the preferred one set up)
+fn x_net_probe(slot: i64) -> i64 {
+    if p_mem_read64(XN_TAB) == 1 { return 0; }
+    if x_control(slot, 0x01000680, 0x00120000, x_data, 18, 1) != CC_SUCCESS { return 0; }
+    var vid: i64 = x_rd16(x_data + 8);
+    var pid: i64 = x_rd16(x_data + 10);
+    var ncfg: i64 = p_mem_read8(x_data + 17);
+    if ncfg < 1 { return 0; }
+    if ncfg > 4 { ncfg = 4; }
+    p_mem_write64(XN_TAB + 0x18, 0);
+    var ci: i64 = 0;
+    while ci < ncfg {
+        x_net_config(slot, ci, vid);
+        ci = ci + 1;
+    }
+    var n: i64 = p_mem_read64(XN_TAB + 0x18);
+    if n == 0 { return 0; }
+    p_mem_write64(XN_TAB, 1);
+    p_mem_write64(XN_TAB + 8, slot);
+    p_mem_write64(XN_TAB + 0x10, (vid << 16) | pid);
+    p_mem_write64(XN_TAB + 0x208, 0);
+    xhci_net_slot = slot;
+    var pick: i64 = xhci_net_pick();
+    if pick < 0 { return 1; }
+    xhci_net_use(pick);
+    return 1;
+}
+
+// The way to use: ECM, then NCM, then RNDIS (RNDIS first when asked);
+// never Realtek's vendor mode (not driven). -1: none
+pub fn xhci_net_pick() -> i64 {
+    var n: i64 = p_mem_read64(XN_TAB + 0x18);
+    var order: i64 = 0x0321;
+    if xhci_net_prefer == 3 { order = 0x0213; }
+    var o: i64 = 0;
+    while o < 3 {
+        var want: i64 = (order >> (o * 4)) & 0xF;
+        var k: i64 = 0;
+        while k < n {
+            if p_mem_read64(XN_TAB + 0x20 + k * 64) == want { return k; }
+            k = k + 1;
+        }
+        o = o + 1;
+    }
+    return -1;
+}
+
+// The completion code of the last transfer waited for (usbnet's report)
+pub fn xhci_last_code() -> i64 { return x_code; }
+
+// A control transfer for usbnet.fd: as x_control
+pub fn xhci_net_control(s0: i64, s1: i64, buf: i64, len: i64, from_device: i64) -> i64 {
+    if xhci_net_slot < 1 { return 0xFF; }
+    return x_control(xhci_net_slot, s0, s1, buf, len, from_device);
+}
+
+// A frame (or a block) sent on the bulk endpoint out, waited for: 0, or -1
+pub fn xhci_net_send(buf: i64, len: i64) -> i64 {
+    var slot: i64 = xhci_net_slot;
+    if slot < 1 { return -1; }
+    var t: i64 = x_slot(slot);
+    // (The role is the slot record's first byte: its fourth and fifth are
+    // other things, the fifth set while a transfer in is asked for)
+    if p_mem_read8(t) != 7 { xhci_net_err = 2000; return -1; }
+    var ring: i64 = p_mem_read64(t + 96);
+    x_ring_room(ring, t + 104, 1);
+    var at: i64 = p_mem_read64(t + 104) * 16;
+    var c: i64 = p_mem_read64(t + 112);
+    x_trb(ring + at, buf, buf >> 32, len, c | (1 << 5) | (TRB_NORMAL << 10));
+    p_mem_write64(t + 104, p_mem_read64(t + 104) + 1);
+    x_done = 0;
+    p_mem_write32(x_bell(slot), p_mem_read8(t + 120));
+    if x_wait(1, XHCI_WAIT_MS) == 0 { xhci_net_err = 1001; return -1; }
+    if x_code != CC_SUCCESS && x_code != CC_SHORT { xhci_net_err = x_code; return -1; }
+    xhci_net_err = 0;
+    return 0;
+}
+
+pub var xhci_net_err: i64 = 0;      // the last send's end: 0, a completion code, 1001 no end came
+
+// The bulk endpoint in asked for one transfer of at most `len` bytes into
+// `buf`, not waited for (xhci_net_took says when it came)
+pub fn xhci_net_arm(buf: i64, len: i64) -> void {
+    var slot: i64 = xhci_net_slot;
+    if slot < 1 { return; }
+    var t: i64 = x_slot(slot);
+    if p_mem_read8(t) != 7 { return; }
+    var ring: i64 = p_mem_read64(t + 32);
+    x_ring_room(ring, t + 80, 1);
+    var at: i64 = p_mem_read64(t + 80) * 16;
+    var c: i64 = p_mem_read64(t + 88);
+    x_trb(ring + at, buf, buf >> 32, len, c | (1 << 5) | (1 << 2) | (TRB_NORMAL << 10));
+    p_mem_write64(t + 80, p_mem_read64(t + 80) + 1);
+    p_mem_write64(t + 48, len);
+    p_mem_write64(t + 56, 0);
+    p_mem_write8(t + 4, 1);
+    p_mem_write32(x_bell(slot), p_mem_read8(t + 121));
+}
+
+// What the transfer asked for by xhci_net_arm brought: -1 not yet, -2 it
+// ended in an error, else its length
+pub fn xhci_net_took() -> i64 {
+    var slot: i64 = xhci_net_slot;
+    if slot < 1 { return -2; }
+    xhci_poll();
+    var t: i64 = x_slot(slot);
+    var r: i64 = p_mem_read64(t + 56);
+    if (r & 1) == 0 { return -1; }
+    p_mem_write64(t + 56, 0);
+    var code: i64 = (r >> 8) & 0xFF;
+    if code != CC_SUCCESS && code != CC_SHORT { return -2; }
+    return (r >> 16) & 0xFFFFFF;
 }
 
 // ─── One device ──────────────────────────────────────────────────────────
@@ -486,6 +838,16 @@ fn x_device(port: i64, route: i64, tier: i64) -> i64 {
     p_mem_write8(t, 0);
     p_mem_write8(t + 3, 0);
     p_mem_write8(t + 4, 0);
+    // [122] 1: a UAS disk; [123] the speed; [124..127] its UAS pipes
+    p_mem_write8(t + 122, 0);
+    p_mem_write8(t + 123, speed);
+    p_mem_write32(t + 124, 0);
+    // The endpoints a driver of its own opened on this slot before (a slot
+    // used again) are forgotten
+    if x_eps != 0 {
+        var ek: i64 = 0;
+        while ek < 8 { p_mem_write64(x_ep(slot, ek), 0); p_mem_write64(x_ep(slot, ek) + 56, 0); ek = ek + 1; }
+    }
     p_mem_write64(t + 48, 8);
     p_mem_write64(t + 56, 0);
 
@@ -548,6 +910,12 @@ fn x_device(port: i64, route: i64, tier: i64) -> i64 {
     var in_mps: i64 = 64;
     var out_mps: i64 = 64;
     var ring2: i64 = 0;
+    // A UAS disk (a mass-storage setting of protocol 0x62) is taken that
+    // way first; its bulk-only setting, if it has one, when that fails
+    var uas: i64 = 0;
+    if devclass != 9 {
+        if x_uas_setup(slot, total, cfg) == 1 { role = 3; uas = 1; }
+    }
     while at + 2 <= total && role == 0 {
         var dlen: i64 = p_mem_read8(x_data + at);
         var dtype: i64 = p_mem_read8(x_data + at + 1);
@@ -602,7 +970,7 @@ fn x_device(port: i64, route: i64, tier: i64) -> i64 {
             at = at + dlen;
         }
     }
-    if role != 0 {
+    if role != 0 && uas == 0 {
         // The configuration chosen, and a keyboard told to report in the
         // boot layout. (A request's first word: its type, its request and
         // its value, low bytes first)
@@ -612,7 +980,7 @@ fn x_device(port: i64, route: i64, tier: i64) -> i64 {
         if x_control(slot, 0x00000B21, iface, 0, 0, 0) != CC_SUCCESS { role = 0; }
     }
 
-    if role == 3 || role == 5 {
+    if (role == 3 || role == 5) && uas == 0 {
         // Bulk endpoints (mass storage: IN+OUT; printer: OUT)
         ring2 = x_page();
         p_mem_write64(t + 96, ring2);
@@ -636,7 +1004,7 @@ fn x_device(port: i64, route: i64, tier: i64) -> i64 {
         if x_command(ctx, ctx >> 32, 0, CR_CONFIGURE, slot) != CC_SUCCESS { role = 0; }
         else { p_mem_write64(t, 5); xhci_prn_slot = slot; }
     }
-    if role == 3 {
+    if role == 3 && uas == 0 {
         // How the controller tells endpoints apart: by a number that is
         // twice the endpoint's own, less one for an "out" one — the index
         // of its context, after the control endpoint's (1)
@@ -701,6 +1069,15 @@ fn x_device(port: i64, route: i64, tier: i64) -> i64 {
         else if role == 6 { p_mem_write64(t, 6); xhci_bt_slot = slot; }
     }
 
+    if role == 0 && devclass != 9 {
+        // A network adapter (usbnet.fd)
+        if x_net_probe(slot) == 1 { role = 7; }
+    }
+    if role == 0 && devclass != 9 {
+        // Left free, addressed, for a driver of its own module (usbhid.fd,
+        // uaudio.fd, userial.fd: xhci_claim)
+        p_mem_write64(t, XHCI_ROLE_FREE);
+    }
     if role == 0 && devclass == 9 {
         // A hub: configured, then each of its ports is looked at
         if x_control(slot, 0x00000900 | (cfg << 16), 0, 0, 0, 0) == CC_SUCCESS {
@@ -715,6 +1092,7 @@ fn x_device(port: i64, route: i64, tier: i64) -> i64 {
         if p_mem_read64(t + 48) > 0 && xhci_storages < 4 {
             p_mem_write64(x_tab + 2048 + xhci_storages * 8, slot);
             xhci_storages = xhci_storages + 1;
+            if uas == 1 { xhci_uas = xhci_uas + 1; }
         } else {
             role = 0;
         }
@@ -725,6 +1103,7 @@ fn x_device(port: i64, route: i64, tier: i64) -> i64 {
         p_mem_write64(t + 48, ep_mps);
         x_arm(slot);
     }
+    x_seen(slot, role);
     return role;
 }
 
@@ -860,6 +1239,8 @@ fn x_stor_bulk(slot: i64, which: i64, buf: i64, len: i64) -> i64 {
 // `len` bytes of data at `data` (from the stick, or to it). Returns 0, or
 // -1 if the stick says it did not go (its sense of why is not asked).
 fn x_scsi(slot: i64, cdb: i64, cmd_len: i64, data: i64, len: i64, from_device: i64) -> i64 {
+    // A UAS disk is spoken to otherwise
+    if p_mem_read8(x_slot(slot) + 122) == 1 { return x_uas_scsi(slot, cdb, cmd_len, data, len, from_device); }
     // The command block: its mark, a number to tell its answer by, how much
     // data, which way, to which unit, the command's length, the command
     // itself to 16 bytes
@@ -1007,6 +1388,16 @@ pub fn xhci_init() -> i64 {
     xhci_prn_slot = 0;
     xhci_bt_slot = 0;
     xhci_hubs = 0;
+    xhci_net_slot = 0;
+    xhci_seen_n = 0;
+    xhci_uas = 0;
+    xhci_uas_why = 0;
+    xhci_uas_streams = 0;
+    var zi: i64 = 0;
+    while zi < 0x210 {
+        p_mem_write64(XN_TAB + zi, 0);
+        zi = zi + 8;
+    }
     var found: i64 = -1;
     var bus: i64 = 0;
     while bus < 256 && found < 0 {
@@ -1041,6 +1432,7 @@ pub fn xhci_init() -> i64 {
     // Memory space and bus mastering on
     var command: i64 = pci_config_read(b, d, f, 0x04);
     pci_config_write(b, d, f, 0x04, command | 0x6);
+    x_intel_route(b, d, f);
 
     // What the controller has
     x_caplen = p_mem_read8(x_base + XHCI_CAPLEN);
@@ -1105,7 +1497,8 @@ pub fn xhci_init() -> i64 {
     x_data = x_page();
     x_tab = x_page();
     x_bot = x_page();
-    if dcbaa == 0 || x_cmd == 0 || x_evt == 0 || x_erst == 0 || x_data == 0 || x_tab == 0 || x_bot == 0 { x_why = 4; return -1; }
+    x_eps = x_page();
+    if x_eps == 0 || dcbaa == 0 || x_cmd == 0 || x_evt == 0 || x_erst == 0 || x_data == 0 || x_tab == 0 || x_bot == 0 { x_why = 4; return -1; }
     x_dcbaa = dcbaa;
     // Each slot: the context written for the controller, the one it writes
     // for the device (that is what the device context array points to),
@@ -1208,6 +1601,33 @@ pub fn xhci_init() -> i64 {
 }
 
 var x_port_conn: i64 = 0;
+pub var xhci_routed: i64 = 0;       // Intel's ports moved from the EHCI controller (their mask)
+
+// Intel's chipsets of 2012 to 2015 (7, 8 and 9 series: Panther Point, Lynx
+// Point, Wildcat Point) have an EHCI controller beside the xHCI one, and
+// their USB 2 ports start as the EHCI's. Linux moves them to the xHCI
+// (usb_enable_intel_xhci_ports): the SuperSpeed ports' switch (0xD8, from
+// the mask the firmware allows at 0xDC) and the USB 2 ports' routing
+// (0xD0, from the mask at 0xD4). Written from Linux's driver; not run on
+// such a chipset (the emulator's controller is not Intel's)
+fn x_intel_route(b: i64, d: i64, f: i64) -> void {
+    if pci_get_vendor(b, d, f) != 0x8086 { return; }
+    var dev: i64 = pci_get_device(b, d, f);
+    if dev != 0x1E31 && dev != 0x8C31 && dev != 0x9C31 && dev != 0x9CB1 && dev != 0x8CB1 { return; }
+    var ss: i64 = pci_config_read(b, d, f, 0xDC) & 0xF;
+    pci_config_write(b, d, f, 0xD8, ss);
+    var hs: i64 = pci_config_read(b, d, f, 0xD4) & 0x7FFF;
+    pci_config_write(b, d, f, 0xD0, hs);
+    xhci_routed = hs;
+}
+
+// The ports looked at until nothing changes (at most 8 changes): devices
+// plugged in since the start addressed, those left free for a class driver
+// to look at (usbhid.fd, uaudio.fd, userial.fd call this before they look)
+pub fn xhci_hotplug_all() -> void {
+    var n: i64 = 0;
+    while n < 8 && xhci_hotplug() != 0 { n = n + 1; }
+}
 
 // Poll root ports for newly attached or removed USB sticks.
 // Returns 100+unit on attach, -(100+unit) on detach, or 0 for no change.
@@ -1306,6 +1726,546 @@ pub fn usb_bt_poll_event(out: i64, max: i64) -> i64 {
     var i: i64 = 0;
     while i < tot { p_mem_write8(out + i, p_mem_read8(r + i)); i = i + 1; }
     return tot;
+}
+
+// ─── Devices that other modules drive ────────────────────────────────────
+//
+// A device that no role above took is kept addressed and left "free" (its
+// slot's role XHCI_ROLE_FREE): a class driver of its own module takes it
+// (xhci_claim: usbhid.fd a HID device, uaudio.fd a sound device, userial.fd
+// a serial adapter), reads its descriptors, sets its configuration and the
+// endpoints it needs (xhci_ep_open), and moves data on them: bulk and
+// interrupt transfers (xhci_xfer, xhci_xfer_done, xhci_xfer_wait) and
+// isochronous ones (xhci_iso, xhci_iso_done). Since December 20, 2026.
+//
+// Each slot has room for 8 such endpoints, 64 bytes each, in a page of
+// their own (x_eps): [0] the ring (0: none), [8] its next free entry,
+// [16] the cycle of its lap, [24] its DCI | its kind << 8 | its stream
+// array's use << 16, [32] the last end: 1 | code << 8 | length << 16,
+// [40] the length asked, [48] isochronous: how many transfers ended,
+// [56] the stream context array (UAS on SuperSpeed), or 0
+pub const XHCI_ROLE_FREE: i64 = 8;
+pub const XHCI_ROLE_HID: i64 = 9;
+pub const XHCI_ROLE_AUDIO: i64 = 10;
+pub const XHCI_ROLE_SERIAL: i64 = 11;
+var x_eps: i64 = 0;
+
+fn x_ep(slot: i64, k: i64) -> i64 { return x_eps + (slot - 1) * 512 + k * 64; }
+
+// The endpoint of `slot` with this DCI: its record, or 0
+fn x_ep_of(slot: i64, dci: i64) -> i64 {
+    if x_eps == 0 || slot < 1 || slot > XHCI_MAX_SLOTS { return 0; }
+    var k: i64 = 0;
+    while k < 8 {
+        var e: i64 = x_ep(slot, k);
+        if p_mem_read64(e) != 0 && (p_mem_read64(e + 24) & 0xFF) == dci { return e; }
+        k = k + 1;
+    }
+    return 0;
+}
+
+// A transfer's end on one of these endpoints, kept (from xhci_poll): 1 when
+// it was one, else 0 (the event is someone else's)
+fn x_ep_event(slot: i64, dci: i64, code: i64, rest: i64) -> i64 {
+    var e: i64 = x_ep_of(slot, dci);
+    if e == 0 { return 0; }
+    if code == CC_RING_UNDERRUN || code == CC_RING_OVERRUN { return 1; }
+    var kind: i64 = (p_mem_read64(e + 24) >> 8) & 0xFF;
+    if kind == 1 || kind == 5 {
+        p_mem_write64(e + 48, p_mem_read64(e + 48) + 1);
+        return 1;
+    }
+    var asked: i64 = p_mem_read64(e + 40);
+    var got: i64 = asked - rest;
+    if got < 0 { got = 0; }
+    p_mem_write64(e + 32, 1 | (code << 8) | (got << 16));
+    return 1;
+}
+
+// The role of a slot (its record's first byte), 0 for none
+pub fn xhci_slot_role(slot: i64) -> i64 {
+    if xhci_ready == 0 || slot < 1 || slot > XHCI_MAX_SLOTS { return 0; }
+    return p_mem_read8(x_slot(slot));
+}
+
+// The slot's speed as the port said it: 1 full, 2 low, 3 high, 4 super
+pub fn xhci_slot_speed(slot: i64) -> i64 {
+    if slot < 1 || slot > XHCI_MAX_SLOTS { return 0; }
+    return p_mem_read8(x_slot(slot) + 123);
+}
+
+// A free device taken by a driver for `role`: 0, or -1 (not free)
+pub fn xhci_claim(slot: i64, role: i64) -> i64 {
+    if xhci_slot_role(slot) != XHCI_ROLE_FREE { return -1; }
+    p_mem_write64(x_slot(slot), role);
+    var i: i64 = 0;
+    while i < xhci_seen_n {
+        var w1: i64 = p_mem_read64(XHCI_SEEN + i * 16 + 8);
+        if ((w1 >> 8) & 0xFF) == slot { p_mem_write64(XHCI_SEEN + i * 16 + 8, (role & 0xFF) | (slot << 8)); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// A control transfer to a device a driver took, through the controller's
+// own buffer (so that `buf` may be anywhere): at most 4096 bytes. The
+// completion code, or 0xFF
+pub fn xhci_control_to(slot: i64, s0: i64, s1: i64, buf: i64, len: i64, from_device: i64) -> i64 {
+    if xhci_ready == 0 || slot < 1 || slot > XHCI_MAX_SLOTS { return 0xFF; }
+    if len < 0 || len > 4096 { return 0xFF; }
+    var i: i64 = 0;
+    if from_device == 0 {
+        while i < len { p_mem_write8(x_data + i, p_mem_read8(buf + i)); i = i + 1; }
+    }
+    var code: i64 = x_control(slot, s0, s1, x_data, len, from_device);
+    if from_device == 1 && (code == CC_SUCCESS || code == CC_SHORT) {
+        i = 0;
+        while i < len { p_mem_write8(buf + i, p_mem_read8(x_data + i)); i = i + 1; }
+    }
+    return code;
+}
+
+// The whole configuration `ci` copied into `buf` (at most `max` bytes): its
+// length, or -1
+pub fn xhci_config_read(slot: i64, ci: i64, buf: i64, max: i64) -> i64 {
+    if xhci_control_to(slot, 0x02000680 | (ci << 16), 0x00090000, buf, 9, 1) != CC_SUCCESS { return -1; }
+    var total: i64 = p_mem_read8(buf + 2) | (p_mem_read8(buf + 3) << 8);
+    if total < 9 || total > max || total > 4096 { return -1; }
+    if xhci_control_to(slot, 0x02000680 | (ci << 16), total << 16, buf, total, 1) != CC_SUCCESS { return -1; }
+    return total;
+}
+
+// The interval of an endpoint's context, from its descriptor's bInterval and
+// the device's speed (xHCI 6.2.3.6): a power of two, in 125 µs
+fn x_interval(slot: i64, kind: i64, raw: i64) -> i64 {
+    var speed: i64 = xhci_slot_speed(slot);
+    var iv: i64 = 0;
+    var iso: i64 = 0;
+    if kind == 1 || kind == 5 { iso = 1; }
+    if speed >= 3 {
+        iv = raw - 1;
+    } else if iso == 1 {
+        iv = raw - 1 + 3;
+    } else {
+        // Frames of 1 ms, as eighths: the highest power of two not above
+        var t: i64 = raw * 8;
+        iv = 0;
+        while (1 << (iv + 1)) <= t { iv = iv + 1; }
+        if iv < 3 { iv = 3; }
+    }
+    if iv < 0 { iv = 0; }
+    if iv > 15 { iv = 15; }
+    return iv;
+}
+
+// An endpoint of a device a driver took, given to the controller: `addr` as
+// its descriptor says it (bit 7: in), `attrs` its kind (1 isochronous, 2
+// bulk, 3 interrupt), its packet size and its bInterval; `streams` the
+// stream array's size to use (0: none; UAS on SuperSpeed). Its number
+// among the slot's endpoints, or -1
+fn x_ep_add(slot: i64, addr: i64, attrs: i64, mps: i64, raw_iv: i64, streams: i64) -> i64 {
+    if x_eps == 0 || slot < 1 || slot > XHCI_MAX_SLOTS { return -1; }
+    var t: i64 = x_slot(slot);
+    var ctx: i64 = p_mem_read64(t + 8);
+    var dev: i64 = p_mem_read64(t + 16);
+    var xfer: i64 = attrs & 3;
+    var dci: i64 = 2 * (addr & 0x0F);
+    var kind: i64 = xfer;                    // out: 1 isochronous, 2 bulk, 3 interrupt
+    if (addr & 0x80) != 0 {
+        dci = dci + 1;
+        kind = xfer + 4;                     // in: 5, 6, 7
+    }
+    if xfer == 0 { return -1; }
+    // Its record: the one with this DCI already, else a free one
+    var e: i64 = x_ep_of(slot, dci);
+    if e == 0 {
+        var k: i64 = 0;
+        while k < 8 && e == 0 {
+            if p_mem_read64(x_ep(slot, k)) == 0 { e = x_ep(slot, k); }
+            k = k + 1;
+        }
+    }
+    if e == 0 { return -1; }
+    var ring: i64 = p_mem_read64(e);
+    var again: i64 = 0;
+    if ring != 0 { again = 1; }
+    if ring == 0 { ring = x_page(); }
+    if ring == 0 { return -1; }
+    x_clear(ring);
+    p_mem_write64(e, ring);
+    p_mem_write64(e + 8, 0);
+    p_mem_write64(e + 16, 1);
+    p_mem_write64(e + 32, 0);
+    p_mem_write64(e + 48, 0);
+    var sarr: i64 = 0;
+    if streams > 0 {
+        sarr = p_mem_read64(e + 56);
+        if sarr == 0 { sarr = x_page(); }
+        if sarr == 0 { return -1; }
+        x_clear(sarr);
+        // Stream 1 only (entry 0 is reserved): its ring, a primary one
+        p_mem_write64(sarr + 16, ring | 2 | 1);
+        p_mem_write64(e + 56, sarr);
+    }
+    p_mem_write64(e + 24, dci | (kind << 8) | (streams << 16));
+    // The input context: the device's slot context, as many contexts as the
+    // highest DCI of the slot asks, this one added
+    x_clear(ctx);
+    var i: i64 = 0;
+    while i < 32 {
+        p_mem_write8(ctx + 32 + i, p_mem_read8(dev + i));
+        i = i + 1;
+    }
+    var entries: i64 = p_mem_read32(ctx + 32);
+    var most: i64 = (entries >> 27) & 0x1F;
+    if dci > most { most = dci; }
+    p_mem_write32(ctx + 32, (entries & 0x07FFFFFF) | (most << 27));
+    // (An endpoint given before is dropped and added again: its ring starts anew)
+    if again == 1 { p_mem_write32(ctx, 1 << dci); }
+    p_mem_write32(ctx + 4, 1 | (1 << dci));
+    var ep: i64 = ctx + 32 + 32 * dci;
+    var iv: i64 = 0;
+    if xfer == 1 || xfer == 3 { iv = x_interval(slot, kind, raw_iv); }
+    var w0: i64 = iv << 16;
+    if streams > 0 { w0 = w0 | (1 << 10) | (1 << 15); }
+    p_mem_write32(ep, w0);
+    var cerr: i64 = 3;
+    if xfer == 1 { cerr = 0; }
+    p_mem_write32(ep + 4, (cerr << 1) | (kind << 3) | ((mps & 0x7FF) << 16));
+    if streams > 0 {
+        p_mem_write32(ep + 8, sarr);
+        p_mem_write32(ep + 12, sarr >> 32);
+    } else {
+        p_mem_write32(ep + 8, ring | 1);
+        p_mem_write32(ep + 12, ring >> 32);
+    }
+    var avg: i64 = 1024;
+    if xfer == 1 || xfer == 3 { avg = mps & 0x7FF; }
+    var esit: i64 = 0;
+    if xfer == 1 || xfer == 3 { esit = mps & 0x7FF; }
+    p_mem_write32(ep + 16, avg | (esit << 16));
+    if x_command(ctx, ctx >> 32, 0, CR_CONFIGURE, slot) != CC_SUCCESS {
+        p_mem_write64(e, 0);
+        return -1;
+    }
+    return (e - x_ep(slot, 0)) / 64;
+}
+
+// The state of endpoint `k` as the controller keeps it (its context in the
+// device's output context: 0 disabled, 1 running, 2 halted, 3 stopped,
+// 4 error), | its DCI << 8, | the interval << 16; -1 for none
+pub fn xhci_ep_state(slot: i64, k: i64) -> i64 {
+    if x_eps == 0 || slot < 1 || slot > XHCI_MAX_SLOTS || k < 0 || k > 7 { return -1; }
+    var e: i64 = x_ep(slot, k);
+    if p_mem_read64(e) == 0 { return -1; }
+    var dci: i64 = p_mem_read64(e + 24) & 0xFF;
+    var dev: i64 = p_mem_read64(x_slot(slot) + 16);
+    var w0: i64 = p_mem_read32(dev + 32 * dci) & 0xFFFFFFFF;
+    return (w0 & 7) | (dci << 8) | (((w0 >> 16) & 0xFF) << 16);
+}
+
+pub fn xhci_ep_open(slot: i64, addr: i64, attrs: i64, mps: i64, raw_iv: i64) -> i64 {
+    return x_ep_add(slot, addr, attrs, mps, raw_iv, 0);
+}
+
+// Ring the endpoint's doorbell (its DCI, and its stream when it has them)
+fn x_ep_bell(slot: i64, e: i64) -> void {
+    var w: i64 = p_mem_read64(e + 24);
+    var target: i64 = w & 0xFF;
+    if ((w >> 16) & 0xFF) != 0 { target = target | (1 << 16); }
+    p_mem_write32(x_bell(slot), target);
+}
+
+// One bulk or interrupt transfer asked for on endpoint `k`: `len` bytes at
+// `buf` (in the first 4 GB or not: its whole address goes in; one run of
+// memory, not across 64 KB). Not waited for. 0, or -1
+pub fn xhci_xfer(slot: i64, k: i64, buf: i64, len: i64) -> i64 {
+    if x_eps == 0 || slot < 1 || slot > XHCI_MAX_SLOTS || k < 0 || k > 7 { return -1; }
+    var e: i64 = x_ep(slot, k);
+    var ring: i64 = p_mem_read64(e);
+    if ring == 0 { return -1; }
+    x_ring_room(ring, e + 8, 1);
+    var at: i64 = p_mem_read64(e + 8) * 16;
+    var c: i64 = p_mem_read64(e + 16);
+    p_mem_write64(e + 32, 0);
+    p_mem_write64(e + 40, len);
+    // Interrupt on completion, and on a short packet (ISP): the end comes
+    // with what did not come
+    x_trb(ring + at, buf, buf >> 32, len, c | (1 << 5) | (1 << 2) | (TRB_NORMAL << 10));
+    p_mem_write64(e + 8, p_mem_read64(e + 8) + 1);
+    x_ep_bell(slot, e);
+    return 0;
+}
+
+// What the transfer asked for on endpoint `k` brought: -1 not yet, -2 it
+// ended in an error (xhci_last_code says which), else its length
+pub fn xhci_xfer_done(slot: i64, k: i64) -> i64 {
+    if x_eps == 0 || slot < 1 || slot > XHCI_MAX_SLOTS || k < 0 || k > 7 { return -2; }
+    xhci_poll();
+    var e: i64 = x_ep(slot, k);
+    var r: i64 = p_mem_read64(e + 32);
+    if (r & 1) == 0 { return -1; }
+    p_mem_write64(e + 32, 0);
+    var code: i64 = (r >> 8) & 0xFF;
+    if code != CC_SUCCESS && code != CC_SHORT { x_code = code; return -2; }
+    return (r >> 16) & 0xFFFFFF;
+}
+
+// A transfer asked for and waited for, at most `ms`: its length, -1 when
+// the time ran out, -2 when it ended in an error
+pub fn xhci_xfer_wait(slot: i64, k: i64, buf: i64, len: i64, ms: i64) -> i64 {
+    if xhci_xfer(slot, k, buf, len) != 0 { return -2; }
+    var dl: i64 = wait_begin(ms);
+    var quick: i64 = 0;
+    while wait_past(dl) == 0 {
+        var r: i64 = xhci_xfer_done(slot, k);
+        if r != -1 { return r; }
+        if quick < XHCI_QUICK { wait_pause(); quick = quick + 1; }
+        else if wait_interrupts_on() == 1 { p_hlt(); }
+        else { wait_pause(); }
+    }
+    return -1;
+}
+
+// The entries still free on endpoint `k`'s ring (an isochronous stream keeps
+// at most this many transfers asked for)
+pub fn xhci_iso_room(slot: i64, k: i64) -> i64 {
+    if x_eps == 0 || slot < 1 || slot > XHCI_MAX_SLOTS || k < 0 || k > 7 { return 0; }
+    return XHCI_RING_ENTRIES - 8;
+}
+
+// One isochronous transfer (a service interval's packet) asked for on
+// endpoint `k`: `len` bytes at `buf`, "as soon as possible" after the one
+// before (SIA). A buffer across a 64 KB line goes as two entries, chained.
+// 0, or -1
+pub fn xhci_iso(slot: i64, k: i64, buf: i64, len: i64) -> i64 {
+    if x_eps == 0 || slot < 1 || slot > XHCI_MAX_SLOTS || k < 0 || k > 7 { return -1; }
+    var e: i64 = x_ep(slot, k);
+    var ring: i64 = p_mem_read64(e);
+    if ring == 0 || len < 1 { return -1; }
+    var first: i64 = len;
+    var line: i64 = ((buf >> 16) + 1) << 16;
+    if buf + len > line { first = line - buf; }
+    var count: i64 = 1;
+    if first < len { count = 2; }
+    x_ring_room(ring, e + 8, count);
+    var at: i64 = p_mem_read64(e + 8) * 16;
+    var c: i64 = p_mem_read64(e + 16);
+    // Isoch TRB (5): the TD's first, "start as soon as possible" (bit 31),
+    // interrupt on completion on its last entry, ISP
+    if count == 1 {
+        x_trb(ring + at, buf, buf >> 32, len, c | (1 << 31) | (1 << 5) | (1 << 2) | (5 << 10));
+    } else {
+        x_trb(ring + at, buf, buf >> 32, first | (1 << 17), c | (1 << 31) | (1 << 4) | (5 << 10));
+        var b2: i64 = buf + first;
+        x_trb(ring + at + 16, b2, b2 >> 32, len - first, c | (1 << 5) | (1 << 2) | (TRB_NORMAL << 10));
+    }
+    p_mem_write64(e + 8, p_mem_read64(e + 8) + count);
+    x_ep_bell(slot, e);
+    return 0;
+}
+
+// How many isochronous transfers on endpoint `k` ended since the last ask
+pub fn xhci_iso_done(slot: i64, k: i64) -> i64 {
+    if x_eps == 0 || slot < 1 || slot > XHCI_MAX_SLOTS || k < 0 || k > 7 { return 0; }
+    xhci_poll();
+    var e: i64 = x_ep(slot, k);
+    var n: i64 = p_mem_read64(e + 48);
+    p_mem_write64(e + 48, 0);
+    return n;
+}
+
+// The slots left free (for a driver looking for its devices): the next one
+// after `from` (0 to begin), or 0 when there is none
+pub fn xhci_next_free(from: i64) -> i64 {
+    if xhci_ready == 0 { return 0; }
+    var s: i64 = from + 1;
+    while s <= XHCI_MAX_SLOTS {
+        if p_mem_read8(x_slot(s)) == XHCI_ROLE_FREE { return s; }
+        s = s + 1;
+    }
+    return 0;
+}
+
+// ─── UAS: USB Attached SCSI ──────────────────────────────────────────────
+//
+// A disk enclosure of 2012 on that speaks UAS has a mass-storage interface
+// of protocol 0x62 (often as the second setting of one whose first speaks
+// bulk-only) with four bulk endpoints, each said by a "pipe usage"
+// descriptor after it: the command pipe (out), the status pipe (in), the
+// data in and the data out. A command is a 32-byte information unit (IU)
+// on the command pipe with a tag; on SuperSpeed the status and the data go
+// on the stream of that number (the controller's streams: a stream array
+// per endpoint, one stream used here), on high speed the device first
+// sends a READ READY or WRITE READY IU on the status pipe, then the data
+// moves, then a SENSE IU says how it went. One command at a time, tag 1.
+// The SCSI commands are the same as for a stick (x_scsi takes either way).
+
+const UAS_CMD: i64 = 1;
+const UAS_STATUS: i64 = 2;
+const UAS_DIN: i64 = 3;
+const UAS_DOUT: i64 = 4;
+pub var xhci_uas: i64 = 0;          // disks spoken to by UAS
+pub var xhci_uas_why: i64 = 0;      // where the last one was given up (0: not)
+pub var xhci_uas_streams: i64 = 0;  // of them, those on SuperSpeed with streams
+
+// The slot's UAS endpoints (their numbers among the slot's endpoints) are
+// kept in the slot's record: [124] command, [125] status, [126] data in,
+// [127] data out; [122] 1 for a UAS disk; [123] the speed
+
+// The configuration in x_data (`total` bytes) looked through for a UAS
+// interface: its endpoints given to the controller, its setting chosen.
+// 1, or 0 when there is none (or it could not be set up)
+fn x_uas_setup(slot: i64, total: i64, cfg: i64) -> i64 {
+    var t: i64 = x_slot(slot);
+    var at: i64 = 0;
+    var in_uas: i64 = 0;
+    var iface: i64 = -1;
+    var alt: i64 = 0;
+    var last_addr: i64 = 0;
+    var last_mps: i64 = 0;
+    var last_streams: i64 = 0;
+    // [0..3]: each pipe's endpoint address | packet size << 8 | streams << 24
+    var pipes: i64 = x_bot + 1024;
+    var i: i64 = 0;
+    while i < 64 { p_mem_write8(pipes + i, 0); i = i + 1; }
+    while at + 2 <= total {
+        var dlen: i64 = p_mem_read8(x_data + at);
+        var dtype: i64 = p_mem_read8(x_data + at + 1);
+        if dlen < 2 { at = total; } else {
+            if dtype == 4 && at + 9 <= total {
+                in_uas = 0;
+                if p_mem_read8(x_data + at + 5) == 8 && p_mem_read8(x_data + at + 7) == 0x62 && iface < 0 {
+                    in_uas = 1;
+                    iface = p_mem_read8(x_data + at + 2);
+                    alt = p_mem_read8(x_data + at + 3);
+                }
+            }
+            if in_uas == 1 && dtype == 5 && at + 7 <= total {
+                last_addr = p_mem_read8(x_data + at + 2);
+                last_mps = p_mem_read8(x_data + at + 4) | (p_mem_read8(x_data + at + 5) << 8);
+                last_streams = 0;
+            }
+            // The SuperSpeed companion: how many streams (a power of two)
+            if in_uas == 1 && dtype == 0x30 && at + 4 <= total {
+                last_streams = p_mem_read8(x_data + at + 3) & 0x1F;
+            }
+            // The pipe usage descriptor: which pipe the endpoint before it is
+            if in_uas == 1 && dtype == 0x24 && at + 3 <= total && last_addr != 0 {
+                var pid: i64 = p_mem_read8(x_data + at + 2);
+                if pid >= 1 && pid <= 4 {
+                    p_mem_write64(pipes + (pid - 1) * 8, last_addr | ((last_mps & 0xFFFF) << 8) | (last_streams << 24));
+                }
+            }
+            at = at + dlen;
+        }
+    }
+    if iface < 0 { return 0; }
+    var k: i64 = 0;
+    while k < 4 {
+        if p_mem_read64(pipes + k * 8) == 0 { xhci_uas_why = 1; return 0; }
+        k = k + 1;
+    }
+    // Streams only on SuperSpeed, and only if the controller has them
+    var speed: i64 = p_mem_read8(t + 123);
+    var use_streams: i64 = 0;
+    if speed >= 4 {
+        if ((p_mem_read32(x_base + 0x10) >> 12) & 0xF) == 0 { xhci_uas_why = 2; return 0; }
+        use_streams = 1;
+    }
+    if x_control(slot, 0x00000900 | (cfg << 16), 0, 0, 0, 0) != CC_SUCCESS { xhci_uas_why = 3; return 0; }
+    if alt != 0 {
+        if x_control(slot, 0x00000B01 | (alt << 16), iface, 0, 0, 0) != CC_SUCCESS { xhci_uas_why = 4; return 0; }
+    }
+    k = 0;
+    while k < 4 {
+        var w: i64 = p_mem_read64(pipes + k * 8);
+        var st: i64 = 0;
+        if use_streams == 1 && k != 0 { st = 1; }
+        var n: i64 = x_ep_add(slot, w & 0xFF, 2, (w >> 8) & 0xFFFF, 0, st);
+        if n < 0 { xhci_uas_why = 5; return 0; }
+        p_mem_write8(t + 124 + k, n);
+        k = k + 1;
+    }
+    p_mem_write8(t + 122, 1);
+    if use_streams == 1 { xhci_uas_streams = xhci_uas_streams + 1; }
+    return 1;
+}
+
+// One transfer on UAS pipe `p` (0 command .. 3 data out), asked for, not waited
+fn x_uas_go(slot: i64, p: i64, buf: i64, len: i64) -> i64 {
+    return xhci_xfer(slot, p_mem_read8(x_slot(slot) + 124 + p), buf, len);
+}
+
+// Its end waited for: its length, or -1
+fn x_uas_end(slot: i64, p: i64) -> i64 {
+    var k: i64 = p_mem_read8(x_slot(slot) + 124 + p);
+    var dl: i64 = wait_begin(XHCI_WAIT_MS);
+    var quick: i64 = 0;
+    while wait_past(dl) == 0 {
+        var r: i64 = xhci_xfer_done(slot, k);
+        if r >= 0 { return r; }
+        if r == -2 { return -1; }
+        if quick < XHCI_QUICK { wait_pause(); quick = quick + 1; }
+        else if wait_interrupts_on() == 1 { p_hlt(); }
+        else { wait_pause(); }
+    }
+    return -1;
+}
+
+// A SCSI command to a UAS disk, as x_scsi: 0, or -1
+fn x_uas_scsi(slot: i64, cdb: i64, cmd_len: i64, data: i64, len: i64, from_device: i64) -> i64 {
+    var t: i64 = x_slot(slot);
+    var iu: i64 = x_bot + 256;
+    var st: i64 = x_bot + 512;
+    var i: i64 = 0;
+    while i < 32 { p_mem_write8(iu + i, 0); i = i + 1; }
+    i = 0;
+    while i < 96 { p_mem_write8(st + i, 0); i = i + 1; }
+    // The command IU: its kind (1), the tag (1, big-endian), simple task,
+    // no more CDB than 16 bytes, LUN 0, the CDB
+    p_mem_write8(iu, 1);
+    p_mem_write8(iu + 3, 1);
+    i = 0;
+    while i < cmd_len && i < 16 {
+        p_mem_write8(iu + 16 + i, p_mem_read8(cdb + i));
+        i = i + 1;
+    }
+    var dpipe: i64 = 3;
+    if from_device == 1 { dpipe = 2; }
+    var streams: i64 = (p_mem_read64(x_ep(slot, p_mem_read8(t + 125)) + 24) >> 16) & 0xFF;
+    if streams != 0 {
+        // SuperSpeed: the status and the data asked for first, on the
+        // stream of the tag; then the command
+        if x_uas_go(slot, 1, st, 96) != 0 { return -1; }
+        if len > 0 { if x_uas_go(slot, dpipe, data, len) != 0 { return -1; } }
+        if x_uas_go(slot, 0, iu, 32) != 0 { return -1; }
+        if x_uas_end(slot, 0) < 0 { return -1; }
+        if len > 0 { if x_uas_end(slot, dpipe) < 0 { return -1; } }
+        if x_uas_end(slot, 1) < 0 { return -1; }
+    } else {
+        // High speed: the command, then the status pipe says READY (or
+        // the end at once, for a command without data)
+        if x_uas_go(slot, 0, iu, 32) != 0 { return -1; }
+        if x_uas_end(slot, 0) < 0 { return -1; }
+        if x_uas_go(slot, 1, st, 96) != 0 { return -1; }
+        if x_uas_end(slot, 1) < 0 { return -1; }
+        var kind: i64 = p_mem_read8(st);
+        if kind == 6 || kind == 7 {
+            if len > 0 {
+                if x_uas_go(slot, dpipe, data, len) != 0 { return -1; }
+                if x_uas_end(slot, dpipe) < 0 { return -1; }
+            }
+            p_mem_write8(st, 0);
+            if x_uas_go(slot, 1, st, 96) != 0 { return -1; }
+            if x_uas_end(slot, 1) < 0 { return -1; }
+        }
+    }
+    // The SENSE IU: its kind (3), the tag, the status (byte 6: 0 good)
+    if p_mem_read8(st) != 3 { return -1; }
+    if p_mem_read8(st + 3) != 1 { return -1; }
+    if p_mem_read8(st + 6) != 0 { return -1; }
+    return 0;
 }
 
 // ─── Reports ─────────────────────────────────────────────────────────────
@@ -1412,6 +2372,21 @@ pub fn cmd_xhci() -> void {
     }
     if said == 0 { con_puts(" nothing this driver knows"); }
     con_putc(10);
+    if xhci_uas > 0 {
+        con_puts("  of the disks, ");
+        print_dec(xhci_uas);
+        con_puts(" spoken to by UAS (USB Attached SCSI): ");
+        print_dec(xhci_uas_streams);
+        con_puts(" on SuperSpeed with streams, ");
+        print_dec(xhci_uas - xhci_uas_streams);
+        con_puts(" at high speed without\n");
+    }
+    if xhci_uas_why != 0 { con_puts("  a UAS disk was given up at step "); print_dec(xhci_uas_why); con_puts(" (1 a pipe missing, 2 no streams on the controller, 3 its configuration, 4 its setting, 5 an endpoint)\n"); }
+    var fs: i64 = 0;
+    var fc: i64 = 0;
+    while xhci_next_free(fs) != 0 { fs = xhci_next_free(fs); fc = fc + 1; }
+    if fc > 0 { print_dec(fc); con_puts(" device(s) brought up and left to no driver (buses says what they are)\n"); }
+    if xhci_routed != 0 { con_puts("  Intel's USB 2 ports moved here from the EHCI controller: mask "); print_hex(xhci_routed); con_putc(10); }
     if x_irq == 1 {
         con_puts("  by interrupt: the controller's own (a message, or its line) end the waits; ");
         print_dec(xhci_irqs);

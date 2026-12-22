@@ -1,0 +1,797 @@
+// engine/parsebase.fd — the parser's state (the engine's Phase 1, step 2;
+// December 18, 2026). With engine/parse.fd (the parser: statements,
+// expressions, functions and classes, modules) and engine/parsescope.fd
+// (what a scope declares).
+//
+// The parser has the lexer by the hand: it reads a token when it wants one
+// and has one read again when a slash must be a pattern or a brace the tail
+// of a template (engine/lex.fd). An error stops the parse: the first is
+// kept (err, err_pos).
+//
+// The grammar has parameters ([Yield], [Await], [Return], [In] ...): they
+// are bits of `ctx` here. What the grammar says of names (a name declared
+// twice, a label not defined, a private name not declared) needs the names
+// seen so far: the parser keeps scopes, labels and classes for that, in
+// stacks of records (Recs).
+//
+// Nothing of the core is used: the file builds in a bare image.
+
+module parsebase;
+
+use mem;
+use lexbase;
+use lex;
+use names;
+use ast;
+
+// ---- the parameters of the grammar: bits of ctx ----
+
+pub const CF_MODULE: i64 = 1;          // module code
+pub const CF_STRICT: i64 = 2;          // strict code (a module, a class body, a directive)
+pub const CF_YIELD: i64 = 4;           // the body of a generator: yield is a keyword
+pub const CF_AWAIT: i64 = 8;           // await is a keyword (an async function, a module)
+pub const CF_ASYNC: i64 = 16;          // the parameters of an async function or of an async arrow: await is no name
+pub const CF_GEN_PARAMS: i64 = 32;     // the parameters of a generator: yield is no name
+pub const CF_RETURN: i64 = 64;         // return is allowed
+pub const CF_SUPER_CALL: i64 = 128;    // super(...) is allowed
+pub const CF_SUPER_PROP: i64 = 256;    // super.x is allowed
+pub const CF_CLASS_INIT: i64 = 512;    // a field's initializer or a static block: arguments is no name there
+pub const CF_FUNCTION: i64 = 1024;     // inside a function or a class initializer (return is not the program's own)
+pub const CF_NEW_TARGET: i64 = 2048;   // new.target is allowed (a module's top level is the only code where it is not)
+pub const CF_SINGLE: i64 = 4096;       // the one statement that is the body of an if, a loop, a with or a label: no let, const, class or using there (read by the statement's reader, which clears it at once)
+pub const CF_ANNEX_BODY: i64 = 8192;   // ... of an if, or under a label: Annex B has a plain function there, in sloppy code
+
+// ---- errors ----
+
+pub const PE_UNEXPECTED: i64 = 1;      // a token that nothing allows here
+pub const PE_LEX: i64 = 2;             // the lexer's error (detail says which)
+pub const PE_NEWLINE: i64 = 3;         // a line terminator where none is allowed
+pub const PE_DUPLICATE: i64 = 4;       // a name declared twice
+pub const PE_STRICT_NAME: i64 = 5;     // a word reserved in strict code, used as a name
+pub const PE_OCTAL: i64 = 6;           // an octal escape or a legacy number in strict code
+pub const PE_BAD_TARGET: i64 = 7;      // not the left side of an assignment
+pub const PE_BAD_BINDING: i64 = 8;     // not a binding
+pub const PE_LABEL: i64 = 9;           // a label twice
+pub const PE_BREAK: i64 = 10;          // break outside a statement it can leave
+pub const PE_CONTINUE: i64 = 11;       // continue outside an iteration
+pub const PE_COVER_DEFAULT: i64 = 12;  // {a = 1} where only an arrow's parameters may have it
+pub const PE_REST: i64 = 13;           // ... not last
+pub const PE_ARROW_PARAM: i64 = 14;    // not allowed in the parameters of an arrow
+pub const PE_CLASS: i64 = 15;          // a class's rule (detail says which)
+pub const PE_SUPER: i64 = 16;          // super where it may not be
+pub const PE_ARGUMENTS: i64 = 17;      // arguments in a class initializer or a static block
+pub const PE_IMPORT: i64 = 18;         // an import or an export where it may not be
+pub const PE_PARAM: i64 = 19;          // a rule of formal parameters (detail: PR_*)
+pub const PE_FOR_HEAD: i64 = 20;       // the head of a for statement
+pub const PE_CONST_INIT: i64 = 21;     // a const or a using without an initializer
+pub const PE_UNARY_POW: i64 = 22;      // a unary operator before **
+pub const PE_DELETE_PRIVATE: i64 = 23; // delete of a private name
+pub const PE_ASSIGN_EVAL: i64 = 24;    // eval or arguments as the left side in strict code
+pub const PE_DEPTH: i64 = 25;          // nested too deep
+pub const PE_DIRECTIVE: i64 = 26;      // "use strict" where it may not be (detail: DR_*)
+pub const PE_WITH: i64 = 27;           // with in strict code
+pub const PE_DELETE_NAME: i64 = 28;    // delete of a name in strict code
+pub const PE_NEW_TARGET: i64 = 29;     // new.target where it may not be (a module's top level)
+
+// PE_CLASS in detail
+pub const CL_CONSTRUCTOR_TWICE: i64 = 1;
+pub const CL_CONSTRUCTOR_STATIC: i64 = 2;
+pub const CL_CONSTRUCTOR_ACCESSOR: i64 = 3;
+pub const CL_CONSTRUCTOR_FIELD: i64 = 4;
+pub const CL_CONSTRUCTOR_ASYNC: i64 = 5;
+pub const CL_CONSTRUCTOR_GENERATOR: i64 = 6;
+pub const CL_STATIC_PROTOTYPE: i64 = 7;
+pub const CL_PRIVATE_TWICE: i64 = 8;
+pub const CL_PRIVATE_NOT_DECLARED: i64 = 9;
+pub const CL_GETTER_PARAMS: i64 = 10;
+pub const CL_SETTER_PARAMS: i64 = 11;
+pub const CL_CONSTRUCTOR_PRIVATE: i64 = 12;
+
+// the fields of a record of an exported name
+pub const EX_NAME: i64 = 0;           // its number in the table of names (a name or a string)
+pub const EX_POS: i64 = 1;
+pub const EX_BINDING: i64 = 2;        // the number of the local binding's name (export { a as b }): one of the module's, looked for when the module is over; 0 when the name comes from another module
+pub const EX_NFIELDS: i64 = 3;
+
+// PE_PARAM in detail
+pub const PR_DUPLICATE: i64 = 1;
+pub const PR_REST_LAST: i64 = 2;
+pub const PR_REST_DEFAULT: i64 = 3;
+pub const PR_GETTER: i64 = 4;
+pub const PR_SETTER: i64 = 5;
+pub const PR_YIELD: i64 = 6;
+pub const PR_AWAIT: i64 = 7;
+
+// PE_DIRECTIVE in detail
+pub const DR_NON_SIMPLE: i64 = 1;     // "use strict" in a function whose parameters are not simple
+pub const DR_OCTAL: i64 = 2;          // a directive before "use strict" with an octal escape
+
+pub fn pe_text(code: i64) -> i64 {
+    if code == PE_UNEXPECTED { return "an unexpected token" as i64; }
+    if code == PE_NEWLINE { return "a line terminator where none is allowed" as i64; }
+    if code == PE_DUPLICATE { return "a name is declared twice" as i64; }
+    if code == PE_STRICT_NAME { return "a word reserved in strict code is used as a name" as i64; }
+    if code == PE_OCTAL { return "an octal escape is not allowed in strict code" as i64; }
+    if code == PE_BAD_TARGET { return "the left side of an assignment is not a target" as i64; }
+    if code == PE_BAD_BINDING { return "not a binding" as i64; }
+    if code == PE_LABEL { return "a label is declared twice" as i64; }
+    if code == PE_BREAK { return "break is outside a statement it can leave" as i64; }
+    if code == PE_CONTINUE { return "continue is outside an iteration" as i64; }
+    if code == PE_COVER_DEFAULT { return "{a = 1} is allowed only in the parameters of an arrow" as i64; }
+    if code == PE_REST { return "... is not last" as i64; }
+    if code == PE_ARROW_PARAM { return "not allowed in the parameters of an arrow" as i64; }
+    if code == PE_CLASS { return "a class's rule is broken" as i64; }
+    if code == PE_SUPER { return "super is not allowed here" as i64; }
+    if code == PE_ARGUMENTS { return "arguments is not allowed in a class initializer or a static block" as i64; }
+    if code == PE_IMPORT { return "an import or an export is not allowed here" as i64; }
+    if code == PE_PARAM { return "a formal parameter is not allowed" as i64; }
+    if code == PE_FOR_HEAD { return "the head of a for statement is not well formed" as i64; }
+    if code == PE_CONST_INIT { return "a declaration without an initializer" as i64; }
+    if code == PE_UNARY_POW { return "a unary operator before **" as i64; }
+    if code == PE_DELETE_PRIVATE { return "a private name cannot be deleted" as i64; }
+    if code == PE_ASSIGN_EVAL { return "eval or arguments as the left side of an assignment in strict code" as i64; }
+    if code == PE_DEPTH { return "nested too deep" as i64; }
+    if code == PE_DIRECTIVE { return "the directive \"use strict\" is not allowed here" as i64; }
+    if code == PE_WITH { return "with is not allowed in strict code" as i64; }
+    if code == PE_DELETE_NAME { return "delete of a name is not allowed in strict code" as i64; }
+    if code == PE_NEW_TARGET { return "new.target is not allowed here" as i64; }
+    return "a lexical error" as i64;
+}
+
+// ---- stacks of records: a scope, a binding, a label, a private name ----
+
+pub struct Recs {
+    pub p: i64,           // the records
+    pub size: i64,        // bytes in one
+    pub n: i64,
+    pub cap: i64,
+}
+
+impl Recs {
+    pub fn new(size: i64) -> Recs {
+        var p: i64 = 0;
+        unsafe {
+            p = mem_alloc(64 * size);
+        }
+        return Recs { p: p, size: size, n: 0, cap: 64 };
+    }
+
+    pub fn free(&mut self) {
+        unsafe {
+            mem_free(self.p);
+        }
+        self.p = 0;
+    }
+
+    // A record at the end, zeroed: its number
+    pub fn push(&mut self) -> i64 {
+        if self.n >= self.cap {
+            val cap: i64 = self.cap * 2;
+            var q: i64 = 0;
+            unsafe {
+                q = mem_grow(self.p, self.cap * self.size, cap * self.size);
+            }
+            if q == 0 {
+                return -1;
+            }
+            self.p = q;
+            self.cap = cap;
+        }
+        val i: i64 = self.n;
+        self.n = self.n + 1;
+        var o: i64 = 0;
+        unsafe {
+            while o < self.size {
+                wr64(self.p + i * self.size + o, 0);
+                o = o + 8;
+            }
+        }
+        return i;
+    }
+}
+
+// The field `f` of the record `i`
+pub fn re_get(r: &Recs, i: i64, f: i64) -> i64 {
+    unsafe {
+        return rd64(r.p + i * r.size + f * 8);
+    }
+}
+
+pub fn re_set(r: &mut Recs, i: i64, f: i64, v: i64) {
+    unsafe {
+        wr64(r.p + i * r.size + f * 8, v);
+    }
+}
+
+// ---- scopes ----
+
+pub const SK_FUNCTION: i64 = 1;        // a function body with its parameters; a program
+pub const SK_MODULE: i64 = 2;
+pub const SK_BLOCK: i64 = 3;           // a block, a switch, a plain loop body that is a block
+pub const SK_FOR: i64 = 4;             // the lexical declarations of a for head
+pub const SK_CATCH: i64 = 5;           // the catch parameter's, which is its block's
+pub const SK_CLASS_STATIC: i64 = 6;    // a static block: a function of its own for var
+
+// the fields of a scope record
+pub const SO_PARENT: i64 = 0;
+pub const SO_KIND: i64 = 1;
+pub const SO_BINDS: i64 = 2;           // the list of bindings (the first's number)
+pub const SO_VARS: i64 = 3;            // the names declared var in it and in the blocks inside (the first's)
+pub const SO_SIMPLE: i64 = 4;          // a catch: the parameter is a plain name
+pub const SO_NFIELDS: i64 = 5;
+
+// what a binding is
+pub const BK_VAR: i64 = 1;             // var, or a function declared where var goes
+pub const BK_LEX: i64 = 2;             // let, const, class, using
+pub const BK_BLOCK_FUNCTION: i64 = 3;  // a function declared in a block
+pub const BK_PARAM: i64 = 4;
+pub const BK_CATCH: i64 = 5;
+pub const BK_IMPORT: i64 = 6;
+
+// the fields of a binding record
+pub const BI_NAME: i64 = 0;
+pub const BI_KIND: i64 = 1;
+pub const BI_POS: i64 = 2;
+pub const BI_NEXT: i64 = 3;
+pub const BI_NFIELDS: i64 = 4;
+
+// the fields of a var-name record
+pub const VN_NAME: i64 = 0;
+pub const VN_POS: i64 = 1;
+pub const VN_NEXT: i64 = 2;
+pub const VN_NFIELDS: i64 = 3;
+
+// the fields of a label record
+pub const LA_NAME: i64 = 0;
+pub const LA_POS: i64 = 1;
+pub const LA_ITER: i64 = 2;           // it is a label of an iteration statement
+pub const LA_NFIELDS: i64 = 3;
+
+// the fields of a class record
+pub const CL_PRIVATES: i64 = 0;       // the private names declared (the first's number in privs)
+pub const CL_NPRIVATE: i64 = 1;
+pub const CL_CONSTRUCTOR: i64 = 2;    // the constructor's position, or 0
+pub const CL_NFIELDS: i64 = 3;
+
+// the fields of a private name record
+pub const PV_NAME: i64 = 0;
+pub const PV_POS: i64 = 1;
+pub const PV_NEXT: i64 = 2;
+pub const PV_ACC: i64 = 3;             // what declares it: 0 anything, 1 a getter, 2 a setter, 3 a getter and a setter (whole)
+pub const PV_STATIC: i64 = 4;          // 1 when declared by a static member
+pub const PV_NFIELDS: i64 = 5;
+
+// the fields of a private use record
+pub const PU_NAME: i64 = 0;
+pub const PU_POS: i64 = 1;
+pub const PU_DEPTH: i64 = 2;          // how many classes were open around the use
+pub const PU_RESOLVED: i64 = 3;
+pub const PU_NFIELDS: i64 = 4;
+
+// the fields of a key of an object literal (the literal being read)
+pub const OK_KIND: i64 = 0;           // 1: a name or a string (its number in the table of names); 2: a number (its bits)
+pub const OK_KEY: i64 = 1;
+pub const OK_ACC: i64 = 2;            // 1: a property or a method; 2: a getter; 4: a setter
+pub const OK_POS: i64 = 3;
+pub const OK_NFIELDS: i64 = 4;
+
+// ---- the parser ----
+
+pub const MAX_DEPTH: i64 = 2000;
+
+pub struct Parser {
+    pub lx: Lex,
+    pub tok: Tok,
+    pub prev_end: i64,       // where the token before ended
+    pub ast: Ast,
+    pub nm: Names,
+    pub err: i64,
+    pub err_pos: i64,
+    pub detail: i64,
+    pub ctx: i64,
+    pub depth: i64,
+    // what a parenthesis group asks about afterwards
+    pub cover_n: i64,         // the cover-initialized names made so far ({a = 1})
+    pub cover_pos: i64,
+    pub await_n: i64,         // the await expressions made so far
+    pub yield_n: i64,         // the yield expressions made so far
+    pub await_pos: i64,       // where the last await expression began
+    pub yield_pos: i64,       // where the last yield expression began
+    // the words the parser asks about
+    pub w_eval: i64,
+    pub w_arguments: i64,
+    pub w_use_strict: i64,
+    pub w_constructor: i64,
+    pub w_prototype: i64,
+    pub w_async: i64,
+    pub w_get: i64,
+    pub w_set: i64,
+    pub w_static: i64,
+    pub w_of: i64,
+    pub w_from: i64,
+    pub w_as: i64,
+    pub w_target: i64,
+    pub w_let: i64,
+    pub w_await: i64,
+    pub w_yield: i64,
+    pub w_using: i64,
+    pub w_meta: i64,
+    pub w_new: i64,
+    pub w_import: i64,
+    pub w_source: i64,
+    pub w_default: i64,
+    pub w_proto: i64,
+    // the keys of the object literal being read (a key twice against an accessor is an error)
+    pub okeys: Recs,
+    pub exports: Recs,        // the names a module exports
+    // scopes and bindings
+    pub scopes: Recs,
+    pub scope: i64,           // the current scope's number (-1: none)
+    pub binds: Recs,
+    pub vars: Recs,
+    // labels
+    pub labels: Recs,
+    // the parentheses an expression is written in (PA_*): a node of a
+    // parenthesis group, with where the group began and ended
+    pub parens: Recs,
+    pub brk_depth: i64,       // the iterations and switches around (break without a label)
+    pub cont_depth: i64,      // the iterations around (continue without a label)
+    // two answers a function gives beside its own (said at the function), and
+    // three more for a parenthesis group and a declaration
+    pub o1: i64,
+    pub o2: i64,
+    pub o3: i64,
+    pub o4: i64,
+    pub o5: i64,
+    pub pt: Tok,              // the token before the current one
+    pub directive: i64,       // 1 when "use strict" was a directive of the list being read
+    pub directive_pos: i64,   // where
+    // A script: V8 reads `await using x = ...` at its top level, and from then
+    // on await is no name anywhere in the script (a binding, a reference,
+    // inside a function too): "await is only valid in async functions and the
+    // top level bodies of modules" (Node 24.10). Looked for when it is over.
+    pub await_decl: bool,     // such a declaration was read
+    pub await_decl_pos: i64,  // where the first one begins
+    pub await_name: bool,     // await was read as a name
+    // classes
+    pub classes: Recs,
+    pub privs: Recs,
+    pub puses: Recs,
+    // functions: where a function's parameters began (the errors of a directive after them)
+    pub word: i64,            // 32 bytes: the scratch of a word put into the lexer's arena
+}
+
+pub fn ps_new(src: i64, len: i64, module: bool) -> Parser {
+    var lx: Lex = Lex::new(src, len, 0);
+    var ast: Ast = Ast::new();
+    var nm: Names = Names::new();
+    var scopes: Recs = Recs::new(SO_NFIELDS * 8);
+    var binds: Recs = Recs::new(BI_NFIELDS * 8);
+    var vars: Recs = Recs::new(VN_NFIELDS * 8);
+    var labels: Recs = Recs::new(LA_NFIELDS * 8);
+    var parens: Recs = Recs::new(3 * 8);
+    var classes: Recs = Recs::new(CL_NFIELDS * 8);
+    var privs: Recs = Recs::new(PV_NFIELDS * 8);
+    var puses: Recs = Recs::new(PU_NFIELDS * 8);
+    var okeys: Recs = Recs::new(OK_NFIELDS * 8);
+    var exports: Recs = Recs::new(EX_NFIELDS * 8);
+    var word: i64 = 0;
+    unsafe {
+        word = mem_alloc(64);
+    }
+    if module {
+        lx.opts = LO_MODULE;
+    }
+    var p: Parser = Parser {
+        lx: lx, tok: Tok { kind: 0, flags: 0, start: 0, end: 0, a: 0, b: 0, c: 0, d: 0, bad: 0 }, prev_end: 0,
+        ast: ast, nm: nm, err: 0, err_pos: 0, detail: 0,
+        ctx: CF_FUNCTION, depth: 0,
+        cover_n: 0, cover_pos: 0, await_n: 0, yield_n: 0, await_pos: 0, yield_pos: 0,
+        w_eval: 0, w_arguments: 0, w_use_strict: 0, w_constructor: 0, w_prototype: 0, w_async: 0,
+        w_get: 0, w_set: 0, w_static: 0, w_of: 0, w_from: 0, w_as: 0, w_target: 0, w_let: 0,
+        w_await: 0, w_yield: 0, w_using: 0, w_meta: 0, w_new: 0, w_import: 0, w_source: 0, w_default: 0,
+        w_proto: 0,
+        scopes: scopes, scope: -1, binds: binds, vars: vars,
+        labels: labels, parens: parens, brk_depth: 0, cont_depth: 0, o1: 0, o2: 0, o3: 0, o4: 0, o5: 0,
+        pt: Tok { kind: 0, flags: 0, start: 0, end: 0, a: 0, b: 0, c: 0, d: 0, bad: 0 }, directive: 0, directive_pos: 0,
+        await_decl: false, await_decl_pos: 0, await_name: false,
+        classes: classes, privs: privs, puses: puses, okeys: okeys, exports: exports,
+        word: word,
+    };
+    if module {
+        p.ctx = p.ctx | CF_MODULE | CF_STRICT | CF_AWAIT | CF_ASYNC;
+    }
+    p.w_eval = ps_word(&mut p, "eval" as i64, 4);
+    p.w_arguments = ps_word(&mut p, "arguments" as i64, 9);
+    p.w_use_strict = ps_word(&mut p, "use strict" as i64, 10);
+    p.w_constructor = ps_word(&mut p, "constructor" as i64, 11);
+    p.w_prototype = ps_word(&mut p, "prototype" as i64, 9);
+    p.w_proto = ps_word(&mut p, "__proto__" as i64, 9);
+    p.w_async = ps_word(&mut p, "async" as i64, 5);
+    p.w_get = ps_word(&mut p, "get" as i64, 3);
+    p.w_set = ps_word(&mut p, "set" as i64, 3);
+    p.w_static = ps_word(&mut p, "static" as i64, 6);
+    p.w_of = ps_word(&mut p, "of" as i64, 2);
+    p.w_from = ps_word(&mut p, "from" as i64, 4);
+    p.w_as = ps_word(&mut p, "as" as i64, 2);
+    p.w_target = ps_word(&mut p, "target" as i64, 6);
+    p.w_let = ps_word(&mut p, "let" as i64, 3);
+    p.w_await = ps_word(&mut p, "await" as i64, 5);
+    p.w_yield = ps_word(&mut p, "yield" as i64, 5);
+    p.w_using = ps_word(&mut p, "using" as i64, 5);
+    p.w_meta = ps_word(&mut p, "meta" as i64, 4);
+    p.w_new = ps_word(&mut p, "new" as i64, 3);
+    p.w_import = ps_word(&mut p, "import" as i64, 6);
+    p.w_source = ps_word(&mut p, "source" as i64, 6);
+    p.w_default = ps_word(&mut p, "default" as i64, 7);
+    ps_next(&mut p);
+    return p;
+}
+
+pub fn ps_free(p: &mut Parser) {
+    p.lx.free();
+    p.ast.free();
+    p.nm.free();
+    p.scopes.free();
+    p.binds.free();
+    p.vars.free();
+    p.labels.free();
+    p.parens.free();
+    p.classes.free();
+    p.privs.free();
+    p.puses.free();
+    p.okeys.free();
+    p.exports.free();
+    unsafe {
+        mem_free(p.word);
+    }
+    p.word = 0;
+}
+
+// The number of a word (bytes of a string constant): its units are put in
+// the lexer's arena, where they stay
+fn ps_word(p: &mut Parser, w: i64, wn: i64) -> i64 {
+    var i: i64 = 0;
+    while i < wn {
+        unsafe {
+            p.lx.put(rd8(w + i));
+        }
+        i = i + 1;
+    }
+    val o: i64 = p.lx.units_n - wn;
+    return nm_intern(&mut p.nm, p.lx.units, o, wn);
+}
+
+// ---- the parentheses an expression is written in ----
+//
+// A node written between parentheses keeps its own place, as acorn's does;
+// what encloses it begins where its outermost parenthesis begins and ends
+// where that one ends: in `(5).x` the member expression begins at the
+// parenthesis. (Until December 22, 2026 the enclosing nodes began at the
+// node's own place: found by the comparison with acorn, the day the parser
+// was first compiled.) ps_paren writes a record for each parenthesis.
+
+pub const PA_NODE: i64 = 0;
+pub const PA_START: i64 = 1;
+pub const PA_END: i64 = 2;
+
+// The expression `e` was read between parentheses from `start` to `end`
+pub fn ps_paren_mark(p: &mut Parser, e: i64, start: i64, end: i64) {
+    val i: i64 = p.parens.push();
+    if i < 0 {
+        return;
+    }
+    re_set(&mut p.parens, i, PA_NODE, e);
+    re_set(&mut p.parens, i, PA_START, start);
+    re_set(&mut p.parens, i, PA_END, end);
+}
+
+// Where the expression `e` begins for what encloses it: its outermost
+// parenthesis's first byte, or its own first byte
+pub fn ps_x_start(p: &Parser, e: i64) -> i64 {
+    if e == 0 {
+        return 0;
+    }
+    if (n_flags(&p.ast, e) & NF_PAREN) != 0 {
+        // the last record of the node is the outermost parenthesis (the
+        // inner ones were read before it)
+        var i: i64 = p.parens.n - 1;
+        while i >= 0 {
+            if re_get(&p.parens, i, PA_NODE) == e {
+                return re_get(&p.parens, i, PA_START);
+            }
+            i = i - 1;
+        }
+    }
+    return n_start(&p.ast, e);
+}
+
+// Where the expression `e` ends for what encloses it (as ps_x_start)
+pub fn ps_x_end(p: &Parser, e: i64) -> i64 {
+    if e == 0 {
+        return 0;
+    }
+    if (n_flags(&p.ast, e) & NF_PAREN) != 0 {
+        var i: i64 = p.parens.n - 1;
+        while i >= 0 {
+            if re_get(&p.parens, i, PA_NODE) == e {
+                return re_get(&p.parens, i, PA_END);
+            }
+            i = i - 1;
+        }
+    }
+    return n_end(&p.ast, e);
+}
+
+// Where the expression `e` ends for what encloses it, or `fallback` when
+// there is no such node
+pub fn ps_x_end_or(p: &Parser, e: i64, fallback: i64) -> i64 {
+    if e == 0 {
+        return fallback;
+    }
+    return ps_x_end(p, e);
+}
+
+// Where the second of the two ends for what encloses them, or the first
+// when there is no second
+pub fn ps_x_last_end(p: &Parser, a: i64, b: i64) -> i64 {
+    if b != 0 {
+        return ps_x_end(p, b);
+    }
+    if a != 0 {
+        return ps_x_end(p, a);
+    }
+    return 0;
+}
+
+// ---- errors ----
+
+pub fn ps_fail(p: &mut Parser, code: i64, pos: i64) {
+    if p.err == 0 {
+        p.err = code;
+        p.err_pos = pos;
+    }
+}
+
+pub fn ps_fail_detail(p: &mut Parser, code: i64, detail: i64, pos: i64) {
+    if p.err == 0 {
+        p.err = code;
+        p.err_pos = pos;
+        p.detail = detail;
+    }
+}
+
+// A token no production allows here: the place of the token
+pub fn ps_unexpected(p: &mut Parser) {
+    ps_fail(p, PE_UNEXPECTED, p.tok.start);
+}
+
+// The same, at a place given (the start of a statement that was read
+// whole before its fault could be known)
+pub fn ps_unexpected_at(p: &mut Parser, pos: i64) {
+    ps_fail(p, PE_UNEXPECTED, pos);
+}
+
+// ---- tokens ----
+
+// The next token
+pub fn ps_next(p: &mut Parser) {
+    p.prev_end = p.tok.end;
+    p.pt = p.tok;
+    p.tok = lex_scan(&mut p.lx);
+    if p.lx.err != 0 {
+        ps_fail_detail(p, PE_LEX, p.lx.err, p.lx.err_pos);
+    }
+}
+
+// The n-th token after the current one, looked at and put back
+pub fn ps_peek_n(p: &mut Parser, count: i64) -> Tok {
+    val m: LexMark = p.lx.mark();
+    val saved: Tok = p.tok;
+    val saved_end: i64 = p.prev_end;
+    val saved_pt: Tok = p.pt;
+    val e: i64 = p.err;
+    val ep: i64 = p.err_pos;
+    val ed: i64 = p.detail;
+    var i: i64 = 0;
+    while i < count && p.err == 0 {
+        ps_next(p);
+        i = i + 1;
+    }
+    val t: Tok = p.tok;
+    p.tok = saved;
+    p.pt = saved_pt;
+    p.prev_end = saved_end;
+    p.err = e;
+    p.err_pos = ep;
+    p.detail = ed;
+    p.lx.reset(m);
+    return t;
+}
+
+// The token after the current one, looked at and put back
+pub fn ps_peek(p: &mut Parser) -> Tok {
+    return ps_peek_n(p, 1);
+}
+
+pub fn ps_at(p: &Parser, kind: i64) -> bool {
+    return p.tok.kind == kind;
+}
+
+// The current token is of a kind: over it
+pub fn ps_eat(p: &mut Parser, kind: i64) -> bool {
+    if p.tok.kind == kind && p.err == 0 {
+        ps_next(p);
+        return true;
+    }
+    return false;
+}
+
+pub fn ps_expect(p: &mut Parser, kind: i64) {
+    if p.err != 0 {
+        return;
+    }
+    if p.tok.kind == kind {
+        ps_next(p);
+    } else {
+        ps_unexpected(p);
+    }
+}
+
+// The end of a statement: ;, or one inserted before }, before the end, or
+// after a line terminator
+pub fn ps_semi(p: &mut Parser) {
+    if p.err != 0 {
+        return;
+    }
+    if p.tok.kind == TK_SEMI {
+        ps_next(p);
+        return;
+    }
+    if p.tok.kind == TK_RBRACE || p.tok.kind == TK_EOF {
+        return;
+    }
+    if (p.tok.flags & TF_NEWLINE) != 0 {
+        return;
+    }
+    ps_unexpected(p);
+}
+
+// A line terminator before the current token is not allowed
+pub fn ps_no_lt(p: &mut Parser, code: i64) {
+    if p.err != 0 {
+        return;
+    }
+    if (p.tok.flags & TF_NEWLINE) != 0 {
+        ps_fail(p, code, p.tok.start);
+    }
+}
+
+// The current token is a word the lexer numbered (`c`): one of the words
+// the grammar asks about by name, or one that is a keyword in some code
+pub fn ps_word_is(p: &Parser, kw: i64) -> bool {
+    return p.tok.kind == TK_NAME && p.tok.c == kw && (p.tok.flags & TF_ESCAPED) == 0;
+}
+
+// The current token is the plain word `word` (a number in the table of
+// names), a word the lexer does not number (target, meta, source ...)
+pub fn ps_word_named(p: &mut Parser, word: i64) -> bool {
+    if p.tok.kind != TK_NAME || (p.tok.flags & TF_ESCAPED) != 0 {
+        return false;
+    }
+    val units: i64 = p.lx.units;
+    return nm_intern(&mut p.nm, units, p.tok.a, p.tok.b) == word;
+}
+
+// new.target where V8 allows it: everywhere in a script; in a module only in
+// a function (its parameters too), in a method, in a field's initializer and
+// in a static block (Node, December 18, 2026)
+pub fn ps_check_new_target(p: &mut Parser, pos: i64) {
+    if (p.ctx & CF_MODULE) != 0 && (p.ctx & CF_NEW_TARGET) == 0 {
+        ps_fail(p, PE_NEW_TARGET, pos);
+    }
+}
+
+// Is the token a name the code may use as one: a binding (a declaration, a
+// parameter), by the mode. Fails and says where not. (eval and arguments in
+// strict code are refused by the callers that know a binding when they see one.)
+pub fn ps_check_binding(p: &mut Parser, t: Tok) -> bool {
+    if t.kind != TK_NAME {
+        return false;
+    }
+    if tk_is_reserved(t.c) {
+        // a keyword written with escapes is no binding
+        ps_fail(p, PE_UNEXPECTED, t.start);
+        return false;
+    }
+    if (p.ctx & CF_STRICT) != 0 && tk_is_strict_reserved(t.c) {
+        ps_fail(p, PE_STRICT_NAME, t.start);
+        return false;
+    }
+    if t.c == KW_YIELD && (p.ctx & (CF_YIELD | CF_GEN_PARAMS)) != 0 {
+        if (p.ctx & CF_GEN_PARAMS) != 0 {
+            // the parameters of a generator know no yield
+            ps_fail_detail(p, PE_PARAM, PR_YIELD, t.start);
+        } else {
+            ps_fail(p, PE_STRICT_NAME, t.start);
+        }
+        return false;
+    }
+    if t.c == KW_AWAIT && (p.ctx & (CF_MODULE | CF_AWAIT | CF_ASYNC)) != 0 {
+        ps_fail_detail(p, PE_PARAM, PR_AWAIT, t.start);
+        return false;
+    }
+    if t.c == KW_AWAIT {
+        p.await_name = true;
+    }
+    return true;
+}
+
+// A name read as a reference
+pub fn ps_check_reference(p: &mut Parser, t: Tok) -> bool {
+    if t.kind != TK_NAME {
+        return false;
+    }
+    if tk_is_reserved(t.c) {
+        ps_fail(p, PE_UNEXPECTED, t.start);
+        return false;
+    }
+    if (p.ctx & CF_STRICT) != 0 && tk_is_strict_reserved(t.c) {
+        ps_fail(p, PE_STRICT_NAME, t.start);
+        return false;
+    }
+    if t.c == KW_YIELD && (p.ctx & (CF_YIELD | CF_GEN_PARAMS)) != 0 {
+        if (p.ctx & CF_GEN_PARAMS) != 0 {
+            // the parameters of a generator know no yield
+            ps_fail_detail(p, PE_PARAM, PR_YIELD, t.start);
+        } else {
+            ps_fail(p, PE_UNEXPECTED, t.start);
+        }
+        return false;
+    }
+    if t.c == KW_AWAIT && (p.ctx & (CF_MODULE | CF_AWAIT)) != 0 {
+        ps_fail(p, PE_UNEXPECTED, t.start);
+        return false;
+    }
+    // arguments is not a name in a class initializer or a static block
+    if t.c == 0 && (p.ctx & CF_CLASS_INIT) != 0 {
+        val units: i64 = p.lx.units;
+        if ast_text_is(units, t.a, t.b, "arguments" as i64, 9) {
+            ps_fail(p, PE_ARGUMENTS, t.start);
+            return false;
+        }
+    }
+    if t.c == KW_AWAIT {
+        p.await_name = true;
+    }
+    return true;
+}
+
+// A string or a number token in the code: refused in strict code when it
+// was written the legacy way (an octal escape, 0777, 089)
+pub fn ps_check_legacy(p: &mut Parser, t: Tok) {
+    if (p.ctx & CF_STRICT) == 0 {
+        return;
+    }
+    if t.kind == TK_STRING && (t.flags & TF_LEGACY) != 0 {
+        ps_fail(p, PE_OCTAL, t.start);
+        return;
+    }
+    if t.kind == TK_NUM && (t.b & NF_LEGACY) != 0 {
+        ps_fail(p, PE_OCTAL, t.start);
+    }
+}
+
+// The nesting of the parse: one frame more, one less
+pub fn ps_enter(p: &mut Parser) -> bool {
+    p.depth = p.depth + 1;
+    if p.depth > MAX_DEPTH {
+        ps_fail(p, PE_DEPTH, p.tok.start);
+        return false;
+    }
+    return p.err == 0;
+}
+
+pub fn ps_leave(p: &mut Parser) {
+    p.depth = p.depth - 1;
+}

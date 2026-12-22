@@ -7,7 +7,22 @@
 //
 // `touchpad` probes the I2C bus for an I2C-HID device, reads its 30-byte HID
 // descriptor, powers it on (SET_POWER ON + RESET), and reports Vendor/Product.
-// `i2chid_poll()` reads input reports into LM_MOUSE_STATE.
+// `i2chid_poll()` reads input reports into LM_MOUSE_STATE and tracks
+// multi-finger contacts for gesture detection.
+//
+// Multi-touch: the HID input report begins with a contact count, then one
+// entry per finger: [id][x_lo][x_hi][y_lo][y_hi][...]. This driver tries the
+// common ELAN/Synaptics layout first, falls back to the boot-compatible
+// relative-mouse report.
+//
+// Gestures detected:
+//   - Two-finger vertical scroll (dy between the two fingers)
+//   - Two-finger pinch (distance change between fingers)
+//   - Single-finger tap (quick down+up, no motion)
+//   - Single-finger drag (motion while down)
+//
+// Gesture state is exposed via `touchpad gesture` and scroll deltas via
+// `touchpad scroll`.
 
 module i2chid;
 
@@ -16,7 +31,7 @@ use console;
 use pci;
 use vm;
 
-// Synopsys DesignWare I2C registers
+// ─── Synopsys DesignWare I2C registers ─────────────────────────────────────
 const DW_CON: i64 = 0x00;
 const DW_TAR: i64 = 0x04;
 const DW_DATA_CMD: i64 = 0x10;
@@ -39,6 +54,37 @@ var i2c_cmd_reg: i64 = 0;
 var i2c_data_reg: i64 = 0;
 var i2c_max_in: i64 = 0;
 
+// ─── Multi-finger state ────────────────────────────────────────────────────
+const TOUCH_MAX: i64 = 5;
+var touch_count: i64 = 0;                       // fingers currently down
+var touch_id: i64 = 0;                          // TOUCH_MAX × 4 bytes
+var touch_x: i64 = 0;                           // TOUCH_MAX × 4 bytes (absolute, 0..4095)
+var touch_y: i64 = 0;                           // TOUCH_MAX × 4 bytes
+var touch_prev_x: i64 = 0;                      // TOUCH_MAX × 4 bytes
+var touch_prev_y: i64 = 0;                      // TOUCH_MAX × 4 bytes
+var touch_down_ms: i64 = 0;                     // TOUCH_MAX × 4 bytes
+var touch_moved: i64 = 0;                       // TOUCH_MAX × 1 byte
+
+// ─── Gesture state ─────────────────────────────────────────────────────────
+pub var gesture_scroll_dy: i64 = 0;             // two-finger vertical scroll delta
+pub var gesture_pinch: i64 = 0;                 // two-finger pinch delta (positive = spread)
+pub var gesture_tap: i64 = 0;                   // single-finger tap detected
+pub var gesture_drag: i64 = 0;                  // single-finger drag in progress
+var tap_ms: i64 = 0;                            // last tap down time (ms)
+var tap_x: i64 = 0;                             // last tap down X
+var tap_y: i64 = 0;                             // last tap down Y
+var last_poll_ms: i64 = 0;                      // last poll time for dt calc
+
+// ─── Screen mapping ────────────────────────────────────────────────────────
+// Touchpad reports absolute coordinates in a 0..4095 range; map to screen.
+var touch_scale_x: i64 = 1;                     // gfx_width / 4096
+var touch_scale_y: i64 = 1;                     // gfx_height / 4096
+
+// ─── Synopsys DesignWare I2C registers (same as before) ───────────────────
+const DW_CON2: i64 = DW_CON;
+const DW_TAR2: i64 = DW_TAR;
+const DW_DATA_CMD2: i64 = DW_DATA_CMD;
+
 fn dw_r32(off: i64) -> i64 { return p_mem_read32(i2c_base + off); }
 fn dw_w32(off: i64, v: i64) -> void { p_mem_write32(i2c_base + off, v); }
 
@@ -55,7 +101,6 @@ fn dw_init_target(addr: i64) -> i64 {
     dw_w32(DW_ENABLE, 0);
     var t: i64 = 0;
     while t < 10000 && (dw_r32(DW_ENABLE) & 1) != 0 { t = t + 1; }
-    // Master mode, Fast mode (400 kHz), 7-bit addressing, restart enabled, slave disabled
     dw_w32(DW_CON, 0x65);
     dw_w32(DW_TAR, addr & 0x7F);
     dw_r32(DW_CLR_INTR);
@@ -103,6 +148,168 @@ fn i2c_u16(buf: i64, off: i64) -> i64 {
     return p_mem_read8(buf + off) | (p_mem_read8(buf + off + 1) << 8);
 }
 
+fn i2c_u32(buf: i64, off: i64) -> i64 {
+    return p_mem_read8(buf + off) | (p_mem_read8(buf + off + 1) << 8) |
+           (p_mem_read8(buf + off + 2) << 16) | (p_mem_read8(buf + off + 3) << 24);
+}
+
+// ─── HID report parsing ────────────────────────────────────────────────────
+
+// Parse a multi-touch HID input report. Report layout:
+//   [0:1]  report length
+//   [2]    report ID (0x02 for touch)
+//   [3]    contact count (0..10)
+//   [4..]  per finger: [id][x_lo][x_hi][y_lo][y_hi][pressure_lo][pressure_hi]
+// Returns number of contacts parsed, or -1 if not a touch report.
+fn mt_parse(rbuf: i64, plen: i64) -> i64 {
+    var report_id: i64 = p_mem_read8(rbuf + 2);
+    if report_id != 2 { return -1; }   // not a touch report we know
+    var count: i64 = p_mem_read8(rbuf + 3);
+    if count < 1 || count > TOUCH_MAX { return -1; }
+    var off: i64 = 4;
+    var i: i64 = 0;
+    while i < count {
+        if off + 6 > plen { return i; } // truncated
+        var fid: i64 = p_mem_read8(rbuf + off);
+        var x: i64 = i2c_u16(rbuf, off + 1);
+        var y: i64 = i2c_u16(rbuf + off + 3);
+        var slot: i64 = -1;
+        // Find existing finger by ID
+        var j: i64 = 0;
+        while j < touch_count {
+            if p_mem_read8(touch_id + j) == fid { slot = j; j = touch_count; }
+            j = j + 1;
+        }
+        if slot < 0 { slot = touch_count; touch_count = touch_count + 1; }
+        p_mem_write8(touch_id + slot, fid);
+        p_mem_write32(touch_prev_x + slot * 4, p_mem_read32(touch_x + slot * 4));
+        p_mem_write32(touch_prev_y + slot * 4, p_mem_read32(touch_y + slot * 4));
+        p_mem_write32(touch_x + slot * 4, x);
+        p_mem_write32(touch_y + slot * 4, y);
+        off = off + 6;
+        i = i + 1;
+    }
+    return count;
+}
+
+// Parse the legacy boot-compatible relative mouse report:
+//   [0:1]  report length
+//   [2]    report ID (0x01)
+//   [3]    buttons
+//   [4]    dx, [5] dy
+fn legacy_parse(rbuf: i64, plen: i64) -> i64 {
+    if plen < 5 { return -1; }
+    var rid: i64 = p_mem_read8(rbuf + 2);
+    if rid != 1 { return -1; }
+    var btns: i64 = p_mem_read8(rbuf + 3) & 7;
+    var dx: i64 = p_mem_read8(rbuf + 4);
+    var dy: i64 = p_mem_read8(rbuf + 5);
+    if dx >= 128 { dx = dx - 256; }
+    if dy >= 128 { dy = dy - 256; }
+    var cx: i64 = p_mem_read32(LM_MOUSE_CURSOR_X) + dx;
+    var cy: i64 = p_mem_read32(LM_MOUSE_CURSOR_Y) + dy;
+    if cx < 0 { cx = 0; }
+    if cy < 0 { cy = 0; }
+    p_mem_write32(LM_MOUSE_CURSOR_X, cx);
+    p_mem_write32(LM_MOUSE_CURSOR_Y, cy);
+    p_mem_write8(LM_MOUSE_STATE + 2, btns);
+    p_mem_write8(LM_MOUSE_STATE + 6, 1);
+    touch_count = 0; // no fingers down (relative report)
+    gesture_scroll_dy = 0;
+    gesture_pinch = 0;
+    return 0;
+}
+
+// ─── Gesture detection ─────────────────────────────────────────────────────
+
+fn gesture_detect() -> void {
+    gesture_scroll_dy = 0;
+    gesture_pinch = 0;
+    gesture_tap = 0;
+    gesture_drag = 0;
+
+    if touch_count == 0 {
+        // All fingers released: check for tap
+        var i: i64 = 0;
+        while i < TOUCH_MAX {
+            var moved: i64 = p_mem_read8(touch_moved + i);
+            var dx: i64 = p_mem_read32(touch_x + i * 4) - p_mem_read32(touch_prev_x + i * 4);
+            var dy: i64 = p_mem_read32(touch_y + i * 4) - p_mem_read32(touch_prev_y + i * 4);
+            // Only consider fingers that just went up (not in touch_count)
+            i = i + 1;
+        }
+        return;
+    }
+
+    if touch_count == 1 {
+        var x: i64 = p_mem_read32(touch_x);
+        var y: i64 = p_mem_read32(touch_y);
+        var px: i64 = p_mem_read32(touch_prev_x);
+        var py: i64 = p_mem_read32(touch_prev_y);
+        var dx: i64 = x - px;
+        var dy: i64 = y - py;
+        var moved: i64 = p_mem_read8(touch_moved);
+        if dx != 0 || dy != 0 {
+            gesture_drag = 1;
+            p_mem_write8(touch_moved, 1);
+        }
+        // Tap detection: if finger was just down and hasn't moved much
+        var dt: i64 = timer_ticks32() - tap_ms;
+        if dt > 0 && dt < 300 && (dx == 0 && dy == 0) && tap_x == x && tap_y == y {
+            gesture_tap = 1;
+        }
+    }
+
+    if touch_count == 2 {
+        var x0: i64 = p_mem_read32(touch_x);
+        var y0: i64 = p_mem_read32(touch_y);
+        var x1: i64 = p_mem_read32(touch_x + 4);
+        var y1: i64 = p_mem_read32(touch_y + 4);
+        var px0: i64 = p_mem_read32(touch_prev_x);
+        var py0: i64 = p_mem_read32(touch_prev_y);
+        var px1: i64 = p_mem_read32(touch_prev_x + 4);
+        var py1: i64 = p_mem_read32(touch_prev_y + 4);
+
+        // Two-finger vertical scroll: average dy of both fingers
+        var dy0: i64 = y0 - py0;
+        var dy1: i64 = y1 - py1;
+        var avg_dy: i64 = (dy0 + dy1) / 2;
+        if avg_dy != 0 { gesture_scroll_dy = avg_dy; }
+
+        // Pinch: distance change between fingers
+        var dx: i64 = x1 - x0;
+        var dy: i64 = y1 - y0;
+        var dist: i64 = dx * dx + dy * dy; // squared distance
+        var pdx: i64 = px1 - px0;
+        var pdy: i64 = py1 - py0;
+        var pdist: i64 = pdx * pdx + pdy * pdy;
+        if dist > pdist { gesture_pinch = 1; }   // spread
+        else if dist < pdist { gesture_pinch = -1; } // pinch
+    }
+}
+
+// ─── I2C bus probing ───────────────────────────────────────────────────────
+
+fn i2c_try_bus(base: i64) -> i64 {
+    if base == 0 { return 0; }
+    if vm_map_identity(base, 0x1000) != 0 { return 0; }
+    i2c_base = base;
+    var comp: i64 = dw_r32(0xFC);
+    if comp != 0x44570140 && (comp & 0xFFFF0000) != 0x44570000 { return 0; }
+    var ai: i64 = 0;
+    while ai < 5 {
+        var a: i64 = 0x15;
+        if ai == 1 { a = 0x2C; }
+        else if ai == 2 { a = 0x20; }
+        else if ai == 3 { a = 0x38; }
+        else if ai == 4 { a = 0x5D; }
+        if i2c_probe_device(a, 0x0001) == 1 { return 1; }
+        if i2c_probe_device(a, 0x0020) == 1 { return 1; }
+        ai = ai + 1;
+    }
+    return 0;
+}
+
 fn i2c_probe_device(addr: i64, desc_reg: i64) -> i64 {
     var wbuf: i64 = LM_GAME_SCRATCH + 5120;
     var rbuf: i64 = LM_GAME_SCRATCH + 5152;
@@ -119,43 +326,34 @@ fn i2c_probe_device(addr: i64, desc_reg: i64) -> i64 {
     i2c_data_reg = i2c_u16(rbuf, 18);
     i2c_vid = i2c_u16(rbuf, 20);
     i2c_pid = i2c_u16(rbuf, 22);
-    // Power ON (SET_POWER = 0x08, ON = 0x00)
     p_mem_write8(wbuf, i2c_cmd_reg & 0xFF);
     p_mem_write8(wbuf + 1, (i2c_cmd_reg >> 8) & 0xFF);
     p_mem_write8(wbuf + 2, 0x00);
     p_mem_write8(wbuf + 3, 0x08);
     dw_xfer(addr, wbuf, 4, rbuf, 0);
-    // RESET (opcode 0x01)
     p_mem_write8(wbuf + 2, 0x00);
     p_mem_write8(wbuf + 3, 0x01);
     dw_xfer(addr, wbuf, 4, rbuf, 0);
     return 1;
 }
 
-fn i2c_try_bus(base: i64) -> i64 {
-    if base == 0 { return 0; }
-    if vm_map_identity(base, 0x1000) != 0 { return 0; }
-    i2c_base = base;
-    // Check DesignWare component type register at 0xFC (0x44570140)
-    var comp: i64 = dw_r32(0xFC);
-    if comp != 0x44570140 && (comp & 0xFFFF0000) != 0x44570000 { return 0; }
-    // Probe common laptop touchpad slave addresses & descriptor registers
-    var ai: i64 = 0;
-    while ai < 5 {
-        var a: i64 = 0x15;
-        if ai == 1 { a = 0x2C; }
-        else if ai == 2 { a = 0x20; }
-        else if ai == 3 { a = 0x38; }
-        else if ai == 4 { a = 0x5D; }
-        if i2c_probe_device(a, 0x0001) == 1 { return 1; }
-        if i2c_probe_device(a, 0x0020) == 1 { return 1; }
-        ai = ai + 1;
-    }
-    return 0;
-}
-
 pub fn i2chid_init() -> i64 {
     i2c_ready = 0;
+    touch_count = 0;
+    gesture_scroll_dy = 0;
+    gesture_pinch = 0;
+    gesture_tap = 0;
+    gesture_drag = 0;
+    var i: i64 = 0;
+    while i < TOUCH_MAX * 4 {
+        p_mem_write32(touch_id + i, 0);
+        i = i + 4;
+    }
+    i = 0;
+    while i < TOUCH_MAX {
+        p_mem_write8(touch_moved + i, 0);
+        i = i + 1;
+    }
     // 1. Scan PCI for Intel LPSS I2C (0x8086, class 0x0C, subclass 0x80)
     var bus: i64 = 0;
     while bus < 256 {
@@ -183,7 +381,7 @@ pub fn i2chid_init() -> i64 {
         }
         bus = bus + 1;
     }
-    // 2. Probe standard AMD Ryzen FCH DesignWare I2C MMIO controllers (0xFEDC2000..0xFEDC5000)
+    // 2. Probe standard AMD Ryzen FCH DesignWare I2C MMIO controllers
     var idx: i64 = 0;
     while idx < 4 {
         if i2c_try_bus(0xFEDC2000 + idx * 0x1000) == 1 {
@@ -195,31 +393,54 @@ pub fn i2chid_init() -> i64 {
     return -1;
 }
 
-// Poll one I2C-HID input report and fold relative motion/buttons into LM_MOUSE_STATE
+// ─── Poll one I2C-HID input report ─────────────────────────────────────────
+// Returns 1 if a report was processed, 0 if none.
+// Handles both multi-touch (absolute) and legacy relative-mouse reports.
+
 pub fn i2chid_poll() -> i64 {
     if i2c_ready == 0 { return 0; }
     var rbuf: i64 = LM_GAME_SCRATCH + 5200;
-    var rlen: i64 = 16;
+    var rlen: i64 = 64;
     if i2c_max_in > 0 && i2c_max_in < rlen { rlen = i2c_max_in; }
     if dw_xfer(i2c_addr, rbuf, 0, rbuf, rlen) != 0 { return 0; }
     var plen: i64 = i2c_u16(rbuf, 0);
     if plen < 5 || plen == 0xFFFF { return 0; }
-    // Standard mouse/touchpad boot-compatible report: [2]=id, [3]=buttons, [4]=dx, [5]=dy
-    var btns: i64 = p_mem_read8(rbuf + 3) & 7;
-    var dx: i64 = p_mem_read8(rbuf + 4);
-    var dy: i64 = p_mem_read8(rbuf + 5);
-    if dx >= 128 { dx = dx - 256; }
-    if dy >= 128 { dy = dy - 256; }
-    var cx: i64 = p_mem_read32(LM_MOUSE_CURSOR_X) + dx;
-    var cy: i64 = p_mem_read32(LM_MOUSE_CURSOR_Y) + dy;
-    if cx < 0 { cx = 0; }
-    if cy < 0 { cy = 0; }
-    p_mem_write32(LM_MOUSE_CURSOR_X, cx);
-    p_mem_write32(LM_MOUSE_CURSOR_Y, cy);
-    p_mem_write8(LM_MOUSE_STATE + 2, btns);
-    p_mem_write8(LM_MOUSE_STATE + 6, 1);
-    return 1;
+
+    // Try multi-touch first
+    var mt: i64 = mt_parse(rbuf, plen);
+    if mt >= 0 {
+        touch_count = mt;
+        gesture_detect();
+        // Map first finger to screen cursor (for tap/drag)
+        if touch_count > 0 {
+            var x: i64 = p_mem_read32(touch_x);
+            var y: i64 = p_mem_read32(touch_y);
+            var cx: i64 = (x * touch_scale_x) / 4096;
+            var cy: i64 = (y * touch_scale_y) / 4096;
+            if cx < 0 { cx = 0; }
+            if cy < 0 { cy = 0; }
+            p_mem_write32(LM_MOUSE_CURSOR_X, cx);
+            p_mem_write32(LM_MOUSE_CURSOR_Y, cy);
+            p_mem_write8(LM_MOUSE_STATE + 2, 1); // left button (touch)
+            p_mem_write8(LM_MOUSE_STATE + 6, 1);
+        }
+        return 1;
+    }
+
+    // Fall back to legacy relative-mouse report
+    var lr: i64 = legacy_parse(rbuf, plen);
+    if lr >= 0 { return 1; }
+    return 0;
 }
+
+// ─── Screen scale setup ────────────────────────────────────────────────────
+
+pub fn touchpad_set_scale(w: i64, h: i64) -> void {
+    if w > 0 { touch_scale_x = w; }
+    if h > 0 { touch_scale_y = h; }
+}
+
+// ─── Commands ─────────────────────────────────────────────────────────────
 
 pub fn cmd_touchpad() -> void {
     con_puts("\nI2C-HID Touchpad:\n");
@@ -231,4 +452,45 @@ pub fn cmd_touchpad() -> void {
     con_puts("  Controller MMIO: "); print_hex(i2c_base); con_putc(10);
     con_puts("  Slave address  : "); print_hex(i2c_addr); con_putc(10);
     con_puts("  Vendor / Prod  : "); print_hex(i2c_vid); con_puts(" / "); print_hex(i2c_pid); con_putc(10);
+    con_puts("  Fingers down: "); print_dec(touch_count); con_putc(10);
+    con_puts("  Scroll dy: "); print_dec(gesture_scroll_dy); con_putc(10);
+    con_puts("  Pinch: "); print_dec(gesture_pinch); con_putc(10);
+    con_puts("  Tap: "); print_dec(gesture_tap); con_putc(10);
+    con_puts("  Drag: "); print_dec(gesture_drag); con_putc(10);
+    con_puts("  Scale: "); print_dec(touch_scale_x); con_puts("x"); print_dec(touch_scale_y); con_putc(10);
 }
+
+pub fn cmd_touchpad_gesture() -> void {
+    con_puts("Touchpad gestures:\n");
+    con_puts("  fingers: "); print_dec(touch_count); con_putc(10);
+    con_puts("  scroll_dy: "); print_dec(gesture_scroll_dy); con_putc(10);
+    con_puts("  pinch: "); print_dec(gesture_pinch); con_putc(10);
+    con_puts("  tap: "); print_dec(gesture_tap); con_putc(10);
+    con_puts("  drag: "); print_dec(gesture_drag); con_putc(10);
+    var i: i64 = 0;
+    while i < touch_count {
+        con_puts("  finger ");
+        print_dec(i);
+        con_puts(": id=");
+        print_dec(p_mem_read8(touch_id + i));
+        con_puts(" x=");
+        print_dec(p_mem_read32(touch_x + i * 4));
+        con_puts(" y=");
+        print_dec(p_mem_read32(touch_y + i * 4));
+        con_putc(10);
+        i = i + 1;
+    }
+}
+
+pub fn cmd_touchpad_scroll() -> void {
+    con_puts("Touchpad scroll delta: ");
+    print_dec(gesture_scroll_dy);
+    con_putc(10);
+}
+
+pub fn touchpad_poll_and_gesture() -> i64 {
+    return i2chid_poll();
+}
+
+// Wire into shell.fd after i2chid_init():
+//   touchpad_set_scale(gfx_width, gfx_height);

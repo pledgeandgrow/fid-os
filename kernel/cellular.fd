@@ -1,0 +1,493 @@
+// kernel/cellular.fd — Cellular modem (MBIM/QMI) over USB
+//
+// USB cellular modems (Qualcomm, MediaTek, Intel, Fibocom, etc.) speak
+// MBIM (Mobile Broadband Interface Model, USB class 0xEF) or QMI
+// (Qualcomm MSM Interface, over CDC-ACM class 0x02). This driver:
+//   - finds a USB modem (class 0xEF/0x02/0x01 MBIM, or CDC-ACM class 0x02)
+//   - opens an MBIM session or sends AT commands
+//   - sets up a PDP context with an APN
+//   - passes IP packets to/from the network stack via kv.fd
+//
+// QEMU has no cellular modem model: this driver probes and reports, but
+// real hardware is needed for actual data connections.
+//
+// Commands:
+//   modem         show modem status
+//   modem connect <apn>   connect to cellular network
+//   modem disconnect      disconnect
+//   modem info        show modem information
+
+module cellular;
+
+use layout;
+use console;
+use xhci;
+use vm;
+use kv;
+use wait;
+
+// ─── Constants ─────────────────────────────────────────────────────────────
+const USB_CLASS_WIRELESS: i64 = 0xEF;   // MBIM device class
+const USB_SUBCLASS_MBIM: i64 = 0x02;
+const USB_PROTO_MBIM: i64 = 0x01;
+const USB_CLASS_CDC: i64 = 0x02;        // CDC-ACM
+const USB_SUBCLASS_ACM: i64 = 0x02;
+
+// MBIM message types
+const MBIM_OPEN_DONE: i64 = 0x00000001;
+const MBIM_CLOSE_DONE: i64 = 0x00000003;
+const MBIM_SET_CONNECTED: i64 = 0x00000005;
+const MBIM_QUERY_CONNECTED: i64 = 0x00000006;
+const MBIM_QUERY_CONFIGURATION: i64 = 0x00000001;
+const MBIM_SET_CONNECTION: i64 = 0x0000000B;
+
+// NDIS OIDs
+const OID_802_3_PERMANENT_ADDRESS: i64 = 0x01010101;
+const OID_GEN_CURRENT_PACKET_FILTER: i64 = 0x0001010E;
+
+// ─── Cellular modem state (LM_CELLULAR, 4 KB) ────────────────────────────
+var cm_state: i64 = 0;          // 0=none, 1=probed, 2=connecting, 3=connected
+var cm_dev_class: i64 = 0;      // 0xEF MBIM, 0x02 CDC-ACM
+var cm_slot: i64 = 0;           // xHCI slot number
+var cm_mac: i64 = LM_CELLULAR;  // 6 bytes MAC
+var cm_apn: i64 = LM_CELLULAR + 64;   // 64 bytes APN
+var cm_rx_buf: i64 = LM_CELLULAR + 192;    // 4 KB RX buffer
+var cm_tx_buf: i64 = LM_CELLULAR + 4352; // 4 KB TX buffer
+var cm_frame: i64 = 0;        // current frame buffer
+var cm_frame_len: i64 = 0;    // current frame length
+var cm_txn: i64 = 1;          // MBIM transaction ID
+var cm_connected: i64 = 0;    // 1: PDP context active
+var cm_armed: i64 = 0;        // 1: RX armed
+var cm_have: i64 = 0;         // bytes in RX buffer
+var cm_tx_ok: i64 = 0;
+var cm_tx_bad: i64 = 0;
+var cm_rx_ok: i64 = 0;
+var cm_rx_bad: i64 = 0;
+var cm_why: i64 = 0;
+
+// ─── Helpers ─────────────────────────────────────────────────────────────
+fn cm_w16(a: i64, v: i64) -> void { p_mem_write8(a, v & 0xFF); p_mem_write8(a + 1, (v >> 8) & 0xFF); }
+fn cm_r16(a: i64) -> i64 { return p_mem_read8(a) | (p_mem_read8(a + 1) << 8); }
+fn cm_w32(a: i64, v: i64) -> void { p_mem_write32(a, v & 0xFFFFFFFF); }
+fn cm_r32(a: i64) -> i64 { return p_mem_read32(a) & 0xFFFFFFFF; }
+
+fn cm_copy(dst: i64, src: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(dst + i, p_mem_read8(src + i));
+        i = i + 1;
+    }
+}
+
+fn cm_zero(at: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(at + i, 0);
+        i = i + 1;
+    }
+}
+
+// ─── Scan XHCI_SEEN for a cellular modem ─────────────────────────────────
+fn cm_find_device() -> i64 {
+    var seen: i64 = LM_KVBUS + 0x3000;   // XHCI_SEEN table
+    var i: i64 = 0;
+    while i < 32 {
+        var w0: i64 = p_mem_read64(seen + i * 16);
+        if w0 == 0 { i = i + 1; continue; }
+        var dev_class: i64 = (w0 >> 32) & 0xFF;
+        var iface_class: i64 = (w0 >> 40) & 0xFF;
+        var slot: i64 = (p_mem_read64(seen + i * 16 + 8) >> 8) & 0xFF;
+        if dev_class == USB_CLASS_WIRELESS || dev_class == USB_CLASS_CDC {
+            cm_dev_class = dev_class;
+            cm_slot = slot;
+            return slot;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ─── MBIM control message ────────────────────────────────────────────────
+fn cm_mbim_cmd(msg_type: i64, payload: i64, plen: i64, out: i64, maxlen: i64) -> i64 {
+    if cm_slot == 0 || cm_dev_class != USB_CLASS_WIRELESS { return -1; }
+    var hdr: i64 = cm_tx_buf;
+    cm_w32(hdr, msg_type);
+    cm_w32(hdr + 4, 8 + plen);
+    cm_w32(hdr + 8, cm_txn);
+    cm_txn = cm_txn + 1;
+    cm_w32(hdr + 12, 0); // DeviceId
+
+    var i: i64 = 0;
+    while i < plen {
+        p_mem_write8(hdr + 12 + i, p_mem_read8(payload + i));
+        i = i + 1;
+    }
+
+    var total: i64 = 12 + plen;
+    var code: i64 = xhci_net_control(0x00000021, 0 | (total << 16), cm_tx_buf, total, 0);
+    if code != 1 { cm_why = 4; return -1; }
+
+    var tries: i64 = 0;
+    while tries < 50 {
+        var buf: i64 = cm_tx_buf + 4096;
+        var code2: i64 = xhci_net_control(0x000001A1, 0 | (maxlen << 16), buf, maxlen, 1);
+        if code2 == 1 || code2 == 13 {
+            var rsp_type: i64 = cm_r32(buf);
+            if rsp_type == msg_type + 1 {
+                var status: i64 = cm_r32(buf + 8);
+                if status == 0 {
+                    var rlen: i64 = cm_r32(buf + 4);
+                    if rlen > maxlen { rlen = maxlen; }
+                    cm_copy(out, buf + 12, rlen);
+                    return rlen;
+                }
+                cm_why = 5;
+                return -1;
+            }
+        }
+        kv_wait_ms(10);
+        tries = tries + 1;
+    }
+    cm_why = 2;
+    return -1;
+}
+
+// ─── Probe modem ─────────────────────────────────────────────────────────
+pub fn cm_probe() -> i64 {
+    con_puts("cellular: scanning for USB modem\n");
+    var slot: i64 = cm_find_device();
+    if slot == 0 {
+        con_puts("cellular: no USB modem found\n");
+        cm_why = 1;
+        return -1;
+    }
+    cm_slot = slot;
+    con_puts("cellular: modem at slot ");
+    print_dec(slot);
+    con_putc(10);
+
+    if cm_dev_class == USB_CLASS_WIRELESS {
+        var rsp: i64 = cm_tx_buf + 4096;
+        var rlen: i64 = cm_mbim_cmd(MBIM_OPEN_DONE, 0, 0, rsp, 4096);
+        if rlen < 0 {
+            con_puts("cellular: MBIM open failed\n");
+            cm_why = 4;
+            return -1;
+        }
+        cm_connected = 0;
+        cm_state = 1;
+        con_puts("cellular: MBIM session opened\n");
+    } else {
+        con_puts("cellular: CDC-ACM modem (AT commands)\n");
+        cm_state = 1;
+    }
+
+    p_mem_write8(cm_mac, 0x02);
+    p_mem_write8(cm_mac + 1, 0xFD);
+    p_mem_write8(cm_mac + 2, 0x05);
+    p_mem_write8(cm_mac + 3, 0xB0);
+    p_mem_write8(cm_mac + 4, (p_mem_read64(XN_TAB + 0x10) >> 8) & 0xFF);
+    p_mem_write8(cm_mac + 5, p_mem_read64(XN_TAB + 0x10) & 0xFF);
+
+    cm_state = 1;
+    con_puts("cellular: modem probed\n");
+    return 0;
+}
+
+// ─── Connect to cellular network ─────────────────────────────────────────
+pub fn cm_connect(apn: i64, alen: i64) -> i64 {
+    if cm_state == 0 { cm_why = 1; return -1; }
+    if cm_connected == 1 { return 0; }
+
+    var i: i64 = 0;
+    while i < alen && i < 63 {
+        p_mem_write8(cm_apn + i, p_mem_read8(apn + i));
+        i = i + 1;
+    }
+    p_mem_write8(cm_apn + i, 0);
+
+    if cm_dev_class == USB_CLASS_WIRELESS {
+        var payload: i64 = cm_tx_buf + 1024;
+        cm_w32(payload, 1);
+        var rlen: i64 = cm_mbim_cmd(MBIM_SET_CONNECTED, payload, 4, cm_tx_buf + 8192, 4096);
+        if rlen < 0 { cm_why = 6; return -1; }
+
+        var conn_payload: i64 = cm_tx_buf + 2048;
+        cm_w32(conn_payload, 1);
+        cm_w32(conn_payload + 4, 8);
+        cm_w32(conn_payload + 8, alen);
+        cm_w32(conn_payload + 12, 1);
+        var conn_len: i64 = 16 + alen;
+        cm_copy(conn_payload + 16, apn, alen);
+
+        rlen = cm_mbim_cmd(MBIM_SET_CONNECTION, conn_payload, conn_len, cm_tx_buf + 8192, 4096);
+        if rlen < 0 { cm_why = 7; return -1; }
+    } else {
+        con_puts("cellular: AT command connect not fully implemented\n");
+        cm_why = 8;
+        return -1;
+    }
+
+    cm_connected = 1;
+    cm_state = 3;
+    con_puts("cellular: connected\n");
+
+    cm_armed = 0;
+    cm_have = 0;
+    xhci_net_arm(cm_rx_buf, 0x4000);
+    cm_armed = 1;
+
+    kv_mac_give(cm_mac);
+    return 0;
+}
+
+// ─── Disconnect ──────────────────────────────────────────────────────────
+pub fn cm_disconnect() -> i64 {
+    if cm_connected == 0 { return 0; }
+    if cm_dev_class == USB_CLASS_WIRELESS {
+        var payload: i64 = cm_tx_buf + 1024;
+        cm_w32(payload, 0);
+        cm_mbim_cmd(MBIM_SET_CONNECTED, payload, 4, cm_tx_buf + 8192, 4096);
+    }
+    cm_connected = 0;
+    cm_state = 1;
+    con_puts("cellular: disconnected\n");
+    return 0;
+}
+
+// ─── Send Ethernet frame ─────────────────────────────────────────────────
+pub fn cm_send(dst_mac: i64, ethertype: i64, data: i64, data_len: i64) -> i64 {
+    if cm_connected == 0 { return -1; }
+    if data_len < 0 || data_len > 1500 { return -1; }
+
+    var f: i64 = cm_tx_buf;
+    cm_copy(f, dst_mac, 6);
+    cm_copy(f + 6, cm_mac, 6);
+    p_mem_write8(f + 12, (ethertype >> 8) & 0xFF);
+    p_mem_write8(f + 13, ethertype & 0xFF);
+    cm_copy(f + 14, data, data_len);
+    var total: i64 = 14 + data_len;
+    while total < 60 {
+        p_mem_write8(f + total, 0);
+        total = total + 1;
+    }
+
+    if cm_dev_class == USB_CLASS_WIRELESS {
+        var code: i64 = xhci_net_send(cm_tx_buf, total);
+        if code != 0 { cm_tx_bad = cm_tx_bad + 1; return -1; }
+    } else {
+        var code: i64 = xhci_net_send(cm_tx_buf, total);
+        if code != 0 { cm_tx_bad = cm_tx_bad + 1; return -1; }
+    }
+
+    cm_tx_ok = cm_tx_ok + 1;
+    return total;
+}
+
+// ─── Poll for received frame ─────────────────────────────────────────────
+pub fn cm_poll() -> i64 {
+    if cm_state < 1 { return -1; }
+
+    if cm_armed == 0 {
+        xhci_net_arm(cm_rx_buf, 0x4000);
+        cm_armed = 1;
+        cm_have = 0;
+    }
+
+    var got: i64 = xhci_net_took();
+    if got == -1 { return -1; }
+    cm_armed = 0;
+    if got < 0 {
+        cm_rx_bad = cm_rx_bad + 1;
+        cm_have = 0;
+        return -1;
+    }
+    cm_have = got;
+
+    if got == 0 { return -1; }
+
+    var offset: i64 = 0;
+    if cm_dev_class == USB_CLASS_WIRELESS {
+        var msg_type: i64 = cm_r32(cm_rx_buf);
+        if msg_type >= 0x00000001 && msg_type <= 0x000000FF {
+            offset = 8;
+            var msg_len: i64 = cm_r32(cm_rx_buf + 4);
+            if msg_len > got { cm_rx_bad = cm_rx_bad + 1; cm_have = 0; return -1; }
+            cm_have = 0;
+            xhci_net_arm(cm_rx_buf, 0x4000);
+            cm_armed = 1;
+            return -1;
+        }
+    }
+
+    cm_frame = cm_rx_buf + offset;
+    cm_frame_len = got - offset;
+    if cm_frame_len < 14 || cm_frame_len > 1518 {
+        cm_rx_bad = cm_rx_bad + 1;
+        cm_have = 0;
+        return -1;
+    }
+
+    cm_have = 0;
+    xhci_net_arm(cm_rx_buf, 0x4000);
+    cm_armed = 1;
+    cm_rx_ok = cm_rx_ok + 1;
+    return 0;
+}
+
+// ─── Register with network stack ─────────────────────────────────────────
+pub fn cm_register() -> i64 {
+    var r: i64 = kv_nic_begin(KV_DRV_CELLULAR, "cellular" as i64, 0);
+    if r != 0 { return r; }
+    kv_nic_op(KV_OP_START, p_mem_read64(cm_start as i64));
+    kv_nic_op(KV_OP_SEND, p_mem_read64(cm_send as i64));
+    kv_nic_op(KV_OP_POLL, p_mem_read64(cm_poll as i64));
+    kv_nic_op(KV_OP_RX_BUF, p_mem_read64(cm_rx_buffer as i64));
+    kv_nic_op(KV_OP_RX_LEN, p_mem_read64(cm_rx_length as i64));
+    kv_nic_op(KV_OP_IRQ, p_mem_read64(cm_irq as i64));
+    kv_nic_op(KV_OP_ACK, p_mem_read64(cm_ack as i64));
+    kv_nic_op(KV_OP_SET_MAC, p_mem_read64(cm_set_mac as i64));
+    kv_nic_op(KV_OP_STOP, p_mem_read64(cm_stop as i64));
+    kv_nic_op(KV_OP_RESUME, p_mem_read64(cm_resume as i64));
+    kv_nic_op(KV_OP_STATUS, p_mem_read64(cm_status as i64));
+    return kv_nic_end();
+}
+
+// ─── Thin wrappers ───────────────────────────────────────────────────────
+fn cm_start() -> i64 {
+    if cm_state == 0 { cm_probe(); }
+    if cm_state < 1 { return -1; }
+    return 0;
+}
+
+fn cm_ack() -> i64 { return 0; }
+fn cm_stop() -> i64 { cm_disconnect(); return 0; }
+fn cm_resume() -> i64 { return 0; }
+fn cm_status() -> i64 {
+    if cm_state == 0 { return -1; }
+    return cm_connected;
+}
+
+fn cm_rx_buffer() -> i64 { return cm_frame; }
+fn cm_rx_length() -> i64 { return cm_frame_len; }
+fn cm_set_mac(mac: i64) -> i64 {
+    cm_copy(cm_mac, mac, 6);
+    return 0;
+}
+
+fn cm_irq() -> i64 { return 0; }
+
+// ─── Commands ────────────────────────────────────────────────────────────
+pub fn cmd_modem(input_len: i64) -> void {
+    con_puts("\nCellular modem:\n");
+    if cm_state == 0 {
+        con_puts("  no modem probed\n");
+        return;
+    }
+    con_puts("  state: ");
+    if cm_state == 1 { con_puts("probed"); }
+    else if cm_state == 2 { con_puts("connecting"); }
+    else if cm_state == 3 { con_puts("connected"); }
+    con_putc(10);
+    con_puts("  class: 0x");
+    print_hex(cm_dev_class);
+    con_putc(10);
+    con_puts("  connected: ");
+    print_dec(cm_connected);
+    con_putc(10);
+    con_puts("  MAC: ");
+    var i: i64 = 0;
+    while i < 6 {
+        if i > 0 { con_putc(58); }
+        print_hex8(p_mem_read8(cm_mac + i));
+        i = i + 1;
+    }
+    con_putc(10);
+    con_puts("  frames: sent ");
+    print_dec(cm_tx_ok);
+    con_puts(", received ");
+    print_dec(cm_rx_ok);
+    con_putc(10);
+    // Parse subcommand: modem status | modem connect <apn> | modem disconnect
+    var at: i64 = 6;
+    if at < input_len && p_mem_read8(LM_INPUT_BUF + at) == 32 {
+        at = at + 1;
+    }
+    var wlen: i64 = 0;
+    while at + wlen < input_len && wlen < 16 {
+        var cc: i64 = p_mem_read8(LM_INPUT_BUF + at + wlen);
+        if cc == 32 || cc == 0 || cc == 10 { break; }
+        wlen = wlen + 1;
+    }
+    if wlen == 0 { return; }
+    var word: i64 = LM_GAME_SCRATCH + 6000;
+    var j: i64 = 0;
+    while j < wlen {
+        p_mem_write8(word + j, p_mem_read8(LM_INPUT_BUF + at + j));
+        j = j + 1;
+    }
+    p_mem_write8(word + wlen, 0);
+    // status
+    var is_status: i64 = 1;
+    var lit_status: i64 = "status" as i64;
+    j = 0;
+    while j < 6 {
+        if p_mem_read8(word + j) != p_mem_read8(lit_status + j) { is_status = 0; j = 6; }
+        j = j + 1;
+    }
+    if wlen == 6 && is_status == 1 { return; }
+    // disconnect
+    var is_disconnect: i64 = 1;
+    var lit_disconnect: i64 = "disconnect" as i64;
+    j = 0;
+    while j < 10 {
+        if p_mem_read8(word + j) != p_mem_read8(lit_disconnect + j) { is_disconnect = 0; j = 10; }
+        j = j + 1;
+    }
+    if wlen == 10 && is_disconnect == 1 { cm_disconnect(); return; }
+    // connect <apn>
+    var is_connect: i64 = 1;
+    var lit_connect: i64 = "connect" as i64;
+    j = 0;
+    while j < 7 {
+        if p_mem_read8(word + j) != p_mem_read8(lit_connect + j) { is_connect = 0; j = 7; }
+        j = j + 1;
+    }
+    if wlen == 7 && is_connect == 1 {
+        var apn_at: i64 = at + wlen + 1;
+        while apn_at < input_len && p_mem_read8(LM_INPUT_BUF + apn_at) == 32 {
+            apn_at = apn_at + 1;
+        }
+        var apn_len: i64 = 0;
+        while apn_at + apn_len < input_len && p_mem_read8(LM_INPUT_BUF + apn_at + apn_len) != 32 {
+            apn_len = apn_len + 1;
+        }
+        if apn_len == 0 {
+            con_puts("cellular connect: need APN name\n");
+            return;
+        }
+        con_puts("cellular: connecting to APN ");
+        var k: i64 = 0;
+        while k < apn_len {
+            con_putc(p_mem_read8(LM_INPUT_BUF + apn_at + k));
+            k = k + 1;
+        }
+        con_putc(10);
+        if cm_connect(LM_INPUT_BUF + apn_at, apn_len) != 0 {
+            con_puts("cellular: connect failed (step ");
+            print_dec(cm_why);
+            con_putc(10);
+        }
+        return;
+    }
+    con_puts("  unknown subcommand. Use: modem status | modem connect <apn> | modem disconnect\n");
+}
+
+pub fn cm_init() -> void {
+    con_puts("cellular: scanning for USB modem\n");
+    cm_probe();
+}
+
+// Wire into shell.fd:
+//   cm_init();
+//   cm_register();

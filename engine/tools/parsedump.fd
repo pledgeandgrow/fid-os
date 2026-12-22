@@ -1,0 +1,600 @@
+// engine/tools/parsedump.fd — what the parser makes of a source file: the
+// tree, a line a node, for tools/astdiff.py to compare with what acorn makes
+// (tools/astref.js, ESTree).
+//
+//   python -I -B engine/tools/buildtool.py <fid.exe> engine parsedump
+//   build/parsedump.exe <source.js> [script|module]
+//
+// The form of a line:
+//   <depth> <type> <start> <end> <what is the node's own: name=..., op=..., and its words>
+// A node's children follow, each one deeper, in one order for a type (the
+// order of tools/astref.js). start and end are byte offsets in the file.
+// What ESTree writes as a wrapper is not a line here: a parenthesized
+// expression is the expression; a chain of optional links is its links.
+// An empty place of an array is a line "Hole" at its comma.
+// An error: "error <place> <code> <detail>".
+
+module parsedump;
+
+use mem;
+use lexbase;
+use names;
+use ast;
+use parsebase;
+use parse;
+use tools::toolio;
+
+// ---- text ----
+// (A character beyond ASCII is never written as its UTF-8 bytes here: see
+// units_json.)
+
+fn push_hex4(v: &mut Vec<i64>, u: i64) {
+    var i: i64 = 12;
+    while i >= 0 {
+        val d: i64 = (u >> i) & 0xF;
+        if d < 10 {
+            v.push(48 + d);
+        } else {
+            v.push(87 + d);
+        }
+        i = i - 4;
+    }
+}
+
+fn unit_at(units: i64, i: i64) -> i64 {
+    unsafe {
+        return rd16(units + i * 2);
+    }
+}
+
+// The arena's text (UTF-16) as JSON.stringify writes it
+fn units_json(units: i64, off: i64, n: i64) -> str {
+    var v: Vec<i64> = Vec::new();
+    v.push(34);
+    var i: i64 = 0;
+    while i < n {
+        val u: i64 = unit_at(units, off + i);
+        if u == 34 {
+            v.push(92);
+            v.push(34);
+        } else if u == 92 {
+            v.push(92);
+            v.push(92);
+        } else if u == 8 {
+            v.push(92);
+            v.push(98);
+        } else if u == 9 {
+            v.push(92);
+            v.push(116);
+        } else if u == 10 {
+            v.push(92);
+            v.push(110);
+        } else if u == 12 {
+            v.push(92);
+            v.push(102);
+        } else if u == 13 {
+            v.push(92);
+            v.push(114);
+        } else if u < 0x20 {
+            v.push(92);
+            v.push(117);
+            push_hex4(&mut v, u);
+        } else if u >= 0xD800 && u <= 0xDBFF && i + 1 < n {
+            val w: i64 = unit_at(units, off + i + 1);
+            // a pair is two escapes, as a lone one is one
+            v.push(92);
+            v.push(117);
+            push_hex4(&mut v, u);
+            if w >= 0xDC00 && w <= 0xDFFF {
+                v.push(92);
+                v.push(117);
+                push_hex4(&mut v, w);
+                i = i + 1;
+            }
+        } else if u >= 0x80 {
+            // A character beyond ASCII is written as an escape (tools/astref.js
+            // writes the reference's so): the native runtime of the host's
+            // compiler dies on some strings that hold them (StringBuilder's
+            // append_str, December 22, 2026)
+            v.push(92);
+            v.push(117);
+            push_hex4(&mut v, u);
+        } else {
+            v.push(u);
+        }
+        i = i + 1;
+    }
+    v.push(34);
+    return str_from_bytes(v);
+}
+
+// Bytes of the source as they are written, a character beyond ASCII as an
+// escape (units_json says why)
+fn bytes_text(src: i64, from: i64, to: i64) -> str {
+    var v: Vec<i64> = Vec::new();
+    var i: i64 = from;
+    while i < to {
+        var b: i64 = 0;
+        unsafe {
+            b = rd8(src + i);
+        }
+        if b < 0x80 {
+            v.push(b);
+            i = i + 1;
+            continue;
+        }
+        // the bytes of one code point
+        var n: i64 = 2;
+        if b >= 0xF0 {
+            n = 4;
+        } else if b >= 0xE0 {
+            n = 3;
+        }
+        var cp: i64 = b & (0x7F >> n);
+        var k: i64 = 1;
+        while k < n && i + k < to {
+            unsafe {
+                cp = (cp << 6) | (rd8(src + i + k) & 0x3F);
+            }
+            k = k + 1;
+        }
+        i = i + k;
+        if cp > 0xFFFF {
+            // a pair
+            v.push(92);
+            v.push(117);
+            push_hex4(&mut v, 0xD800 + ((cp - 0x10000) >> 10));
+            cp = 0xDC00 + ((cp - 0x10000) & 0x3FF);
+        }
+        v.push(92);
+        v.push(117);
+        push_hex4(&mut v, cp);
+    }
+    return str_from_bytes(v);
+}
+
+// The name of a kind: ESTree's
+fn kind_text(k: i64) -> str {
+    if k == NK_IDENTIFIER { return "Identifier"; }
+    if k == NK_PRIVATE_IDENTIFIER { return "PrivateIdentifier"; }
+    if k == NK_LITERAL { return "Literal"; }
+    if k == NK_TEMPLATE_ELEMENT { return "TemplateElement"; }
+    if k == NK_HOLE { return "Hole"; }
+    if k == NK_THIS_EXPRESSION { return "ThisExpression"; }
+    if k == NK_SUPER { return "Super"; }
+    if k == NK_META_PROPERTY { return "MetaProperty"; }
+    if k == NK_IMPORT_EXPRESSION { return "ImportExpression"; }
+    if k == NK_ARRAY_EXPRESSION { return "ArrayExpression"; }
+    if k == NK_OBJECT_EXPRESSION { return "ObjectExpression"; }
+    if k == NK_FUNCTION_EXPRESSION { return "FunctionExpression"; }
+    if k == NK_ARROW_FUNCTION_EXPRESSION { return "ArrowFunctionExpression"; }
+    if k == NK_SEQUENCE_EXPRESSION { return "SequenceExpression"; }
+    if k == NK_UNARY_EXPRESSION { return "UnaryExpression"; }
+    if k == NK_UPDATE_EXPRESSION { return "UpdateExpression"; }
+    if k == NK_BINARY_EXPRESSION { return "BinaryExpression"; }
+    if k == NK_LOGICAL_EXPRESSION { return "LogicalExpression"; }
+    if k == NK_ASSIGNMENT_EXPRESSION { return "AssignmentExpression"; }
+    if k == NK_CONDITIONAL_EXPRESSION { return "ConditionalExpression"; }
+    if k == NK_CALL_EXPRESSION { return "CallExpression"; }
+    if k == NK_NEW_EXPRESSION { return "NewExpression"; }
+    if k == NK_MEMBER_EXPRESSION { return "MemberExpression"; }
+    if k == NK_TAGGED_TEMPLATE_EXPRESSION { return "TaggedTemplateExpression"; }
+    if k == NK_TEMPLATE_LITERAL { return "TemplateLiteral"; }
+    if k == NK_YIELD_EXPRESSION { return "YieldExpression"; }
+    if k == NK_AWAIT_EXPRESSION { return "AwaitExpression"; }
+    if k == NK_SPREAD_ELEMENT { return "SpreadElement"; }
+    if k == NK_OBJECT_PATTERN { return "ObjectPattern"; }
+    if k == NK_ARRAY_PATTERN { return "ArrayPattern"; }
+    if k == NK_ASSIGNMENT_PATTERN { return "AssignmentPattern"; }
+    if k == NK_REST_ELEMENT { return "RestElement"; }
+    if k == NK_PROPERTY { return "Property"; }
+    if k == NK_PROPERTY_DEFINITION { return "PropertyDefinition"; }
+    if k == NK_METHOD_DEFINITION { return "MethodDefinition"; }
+    if k == NK_FUNCTION_DECLARATION { return "FunctionDeclaration"; }
+    if k == NK_CLASS_DECLARATION { return "ClassDeclaration"; }
+    if k == NK_CLASS_EXPRESSION { return "ClassExpression"; }
+    if k == NK_VARIABLE_DECLARATION { return "VariableDeclaration"; }
+    if k == NK_VARIABLE_DECLARATOR { return "VariableDeclarator"; }
+    if k == NK_IMPORT_DECLARATION { return "ImportDeclaration"; }
+    if k == NK_IMPORT_SPECIFIER { return "ImportSpecifier"; }
+    if k == NK_IMPORT_DEFAULT_SPECIFIER { return "ImportDefaultSpecifier"; }
+    if k == NK_IMPORT_NAMESPACE_SPECIFIER { return "ImportNamespaceSpecifier"; }
+    if k == NK_EXPORT_NAMED_DECLARATION { return "ExportNamedDeclaration"; }
+    if k == NK_EXPORT_ALL_DECLARATION { return "ExportAllDeclaration"; }
+    if k == NK_EXPORT_DEFAULT_DECLARATION { return "ExportDefaultDeclaration"; }
+    if k == NK_EXPORT_SPECIFIER { return "ExportSpecifier"; }
+    if k == NK_IMPORT_ATTRIBUTE { return "ImportAttribute"; }
+    if k == NK_EXPRESSION_STATEMENT { return "ExpressionStatement"; }
+    if k == NK_BLOCK_STATEMENT { return "BlockStatement"; }
+    if k == NK_EMPTY_STATEMENT { return "EmptyStatement"; }
+    if k == NK_DEBUGGER_STATEMENT { return "DebuggerStatement"; }
+    if k == NK_RETURN_STATEMENT { return "ReturnStatement"; }
+    if k == NK_LABELED_STATEMENT { return "LabeledStatement"; }
+    if k == NK_BREAK_STATEMENT { return "BreakStatement"; }
+    if k == NK_CONTINUE_STATEMENT { return "ContinueStatement"; }
+    if k == NK_IF_STATEMENT { return "IfStatement"; }
+    if k == NK_SWITCH_STATEMENT { return "SwitchStatement"; }
+    if k == NK_SWITCH_CASE { return "SwitchCase"; }
+    if k == NK_THROW_STATEMENT { return "ThrowStatement"; }
+    if k == NK_TRY_STATEMENT { return "TryStatement"; }
+    if k == NK_CATCH_CLAUSE { return "CatchClause"; }
+    if k == NK_WHILE_STATEMENT { return "WhileStatement"; }
+    if k == NK_DO_WHILE_STATEMENT { return "DoWhileStatement"; }
+    if k == NK_FOR_STATEMENT { return "ForStatement"; }
+    if k == NK_FOR_IN_STATEMENT { return "ForInStatement"; }
+    if k == NK_FOR_OF_STATEMENT { return "ForOfStatement"; }
+    if k == NK_STATIC_BLOCK { return "StaticBlock"; }
+    if k == NK_WITH_STATEMENT { return "WithStatement"; }
+    if k == NK_PROGRAM { return "Program"; }
+    return "?";
+}
+
+// An operator as it is written
+fn op_text(k: i64) -> str {
+    if k == TK_ASSIGN { return "="; }
+    if k == TK_PLUSEQ { return "+="; }
+    if k == TK_MINUSEQ { return "-="; }
+    if k == TK_STAREQ { return "*="; }
+    if k == TK_POWEQ { return "**="; }
+    if k == TK_SLASHEQ { return "/="; }
+    if k == TK_PERCENTEQ { return "%="; }
+    if k == TK_AMPEQ { return "&="; }
+    if k == TK_ANDEQ { return "&&="; }
+    if k == TK_PIPEEQ { return "|="; }
+    if k == TK_OREQ { return "||="; }
+    if k == TK_CARETEQ { return "^="; }
+    if k == TK_SHLEQ { return "<<="; }
+    if k == TK_SHREQ { return ">>="; }
+    if k == TK_USHREQ { return ">>>="; }
+    if k == TK_QQEQ { return "??="; }
+    if k == TK_EQ { return "=="; }
+    if k == TK_NE { return "!="; }
+    if k == TK_EQEQ { return "==="; }
+    if k == TK_NEQ { return "!=="; }
+    if k == TK_LT { return "<"; }
+    if k == TK_LE { return "<="; }
+    if k == TK_GT { return ">"; }
+    if k == TK_GE { return ">="; }
+    if k == TK_SHL { return "<<"; }
+    if k == TK_SHR { return ">>"; }
+    if k == TK_USHR { return ">>>"; }
+    if k == TK_PLUS { return "+"; }
+    if k == TK_MINUS { return "-"; }
+    if k == TK_STAR { return "*"; }
+    if k == TK_POW { return "**"; }
+    if k == TK_SLASH { return "/"; }
+    if k == TK_PERCENT { return "%"; }
+    if k == TK_AMP { return "&"; }
+    if k == TK_PIPE { return "|"; }
+    if k == TK_CARET { return "^"; }
+    if k == TK_ANDAND { return "&&"; }
+    if k == TK_OROR { return "||"; }
+    if k == TK_QQ { return "??"; }
+    if k == TK_INC { return "++"; }
+    if k == TK_DEC { return "--"; }
+    if k == TK_TILDE { return "~"; }
+    if k == TK_BANG { return "!"; }
+    if k == KW_TYPEOF { return "typeof"; }
+    if k == KW_DELETE { return "delete"; }
+    if k == KW_VOID { return "void"; }
+    if k == KW_IN { return "in"; }
+    if k == KW_INSTANCEOF { return "instanceof"; }
+    return "?";
+}
+
+// ---- the dump ----
+
+fn dump_list(p: &mut Parser, src: i64, head: i64, d: i64) {
+    var q: i64 = head;
+    while q != 0 {
+        dump(p, src, q, d);
+        q = n_next(&p.ast, q);
+    }
+}
+
+fn word(sb: &mut StringBuilder, w: str) {
+    sb.append_str(" ");
+    sb.append_str(w);
+}
+
+fn dump(p: &mut Parser, src: i64, id: i64, d: i64) {
+    if id == 0 {
+        // A child that is not there (the `else` of an if that has none, the
+        // name of a function without one): nothing is printed for it, as
+        // tools/astref.js prints nothing for acorn's null
+        return;
+    }
+    val k: i64 = n_kind(&p.ast, id);
+    val flags: i64 = n_flags(&p.ast, id);
+    val op: i64 = n_op(&p.ast, id);
+    val start: i64 = n_start(&p.ast, id);
+    val end: i64 = n_end(&p.ast, id);
+    var sb: StringBuilder = StringBuilder::new();
+    sb.append_int(d);
+    sb.append_str(" ");
+    sb.append_str(kind_text(k));
+    sb.append_str(" ");
+    sb.append_int(start);
+    sb.append_str(" ");
+    sb.append_int(end);
+    val units: i64 = p.lx.units;
+    if k == NK_IDENTIFIER || k == NK_PRIVATE_IDENTIFIER {
+        if k == NK_PRIVATE_IDENTIFIER {
+            word(&mut sb, "private");
+        }
+        word(&mut sb, "name=");
+        sb.append_str(units_json(units, n_a(&p.ast, id), n_b(&p.ast, id)));
+    } else if k == NK_LITERAL {
+        val lt: i64 = flags & NF_LITERAL;
+        if lt == LT_NUMBER || lt == LT_BIGINT {
+            word(&mut sb, "raw=");
+            sb.append_str(bytes_text(src, start, end));
+        } else if lt == LT_STRING {
+            word(&mut sb, "value=");
+            sb.append_str(units_json(units, n_a(&p.ast, id), n_b(&p.ast, id)));
+        } else if lt == LT_REGEXP {
+            word(&mut sb, "regex=");
+            sb.append_str(units_json(units, n_a(&p.ast, id), n_b(&p.ast, id)));
+            sb.append_str(" ");
+            sb.append_str(units_json(units, n_c(&p.ast, id), op));
+        } else if lt == LT_NULL {
+            word(&mut sb, "value=null");
+        } else if lt == LT_TRUE {
+            word(&mut sb, "value=true");
+        } else {
+            word(&mut sb, "value=false");
+        }
+    } else if k == NK_TEMPLATE_ELEMENT {
+        word(&mut sb, "cooked=");
+        if (flags & NF_NO_COOKED) != 0 {
+            sb.append_str("null");
+        } else {
+            sb.append_str(units_json(units, n_a(&p.ast, id), n_b(&p.ast, id)));
+        }
+        word(&mut sb, "raw=");
+        sb.append_str(units_json(units, n_c(&p.ast, id), op));
+    } else if k == NK_EXPRESSION_STATEMENT {
+        if (flags & NF_DIRECTIVE) != 0 {
+            // as written, without its quotes (acorn's is the raw text)
+            word(&mut sb, "directive=");
+            val lit: i64 = n_a(&p.ast, id);
+            sb.append_str(bytes_text(src, n_start(&p.ast, lit) + 1, n_end(&p.ast, lit) - 1));
+        }
+    } else if k == NK_UNARY_EXPRESSION || k == NK_UPDATE_EXPRESSION || k == NK_BINARY_EXPRESSION
+        || k == NK_LOGICAL_EXPRESSION || k == NK_ASSIGNMENT_EXPRESSION {
+        word(&mut sb, "op=");
+        sb.append_str(op_text(op));
+        if k == NK_UPDATE_EXPRESSION && (flags & NF_PREFIX) != 0 {
+            word(&mut sb, "prefix");
+        }
+    } else if k == NK_FUNCTION_EXPRESSION || k == NK_FUNCTION_DECLARATION || k == NK_ARROW_FUNCTION_EXPRESSION {
+        if (flags & NF_ASYNC) != 0 {
+            word(&mut sb, "async");
+        }
+        if (flags & NF_GENERATOR) != 0 {
+            word(&mut sb, "generator");
+        }
+        if (flags & NF_EXPRESSION) != 0 {
+            word(&mut sb, "expression");
+        }
+    } else if k == NK_MEMBER_EXPRESSION || k == NK_CALL_EXPRESSION {
+        if (flags & NF_OPTIONAL) != 0 {
+            word(&mut sb, "optional");
+        }
+        if (flags & NF_COMPUTED) != 0 {
+            word(&mut sb, "computed");
+        }
+    } else if k == NK_YIELD_EXPRESSION {
+        if (flags & NF_DELEGATE) != 0 {
+            word(&mut sb, "delegate");
+        }
+    } else if k == NK_PROPERTY || k == NK_METHOD_DEFINITION {
+        if op == 1 {
+            word(&mut sb, "kind=get");
+        } else if op == 2 {
+            word(&mut sb, "kind=set");
+        } else if op == 3 {
+            word(&mut sb, "kind=constructor");
+        }
+        if (flags & NF_COMPUTED) != 0 {
+            word(&mut sb, "computed");
+        }
+        if (flags & NF_SHORTHAND) != 0 {
+            word(&mut sb, "shorthand");
+        }
+        if (flags & NF_STATIC) != 0 {
+            word(&mut sb, "static");
+        }
+    } else if k == NK_PROPERTY_DEFINITION {
+        if (flags & NF_COMPUTED) != 0 {
+            word(&mut sb, "computed");
+        }
+        if (flags & NF_STATIC) != 0 {
+            word(&mut sb, "static");
+        }
+    } else if k == NK_VARIABLE_DECLARATION {
+        if op == DK_VAR {
+            word(&mut sb, "kind=var");
+        } else if op == DK_LET {
+            word(&mut sb, "kind=let");
+        } else if op == DK_CONST {
+            word(&mut sb, "kind=const");
+        } else if op == DK_USING {
+            word(&mut sb, "kind=using");
+        } else {
+            word(&mut sb, "kind=await-using");
+        }
+    } else if k == NK_IMPORT_EXPRESSION {
+        if (flags & NF_IMPORT_SOURCE) != 0 {
+            word(&mut sb, "phase=source");
+        }
+    } else if k == NK_IMPORT_DECLARATION {
+        if (flags & NF_IMPORT_SOURCE) != 0 {
+            word(&mut sb, "phase=source");
+        }
+    } else if k == NK_FOR_OF_STATEMENT {
+        if (flags & NF_AWAIT) != 0 {
+            word(&mut sb, "await");
+        }
+    } else if k == NK_PROGRAM {
+        if (flags & NF_MODULE) != 0 {
+            word(&mut sb, "module");
+        }
+    }
+    println(sb.to_str());
+
+    // the children, in the order of tools/astref.js
+    val cd: i64 = d + 1;
+    if k == NK_IDENTIFIER || k == NK_PRIVATE_IDENTIFIER || k == NK_LITERAL || k == NK_TEMPLATE_ELEMENT || k == NK_HOLE
+        || k == NK_THIS_EXPRESSION || k == NK_SUPER || k == NK_EMPTY_STATEMENT || k == NK_DEBUGGER_STATEMENT {
+        return;
+    }
+    if k == NK_FUNCTION_EXPRESSION || k == NK_FUNCTION_DECLARATION {
+        dump(p, src, n_a(&p.ast, id), cd);
+        dump_list(p, src, n_b(&p.ast, id), cd);
+        dump(p, src, n_c(&p.ast, id), cd);
+        return;
+    }
+    if k == NK_ARROW_FUNCTION_EXPRESSION {
+        dump_list(p, src, n_a(&p.ast, id), cd);
+        dump(p, src, n_b(&p.ast, id), cd);
+        return;
+    }
+    if k == NK_CLASS_DECLARATION || k == NK_CLASS_EXPRESSION {
+        dump(p, src, n_a(&p.ast, id), cd);
+        dump(p, src, n_b(&p.ast, id), cd);
+        // the body is a list of members, not a node of ESTree
+        dump_list(p, src, n_a(&p.ast, n_c(&p.ast, id)), cd);
+        return;
+    }
+    if k == NK_ARRAY_EXPRESSION || k == NK_OBJECT_EXPRESSION || k == NK_SEQUENCE_EXPRESSION || k == NK_ARRAY_PATTERN
+        || k == NK_OBJECT_PATTERN || k == NK_VARIABLE_DECLARATION || k == NK_BLOCK_STATEMENT || k == NK_STATIC_BLOCK
+        || k == NK_PROGRAM {
+        dump_list(p, src, n_a(&p.ast, id), cd);
+        return;
+    }
+    if k == NK_UNARY_EXPRESSION || k == NK_UPDATE_EXPRESSION || k == NK_YIELD_EXPRESSION || k == NK_AWAIT_EXPRESSION
+        || k == NK_SPREAD_ELEMENT || k == NK_REST_ELEMENT || k == NK_RETURN_STATEMENT || k == NK_THROW_STATEMENT
+        || k == NK_IMPORT_DEFAULT_SPECIFIER || k == NK_IMPORT_NAMESPACE_SPECIFIER || k == NK_EXPORT_DEFAULT_DECLARATION {
+        dump(p, src, n_a(&p.ast, id), cd);
+        return;
+    }
+    if k == NK_BREAK_STATEMENT || k == NK_CONTINUE_STATEMENT {
+        dump(p, src, n_a(&p.ast, id), cd);
+        return;
+    }
+    if k == NK_ASSIGNMENT_PATTERN || k == NK_VARIABLE_DECLARATOR || k == NK_MEMBER_EXPRESSION || k == NK_TAGGED_TEMPLATE_EXPRESSION
+        || k == NK_IMPORT_EXPRESSION || k == NK_IMPORT_SPECIFIER || k == NK_EXPORT_SPECIFIER || k == NK_EXPORT_ALL_DECLARATION
+        || k == NK_IMPORT_ATTRIBUTE
+        || k == NK_WHILE_STATEMENT || k == NK_FOR_IN_STATEMENT || k == NK_FOR_OF_STATEMENT || k == NK_CATCH_CLAUSE
+        || k == NK_LABELED_STATEMENT || k == NK_WITH_STATEMENT {
+        dump(p, src, n_a(&p.ast, id), cd);
+        dump(p, src, n_b(&p.ast, id), cd);
+        if k == NK_FOR_IN_STATEMENT || k == NK_FOR_OF_STATEMENT {
+            dump(p, src, op, cd);
+        }
+        // export * [as ns] from "m" with { ... }
+        if k == NK_EXPORT_ALL_DECLARATION {
+            dump_list(p, src, op, cd);
+        }
+        return;
+    }
+    if k == NK_BINARY_EXPRESSION || k == NK_LOGICAL_EXPRESSION || k == NK_ASSIGNMENT_EXPRESSION {
+        dump(p, src, n_a(&p.ast, id), cd);
+        dump(p, src, n_b(&p.ast, id), cd);
+        return;
+    }
+    if k == NK_CALL_EXPRESSION || k == NK_NEW_EXPRESSION {
+        dump(p, src, n_a(&p.ast, id), cd);
+        dump_list(p, src, n_b(&p.ast, id), cd);
+        return;
+    }
+    if k == NK_IMPORT_DECLARATION {
+        dump_list(p, src, n_a(&p.ast, id), cd);
+        dump(p, src, n_b(&p.ast, id), cd);
+        dump_list(p, src, op, cd);
+        return;
+    }
+    if k == NK_TEMPLATE_LITERAL {
+        dump_list(p, src, n_a(&p.ast, id), cd);
+        dump_list(p, src, n_b(&p.ast, id), cd);
+        return;
+    }
+    if k == NK_CONDITIONAL_EXPRESSION || k == NK_IF_STATEMENT || k == NK_TRY_STATEMENT || k == NK_EXPORT_NAMED_DECLARATION {
+        dump(p, src, n_a(&p.ast, id), cd);
+        if k == NK_EXPORT_NAMED_DECLARATION {
+            dump_list(p, src, n_b(&p.ast, id), cd);
+        } else {
+            dump(p, src, n_b(&p.ast, id), cd);
+        }
+        dump(p, src, n_c(&p.ast, id), cd);
+        // export { ... } from "m" with { ... }
+        if k == NK_EXPORT_NAMED_DECLARATION {
+            dump_list(p, src, op, cd);
+        }
+        return;
+    }
+    if k == NK_FOR_STATEMENT {
+        dump(p, src, n_a(&p.ast, id), cd);
+        dump(p, src, n_b(&p.ast, id), cd);
+        dump(p, src, n_c(&p.ast, id), cd);
+        dump(p, src, op, cd);
+        return;
+    }
+    if k == NK_SWITCH_STATEMENT {
+        dump(p, src, n_a(&p.ast, id), cd);
+        dump_list(p, src, n_b(&p.ast, id), cd);
+        return;
+    }
+    if k == NK_SWITCH_CASE {
+        dump(p, src, n_a(&p.ast, id), cd);
+        dump_list(p, src, n_b(&p.ast, id), cd);
+        return;
+    }
+    if k == NK_META_PROPERTY || k == NK_PROPERTY || k == NK_PROPERTY_DEFINITION || k == NK_METHOD_DEFINITION {
+        dump(p, src, n_a(&p.ast, id), cd);
+        dump(p, src, n_b(&p.ast, id), cd);
+        return;
+    }
+    if k == NK_EXPRESSION_STATEMENT {
+        dump(p, src, n_a(&p.ast, id), cd);
+        return;
+    }
+    if k == NK_DO_WHILE_STATEMENT {
+        dump(p, src, n_a(&p.ast, id), cd);
+        dump(p, src, n_b(&p.ast, id), cd);
+    }
+}
+
+pub fn run() -> i64 {
+    val a1: Option<str> = arg_at(1);
+    val a2: Option<str> = arg_at(2);
+    val path: str = a1 ?? "";
+    val mode: str = a2 ?? "";
+    val src: i64 = read_bytes(path);
+    val len: i64 = toolio_len();
+    if src == 0 {
+        println("cannot read the file");
+        return 2;
+    }
+    val module: bool = mode == "module";
+    var p: Parser = ps_new(src, len, module);
+    val prog: i64 = parse_program(&mut p, module);
+    if p.err != 0 {
+        var sb: StringBuilder = StringBuilder::new();
+        sb.append_str("error ");
+        sb.append_int(p.err_pos);
+        sb.append_str(" ");
+        sb.append_int(p.err);
+        sb.append_str(" ");
+        sb.append_int(p.detail);
+        println(sb.to_str());
+    } else {
+        dump(&mut p, src, prog, 0);
+    }
+    ps_free(&mut p);
+    unsafe {
+        mem_free(src);
+    }
+    return 0;
+}

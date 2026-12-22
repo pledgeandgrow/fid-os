@@ -1,0 +1,388 @@
+// kernel/smbus.fd — the chipset's SMBus, and the memory modules' SPD
+//
+// Every PC of 2015 on has an SMBus (a two-wire bus of the chipset, I2C's
+// sibling): on it the memory modules' SPD EEPROMs (at addresses 0x50 to
+// 0x57: what each module is, its size, its speeds), and on many boards
+// temperature sensors, fan controllers, the clock generator. This driver
+// speaks to the host controller of three families, all with the same
+// registers in I/O space:
+//   - Intel's i801 and its heirs (ICH, PCH: PCI class 0C/05, the
+//     registers at BAR 4; QEMU's q35 has its ICH9's);
+//   - the PIIX4's (QEMU's pc machine: function 3 of the PIIX4, the
+//     registers where its configuration word 0x90 says);
+//   - AMD's FCH (Family 15h on, 1022:780B/790B: the registers at the base
+//     its power-management register 0x01 gives, through the ports
+//     0xCD6/0xCD7). Written from Linux's i2c-piix4; never run.
+// The transactions: receive byte (to look at an address), read byte data,
+// read word data, write byte data.
+//
+// Writing is refused on a real machine: a byte written to a memory
+// module's SPD (or a clock generator's register) can leave the machine
+// unable to start. It is let through only where quirks.fd says the
+// machine is a virtual one (QEMU's EEPROMs are a model).
+//
+// Commands:
+//   smbus                    the controller, and the addresses that answer
+//   smbus read <a> <reg>     a byte of register <reg> of the device at <a>
+//   smbus write <a> <reg> <v>   (a virtual machine only)
+//   spd                      the memory modules, from their SPD
+// Written December 20, 2026; run in QEMU on the q35 (ICH9) and pc (PIIX4)
+// machines, whose eight EEPROMs at 0x50 to 0x57 are empty (QEMU leaves
+// them so): `spd` says so; the SPD of DDR3, DDR4 and DDR5 is decoded as
+// the JEDEC standards say, never read from a real module.
+
+module smbus;
+
+use layout;
+use console;
+use pci;
+use wait;
+use quirks;
+
+pub var smb_base: i64 = 0;      // the registers' first port (0: none)
+var smb_kind: i64 = 0;          // 1 Intel i801, 2 PIIX4, 3 AMD FCH
+var smb_bdf: i64 = 0;
+var smb_dev: i64 = 0;
+var smb_looked: i64 = 0;
+var smb_done: i64 = 0;
+var smb_failed: i64 = 0;
+
+const SMB_STS: i64 = 0;
+const SMB_CNT: i64 = 2;
+const SMB_CMD: i64 = 3;
+const SMB_ADDR: i64 = 4;
+const SMB_D0: i64 = 5;
+const SMB_D1: i64 = 6;
+
+const SMB_P_BYTE: i64 = 0x04;
+const SMB_P_BYTE_DATA: i64 = 0x08;
+const SMB_P_WORD_DATA: i64 = 0x0C;
+
+// The controller found and turned on: its base, or 0
+pub fn smbus_find() -> i64 {
+    if smb_looked == 1 { return smb_base; }
+    smb_looked = 1;
+    var i: i64 = 0;
+    while i < pci_device_count && smb_base == 0 {
+        var vendor: i64 = pci_dev_vendor(i);
+        var packed: i64 = pci_dev_packed(i);
+        var dev: i64 = (packed >> 48) & 0xFFFF;
+        var cls: i64 = (packed >> 40) & 0xFF;
+        var sub: i64 = (packed >> 32) & 0xFF;
+        var b: i64 = (packed >> 16) & 0xFF;
+        var d: i64 = (packed >> 8) & 0xFF;
+        var f: i64 = packed & 0xFF;
+        if vendor == 0x8086 && dev == 0x7113 {
+            // PIIX4: the base at 0x90, its enable at 0xD2 bit 0
+            var base: i64 = pci_config_read(b, d, f, 0x90) & 0xFFF0;
+            var en: i64 = (pci_config_read(b, d, f, 0xD0) >> 16) & 0xFF;
+            if base != 0 {
+                if (en & 1) == 0 {
+                    pci_config_write(b, d, f, 0xD0, pci_config_read(b, d, f, 0xD0) | 0x10000);
+                }
+                pci_config_write(b, d, f, 0x04, pci_config_read(b, d, f, 0x04) | 1);
+                smb_base = base;
+                smb_kind = 2;
+            }
+        } else if vendor == 0x8086 && cls == 0x0C && sub == 0x05 {
+            // Intel: BAR 4, and the host's enable (HOSTC, 0x40 bit 0)
+            var bar: i64 = pci_config_read(b, d, f, 0x20);
+            if (bar & 1) == 1 && (bar & 0xFFE0) != 0 {
+                pci_config_write(b, d, f, 0x04, pci_config_read(b, d, f, 0x04) | 1);
+                var hostc: i64 = pci_config_read(b, d, f, 0x40);
+                if (hostc & 1) == 0 { pci_config_write(b, d, f, 0x40, hostc | 1); }
+                smb_base = bar & 0xFFE0;
+                smb_kind = 1;
+            }
+        } else if vendor == 0x1022 && (dev == 0x780B || dev == 0x790B) {
+            // AMD FCH: the power-management registers 0x00 and 0x01 through
+            // the index port 0xCD6 (bit 4 of the first: the SMBus's ports on)
+            p_outb(0xCD6, 0x00);
+            var lo: i64 = p_inb(0xCD7) & 0xFF;
+            p_outb(0xCD6, 0x01);
+            var hi: i64 = p_inb(0xCD7) & 0xFF;
+            if (lo & 0x10) != 0 && hi != 0 {
+                smb_base = hi << 8;
+                smb_kind = 3;
+            }
+        }
+        if smb_base != 0 {
+            smb_bdf = packed & 0xFFFFFF;
+            smb_dev = (vendor << 16) | dev;
+        }
+        i = i + 1;
+    }
+    return smb_base;
+}
+
+fn smb_in(r: i64) -> i64 { return p_inb(smb_base + r) & 0xFF; }
+fn smb_out(r: i64, v: i64) -> void { p_outb(smb_base + r, v); }
+
+// One transaction: the device at `addr` (7 bits), read (1) or write, the
+// command byte, the protocol, the data to write. The byte (or word) read,
+// 0 for a write done, or -1 (no answer, an error, the bus busy)
+fn smb_xfer(addr: i64, read: i64, cmd: i64, proto: i64, data: i64) -> i64 {
+    if smbus_find() == 0 { return -1; }
+    // Busy: waited for, then the status cleared
+    var dl: i64 = wait_begin(50);
+    while (smb_in(SMB_STS) & 1) != 0 {
+        if wait_past(dl) == 1 {
+            // A transaction left hanging: ended (the KILL bit, i801)
+            if smb_kind == 1 {
+                smb_out(SMB_CNT, 0x02);
+                smb_out(SMB_CNT, 0);
+            }
+            smb_failed = smb_failed + 1;
+            return -1;
+        }
+        wait_pause();
+    }
+    smb_out(SMB_STS, 0x9E);
+    smb_out(SMB_ADDR, ((addr & 0x7F) << 1) | read);
+    smb_out(SMB_CMD, cmd & 0xFF);
+    if read == 0 {
+        smb_out(SMB_D0, data & 0xFF);
+        smb_out(SMB_D1, (data >> 8) & 0xFF);
+    }
+    smb_out(SMB_CNT, proto | 0x40);
+    dl = wait_begin(100);
+    var st: i64 = 0;
+    while (st & 0x1E) == 0 {
+        if wait_past(dl) == 1 { smb_failed = smb_failed + 1; return -1; }
+        wait_pause();
+        st = smb_in(SMB_STS);
+    }
+    smb_out(SMB_STS, 0x9E);
+    // (i801: the semaphore of the INUSE bit given back)
+    if smb_kind == 1 { smb_out(SMB_STS, 0x40); }
+    if (st & 0x1C) != 0 { smb_failed = smb_failed + 1; return -1; }
+    smb_done = smb_done + 1;
+    if read == 0 { return 0; }
+    if proto == SMB_P_WORD_DATA { return smb_in(SMB_D0) | (smb_in(SMB_D1) << 8); }
+    return smb_in(SMB_D0);
+}
+
+// A byte of register `reg` of the device at `addr`: 0..255, or -1
+pub fn smbus_read_byte(addr: i64, reg: i64) -> i64 {
+    return smb_xfer(addr, 1, reg, SMB_P_BYTE_DATA, 0);
+}
+
+// Whether a device answers at `addr`: it is asked for a byte, nothing is
+// written (Linux's i2cdetect does the same where an EEPROM may be)
+pub fn smbus_probe(addr: i64) -> i64 {
+    if smb_xfer(addr, 1, 0, SMB_P_BYTE, 0) >= 0 { return 1; }
+    return 0;
+}
+
+// A byte written to register `reg` of `addr`: 0, -1, or -2 when refused
+// (not a virtual machine)
+pub fn smbus_write_byte(addr: i64, reg: i64, v: i64) -> i64 {
+    if quirk_has(QK_VM) == 0 { return -2; }
+    return smb_xfer(addr, 0, reg, SMB_P_BYTE_DATA, v);
+}
+
+// ─── Commands ────────────────────────────────────────────────────────────
+
+fn smb_num(at: i64, len: i64) -> i64 {
+    // A number: decimal, or hexadecimal after 0x
+    var i: i64 = 0;
+    while i < len && p_mem_read8(at + i) == 32 { i = i + 1; }
+    var v: i64 = 0;
+    var any: i64 = 0;
+    if i + 1 < len && p_mem_read8(at + i) == 48 && (p_mem_read8(at + i + 1) == 120 || p_mem_read8(at + i + 1) == 88) {
+        i = i + 2;
+        while i < len {
+            var c: i64 = p_mem_read8(at + i);
+            var h: i64 = -1;
+            if c >= 48 && c <= 57 { h = c - 48; }
+            if c >= 97 && c <= 102 { h = c - 87; }
+            if c >= 65 && c <= 70 { h = c - 55; }
+            if h < 0 { i = len; } else { v = v * 16 + h; any = 1; i = i + 1; }
+        }
+    } else {
+        while i < len && p_mem_read8(at + i) >= 48 && p_mem_read8(at + i) <= 57 {
+            v = v * 10 + p_mem_read8(at + i) - 48;
+            any = 1;
+            i = i + 1;
+        }
+    }
+    if any == 0 { return -1; }
+    return v;
+}
+
+// The start of the n-th word of the text (0 the first): its offset, or -1
+fn smb_word(at: i64, len: i64, n: i64) -> i64 {
+    var i: i64 = 0;
+    var k: i64 = 0;
+    while i < len {
+        while i < len && p_mem_read8(at + i) == 32 { i = i + 1; }
+        if i >= len { return -1; }
+        if k == n { return i; }
+        while i < len && p_mem_read8(at + i) != 32 { i = i + 1; }
+        k = k + 1;
+    }
+    return -1;
+}
+
+fn smb_arg(at: i64, len: i64, n: i64) -> i64 {
+    var w: i64 = smb_word(at, len, n);
+    if w < 0 { return -1; }
+    var e: i64 = w;
+    while e < len && p_mem_read8(at + e) != 32 { e = e + 1; }
+    return smb_num(at + w, e - w);
+}
+
+fn smb_kind_say() -> void {
+    if smb_kind == 1 { con_puts("Intel i801 family"); }
+    if smb_kind == 2 { con_puts("Intel PIIX4"); }
+    if smb_kind == 3 { con_puts("AMD FCH (never run on one)"); }
+}
+
+pub fn cmd_smbus(arg: i64, alen: i64) -> void {
+    con_putc(10);
+    if smbus_find() == 0 {
+        con_puts("smbus: no SMBus controller of a known family (Intel i801, PIIX4, AMD FCH)\n");
+        return;
+    }
+    var w0: i64 = smb_word(arg, alen, 0);
+    if w0 >= 0 && p_mem_read8(arg + w0) == 114 {
+        var a: i64 = smb_arg(arg, alen, 1);
+        var r: i64 = smb_arg(arg, alen, 2);
+        if a < 0 || a > 0x7F || r < 0 || r > 255 { con_puts("usage: smbus read <address> <register>\n"); return; }
+        var v: i64 = smbus_read_byte(a, r);
+        con_puts("smbus: ");
+        print_hex(a);
+        con_puts(" register ");
+        print_hex(r);
+        if v < 0 { con_puts(": no answer\n"); return; }
+        con_puts(" = ");
+        print_hex(v);
+        con_putc(10);
+        return;
+    }
+    if w0 >= 0 && p_mem_read8(arg + w0) == 119 {
+        var a2: i64 = smb_arg(arg, alen, 1);
+        var r2: i64 = smb_arg(arg, alen, 2);
+        var v2: i64 = smb_arg(arg, alen, 3);
+        if a2 < 0 || a2 > 0x7F || r2 < 0 || r2 > 255 || v2 < 0 || v2 > 255 { con_puts("usage: smbus write <address> <register> <value>\n"); return; }
+        var rc: i64 = smbus_write_byte(a2, r2, v2);
+        if rc == -2 {
+            con_puts("smbus: writing is refused on a real machine (an SPD or a clock generator written can leave it unable to start)\n");
+            return;
+        }
+        if rc != 0 { con_puts("smbus: the write was not taken\n"); return; }
+        con_puts("smbus: written\n");
+        return;
+    }
+    con_puts("SMBus: ");
+    smb_kind_say();
+    con_puts(" (");
+    print_hex(smb_dev >> 16);
+    con_putc(58);
+    print_hex(smb_dev & 0xFFFF);
+    con_puts("), its registers at port ");
+    print_hex(smb_base);
+    con_putc(10);
+    con_puts("  devices that answer:");
+    var n: i64 = 0;
+    var a3: i64 = 0x08;
+    while a3 < 0x78 {
+        if smbus_probe(a3) == 1 {
+            con_putc(32);
+            print_hex(a3);
+            n = n + 1;
+        }
+        a3 = a3 + 1;
+    }
+    if n == 0 { con_puts(" none"); }
+    con_putc(10);
+    con_puts("  transactions done ");
+    print_dec(smb_done);
+    con_puts(", without an answer ");
+    print_dec(smb_failed);
+    con_putc(10);
+}
+
+// ─── SPD ─────────────────────────────────────────────────────────────────
+
+// A module's size in MB from its SPD (the kind in byte 2): 0 when unknown
+fn spd_size(a: i64, kind: i64) -> i64 {
+    if kind == 0x0B {
+        // DDR3: byte 4 (the chips' capacity), 7 (ranks, width), 8 (bus width)
+        var b4: i64 = smbus_read_byte(a, 4);
+        var b7: i64 = smbus_read_byte(a, 7);
+        var b8: i64 = smbus_read_byte(a, 8);
+        if b4 < 0 || b7 < 0 || b8 < 0 { return 0; }
+        var chip_mb: i64 = (256 << (b4 & 0xF)) / 8;
+        var bus: i64 = 8 << (b8 & 7);
+        var width: i64 = 4 << (b7 & 7);
+        var ranks: i64 = ((b7 >> 3) & 7) + 1;
+        return chip_mb * bus / width * ranks;
+    }
+    if kind == 0x0C {
+        // DDR4: byte 4, 12 (ranks, width), 13 (bus width)
+        var c4: i64 = smbus_read_byte(a, 4);
+        var c12: i64 = smbus_read_byte(a, 12);
+        var c13: i64 = smbus_read_byte(a, 13);
+        if c4 < 0 || c12 < 0 || c13 < 0 { return 0; }
+        var cmb: i64 = (256 << (c4 & 0xF)) / 8;
+        var cbus: i64 = 8 << (c13 & 7);
+        var cw: i64 = 4 << (c12 & 7);
+        var cr: i64 = ((c12 >> 3) & 7) + 1;
+        return cmb * cbus / cw * cr;
+    }
+    return 0;
+}
+
+fn spd_kind_say(k: i64) -> void {
+    if k == 0x0B { con_puts("DDR3"); }
+    else if k == 0x0C { con_puts("DDR4"); }
+    else if k == 0x0E { con_puts("DDR4E"); }
+    else if k == 0x0F { con_puts("LPDDR3"); }
+    else if k == 0x10 { con_puts("LPDDR4"); }
+    else if k == 0x11 { con_puts("LPDDR4X"); }
+    else if k == 0x12 { con_puts("DDR5"); }
+    else if k == 0x13 { con_puts("LPDDR5"); }
+    else if k == 0x08 { con_puts("DDR2"); }
+    else { con_puts("of kind "); print_hex(k); }
+}
+
+pub fn cmd_spd() -> void {
+    con_putc(10);
+    if smbus_find() == 0 {
+        con_puts("spd: no SMBus controller: the memory modules cannot be asked\n");
+        return;
+    }
+    con_puts("Memory modules (their SPD, on the SMBus at 0x50 to 0x57):\n");
+    var a: i64 = 0x50;
+    var seen: i64 = 0;
+    while a <= 0x57 {
+        if smbus_probe(a) == 1 {
+            seen = seen + 1;
+            con_puts("  ");
+            print_hex(a);
+            con_puts(": ");
+            var kind: i64 = smbus_read_byte(a, 2);
+            var used: i64 = smbus_read_byte(a, 0);
+            if kind <= 0 || kind == 0xFF {
+                con_puts("an EEPROM that answers, no SPD data in it (byte 2 is ");
+                print_hex(kind);
+                con_puts(")\n");
+            } else {
+                spd_kind_say(kind);
+                var mb: i64 = spd_size(a, kind);
+                if mb > 0 {
+                    con_puts(", ");
+                    print_dec(mb);
+                    con_puts(" MB");
+                }
+                if kind == 0x12 { con_puts(" (DDR5's SPD is behind its hub's pages: the size is not read)"); }
+                con_puts(", SPD bytes used: ");
+                print_hex(used);
+                con_putc(10);
+            }
+        }
+        a = a + 1;
+    }
+    if seen == 0 { con_puts("  no SPD EEPROM answers (a laptop's soldered memory often has none)\n"); }
+}

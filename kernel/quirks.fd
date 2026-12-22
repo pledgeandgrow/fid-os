@@ -1,0 +1,417 @@
+// kernel/quirks.fd — what a machine needs done otherwise: by its maker and
+// model (SMBIOS, "DMI"), or by a device's ids
+//
+// The same chips are wired differently by each maker, and some firmware
+// says what is not so (an HPET that drifts, an S3 that never wakes, a card
+// whose MSI never arrives). Linux keeps such cases in tables keyed by the
+// DMI strings and the PCI ids; so does this kernel, here:
+//
+//   the machine   SMBIOS's tables (type 0, the firmware: its maker, version
+//                 and date; type 1, the system: maker, product, version;
+//                 type 2, the board: maker, name). The entry point comes
+//                 from the UEFI loader (boot.fd: boot_smbios), else from the
+//                 BIOS area 0xF0000 to 0xFFFFF ("_SM3_", then "_SM_")
+//   the rows      a maker (and a product, when given) that a field begins
+//                 with, and the quirks they set; or a PCI vendor and device
+//   by hand       `quirks add <name>`, `quirks del <name>` (STARTUP.TXT may
+//                 carry such a line, for every start)
+//
+// The quirks, and who asks:
+//   no-msi    intr.fd: a device's interrupt as a line, never a message
+//   no-hpet   tick.fd: the HPET is not the reference for the timer
+//   no-s3     power.fd: `sleep` refuses (a machine that would not wake)
+//   vm        nothing: a virtual machine, said in `quirks` and sysreport
+//
+// The rows are few: a quirk goes in when a machine was seen to need it (the
+// fleet of test laptops the roadmap asks for), never by guess. What is here
+// today is the virtual machines, known by their own strings.
+//
+// LM_PLATFORM + 0x800 (2 KB): the strings (+0x800, 7 × 64 bytes), the flags
+// (+0xA00), the flags set by hand (+0xA08), by rows (+0xA10), the rows that
+// matched (+0xA18), the entry point and the version (+0xA20, +0xA28), the
+// PCI quirks by hand (+0xA40: 16 × 8 bytes, vendor << 32 | device << 16 |
+// flags).
+
+module quirks;
+
+use layout;
+use console;
+use boot;
+use pci;
+
+const QK_STR: i64 = LM_PLATFORM + 0x800;
+const QK_FLAGS: i64 = LM_PLATFORM + 0xA00;
+const QK_HAND: i64 = LM_PLATFORM + 0xA08;
+const QK_ROWS: i64 = LM_PLATFORM + 0xA10;
+const QK_HITS: i64 = LM_PLATFORM + 0xA18;
+const QK_ENTRY: i64 = LM_PLATFORM + 0xA20;
+const QK_VER: i64 = LM_PLATFORM + 0xA28;
+const QK_PCI: i64 = LM_PLATFORM + 0xA40;
+const QK_PCI_MAX: i64 = 16;
+
+// The strings, 64 bytes each
+pub const QS_BIOS_VENDOR: i64 = 0;
+pub const QS_BIOS_VERSION: i64 = 1;
+pub const QS_BIOS_DATE: i64 = 2;
+pub const QS_SYS_VENDOR: i64 = 3;
+pub const QS_PRODUCT: i64 = 4;
+pub const QS_BOARD_VENDOR: i64 = 5;
+pub const QS_BOARD: i64 = 6;
+
+pub const QK_NO_MSI: i64 = 1;
+pub const QK_NO_HPET: i64 = 2;
+pub const QK_NO_S3: i64 = 4;
+pub const QK_VM: i64 = 8;
+
+var qk_done: i64 = 0;
+
+fn qk_s(k: i64) -> i64 { return QK_STR + k * 64; }
+
+// ─── SMBIOS ──────────────────────────────────────────────────────────────
+
+fn qk_sig(at: i64, sig: i64, n: i64) -> i64 {
+    var i: i64 = 0;
+    while i < n {
+        if p_mem_read8(at + i) != p_mem_read8(sig + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// The entry point: the loader's, else the BIOS area's
+fn qk_entry() -> i64 {
+    var e: i64 = boot_smbios();
+    if e != 0 && e < 0x100000000 { return e; }
+    var at: i64 = 0xF0000;
+    while at < 0x100000 {
+        if qk_sig(at, "_SM3_" as i64, 5) == 1 { return at; }
+        at = at + 16;
+    }
+    at = 0xF0000;
+    while at < 0x100000 {
+        if qk_sig(at, "_SM_" as i64, 4) == 1 { return at; }
+        at = at + 16;
+    }
+    return 0;
+}
+
+// String `n` (1-based) of the structure at `s` into the field `k`
+fn qk_take(s: i64, n: i64, k: i64, end: i64) -> void {
+    var d: i64 = qk_s(k);
+    p_mem_write8(d, 0);
+    if n == 0 { return; }
+    var at: i64 = s + p_mem_read8(s + 1);
+    var i: i64 = 1;
+    while i < n && at < end {
+        while at < end && p_mem_read8(at) != 0 { at = at + 1; }
+        at = at + 1;
+        if at < end && p_mem_read8(at) == 0 { return; }
+        i = i + 1;
+    }
+    var j: i64 = 0;
+    while j < 63 && at + j < end && p_mem_read8(at + j) != 0 {
+        var c: i64 = p_mem_read8(at + j);
+        if c < 32 || c > 126 { c = 63; }
+        p_mem_write8(d + j, c);
+        j = j + 1;
+    }
+    // Trailing spaces off
+    while j > 0 && p_mem_read8(d + j - 1) == 32 { j = j - 1; }
+    p_mem_write8(d + j, 0);
+}
+
+fn qk_read_dmi() -> void {
+    var k: i64 = 0;
+    while k < 7 {
+        p_mem_write8(qk_s(k), 0);
+        k = k + 1;
+    }
+    var e: i64 = qk_entry();
+    p_mem_write64(QK_ENTRY, e);
+    p_mem_write64(QK_VER, 0);
+    if e == 0 { return; }
+    var table: i64 = 0;
+    var len: i64 = 0;
+    if qk_sig(e, "_SM3_" as i64, 5) == 1 {
+        p_mem_write64(QK_VER, (p_mem_read8(e + 7) << 8) | p_mem_read8(e + 8));
+        len = p_mem_read32(e + 12);
+        table = p_mem_read64(e + 16);
+    } else if qk_sig(e, "_SM_" as i64, 4) == 1 {
+        p_mem_write64(QK_VER, (p_mem_read8(e + 6) << 8) | p_mem_read8(e + 7));
+        len = p_mem_read8(e + 0x16) | (p_mem_read8(e + 0x17) << 8);
+        table = p_mem_read32(e + 0x18);
+    }
+    if table == 0 || table >= 0x100000000 || len <= 0 || len > 0x100000 { return; }
+    var end: i64 = table + len;
+    var s: i64 = table;
+    var guard: i64 = 0;
+    while s + 4 <= end && guard < 512 {
+        var ty: i64 = p_mem_read8(s);
+        var hl: i64 = p_mem_read8(s + 1);
+        if hl < 4 { return; }
+        if ty == 0 && hl >= 9 {
+            qk_take(s, p_mem_read8(s + 4), QS_BIOS_VENDOR, end);
+            qk_take(s, p_mem_read8(s + 5), QS_BIOS_VERSION, end);
+            qk_take(s, p_mem_read8(s + 8), QS_BIOS_DATE, end);
+        }
+        if ty == 1 && hl >= 8 {
+            qk_take(s, p_mem_read8(s + 4), QS_SYS_VENDOR, end);
+            qk_take(s, p_mem_read8(s + 5), QS_PRODUCT, end);
+        }
+        if ty == 2 && hl >= 6 {
+            qk_take(s, p_mem_read8(s + 4), QS_BOARD_VENDOR, end);
+            qk_take(s, p_mem_read8(s + 5), QS_BOARD, end);
+        }
+        if ty == 127 { return; }
+        // Past the strings: two zero bytes
+        var at: i64 = s + hl;
+        while at + 1 < end && !(p_mem_read8(at) == 0 && p_mem_read8(at + 1) == 0) { at = at + 1; }
+        s = at + 2;
+        guard = guard + 1;
+    }
+}
+
+// ─── The rows ────────────────────────────────────────────────────────────
+
+// Whether the field `k` begins with the text `t` (case kept)
+fn qk_begins(k: i64, t: i64) -> i64 {
+    var d: i64 = qk_s(k);
+    var i: i64 = 0;
+    while p_mem_read8(t + i) != 0 {
+        if p_mem_read8(d + i) != p_mem_read8(t + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+var qk_row_n: i64 = 0;
+
+// One row: the system's maker begins with `vendor` and (when `product` is
+// not "") its product with `product`: the flags
+fn qk_row(vendor: i64, product: i64, flags: i64) -> void {
+    if qk_begins(QS_SYS_VENDOR, vendor) == 1 && qk_begins(QS_PRODUCT, product) == 1 {
+        p_mem_write64(QK_ROWS, p_mem_read64(QK_ROWS) | flags);
+        p_mem_write64(QK_HITS, p_mem_read64(QK_HITS) | (1 << qk_row_n));
+    }
+    qk_row_n = qk_row_n + 1;
+}
+
+fn qk_rows() -> void {
+    p_mem_write64(QK_ROWS, 0);
+    p_mem_write64(QK_HITS, 0);
+    qk_row_n = 0;
+    if p_mem_read8(qk_s(QS_SYS_VENDOR)) == 0 { return; }
+    // The virtual machines, by the strings their makers give them
+    qk_row("QEMU" as i64, "" as i64, QK_VM);
+    qk_row("innotek GmbH" as i64, "VirtualBox" as i64, QK_VM);
+    qk_row("VMware" as i64, "" as i64, QK_VM);
+    qk_row("Microsoft Corporation" as i64, "Virtual Machine" as i64, QK_VM);
+    qk_row("Xen" as i64, "" as i64, QK_VM);
+    qk_row("Parallels" as i64, "" as i64, QK_VM);
+}
+
+fn qk_ready() -> void {
+    if qk_done == 1 { return; }
+    qk_done = 1;
+    p_mem_write64(QK_HAND, 0);
+    var i: i64 = 0;
+    while i < QK_PCI_MAX {
+        p_mem_write64(QK_PCI + i * 8, 0);
+        i = i + 1;
+    }
+    qk_read_dmi();
+    qk_rows();
+}
+
+// ─── What the others ask ─────────────────────────────────────────────────
+
+// The SMBIOS string `k` (QS_...): its address, NUL-terminated ("" if none)
+pub fn quirk_dmi(k: i64) -> i64 {
+    qk_ready();
+    return qk_s(k);
+}
+
+// Whether the machine has the quirk `q` (QK_...)
+pub fn quirk_has(q: i64) -> i64 {
+    qk_ready();
+    if ((p_mem_read64(QK_ROWS) | p_mem_read64(QK_HAND)) & q) != 0 { return 1; }
+    return 0;
+}
+
+// Whether the device (bus, slot, function) has the quirk `q`: the machine's,
+// or one given to its ids
+pub fn quirk_dev(b: i64, d: i64, f: i64, q: i64) -> i64 {
+    if quirk_has(q) == 1 { return 1; }
+    var id: i64 = pci_config_read(b, d, f, 0) & 0xFFFFFFFF;
+    var vendor: i64 = id & 0xFFFF;
+    var device: i64 = (id >> 16) & 0xFFFF;
+    var i: i64 = 0;
+    while i < QK_PCI_MAX {
+        var r: i64 = p_mem_read64(QK_PCI + i * 8);
+        if r != 0 && ((r >> 32) & 0xFFFF) == vendor && ((r >> 16) & 0xFFFF) == device && (r & q) != 0 { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ─── `quirks` ────────────────────────────────────────────────────────────
+
+fn qk_say_z(a: i64) -> void {
+    var i: i64 = 0;
+    while i < 64 && p_mem_read8(a + i) != 0 {
+        con_putc(p_mem_read8(a + i));
+        i = i + 1;
+    }
+}
+
+fn qk_say_flags(f: i64) -> void {
+    if f == 0 { con_puts("none"); return; }
+    var first: i64 = 1;
+    if (f & QK_NO_MSI) != 0 { con_puts("no-msi"); first = 0; }
+    if (f & QK_NO_HPET) != 0 { if first == 0 { con_puts(", "); } con_puts("no-hpet"); first = 0; }
+    if (f & QK_NO_S3) != 0 { if first == 0 { con_puts(", "); } con_puts("no-s3"); first = 0; }
+    if (f & QK_VM) != 0 { if first == 0 { con_puts(", "); } con_puts("vm"); first = 0; }
+}
+
+fn qk_is(a: i64, n: i64, lit: i64, ln: i64) -> i64 {
+    if n != ln { return 0; }
+    var i: i64 = 0;
+    while i < n {
+        if p_mem_read8(a + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn qk_flag_of(a: i64, n: i64) -> i64 {
+    if qk_is(a, n, "no-msi" as i64, 6) == 1 { return QK_NO_MSI; }
+    if qk_is(a, n, "no-hpet" as i64, 7) == 1 { return QK_NO_HPET; }
+    if qk_is(a, n, "no-s3" as i64, 5) == 1 { return QK_NO_S3; }
+    if qk_is(a, n, "vm" as i64, 2) == 1 { return QK_VM; }
+    return 0;
+}
+
+fn qk_hexval(a: i64, n: i64) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        var c: i64 = p_mem_read8(a + i);
+        var d: i64 = -1;
+        if c >= 48 && c <= 57 { d = c - 48; }
+        if c >= 97 && c <= 102 { d = c - 87; }
+        if c >= 65 && c <= 70 { d = c - 55; }
+        if d < 0 { return -1; }
+        v = v * 16 + d;
+        i = i + 1;
+    }
+    return v;
+}
+
+// The machine as SMBIOS says it, in one line (sysreport, bus.fd)
+pub fn quirk_say_machine() -> void {
+    qk_ready();
+    if p_mem_read64(QK_ENTRY) == 0 { con_puts("SMBIOS: none found"); return; }
+    qk_say_z(qk_s(QS_SYS_VENDOR));
+    con_putc(32);
+    qk_say_z(qk_s(QS_PRODUCT));
+    con_puts(" (");
+    if p_mem_read8(qk_s(QS_BOARD)) != 0 {
+        con_puts("board ");
+        qk_say_z(qk_s(QS_BOARD_VENDOR));
+        con_putc(32);
+        qk_say_z(qk_s(QS_BOARD));
+        con_puts("; ");
+    }
+    con_puts("firmware ");
+    qk_say_z(qk_s(QS_BIOS_VENDOR));
+    con_putc(32);
+    qk_say_z(qk_s(QS_BIOS_VERSION));
+    con_putc(32);
+    qk_say_z(qk_s(QS_BIOS_DATE));
+    con_putc(41);
+}
+
+// `quirks`; `quirks add <name> [vvvv:dddd]`; `quirks del <name> [vvvv:dddd]`
+pub fn cmd_quirks(arg: i64, alen: i64) -> void {
+    qk_ready();
+    con_putc(10);
+    var add: i64 = 0;
+    if alen > 4 && qk_is(arg, 4, "add " as i64, 4) == 1 { add = 1; }
+    if alen > 4 && qk_is(arg, 4, "del " as i64, 4) == 1 { add = 2; }
+    if add != 0 {
+        var a: i64 = arg + 4;
+        var n: i64 = 0;
+        while 4 + n < alen && p_mem_read8(a + n) != 32 { n = n + 1; }
+        var f: i64 = qk_flag_of(a, n);
+        if f == 0 { con_puts("quirks: no-msi, no-hpet, no-s3 or vm\n"); return; }
+        var rest: i64 = 4 + n;
+        while rest < alen && p_mem_read8(arg + rest) == 32 { rest = rest + 1; }
+        if rest < alen {
+            // For one device: vvvv:dddd
+            if alen - rest != 9 || p_mem_read8(arg + rest + 4) != 58 { con_puts("quirks: a device is written vvvv:dddd\n"); return; }
+            var v: i64 = qk_hexval(arg + rest, 4);
+            var d: i64 = qk_hexval(arg + rest + 5, 4);
+            if v < 0 || d < 0 { con_puts("quirks: a device is written vvvv:dddd\n"); return; }
+            var i: i64 = 0;
+            var free: i64 = -1;
+            var hit: i64 = -1;
+            while i < QK_PCI_MAX {
+                var r: i64 = p_mem_read64(QK_PCI + i * 8);
+                if r == 0 && free < 0 { free = i; }
+                if r != 0 && ((r >> 32) & 0xFFFF) == v && ((r >> 16) & 0xFFFF) == d { hit = i; }
+                i = i + 1;
+            }
+            if hit < 0 { hit = free; }
+            if hit < 0 { con_puts("quirks: no room for another device\n"); return; }
+            var old: i64 = p_mem_read64(QK_PCI + hit * 8) & 0xFFFF;
+            if add == 1 { old = old | f; } else { old = old & (0xFFFF - f); }
+            if old == 0 { p_mem_write64(QK_PCI + hit * 8, 0); }
+            else { p_mem_write64(QK_PCI + hit * 8, (v << 32) | (d << 16) | old); }
+        } else {
+            if add == 1 { p_mem_write64(QK_HAND, p_mem_read64(QK_HAND) | f); }
+            else { p_mem_write64(QK_HAND, p_mem_read64(QK_HAND) & (0xFFFF - f)); }
+        }
+    }
+    con_puts("Machine: ");
+    quirk_say_machine();
+    con_putc(10);
+    if p_mem_read64(QK_ENTRY) != 0 {
+        con_puts("  SMBIOS ");
+        print_dec(p_mem_read64(QK_VER) >> 8);
+        con_putc(46);
+        print_dec(p_mem_read64(QK_VER) & 0xFF);
+        con_puts(" at ");
+        print_hex(p_mem_read64(QK_ENTRY));
+        if boot_smbios() != 0 { con_puts(" (from the UEFI loader)"); } else { con_puts(" (the BIOS area)"); }
+        con_putc(10);
+    }
+    con_puts("  quirks of the rows: ");
+    qk_say_flags(p_mem_read64(QK_ROWS));
+    con_puts("\n  quirks given by hand: ");
+    qk_say_flags(p_mem_read64(QK_HAND));
+    con_putc(10);
+    var i: i64 = 0;
+    while i < QK_PCI_MAX {
+        var r: i64 = p_mem_read64(QK_PCI + i * 8);
+        if r != 0 {
+            con_puts("  device ");
+            qk_hex16((r >> 32) & 0xFFFF);
+            con_putc(58);
+            qk_hex16((r >> 16) & 0xFFFF);
+            con_puts(": ");
+            qk_say_flags(r & 0xFFFF);
+            con_putc(10);
+        }
+        i = i + 1;
+    }
+    con_puts("  (no-msi: interrupts as lines; no-hpet: the timer measured without the HPET, at the next start of tick; no-s3: sleep refused)\n");
+}
+
+fn qk_hex16(v: i64) -> void {
+    var k: i64 = 3;
+    while k >= 0 {
+        var d: i64 = (v >> (4 * k)) & 0xF;
+        if d < 10 { con_putc(48 + d); } else { con_putc(87 + d); }
+        k = k - 1;
+    }
+}

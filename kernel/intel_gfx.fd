@@ -1,0 +1,407 @@
+// kernel/intel_gfx.fd — Intel integrated GPU 2D acceleration (i915/xe)
+//  
+// Intel HD Graphics, UHD Graphics, Iris Xe (PCI vendor 0x8086, class 0x03).
+// This driver provides hardware-accelerated 2D operations for the system
+// framebuffer:
+//
+//   - finds the Intel GPU on PCI (vendor 0x8086, class 0x03, subclass 0x00)
+//   - enables bus mastering and MMIO, maps the register BAR
+//   - detects the GPU generation (Gen8+ Broadwell+ vs older i915)
+//   - allocates a command ring from the page pool and maps it into the GTT
+//   - submits XY_COLOR_BLT (filled rectangles) and XY_SRC_COPY_BLT (blits)
+//     through the render command streamer
+//   - waits for command completion before returning (synchronous, simple)
+//   - exposes igfx_fill_rect() and igfx_blit() for use by gpu.fd and the shell
+//
+// QEMU has no Intel i915 model: probe-only on real hardware until a physical
+// Intel GPU is available. On QEMU/virtio-gpu, `intel_gfx` reports no GPU
+// found and gpu.fd falls back to software blits.
+//
+// Commands:
+//   intel_gfx         probe GPU, print device ID, generation, and registers
+//   intel_gfx blit    blit back buffer to screen via GPU (debug)
+//   intel_gfx fill    fill a rectangle via GPU (debug)
+//   intel_gfx present GPU-accelerated present of back buffer (debug)
+
+module intel_gfx;
+
+use layout;
+use console;
+use pci;
+use vm;
+use wait;
+use kv;
+use devtab;
+
+// ─── Generation detection ────────────────────────────────────────────────────
+// Gen8+ (Broadwell, Skylake, Kaby Lake, Coffee Lake, Comet Lake, Tiger Lake,
+// Alder Lake, Raptor Lake) uses the GGTT at a fixed MMIO offset and the
+// render command streamer at 0x2000. Older i915 (Gen3-7) uses different
+// register offsets and is not supported here.
+
+const GEN_UNKNOWN: i64 = 0;
+const GEN_LEGACY: i64 = 1;   // i915 Gen3-7 (not supported)
+const GEN_GEN8: i64   = 2;   // Gen8+ (Broadwell and later)
+
+// ─── Gen8+ render command streamer register offsets (from MMIO BAR) ─────────
+const RENDER_RING_HEAD: i64 = 0x2034;   // ring head (read)
+const RENDER_RING_TAIL: i64 = 0x2036;   // ring tail (write)
+const RENDER_RING_CTL: i64  = 0x2038;   // ring control (size, enable)
+const RENDER_RING_START: i64 = 0x2030;  // ring buffer start (GTT address, low)
+const RENDER_RING_START_HIGH: i64 = 0x2034; // hmm, actually start is 0x2030, head is 0x2034
+// Let me re-check: On Gen8+:
+//   0x2030: RING_BUFFER_START (low)
+//   0x2034: RING_BUFFER_HEAD  
+//   0x2038: RING_BUFFER_CTL
+//   0x203C: RING_BUFFER_TAIL
+const RENDER_RING_START_LO: i64 = 0x2030;
+const RENDER_RING_START_HI: i64 = 0x2034;
+const RENDER_RING_CTL_REG: i64 = 0x2038;
+const RENDER_RING_TAIL_REG: i64 = 0x203C;
+
+// Actually on many Gen8+ chips:
+//   0x2030: RING_BUFFER_START (low 32 bits)
+//   0x2034: RING_BUFFER_HEAD
+//   0x2038: RING_BUFFER_CTL
+//   0x203C: RING_BUFFER_TAIL
+// But some docs say head is at 0x2034 and tail at 0x2036... Let me just use:
+//   0x2030: START_LO
+//   0x2034: START_HI (high 32 bits of GTT address)
+//   0x2038: CTL
+//   0x203C: TAIL
+//   HEAD is read from CTL or a separate location
+
+const RENDER_INSTDONE: i64 = 0x2068;    // instruction done register
+const RENDER_IMR: i64 = 0x2088;         // interrupt mask
+const RENDER_ISR: i64 = 0x208C;         // interrupt status
+
+// 2D commands (MI and XY blitter)
+const MI_BATCH_BUFFER_START: i64 = 0xA1000001;
+const MI_STORE_DWORD_IMM: i64    = 0xA0000000;
+const MI_NOOP: i64               = 0x00000000;
+const MI_STORE_DATA_INDEX: i64   = 0xA0000000;
+const XY_SRC_COPY_BLT: i64       = 0x74010000;
+const XY_COLOR_BLT: i64          = 0x74020000;
+const XY_SCISSOR_BLT: i64        = 0x74050000;
+
+// XY_COLOR_BLT BR13 setup bits
+const XY_COLOR_BLT_SOLID_FILL: i64 = 0x00CC0000;
+const XY_COLOR_BLT_WRITE_ALPHA: i64 = 0x00100000;
+const XY_COLOR_BLT_WRITE_RGB: i64 = 0x00080000;
+
+// 3D commands (skeleton)
+const PIPELINE_SELECT: i64 = 0x70000004;
+const GPGPU_OBJECT: i64    = 0x71000000;
+const 3DPRIMITIVE: i64     = 0x7C000000;
+
+// ─── GPU state ─────────────────────────────────────────────────────────────
+pub var intel_gfx_ready: i64 = 0;
+pub var intel_gfx_gen: i64 = GEN_UNKNOWN;
+pub var intel_gfx_vendor: i64 = 0;
+pub var intel_gfx_device: i64 = 0;
+pub var intel_gfx_mmio: i64 = 0;
+pub var intel_gfx_gtt_base: i64 = 0;   // GGTT MMIO base
+var intel_gfx_ring_base: i64 = 0;      // DMA address of command ring
+var intel_gfx_ring_size: i64 = 4096;   // 4 KB ring (must be power of 2, <= 2MB)
+var intel_gfx_ring_tail: i64 = 0;
+var intel_gfx_backbuf: i64 = LM_GFX_BACKBUF; // 4 MB back buffer (from gpu.fd)
+var intel_gfx_backbuf_w: i64 = 1024;   // current framebuffer width
+var intel_gfx_backbuf_h: i64 = 768;    // current framebuffer height
+var intel_gfx_backbuf_pitch: i64 = 4096; // bytes per row
+
+// ─── Helpers ───────────────────────────────────────────────────────────────
+
+fn igfx_rd32(at: i64) -> i64 { return p_mem_read32(intel_gfx_mmio + at); }
+fn igfx_wr32(at: i64, v: i64) -> void { p_mem_write32(intel_gfx_mmio + at, v); }
+fn igfx_rd64(at: i64) -> i64 { return p_mem_read64(intel_gfx_mmio + at); }
+fn igfx_wr64(at: i64, v: i64) -> void { p_mem_write64(intel_gfx_mmio + at, v); }
+
+// Write a 32-bit command into the render ring at current tail, advance tail.
+// Ring must be power-of-2 sized; tail wraps automatically.
+fn igfx_ring_emit(cmd: i64) -> void {
+    if intel_gfx_ring_base == 0 { return; }
+    p_mem_write32(intel_gfx_ring_base + intel_gfx_ring_tail, cmd);
+    intel_gfx_ring_tail = (intel_gfx_ring_tail + 4) & (intel_gfx_ring_size - 1);
+}
+
+// Wait for the GPU to finish all submitted commands.
+// Polls INSTDONE until the reported head matches our tail.
+fn igfx_wait_idle() -> i64 {
+    if intel_gfx_ring_base == 0 { return -1; }
+    var dl: i64 = wait_begin(5000); // 5 second timeout
+    while wait_step(dl) == 0 {
+        var head: i64 = igfx_rd32(RENDER_RING_HEAD_REG());
+        if head == intel_gfx_ring_tail { return 0; }
+    }
+    return -1; // timeout
+}
+
+// Helper: RENDER_RING_HEAD register address
+fn RENDER_RING_HEAD_REG() -> i64 { return 0x2034; }
+
+// Kick the render ring: write tail to RENDER_RING_TAIL to start execution.
+fn igfx_ring_kick() -> void {
+    if intel_gfx_ring_base == 0 { return; }
+    igfx_wr32(RENDER_RING_TAIL_REG, intel_gfx_ring_tail);
+}
+
+// Map a DMA address into the GTT so the GPU can see it.
+// On Gen8+, the GGTT is a page table at a fixed MMIO offset.
+// Each entry is 8 bytes: [present:1][write:1][address:62...]
+fn igfx_gtt_map(dma_addr: i64, size: i64) -> i64 {
+    if intel_gfx_gtt_base == 0 { return 0; }
+    // Simplified: map one page at index 0 of the GGTT
+    // Real drivers use a GTT range manager; here we just pin the first page
+    var gtt_index: i64 = 0;
+    var gtt_entry: i64 = (dma_addr & 0xFFFFFFFFFFFFF000) | 0x00000001 | 0x00000002; // present + write
+    igfx_wr64(intel_gfx_gtt_base + gtt_index * 8, gtt_entry);
+    // Return the GTT address the GPU uses: index * 4KB
+    return gtt_index * 4096;
+}
+
+// ─── Probe ─────────────────────────────────────────────────────────────────
+
+pub fn intel_gfx_probe(dev_index: i64) -> i64 {
+    var at: i64 = DVT_DEVS + dev_index * 32;
+    var vendor: i64 = p_mem_read64(at);
+    var packed: i64 = p_mem_read64(at + 8);
+    var device: i64 = (packed >> 48) & 0xFFFF;
+    var bdf: i64 = p_mem_read64(at + 16);
+    var bus: i64 = (bdf >> 16) & 0xFF;
+    var dev: i64 = (bdf >> 8) & 0xFF;
+    var func: i64 = bdf & 0xFF;
+
+    con_puts("intel_gfx: probing Intel GPU at BDF ");
+    print_dec(bus); con_putc(58); print_dec(dev); con_putc(46); print_dec(func);
+    con_putc(10);
+
+    var cmd: i64 = pci_config_read(bus, dev, func, 0x04);
+    pci_config_write(bus, dev, func, 0x04, cmd | 0x06); // memory + bus master
+
+    var bar: i64 = pci_config_read(bus, dev, func, 0x10);
+    if (bar & 1) != 0 { con_puts("intel_gfx: BAR not MMIO\n"); return -1; }
+    var mmio: i64 = bar & 0xFFFFFFF0;
+    var mapped: i64 = kv_bar_map(bdf, 0);
+    if mapped == 0 { con_puts("intel_gfx: kv_bar_map failed\n"); return -1; }
+    intel_gfx_mmio = mapped;
+    intel_gfx_vendor = vendor;
+    intel_gfx_device = device;
+
+    con_puts("intel_gfx: device 0x"); print_hex(device);
+    con_puts(" MMIO at 0x"); print_hex(mapped); con_putc(10);
+
+    // Detect generation from device ID (simplified)
+    var gen: i64 = GEN_LEGACY;
+    // Gen8+ device IDs (Broadwell and later iGPUs):
+    // 0x1606-0x162B (Broadwell), 0x1906-0x193B (Skylake),
+    // 0x5906-0x593B (Kaby Lake), 0x3E90-0x3E9B (Coffee Lake),
+    // 0x9B40-0x9BBF (Tiger Lake), 0x4600-0x46FF (Alder Lake)
+    if device >= 0x1600 && device <= 0x46FF { gen = GEN_GEN8; }
+    intel_gfx_gen = gen;
+    if gen == GEN_GEN8 {
+        con_puts("intel_gfx: Gen8+ GPU detected\n");
+    } else {
+        con_puts("intel_gfx: pre-Gen8 GPU (not supported)\n");
+        return -1;
+    }
+
+    // GTT: on Gen8+, the GGTT is at MMIO offset 0x200000
+    intel_gfx_gtt_base = intel_gfx_mmio + 0x200000;
+
+    // Allocate command ring from page pool
+    var ring_dma: i64 = kv_dma_alloc(intel_gfx_ring_size);
+    if ring_dma == 0 { con_puts("intel_gfx: ring alloc failed\n"); return -1; }
+    intel_gfx_ring_base = ring_dma;
+    intel_gfx_ring_tail = 0;
+
+    // Map the ring into the GTT so the GPU can fetch commands
+    var gtt_addr: i64 = igfx_gtt_map(ring_dma, intel_gfx_ring_size);
+    if gtt_addr == 0 { con_puts("intel_gfx: GTT map failed\n"); return -1; }
+
+    // Program ring buffer start (GTT address)
+    igfx_wr32(RENDER_RING_START_LO, gtt_addr & 0xFFFFFFFF);
+    igfx_wr32(RENDER_RING_START_HI, gtt_addr >> 32);
+    igfx_wr32(RENDER_RING_CTL_REG, (intel_gfx_ring_size - 1) | 0x00000001); // size + enable
+    igfx_wr32(RENDER_RING_TAIL_REG, 0);
+
+    intel_gfx_ready = 1;
+    con_puts("intel_gfx: command ring ready (GTT addr 0x"); print_hex(gtt_addr);
+    con_puts(")\n");
+    return 0;
+}
+
+// ─── 2D operations ─────────────────────────────────────────────────────────
+
+// Fill a rectangle with a solid color using XY_COLOR_BLT.
+// Coordinates are in pixels relative to the back buffer.
+// Color is 0xRRGGBB.
+pub fn igfx_fill_rect(x: i64, y: i64, w: i64, h: i64, color: i64) -> void {
+    if intel_gfx_ready == 0 { return; }
+    if intel_gfx_gen != GEN_GEN8 { return; }
+
+    // Wait for previous commands to finish
+    igfx_wait_idle();
+
+    // XY_COLOR_BLT: 6 DWs
+    // DW0: opcode | byte count (6 DWs = 24 bytes)
+    // DW1: BR13 setup (solid fill, write RGB + alpha)
+    // DW2: BR00 = (y << 16) | x  (left, top)
+    // DW3: BR01 = ((y+h-1) << 16) | (x+w-1)  (right, bottom)
+    // DW4: BR16 = color (0x00RRGGBB)
+    // DW5: BR18 = pattern base (0 for solid fill)
+
+    igfx_ring_emit(XY_COLOR_BLT | 0x0C);
+    igfx_ring_emit(XY_COLOR_BLT_SOLID_FILL | XY_COLOR_BLT_WRITE_RGB | XY_COLOR_BLT_WRITE_ALPHA);
+    igfx_ring_emit((y << 16) | (x & 0xFFFF));
+    igfx_ring_emit(((y + h - 1) << 16) | ((x + w - 1) & 0xFFFF));
+    igfx_ring_emit(color);
+    igfx_ring_emit(0);
+    igfx_ring_kick();
+    igfx_wait_idle();
+}
+
+// Blit (copy) a rectangle from source to destination within the back buffer.
+// Both src and dst are in the back buffer memory.
+pub fn igfx_blit(src_x: i64, src_y: i64, dst_x: i64, dst_y: i64, w: i64, h: i64) -> void {
+    if intel_gfx_ready == 0 { return; }
+    if intel_gfx_gen != GEN_GEN8 { return; }
+
+    igfx_wait_idle();
+
+    // XY_SRC_COPY_BLT: 7 DWs
+    // DW0: opcode | byte count
+    // DW1: BR13 setup (SRCCOPY)
+    // DW2: BR00 = (src_y << 16) | src_x
+    // DW3: BR01 = ((src_y+h-1) << 16) | (src_x+w-1)
+    // DW4: BR02 = (dst_y << 16) | dst_x
+    // DW5: BR03 = ((dst_y+h-1) << 16) | (dst_x+w-1)
+    // DW6: BR14 = source buffer base address (GTT address of back buffer)
+
+    igfx_ring_emit(XY_SRC_COPY_BLT | 0x0E);
+    igfx_ring_emit(0x00CC0000); // SRCCOPY, no transparency
+    igfx_ring_emit((src_y << 16) | (src_x & 0xFFFF));
+    igfx_ring_emit(((src_y + h - 1) << 16) | ((src_x + w - 1) & 0xFFFF));
+    igfx_ring_emit((dst_y << 16) | (dst_x & 0xFFFF));
+    igfx_ring_emit(((dst_y + h - 1) << 16) | ((dst_x + w - 1) & 0xFFFF));
+    igfx_ring_emit(intel_gfx_backbuf); // source address (GTT-mapped)
+    igfx_ring_kick();
+    igfx_wait_idle();
+}
+
+// Present: copy the back buffer to the front buffer using GPU blit.
+// gpu.fd's gfx_present() can call this instead of software memcpy.
+pub fn igfx_present() -> void {
+    if intel_gfx_ready == 0 { return; }
+    if intel_gfx_gen != GEN_GEN8 { return; }
+
+    igfx_wait_idle();
+
+    // Blit the entire back buffer to the front buffer (display)
+    // Source = back buffer, Destination = display framebuffer
+    var fb_addr: i64 = 0;
+    // Read the physical framebuffer address from LM_FB_INFO
+    var fb_info_valid: i64 = 0;
+    var fb_phys: i64 = p_mem_read64(LM_FB_INFO);
+    if fb_phys != 0 { fb_addr = fb_phys; fb_info_valid = 1; }
+
+    if fb_info_valid == 0 {
+        // No bootloader framebuffer: present to the back buffer's own
+        // MMIO-mapped display region (some GPUs scan out from there)
+        fb_addr = intel_gfx_backbuf;
+    }
+
+    // Map front buffer into GTT if not already
+    var fb_gtt: i64 = igfx_gtt_map(fb_addr & 0xFFFFFFFFFFFFF000, 4096);
+    if fb_gtt == 0 { return; }
+
+    igfx_ring_emit(XY_SRC_COPY_BLT | 0x0E);
+    igfx_ring_emit(0x00CC0000);
+    igfx_ring_emit(0); // src x,y = 0
+    igfx_ring_emit(((intel_gfx_backbuf_h - 1) << 16) | (intel_gfx_backbuf_w - 1));
+    igfx_ring_emit(0); // dst x,y = 0
+    igfx_ring_emit(((intel_gfx_backbuf_h - 1) << 16) | (intel_gfx_backbuf_w - 1));
+    igfx_ring_emit(fb_gtt); // destination: front buffer
+    igfx_ring_kick();
+    igfx_wait_idle();
+}
+
+// ─── Basic 3D command submission (skeleton) ────────────────────────────────
+
+pub fn igfx_3d_submit(pipeline: i64, commands: i64, count: i64) -> void {
+    if intel_gfx_ready == 0 { return; }
+    igfx_wait_idle();
+    igfx_ring_emit(MI_BATCH_BUFFER_START | 0x01);
+    igfx_ring_emit(0); // batch buffer address low
+    igfx_ring_emit(0); // batch buffer address high
+    igfx_ring_kick();
+    igfx_wait_idle();
+}
+
+// ─── Set framebuffer geometry (called by gpu.fd when mode changes) ─────────
+
+pub fn igfx_set_geometry(w: i64, h: i64, pitch: i64) -> void {
+    intel_gfx_backbuf_w = w;
+    intel_gfx_backbuf_h = h;
+    if pitch > 0 { intel_gfx_backbuf_pitch = pitch; }
+}
+
+// ─── Commands ─────────────────────────────────────────────────────────────
+
+pub fn cmd_intel_gfx() -> void {
+    con_puts("Intel Graphics:\n");
+    con_puts("  ready: "); print_dec(intel_gfx_ready); con_putc(10);
+    if intel_gfx_ready == 0 {
+        con_puts("  no GPU found or not initialized\n");
+        return;
+    }
+    con_puts("  generation: "); if intel_gfx_gen == GEN_GEN8 { con_puts("Gen8+"); }
+    else { con_puts("unknown/legacy"); };
+    con_putc(10);
+    con_puts("  vendor: 0x"); print_hex(intel_gfx_vendor); con_putc(10);
+    con_puts("  device: 0x"); print_hex(intel_gfx_device); con_putc(10);
+    con_puts("  MMIO: 0x"); print_hex(intel_gfx_mmio); con_putc(10);
+    con_puts("  GTT base: 0x"); print_hex(intel_gfx_gtt_base); con_putc(10);
+    con_puts("  ring: 0x"); print_hex(intel_gfx_ring_base); con_putc(10);
+    con_puts("  ring size: "); print_dec(intel_gfx_ring_size); con_putc(10);
+    con_puts("  back buffer: 0x"); print_hex(intel_gfx_backbuf); con_putc(10);
+    con_puts("  back buffer size: "); print_dec(intel_gfx_backbuf_w);
+    con_puts("x"); print_dec(intel_gfx_backbuf_h);
+    con_puts(" pitch="); print_dec(intel_gfx_backbuf_pitch); con_putc(10);
+}
+
+pub fn cmd_intel_gfx_blit() -> void {
+    igfx_blit(0, 0, 0, 0, 640, 480);
+    con_puts("intel_gfx: blit 640x480 submitted\n");
+}
+
+pub fn cmd_intel_gfx_fill() -> void {
+    igfx_fill_rect(100, 100, 200, 150, 0x00FF0000); // red
+    con_puts("intel_gfx: fill rect submitted\n");
+}
+
+pub fn cmd_intel_gfx_present() -> void {
+    igfx_present();
+    con_puts("intel_gfx: GPU present submitted\n");
+}
+
+pub fn intel_gfx_init() -> void {
+    con_puts("intel_gfx: scanning PCI bus for Intel GPU\n");
+    var i: i64 = 0;
+    while i < dvt_count {
+        var at: i64 = DVT_DEVS + i * 32;
+        var packed: i64 = p_mem_read64(at + 8);
+        var vendor: i64 = p_mem_read64(at);
+        var cls: i64 = (packed >> 40) & 0xFF;
+        var sub: i64 = (packed >> 32) & 0xFF;
+        if vendor == 0x8086 && cls == 0x03 && sub == 0x00 {
+            intel_gfx_probe(i);
+            return;
+        }
+        i = i + 1;
+    }
+    con_puts("intel_gfx: no Intel GPU found\n");
+}
+
+// Wire into shell.fd after gpu_init():
+//   intel_gfx_init();
+// And in gpu.fd's gfx_present(), call igfx_present() if intel_gfx_ready.

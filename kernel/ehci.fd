@@ -1,0 +1,685 @@
+// kernel/ehci.fd — USB 2.0 controllers (EHCI), and the sticks on them
+//
+// Machines of 2015 and 2016 still have them: Intel's chipsets of the 8 and
+// 9 series (Haswell, Broadwell) put some ports, or all until the system
+// routes them to xHCI (xhci.fd does), on two EHCI controllers; AMD's FCH
+// kept EHCI to about 2017; servers and boards of other makers for longer.
+// This driver takes every EHCI controller (PCI class 0C, subclass 03,
+// interface 20) it finds, up to two, and on each:
+//   - the controller taken from the firmware (its legacy-support
+//     capability: the "OS owned" bit), reset, its ports routed to it;
+//   - each port with a high-speed device on it reset and the device
+//     addressed; a low- or full-speed one (a keyboard, a mouse) handed to
+//     the port's companion controller (UHCI or OHCI), which this kernel
+//     does not drive: it is said, not used;
+//   - a storage device of the bulk-only kind (a USB stick, a card reader,
+//     a disk in a box) given to the block layer as ehci0, ehci1: SCSI
+//     INQUIRY, READ CAPACITY, READ(10) and WRITE(10) over the bulk
+//     endpoints.
+// One queue head is the whole asynchronous schedule: each transfer puts
+// its endpoint in it (the schedule stopped while it is changed) and its
+// transfer descriptors after it, and is waited for. Every structure and
+// every byte that moves is below 4 GB (kv_dma_alloc), as a controller of
+// 32-bit addresses needs.
+// Not here: a hub (its devices are not seen), interrupt and isochronous
+// transfers (the periodic schedule), split transactions (full- and
+// low-speed devices behind a high-speed hub), interrupts. Written December
+// 20, 2026; run in QEMU (usb-ehci with a usb-storage on it), never on a
+// real controller.
+//
+// Commands:
+//   ehci       the controllers, their ports, the disks
+
+module ehci;
+
+use layout;
+use console;
+use pci;
+use vm;
+use wait;
+use kv;
+
+const EH_MAX: i64 = 2;           // controllers
+const EH_UNITS: i64 = 4;         // disks
+const EH_BOUNCE: i64 = 65536;
+// A controller's record (128 bytes of eh_tab): [0] its operational
+// registers  [8] its page (the queue head at 0, the descriptors from 64)
+// [16] its bounce buffer  [24] ports  [32] the next device address
+// [40] bus << 16 | slot << 8 | function  [48] the ports' states (4 bits
+// each: 0 nothing, 1 high speed and ours, 2 handed to the companion,
+// 3 failed)  [56] whether it was taken from the firmware (1), or had to be
+// taken by force (2)  [64] its capability registers
+// A disk's record (64 bytes from 1024): [0] the controller  [8] the
+// device's address  [16] its endpoint in | out << 8  [24] the packet size
+// [32] the toggles (bit 0 in, bit 1 out)  [40] blocks  [48] the block size
+// [56] the port
+var eh_tab: i64 = 0;
+pub var eh_count: i64 = 0;
+pub var eh_units: i64 = 0;
+var eh_tag: i64 = 1;
+var eh_xfers: i64 = 0;
+var eh_errors: i64 = 0;
+var eh_last: i64 = 0;            // the last error's token
+
+fn eh_rec(c: i64) -> i64 { return eh_tab + c * 128; }
+fn eh_unit(u: i64) -> i64 { return eh_tab + 1024 + u * 64; }
+fn eh_op(c: i64) -> i64 { return p_mem_read64(eh_rec(c)); }
+fn eh_r(c: i64, r: i64) -> i64 { return p_mem_read32(eh_op(c) + r) & 0xFFFFFFFF; }
+fn eh_w(c: i64, r: i64, v: i64) -> void { p_mem_write32(eh_op(c) + r, v); }
+
+const EO_CMD: i64 = 0x00;
+const EO_STS: i64 = 0x04;
+const EO_INTR: i64 = 0x08;
+const EO_SEG: i64 = 0x10;
+const EO_ASYNC: i64 = 0x18;
+const EO_CONFIG: i64 = 0x40;
+const EO_PORT: i64 = 0x44;
+
+fn eh_sleep(ms: i64) -> void {
+    var dl: i64 = wait_begin(ms);
+    while wait_past(dl) == 0 { wait_pause(); }
+}
+
+// ─── The asynchronous schedule ───────────────────────────────────────────
+
+// The schedule started (1) or stopped (0), and its state waited for
+fn eh_async(c: i64, on: i64) -> i64 {
+    var cmd: i64 = eh_r(c, EO_CMD);
+    if on == 1 { cmd = cmd | 0x20; } else { cmd = cmd & (0xFFFFFFFF ^ 0x20); }
+    eh_w(c, EO_CMD, cmd);
+    var dl: i64 = wait_begin(100);
+    while ((eh_r(c, EO_STS) >> 15) & 1) != on {
+        if wait_past(dl) == 1 { return -1; }
+        wait_pause();
+    }
+    return 0;
+}
+
+// Descriptor i of the controller's page (64 bytes apart: a controller of
+// 64-bit addresses reads 52 of each, and 68 of the queue head at 0)
+fn eh_td(c: i64, i: i64) -> i64 { return p_mem_read64(eh_rec(c) + 8) + 128 + i * 64; }
+
+// A transfer descriptor: `pid` (0 OUT, 1 IN, 2 SETUP), `len` bytes at
+// `buf` (in one run below 4 GB, at most 16 KB), the toggle; linked to `next`
+// (0: the last)
+fn eh_td_make(c: i64, i: i64, pid: i64, buf: i64, len: i64, toggle: i64, next: i64, ioc: i64) -> void {
+    var t: i64 = eh_td(c, i);
+    var nx: i64 = 1;
+    if next != 0 { nx = next; }
+    p_mem_write32(t, nx);
+    // A short packet: on to the stop (the last descriptor, never active)
+    p_mem_write32(t + 4, eh_td(c, 15));
+    var tok: i64 = 0x80 | (pid << 8) | (3 << 10) | (len << 16) | (toggle << 31);
+    if ioc == 1 { tok = tok | 0x8000; }
+    p_mem_write32(t + 8, tok);
+    var k: i64 = 0;
+    while k < 5 {
+        var p: i64 = 0;
+        if len > 0 {
+            if k == 0 { p = buf; } else { p = (buf & 0xFFFFF000) + k * 4096; }
+        }
+        p_mem_write32(t + 12 + k * 4, p);
+        p_mem_write32(t + 32 + k * 4, 0);
+        k = k + 1;
+    }
+}
+
+// The descriptors 0..n-1 run for the endpoint `ep` of the device `addr`
+// (packets of `mps`): 0, or -1 (an error, a stall: `eh_last` says which)
+fn eh_run(c: i64, addr: i64, ep: i64, mps: i64, n: i64, ms: i64) -> i64 {
+    var qh: i64 = p_mem_read64(eh_rec(c) + 8);
+    if eh_async(c, 0) != 0 { return -1; }
+    // The stop: a descriptor never active
+    var stop: i64 = eh_td(c, 15);
+    p_mem_write32(stop, 1);
+    p_mem_write32(stop + 4, 1);
+    p_mem_write32(stop + 8, 0);
+    // The queue head: itself the whole list, the head of reclamation, high
+    // speed, the toggle from the descriptors
+    p_mem_write32(qh, qh | 2);
+    p_mem_write32(qh + 4, addr | (ep << 8) | (2 << 12) | (1 << 14) | (1 << 15) | (mps << 16));
+    p_mem_write32(qh + 8, 1 << 30);
+    p_mem_write32(qh + 12, 0);
+    p_mem_write32(qh + 16, eh_td(c, 0));
+    p_mem_write32(qh + 20, 1);
+    var k: i64 = 24;
+    while k < 72 { p_mem_write32(qh + k, 0); k = k + 4; }
+    eh_w(c, EO_ASYNC, qh);
+    eh_w(c, EO_STS, 0x3F);
+    if eh_async(c, 1) != 0 { return -1; }
+    eh_xfers = eh_xfers + 1;
+    var dl: i64 = wait_begin(ms);
+    var res: i64 = -2;
+    while res == -2 {
+        // Done: every descriptor no longer active, or the queue at the stop;
+        // failed: one halted
+        var active: i64 = 0;
+        var i: i64 = 0;
+        while i < n {
+            var tok: i64 = p_mem_read32(eh_td(c, i) + 8) & 0xFFFFFFFF;
+            if (tok & 0x80) != 0 { active = 1; }
+            if (tok & 0x40) != 0 { eh_last = tok; res = -1; }
+            i = i + 1;
+        }
+        if res == -2 && active == 0 { res = 0; }
+        if res == -2 {
+            var ov: i64 = p_mem_read32(qh + 24) & 0xFFFFFFFF;
+            if (p_mem_read32(qh + 16) & 0xFFFFFFE0) == stop && (ov & 0x80) == 0 { res = 0; }
+        }
+        if res == -2 && wait_past(dl) == 1 { eh_last = 0x10000; res = -1; }
+        if res == -2 { wait_pause(); }
+    }
+    eh_async(c, 0);
+    if res != 0 {
+        // Whatever is still active is taken back
+        var j: i64 = 0;
+        while j < n {
+            p_mem_write32(eh_td(c, j) + 8, p_mem_read32(eh_td(c, j) + 8) & 0x7FFFFF7F);
+            j = j + 1;
+        }
+        eh_errors = eh_errors + 1;
+    }
+    return res;
+}
+
+// The bytes descriptor i moved (of `len` asked)
+fn eh_moved(c: i64, i: i64, len: i64) -> i64 {
+    var tok: i64 = p_mem_read32(eh_td(c, i) + 8) & 0xFFFFFFFF;
+    if (tok & 0x80) != 0 { return 0; }
+    return len - ((tok >> 16) & 0x7FFF);
+}
+
+// A control transfer on endpoint 0: the setup packet (s0: the first four
+// bytes, s1: the last four), `len` bytes in (from_device 1) or out through
+// the bounce buffer. The bytes moved, or -1
+fn eh_control(c: i64, addr: i64, mps: i64, s0: i64, s1: i64, len: i64, from_device: i64) -> i64 {
+    var bounce: i64 = p_mem_read64(eh_rec(c) + 16);
+    var setup: i64 = bounce + EH_BOUNCE - 64;
+    p_mem_write32(setup, s0);
+    p_mem_write32(setup + 4, s1);
+    var n: i64 = 0;
+    eh_td_make(c, 0, 2, setup, 8, 0, eh_td(c, 1), 0);
+    var status_pid: i64 = 1;
+    if len > 0 {
+        var pid: i64 = 0;
+        if from_device == 1 { pid = 1; status_pid = 0; }
+        eh_td_make(c, 1, pid, bounce, len, 1, eh_td(c, 2), 0);
+        eh_td_make(c, 2, status_pid, 0, 0, 1, 0, 1);
+        // (A short answer goes on to the status stage, not to the stop)
+        p_mem_write32(eh_td(c, 1) + 4, eh_td(c, 2));
+        n = 3;
+    } else {
+        eh_td_make(c, 1, 1, 0, 0, 1, 0, 1);
+        n = 2;
+    }
+    if eh_run(c, addr, 0, mps, n, 2000) != 0 { return -1; }
+    if len > 0 { return eh_moved(c, 1, len); }
+    return 0;
+}
+
+// A bulk transfer of `len` bytes of the bounce buffer from `off` on the
+// disk `u`'s endpoint in (dir 1) or out: the bytes moved, or -1
+fn eh_bulk(u: i64, dir: i64, off: i64, len: i64) -> i64 {
+    var r: i64 = eh_unit(u);
+    var c: i64 = p_mem_read64(r);
+    var bounce: i64 = p_mem_read64(eh_rec(c) + 16);
+    var eps: i64 = p_mem_read64(r + 16);
+    var ep: i64 = eps & 0xF;
+    if dir == 0 { ep = (eps >> 8) & 0xF; }
+    var mps: i64 = p_mem_read64(r + 24);
+    var bit: i64 = 1;
+    if dir == 0 { bit = 2; }
+    var toggles: i64 = p_mem_read64(r + 32);
+    var tg: i64 = 0;
+    if (toggles & bit) != 0 { tg = 1; }
+    var pid: i64 = 0;
+    if dir == 1 { pid = 1; }
+    // Descriptors of 16 KB (an even number of packets each: one toggle)
+    var n: i64 = 0;
+    var at: i64 = 0;
+    while at < len || (len == 0 && n == 0) {
+        var part: i64 = len - at;
+        if part > 16384 { part = 16384; }
+        var nx: i64 = 0;
+        if at + part < len { nx = eh_td(c, n + 1); }
+        var last: i64 = 0;
+        if nx == 0 { last = 1; }
+        eh_td_make(c, n, pid, bounce + off + at, part, tg, nx, last);
+        n = n + 1;
+        at = at + part;
+        if len == 0 { at = 1; }
+    }
+    var rc: i64 = eh_run(c, p_mem_read64(r + 8), ep, mps, n, 10000);
+    var moved: i64 = 0;
+    var i: i64 = 0;
+    at = 0;
+    while i < n {
+        var part2: i64 = len - at;
+        if part2 > 16384 { part2 = 16384; }
+        moved = moved + eh_moved(c, i, part2);
+        at = at + part2;
+        i = i + 1;
+    }
+    // The toggle after: one change a packet
+    var packets: i64 = (moved + mps - 1) / mps;
+    if moved == 0 { packets = 1; }
+    if rc != 0 {
+        // A stall: the endpoint's halt cleared, its toggle back to DATA0
+        var epaddr: i64 = ep;
+        if dir == 1 { epaddr = ep | 0x80; }
+        eh_control(c, p_mem_read64(r + 8), 64, 0x00000102, epaddr, 0, 0);
+        p_mem_write64(r + 32, toggles & (3 ^ bit));
+        return -1;
+    }
+    if (packets & 1) == 1 { toggles = toggles ^ bit; }
+    p_mem_write64(r + 32, toggles);
+    return moved;
+}
+
+// ─── Bulk-only storage ───────────────────────────────────────────────────
+
+// A SCSI command of `clen` bytes (at `cdb`), with `len` bytes in or out of
+// the bounce buffer: 0, or -1
+fn eh_scsi(u: i64, cdb: i64, clen: i64, len: i64, dir: i64) -> i64 {
+    var r: i64 = eh_unit(u);
+    var c: i64 = p_mem_read64(r);
+    var bounce: i64 = p_mem_read64(eh_rec(c) + 16);
+    // The command block wrapper: in the last 64 bytes of the bounce buffer
+    // (the data's place is its start)
+    var cbw: i64 = bounce + EH_BOUNCE - 128;
+    eh_tag = eh_tag + 1;
+    p_mem_write32(cbw, 0x43425355);
+    p_mem_write32(cbw + 4, eh_tag);
+    p_mem_write32(cbw + 8, len);
+    var flags: i64 = 0;
+    if dir == 1 { flags = 0x80; }
+    p_mem_write8(cbw + 12, flags);
+    p_mem_write8(cbw + 13, 0);
+    p_mem_write8(cbw + 14, clen);
+    var i: i64 = 0;
+    while i < 16 {
+        var b: i64 = 0;
+        if i < clen { b = p_mem_read8(cdb + i); }
+        p_mem_write8(cbw + 15 + i, b);
+        i = i + 1;
+    }
+    if eh_bulk(u, 0, EH_BOUNCE - 128, 31) != 31 { return -1; }
+    if len > 0 {
+        // (A stall in the data stage: the status is still read)
+        eh_bulk(u, dir, 0, len);
+    }
+    var csw: i64 = bounce + EH_BOUNCE - 192;
+    var got: i64 = eh_bulk(u, 1, EH_BOUNCE - 192, 13);
+    if got != 13 {
+        got = eh_bulk(u, 1, EH_BOUNCE - 192, 13);
+        if got != 13 { return -1; }
+    }
+    if p_mem_read32(csw) != 0x53425355 { return -1; }
+    if p_mem_read8(csw + 12) != 0 { return -1; }
+    return 0;
+}
+
+fn eh_cdb(at: i64, b0: i64, lba: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < 16 { p_mem_write8(at + i, 0); i = i + 1; }
+    p_mem_write8(at, b0);
+    p_mem_write8(at + 2, (lba >> 24) & 0xFF);
+    p_mem_write8(at + 3, (lba >> 16) & 0xFF);
+    p_mem_write8(at + 4, (lba >> 8) & 0xFF);
+    p_mem_write8(at + 5, lba & 0xFF);
+    p_mem_write8(at + 7, (n >> 8) & 0xFF);
+    p_mem_write8(at + 8, n & 0xFF);
+}
+
+// The disk made ready: INQUIRY, TEST UNIT READY until it is, READ CAPACITY.
+// 0, or -1
+fn eh_disk_up(u: i64) -> i64 {
+    var r: i64 = eh_unit(u);
+    var c: i64 = p_mem_read64(r);
+    var bounce: i64 = p_mem_read64(eh_rec(c) + 16);
+    var cdb: i64 = bounce + EH_BOUNCE - 256;
+    var i: i64 = 0;
+    while i < 16 { p_mem_write8(cdb + i, 0); i = i + 1; }
+    p_mem_write8(cdb, 0x12);
+    p_mem_write8(cdb + 4, 36);
+    if eh_scsi(u, cdb, 6, 36, 1) != 0 { return -1; }
+    var tries: i64 = 0;
+    var ok: i64 = 0;
+    while tries < 10 && ok == 0 {
+        i = 0;
+        while i < 16 { p_mem_write8(cdb + i, 0); i = i + 1; }
+        if eh_scsi(u, cdb, 6, 0, 0) == 0 { ok = 1; } else {
+            // REQUEST SENSE, as a disk that is not ready wants
+            p_mem_write8(cdb, 0x03);
+            p_mem_write8(cdb + 4, 18);
+            eh_scsi(u, cdb, 6, 18, 1);
+            eh_sleep(50);
+        }
+        tries = tries + 1;
+    }
+    eh_cdb(cdb, 0x25, 0, 0);
+    if eh_scsi(u, cdb, 10, 8, 1) != 0 { return -1; }
+    var last: i64 = (p_mem_read8(bounce) << 24) | (p_mem_read8(bounce + 1) << 16) | (p_mem_read8(bounce + 2) << 8) | p_mem_read8(bounce + 3);
+    var bs: i64 = (p_mem_read8(bounce + 4) << 24) | (p_mem_read8(bounce + 5) << 16) | (p_mem_read8(bounce + 6) << 8) | p_mem_read8(bounce + 7);
+    if bs != 512 { return -1; }
+    p_mem_write64(r + 40, last + 1);
+    p_mem_write64(r + 48, bs);
+    return 0;
+}
+
+pub fn ehci_blocks(u: i64) -> i64 {
+    if u < 0 || u >= eh_units { return 0; }
+    return p_mem_read64(eh_unit(u) + 40);
+}
+
+// `count` blocks from `lba` read into, or written from, `buf`: the number,
+// or -1
+pub fn ehci_rw(u: i64, lba: i64, count: i64, buf: i64, write: i64) -> i64 {
+    if u < 0 || u >= eh_units { return -1; }
+    var r: i64 = eh_unit(u);
+    if lba < 0 || count < 1 || lba + count > p_mem_read64(r + 40) { return -1; }
+    var c: i64 = p_mem_read64(r);
+    var bounce: i64 = p_mem_read64(eh_rec(c) + 16);
+    var cdb: i64 = bounce + EH_BOUNCE - 256;
+    var done: i64 = 0;
+    while done < count {
+        var n: i64 = count - done;
+        if n > 64 { n = 64; }
+        var bytes: i64 = n * 512;
+        if write == 1 {
+            var i: i64 = 0;
+            while i < bytes { p_mem_write64(bounce + i, p_mem_read64(buf + done * 512 + i)); i = i + 8; }
+            eh_cdb(cdb, 0x2A, lba + done, n);
+            if eh_scsi(u, cdb, 10, bytes, 0) != 0 { return -1; }
+        } else {
+            eh_cdb(cdb, 0x28, lba + done, n);
+            if eh_scsi(u, cdb, 10, bytes, 1) != 0 { return -1; }
+            var j: i64 = 0;
+            while j < bytes { p_mem_write64(buf + done * 512 + j, p_mem_read64(bounce + j)); j = j + 8; }
+        }
+        done = done + n;
+    }
+    return count;
+}
+
+// ─── The devices ─────────────────────────────────────────────────────────
+
+fn eh_port_state(c: i64, p: i64, st: i64) -> void {
+    var w: i64 = p_mem_read64(eh_rec(c) + 48);
+    w = (w & (0xFFFFFFFFFFFFFFF ^ (0xF << (p * 4)))) | (st << (p * 4));
+    p_mem_write64(eh_rec(c) + 48, w);
+}
+
+// The device on port `p` (reset, high speed): addressed, and taken when it
+// is a stick. 0, or -1
+fn eh_device(c: i64, p: i64) -> i64 {
+    var bounce: i64 = p_mem_read64(eh_rec(c) + 16);
+    // Its device descriptor's first 8 bytes (the packet size of endpoint 0)
+    if eh_control(c, 0, 64, 0x01000680, 0x00080000, 8, 1) < 8 { return -1; }
+    var mps0: i64 = p_mem_read8(bounce + 7);
+    if mps0 < 8 { mps0 = 64; }
+    var addr: i64 = p_mem_read64(eh_rec(c) + 32);
+    p_mem_write64(eh_rec(c) + 32, addr + 1);
+    if eh_control(c, 0, mps0, 0x00000500 | (addr << 16), 0, 0, 0) != 0 { return -1; }
+    eh_sleep(5);
+    // Its configuration (the first 9 bytes: the whole length; then all)
+    if eh_control(c, addr, mps0, 0x02000680, 0x00090000, 9, 1) < 9 { return -1; }
+    var total: i64 = p_mem_read8(bounce + 2) | (p_mem_read8(bounce + 3) << 8);
+    if total > 1024 { total = 1024; }
+    if eh_control(c, addr, mps0, 0x02000680, total << 16, total, 1) < 9 { return -1; }
+    var cfg: i64 = p_mem_read8(bounce + 5);
+    // A storage interface of the bulk-only kind (class 8, SCSI 6, 0x50),
+    // its endpoints
+    var at: i64 = 0;
+    var mine: i64 = 0;
+    var ein: i64 = 0;
+    var eout: i64 = 0;
+    var mps: i64 = 512;
+    while at + 2 <= total {
+        var dl: i64 = p_mem_read8(bounce + at);
+        if dl < 2 { at = total; } else {
+            var ty: i64 = p_mem_read8(bounce + at + 1);
+            if ty == 4 {
+                mine = 0;
+                if p_mem_read8(bounce + at + 5) == 8 && p_mem_read8(bounce + at + 7) == 0x50 && ein == 0 { mine = 1; }
+            }
+            if ty == 5 && mine == 1 && (p_mem_read8(bounce + at + 3) & 3) == 2 {
+                var ea: i64 = p_mem_read8(bounce + at + 2);
+                mps = (p_mem_read8(bounce + at + 4) | (p_mem_read8(bounce + at + 5) << 8)) & 0x7FF;
+                if (ea & 0x80) != 0 { if ein == 0 { ein = ea & 0xF; } } else { if eout == 0 { eout = ea & 0xF; } }
+            }
+            at = at + dl;
+        }
+    }
+    if ein == 0 || eout == 0 { return 1; }
+    if eh_units >= EH_UNITS { return 1; }
+    if eh_control(c, addr, mps0, 0x00000900 | (cfg << 16), 0, 0, 0) != 0 { return -1; }
+    var u: i64 = eh_units;
+    var r: i64 = eh_unit(u);
+    p_mem_write64(r, c);
+    p_mem_write64(r + 8, addr);
+    p_mem_write64(r + 16, ein | (eout << 8));
+    p_mem_write64(r + 24, mps);
+    p_mem_write64(r + 32, 0);
+    p_mem_write64(r + 56, p);
+    eh_units = eh_units + 1;
+    if eh_disk_up(u) != 0 {
+        eh_units = eh_units - 1;
+        return -1;
+    }
+    return 0;
+}
+
+// The port `p` looked at: a high-speed device reset and taken; a slower one
+// handed to the companion
+fn eh_port(c: i64, p: i64) -> void {
+    var reg: i64 = EO_PORT + p * 4;
+    var sc: i64 = eh_r(c, reg);
+    if (sc & 1) == 0 { return; }
+    // A low-speed device (the K state on the lines): to the companion
+    if ((sc >> 10) & 3) == 1 {
+        eh_w(c, reg, (sc & 0xFFFFFFD5) | 0x2000);
+        eh_port_state(c, p, 2);
+        return;
+    }
+    eh_w(c, reg, (sc & 0xFFFFFFD5) | 0x100);
+    eh_sleep(50);
+    sc = eh_r(c, reg);
+    eh_w(c, reg, sc & 0xFFFFFED5);
+    var dl: i64 = wait_begin(100);
+    while (eh_r(c, reg) & 0x100) != 0 && wait_past(dl) == 0 { wait_pause(); }
+    eh_sleep(10);
+    sc = eh_r(c, reg);
+    if (sc & 4) == 0 {
+        // Not enabled after the reset: a full-speed device, the companion's
+        eh_w(c, reg, (sc & 0xFFFFFFD5) | 0x2000);
+        eh_port_state(c, p, 2);
+        return;
+    }
+    if eh_device(c, p) < 0 { eh_port_state(c, p, 3); } else { eh_port_state(c, p, 1); }
+}
+
+// The controller taken from the firmware: its legacy-support capability's
+// "OS owned" bit set, and the firmware's waited for (a second at most)
+fn eh_handoff(c: i64, b: i64, d: i64, f: i64, hcc: i64) -> void {
+    var eecp: i64 = (hcc >> 8) & 0xFF;
+    var guard: i64 = 0;
+    p_mem_write64(eh_rec(c) + 56, 0);
+    while eecp >= 0x40 && guard < 8 {
+        var w: i64 = pci_config_read(b, d, f, eecp);
+        if (w & 0xFF) == 1 {
+            pci_config_write(b, d, f, eecp, w | 0x01000000);
+            var dl: i64 = wait_begin(1000);
+            while (pci_config_read(b, d, f, eecp) & 0x10000) != 0 && wait_past(dl) == 0 { wait_pause(); }
+            if (pci_config_read(b, d, f, eecp) & 0x10000) != 0 {
+                pci_config_write(b, d, f, eecp, (pci_config_read(b, d, f, eecp) & 0xFFFEFFFF) | 0x01000000);
+                p_mem_write64(eh_rec(c) + 56, 2);
+            } else {
+                p_mem_write64(eh_rec(c) + 56, 1);
+            }
+            // No SMI of the firmware's any more
+            pci_config_write(b, d, f, eecp + 4, 0);
+            return;
+        }
+        eecp = (w >> 8) & 0xFF;
+        guard = guard + 1;
+    }
+}
+
+// One controller made ready: 0, or -1
+fn eh_start(c: i64, packed: i64) -> i64 {
+    var b: i64 = (packed >> 16) & 0xFF;
+    var d: i64 = (packed >> 8) & 0xFF;
+    var f: i64 = packed & 0xFF;
+    var rec: i64 = eh_rec(c);
+    p_mem_write64(rec + 40, packed & 0xFFFFFF);
+    var bar: i64 = pci_config_read(b, d, f, 0x10);
+    if (bar & 1) != 0 { return -1; }
+    var base: i64 = bar & 0xFFFFFFF0;
+    if ((bar >> 1) & 3) == 2 { base = base | ((pci_config_read(b, d, f, 0x14) & 0xFFFFFFFF) << 32); }
+    if base == 0 || vm_map_identity(base, 0x1000) != 0 { return -1; }
+    pci_config_write(b, d, f, 0x04, pci_config_read(b, d, f, 0x04) | 0x06);
+    p_mem_write64(rec + 64, base);
+    var caplen: i64 = p_mem_read8(base);
+    var hcs: i64 = p_mem_read32(base + 4) & 0xFFFFFFFF;
+    var hcc: i64 = p_mem_read32(base + 8) & 0xFFFFFFFF;
+    p_mem_write64(rec, base + caplen);
+    p_mem_write64(rec + 24, hcs & 0xF);
+    p_mem_write64(rec + 32, 1);
+    eh_handoff(c, b, d, f, hcc);
+    // Stopped, then reset
+    eh_w(c, EO_CMD, eh_r(c, EO_CMD) & 0xFFFFFFFE);
+    var dl: i64 = wait_begin(100);
+    while (eh_r(c, EO_STS) & 0x1000) == 0 && wait_past(dl) == 0 { wait_pause(); }
+    eh_w(c, EO_CMD, 2);
+    dl = wait_begin(500);
+    while (eh_r(c, EO_CMD) & 2) != 0 {
+        if wait_past(dl) == 1 { return -1; }
+        wait_pause();
+    }
+    // Its structures, below 4 GB
+    var page: i64 = kv_dma_alloc(4096);
+    var bounce: i64 = kv_dma_alloc(EH_BOUNCE);
+    if page == 0 || bounce == 0 { return -1; }
+    p_mem_write64(rec + 8, page);
+    p_mem_write64(rec + 16, bounce);
+    if (hcc & 1) != 0 { eh_w(c, EO_SEG, 0); }
+    eh_w(c, EO_INTR, 0);
+    eh_w(c, EO_STS, 0x3F);
+    // Running, no schedule yet; every port ours
+    eh_w(c, EO_CMD, (8 << 16) | 1);
+    eh_w(c, EO_CONFIG, 1);
+    dl = wait_begin(100);
+    while (eh_r(c, EO_STS) & 0x1000) != 0 {
+        if wait_past(dl) == 1 { return -1; }
+        wait_pause();
+    }
+    // The ports' power, where the controller switches it
+    var p: i64 = 0;
+    var ports: i64 = hcs & 0xF;
+    if (hcs & 0x10) != 0 {
+        while p < ports {
+            eh_w(c, EO_PORT + p * 4, eh_r(c, EO_PORT + p * 4) | 0x1000);
+            p = p + 1;
+        }
+        eh_sleep(20);
+    }
+    eh_sleep(100);
+    p = 0;
+    while p < ports {
+        eh_port(c, p);
+        p = p + 1;
+    }
+    return 0;
+}
+
+// Every EHCI controller (up to two) made ready, its sticks found: the disks
+pub fn ehci_init() -> i64 {
+    if eh_tab == 0 { eh_tab = vm_alloc_page(); }
+    if eh_tab == 0 { return 0; }
+    var i: i64 = 0;
+    while i < pci_device_count && eh_count < EH_MAX {
+        var packed: i64 = pci_dev_packed(i);
+        if ((packed >> 40) & 0xFF) == 0x0C && ((packed >> 32) & 0xFF) == 0x03 {
+            var b: i64 = (packed >> 16) & 0xFF;
+            var d: i64 = (packed >> 8) & 0xFF;
+            var f: i64 = packed & 0xFF;
+            if ((pci_config_read(b, d, f, 8) >> 8) & 0xFF) == 0x20 {
+                if eh_start(eh_count, packed) == 0 { eh_count = eh_count + 1; }
+                else { p_mem_write64(eh_rec(eh_count), 0); }
+            }
+        }
+        i = i + 1;
+    }
+    return eh_units;
+}
+
+fn eh_bdf(w: i64) -> void {
+    print_dec((w >> 16) & 0xFF);
+    con_putc(58);
+    print_dec((w >> 8) & 0xFF);
+    con_putc(46);
+    print_dec(w & 0xFF);
+}
+
+pub fn cmd_ehci() -> void {
+    con_putc(10);
+    if eh_count == 0 {
+        con_puts("ehci: no USB 2.0 (EHCI) controller taken\n");
+        return;
+    }
+    var c: i64 = 0;
+    while c < eh_count {
+        var rec: i64 = eh_rec(c);
+        con_puts("EHCI controller at ");
+        eh_bdf(p_mem_read64(rec + 40));
+        con_puts(": ");
+        print_dec(p_mem_read64(rec + 24));
+        con_puts(" ports");
+        var how: i64 = p_mem_read64(rec + 56);
+        if how == 1 { con_puts(", taken from the firmware"); }
+        if how == 2 { con_puts(", taken from the firmware by force (it did not let go)"); }
+        con_putc(10);
+        var p: i64 = 0;
+        var states: i64 = p_mem_read64(rec + 48);
+        while p < p_mem_read64(rec + 24) {
+            var st: i64 = (states >> (p * 4)) & 0xF;
+            if st != 0 {
+                con_puts("  port ");
+                print_dec(p + 1);
+                if st == 1 { con_puts(": a high-speed device, ours"); }
+                if st == 2 { con_puts(": a low- or full-speed device, handed to the companion controller (not driven here)"); }
+                if st == 3 { con_puts(": a high-speed device that did not answer"); }
+                con_putc(10);
+            }
+            p = p + 1;
+        }
+        c = c + 1;
+    }
+    var u: i64 = 0;
+    while u < eh_units {
+        var r: i64 = eh_unit(u);
+        con_puts("  disk ehci");
+        print_dec(u);
+        con_puts(": port ");
+        print_dec(p_mem_read64(r + 56) + 1);
+        con_puts(", address ");
+        print_dec(p_mem_read64(r + 8));
+        con_puts(", ");
+        print_dec(p_mem_read64(r + 40));
+        con_puts(" blocks (");
+        print_dec(p_mem_read64(r + 40) / 2048);
+        con_puts(" MB), bulk-only\n");
+        u = u + 1;
+    }
+    con_puts("  transfers ");
+    print_dec(eh_xfers);
+    con_puts(", failed ");
+    print_dec(eh_errors);
+    if eh_errors > 0 {
+        con_puts(" (the last token ");
+        print_hex(eh_last);
+        con_puts(")");
+    }
+    con_putc(10);
+}

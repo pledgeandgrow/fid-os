@@ -1,8 +1,38 @@
-// kernel/usbnet.fd — USB Ethernet (CDC-ECM) driver for USB-C dongles & docks
+// kernel/usbnet.fd — USB network adapters: CDC-ECM, CDC-NCM and RNDIS
 //
-// Provides Ethernet frame TX/RX over a USB CDC-ECM (class 0x02, subclass 0x06)
-// bulk endpoint pair discovered by xhci.fd.
-// Command: `usbnet` shows link/MAC status.
+// A laptop of 2015 on without an Ethernet socket takes a USB adapter, or a
+// dock; and a phone's USB tethering is one too. Three standard ways carry
+// their frames (xhci.fd finds which ones a device offers, in each of its
+// configurations, and sets up the one preferred):
+//
+//   CDC-ECM  Ethernet frames as they are on the bulk endpoints; a frame
+//            ends at a short USB packet (a zero-length one when its length
+//            is a multiple of the endpoint's packet size). The adapter's
+//            address is a string of 12 hex digits whose index the Ethernet
+//            functional descriptor gives. Most USB-C docks, Realtek's
+//            RTL8153 in its second configuration, Apple's adapter, iPhones.
+//   CDC-NCM  the same, frames packed in "transfer blocks": a header of 12
+//            bytes (NTH16), a table of where each frame is (NDP16), the
+//            frames. Newer docks and the RTL8156 2.5 Gb/s.
+//   RNDIS    Microsoft's: each frame behind a header of 44 bytes, and the
+//            adapter set up by messages sent and answered on the control
+//            endpoint (initialise; its address asked for; its filter set).
+//            Android's USB tethering, many cheap adapters.
+//
+// What a USB transfer is cut into is the controller's business, except at a
+// frame's end: a frame sent is given as its whole packets, then what is
+// left (or nothing), so the adapter sees the short packet that ends it.
+//
+// Run in QEMU's usb-net (it offers RNDIS and CDC-ECM, in two
+// configurations: `usbnet rndis` and `usbnet ecm` switch between them
+// before the network starts). NCM: written from the CDC-NCM specification
+// 1.0, not run (QEMU has no NCM device). Realtek's RTL8152/8153/8156 in
+// their vendor mode (the first configuration, which Linux's r8152 uses) is
+// not driven: their CDC configuration is used where they have one, and
+// `usbnet` says so where they do not.
+//
+// It is a network driver as e1000e.fd is (kv.fd): the stack starts it when
+// it is first wanted and no card before it started.
 
 module usbnet;
 
@@ -10,66 +40,508 @@ use layout;
 use console;
 use xhci;
 use vm;
+use kv;
+
+const UN_TAB: i64 = LM_USBNET;
+const UN_RX_BYTES: i64 = 0x4000;
+const UN_TX_BYTES: i64 = 0x4000;
 
 pub var usbnet_ready: i64 = 0;
-var un_tx_buf: i64 = 0;
-var un_rx_buf: i64 = 0;
-var un_rx_len: i64 = 0;
-var un_mac_hi: i64 = 0;
-var un_mac_lo: i64 = 0;
+var un_mode: i64 = 0;                 // 1 ECM, 2 NCM, 3 RNDIS
+var un_comm: i64 = 0;
+var un_out_mps: i64 = 64;
+var un_rx: i64 = 0;                   // the transfer in
+var un_tx: i64 = 0;                   // the transfer out
+var un_ctl: i64 = 0;                  // a page: the control endpoint's messages
+var un_mac: i64 = 0;                  // 6 bytes (in un_ctl's page, at 0xF00)
+var un_armed: i64 = 0;                // 1: a transfer in is asked for
+var un_have: i64 = 0;                 // bytes of the last transfer in
+var un_cur: i64 = 0;                  // RNDIS, NCM: where the next frame is looked for in it
+var un_ndp: i64 = 0;                  // NCM: the table being read, and its entry
+var un_ndp_i: i64 = 0;
+var un_frame: i64 = 0;
+var un_frame_len: i64 = 0;
+var un_seq: i64 = 0;                  // NCM: the blocks' sequence
+var un_req: i64 = 0;                  // RNDIS: the messages' numbers
+var un_why: i64 = 0;
+var un_last: i64 = 0;
+var un_tx_ok: i64 = 0;
+var un_tx_bad: i64 = 0;
+var un_rx_ok: i64 = 0;
+var un_rx_bad: i64 = 0;
+var un_mac_from: i64 = 0;             // 1 the adapter's, 2 made up
 
-pub fn usbnet_init() -> i64 {
-    usbnet_ready = 0;
-    if xhci_ready == 0 { return -1; }
-    if un_tx_buf == 0 {
-        un_tx_buf = vm_alloc_page();
-        un_rx_buf = vm_alloc_page();
+fn un_w16(a: i64, v: i64) -> void { p_mem_write8(a, v & 0xFF); p_mem_write8(a + 1, (v >> 8) & 0xFF); }
+fn un_r16(a: i64) -> i64 { return p_mem_read8(a) | (p_mem_read8(a + 1) << 8); }
+fn un_w32(a: i64, v: i64) -> void { p_mem_write32(a, v & 0xFFFFFFFF); }
+fn un_r32(a: i64) -> i64 { return p_mem_read32(a) & 0xFFFFFFFF; }
+
+fn un_copy(dst: i64, src: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(dst + i, p_mem_read8(src + i));
+        i = i + 1;
     }
-    if un_tx_buf == 0 || un_rx_buf == 0 { return -1; }
-    // Default locally-administered MAC (02:46:49:44:45:53 = "FIDES") until
-    // device string descriptor overrides it
-    un_mac_hi = 0x0246;
-    un_mac_lo = 0x49444553;
+}
+
+fn un_zero(at: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(at + i, 0);
+        i = i + 1;
+    }
+}
+
+// The way chosen (xhci.fd's table), its record
+fn un_way() -> i64 {
+    return UN_TAB + 0x20 + p_mem_read64(UN_TAB + 0x200) * 64;
+}
+
+fn un_hexval(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    if c >= 97 && c <= 102 { return c - 87; }
     return -1;
 }
 
-pub fn usbnet_rx_buffer() -> i64 { return un_rx_buf; }
-pub fn usbnet_rx_length() -> i64 { return un_rx_len; }
-
-pub fn usbnet_send_frame(dst_mac: i64, ethertype: i64, data: i64, data_len: i64) -> i64 {
-    if usbnet_ready == 0 { return -1; }
-    if data_len < 0 || data_len > 1500 { return -1; }
+// ECM, NCM: the address from its string (12 hex digits in UTF-16). 0, or -1
+fn un_mac_string(idx: i64) -> i64 {
+    if idx == 0 { return -1; }
+    var buf: i64 = un_ctl;
+    un_zero(buf, 64);
+    if xhci_net_control(0x03000680 | (idx << 16), 0x0409 | (64 << 16), buf, 64, 1) != 1 { return -1; }
+    if p_mem_read8(buf) < 2 + 24 { return -1; }
     var i: i64 = 0;
     while i < 6 {
-        p_mem_write8(un_tx_buf + i, p_mem_read8(dst_mac + i));
-        i = i + 1;
-    }
-    p_mem_write8(un_tx_buf + 6, (un_mac_hi >> 8) & 0xFF);
-    p_mem_write8(un_tx_buf + 7, un_mac_hi & 0xFF);
-    p_mem_write8(un_tx_buf + 8, (un_mac_lo >> 24) & 0xFF);
-    p_mem_write8(un_tx_buf + 9, (un_mac_lo >> 16) & 0xFF);
-    p_mem_write8(un_tx_buf + 10, (un_mac_lo >> 8) & 0xFF);
-    p_mem_write8(un_tx_buf + 11, un_mac_lo & 0xFF);
-    p_mem_write8(un_tx_buf + 12, (ethertype >> 8) & 0xFF);
-    p_mem_write8(un_tx_buf + 13, ethertype & 0xFF);
-    i = 0;
-    while i < data_len {
-        p_mem_write8(un_tx_buf + 14 + i, p_mem_read8(data + i));
+        var h: i64 = un_hexval(p_mem_read8(buf + 2 + i * 4));
+        var l: i64 = un_hexval(p_mem_read8(buf + 2 + i * 4 + 2));
+        if h < 0 || l < 0 { return -1; }
+        p_mem_write8(un_mac + i, h * 16 + l);
         i = i + 1;
     }
     return 0;
 }
 
-pub fn usbnet_poll_rx() -> i64 {
-    if usbnet_ready == 0 { return 0; }
+// ─── RNDIS ───────────────────────────────────────────────────────────────
+
+// A message sent (its length at un_ctl) and its answer read back into
+// un_ctl + 0x400: the answer's status (0 success), or -1
+fn un_rndis(len: i64, want_type: i64) -> i64 {
+    var sent: i64 = xhci_net_control(0x00000021, un_comm | (len << 16), un_ctl, len, 0);
+    if sent != 1 { un_last = 1000 + sent; return -1; }
+    var answer: i64 = un_ctl + 0x400;
+    var tries: i64 = 0;
+    while tries < 50 {
+        un_zero(answer, 16);
+        var code: i64 = xhci_net_control(0x000001A1, un_comm | (0x400 << 16), answer, 0x400, 1);
+        if (code == 1 || code == 13) && un_r32(answer) == want_type { return un_r32(answer + 12); }
+        kv_wait_ms(10);
+        tries = tries + 1;
+    }
+    un_last = 2;
+    return -1;
+}
+
+fn un_rndis_start() -> i64 {
+    // INITIALIZE: version 1.0, transfers of at most 16 KB
+    un_req = un_req + 1;
+    un_zero(un_ctl, 64);
+    un_w32(un_ctl, 2);
+    un_w32(un_ctl + 4, 24);
+    un_w32(un_ctl + 8, un_req);
+    un_w32(un_ctl + 12, 1);
+    un_w32(un_ctl + 16, 0);
+    un_w32(un_ctl + 20, UN_TX_BYTES);
+    if un_rndis(24, 0x80000002) != 0 { un_why = 4; return -1; }
+    // QUERY OID_802_3_PERMANENT_ADDRESS (0x01010101), with a buffer of 48
+    // bytes for the answer as Linux's rndis_host gives it (an adapter may
+    // refuse a query without one: QEMU's stalls, and a stalled control
+    // endpoint takes no more requests)
+    un_req = un_req + 1;
+    un_zero(un_ctl, 128);
+    un_w32(un_ctl, 4);
+    un_w32(un_ctl + 4, 28 + 48);
+    un_w32(un_ctl + 8, un_req);
+    un_w32(un_ctl + 12, 0x01010101);
+    un_w32(un_ctl + 16, 48);
+    un_w32(un_ctl + 20, 20);
+    if un_rndis(28 + 48, 0x80000004) == 0 {
+        var a: i64 = un_ctl + 0x400;
+        var blen: i64 = un_r32(a + 16);
+        var boff: i64 = un_r32(a + 20);
+        if blen >= 6 && boff < 0x3F0 {
+            un_copy(un_mac, a + 8 + boff, 6);
+            un_mac_from = 1;
+        }
+    }
+    // SET OID_GEN_CURRENT_PACKET_FILTER (0x0001010E): to this address,
+    // multicast, all multicast, broadcast
+    un_req = un_req + 1;
+    un_zero(un_ctl, 64);
+    un_w32(un_ctl, 5);
+    un_w32(un_ctl + 4, 32);
+    un_w32(un_ctl + 8, un_req);
+    un_w32(un_ctl + 12, 0x0001010E);
+    un_w32(un_ctl + 16, 4);
+    un_w32(un_ctl + 20, 20);
+    un_w32(un_ctl + 28, 0x0F);
+    if un_rndis(32, 0x80000005) != 0 { un_why = 5; return -1; }
     return 0;
+}
+
+// ─── Start ───────────────────────────────────────────────────────────────
+
+// Up: 0, or -1 with un_why: 1 no adapter, 2 no way this driver speaks, 3 no
+// memory, 4 RNDIS did not initialise, 5 its filter was not taken, 6 ECM's
+// or NCM's filter was not taken, 7 its endpoints could not be set up
+fn un_start() -> i64 {
+    if usbnet_ready == 1 { return 0; }
+    un_why = 0;
+    if p_mem_read64(UN_TAB) != 1 || xhci_net_slot < 1 { un_why = 1; return -1; }
+    if xhci_net_pick() < 0 { un_why = 2; return -1; }
+    if p_mem_read64(UN_TAB + 0x208) == 0 {
+        if xhci_net_use(xhci_net_pick()) != 0 { un_why = 7; return -1; }
+    }
+    var w: i64 = un_way();
+    un_mode = p_mem_read64(w);
+    un_comm = p_mem_read64(w + 16);
+    un_out_mps = (p_mem_read64(w + 48) >> 8) & 0x7FF;
+    if un_out_mps < 8 { un_out_mps = 64; }
+    if un_rx == 0 {
+        un_rx = vm_alloc_pages(UN_RX_BYTES / 4096);
+        un_tx = vm_alloc_pages(UN_TX_BYTES / 4096);
+        un_ctl = vm_alloc_page();
+        if un_rx == 0 || un_tx == 0 || un_ctl == 0 { un_rx = 0; un_why = 3; return -1; }
+        un_mac = un_ctl + 0xF00;
+    }
+    // A made-up address until the adapter gives its own: local (02:...)
+    p_mem_write8(un_mac, 0x02);
+    p_mem_write8(un_mac + 1, 0xFD);
+    p_mem_write8(un_mac + 2, 0x05);
+    p_mem_write8(un_mac + 3, 0xB0);
+    p_mem_write8(un_mac + 4, (p_mem_read64(UN_TAB + 0x10) >> 8) & 0xFF);
+    p_mem_write8(un_mac + 5, p_mem_read64(UN_TAB + 0x10) & 0xFF);
+    un_mac_from = 2;
+    if un_mode == 3 {
+        if un_rndis_start() != 0 { return -1; }
+    } else {
+        if un_mac_string(p_mem_read64(w + 56)) == 0 { un_mac_from = 1; }
+        if un_mode == 2 {
+            // NCM: blocks in of at most what the buffer takes
+            un_w32(un_ctl, UN_RX_BYTES);
+            xhci_net_control(0x00008621, un_comm | (4 << 16), un_ctl, 4, 0);
+        }
+        // SET_ETHERNET_PACKET_FILTER: to this address, broadcast, all multicast
+        if xhci_net_control(0x000E4321, un_comm, 0, 0, 0) != 1 { un_why = 6; return -1; }
+    }
+    un_armed = 0;
+    un_have = 0;
+    un_cur = 0;
+    un_ndp = 0;
+    usbnet_ready = 1;
+    un_arm();
+    kv_mac_give(un_mac);
+    return 0;
+}
+
+fn un_arm() -> void {
+    if un_armed == 1 { return; }
+    xhci_net_arm(un_rx, UN_RX_BYTES);
+    un_armed = 1;
+    un_have = 0;
+    un_cur = 0;
+    un_ndp = 0;
+}
+
+// ─── Frames ──────────────────────────────────────────────────────────────
+
+// `n` bytes at un_tx sent as whole packets, then the rest (or nothing):
+// the short packet that ends a transfer
+fn un_push(n: i64) -> i64 {
+    var whole: i64 = n - (n % un_out_mps);
+    if whole > 0 {
+        if xhci_net_send(un_tx, whole) != 0 { return -1; }
+    }
+    if xhci_net_send(un_tx + whole, n - whole) != 0 { return -1; }
+    return 0;
+}
+
+fn un_send(dst_mac: i64, ethertype: i64, data: i64, data_len: i64) -> i64 {
+    if usbnet_ready == 0 { return -1; }
+    if data_len < 0 || data_len > 1500 { return -1; }
+    var at: i64 = 0;
+    if un_mode == 3 { at = 44; }
+    if un_mode == 2 { at = 28; }
+    var f: i64 = un_tx + at;
+    un_copy(f, dst_mac, 6);
+    un_copy(f + 6, un_mac, 6);
+    p_mem_write8(f + 12, (ethertype >> 8) & 0xFF);
+    p_mem_write8(f + 13, ethertype & 0xFF);
+    un_copy(f + 14, data, data_len);
+    var total: i64 = 14 + data_len;
+    while total < 60 {
+        p_mem_write8(f + total, 0);
+        total = total + 1;
+    }
+    var n: i64 = total;
+    if un_mode == 3 {
+        // RNDIS_PACKET_MSG: its type, its length, where the data is (from
+        // the eighth byte) and how long, the rest 0
+        un_zero(un_tx, 44);
+        un_w32(un_tx, 1);
+        un_w32(un_tx + 4, 44 + total);
+        un_w32(un_tx + 8, 36);
+        un_w32(un_tx + 12, total);
+        n = 44 + total;
+    }
+    if un_mode == 2 {
+        // NTH16, then one NDP16 (the frame, then the end of the table)
+        un_seq = un_seq + 1;
+        un_w32(un_tx, 0x484D434E);
+        un_w16(un_tx + 4, 12);
+        un_w16(un_tx + 6, un_seq & 0xFFFF);
+        un_w16(un_tx + 8, 28 + total);
+        un_w16(un_tx + 10, 12);
+        un_w32(un_tx + 12, 0x304D434E);
+        un_w16(un_tx + 16, 16);
+        un_w16(un_tx + 18, 0);
+        un_w16(un_tx + 20, 28);
+        un_w16(un_tx + 22, total);
+        un_w32(un_tx + 24, 0);
+        n = 28 + total;
+    }
+    if un_push(n) != 0 {
+        un_last = xhci_net_err;
+        un_tx_bad = un_tx_bad + 1;
+        return -1;
+    }
+    un_tx_ok = un_tx_ok + 1;
+    return total;
+}
+
+fn un_rx_buffer() -> i64 { return un_frame; }
+fn un_rx_length() -> i64 { return un_frame_len; }
+
+// The next frame of the transfer in hand (RNDIS, NCM): 0 found, -1 none left
+fn un_next_in_block() -> i64 {
+    if un_mode == 3 {
+        while un_cur + 44 <= un_have {
+            var m: i64 = un_rx + un_cur;
+            var mlen: i64 = un_r32(m + 4);
+            if un_r32(m) != 1 || mlen < 44 || un_cur + mlen > un_have {
+                un_rx_bad = un_rx_bad + 1;
+                return -1;
+            }
+            un_cur = un_cur + mlen;
+            var doff: i64 = un_r32(m + 8);
+            var dlen: i64 = un_r32(m + 12);
+            if dlen >= 14 && dlen <= 1518 && 8 + doff + dlen <= mlen {
+                un_frame = m + 8 + doff;
+                un_frame_len = dlen;
+                return 0;
+            }
+            un_rx_bad = un_rx_bad + 1;
+        }
+        return -1;
+    }
+    // NCM: the header names the first table; each table its frames and the next
+    if un_ndp == 0 {
+        if un_have < 12 || un_r32(un_rx) != 0x484D434E { if un_have > 0 { un_rx_bad = un_rx_bad + 1; } return -1; }
+        un_ndp = un_r16(un_rx + 10);
+        un_ndp_i = 0;
+    }
+    var guard: i64 = 0;
+    while un_ndp >= 12 && un_ndp + 16 <= un_have && guard < 64 {
+        var sig: i64 = un_r32(un_rx + un_ndp);
+        if sig != 0x304D434E && sig != 0x314D434E { un_rx_bad = un_rx_bad + 1; return -1; }
+        var tlen: i64 = un_r16(un_rx + un_ndp + 4);
+        var e: i64 = un_rx + un_ndp + 8 + un_ndp_i * 4;
+        if 8 + un_ndp_i * 4 + 4 <= tlen {
+            var idx: i64 = un_r16(e);
+            var dlen: i64 = un_r16(e + 2);
+            un_ndp_i = un_ndp_i + 1;
+            if idx == 0 || dlen == 0 {
+                // The end of this table: the next one, or none
+                un_ndp = un_r16(un_rx + un_ndp + 6);
+                un_ndp_i = 0;
+            } else if idx + dlen <= un_have && dlen >= 14 && dlen <= 1518 {
+                un_frame = un_rx + idx;
+                un_frame_len = dlen;
+                return 0;
+            } else {
+                un_rx_bad = un_rx_bad + 1;
+            }
+        } else {
+            un_ndp = un_r16(un_rx + un_ndp + 6);
+            un_ndp_i = 0;
+        }
+        guard = guard + 1;
+    }
+    return -1;
+}
+
+// Is a frame waiting? 0 if one is (un_rx_buffer, un_rx_length), -1 if not
+fn un_poll() -> i64 {
+    if usbnet_ready == 0 { return -1; }
+    // Frames left in the transfer in hand (RNDIS, NCM)
+    if un_armed == 0 && un_have > 0 && un_mode != 1 {
+        if un_next_in_block() == 0 { un_rx_ok = un_rx_ok + 1; return 0; }
+    }
+    // The transfer in hand is done with: the next asked for
+    if un_armed == 0 { un_arm(); }
+    var got: i64 = xhci_net_took();
+    if got == -1 { return -1; }
+    un_armed = 0;
+    if got < 0 {
+        un_rx_bad = un_rx_bad + 1;
+        un_have = 0;
+        return -1;
+    }
+    un_have = got;
+    un_cur = 0;
+    un_ndp = 0;
+    if got == 0 { return -1; }
+    if un_mode == 1 {
+        if got < 14 || got > 1518 { un_rx_bad = un_rx_bad + 1; un_have = 0; return -1; }
+        un_frame = un_rx;
+        un_frame_len = got;
+        un_have = 0;
+        un_rx_ok = un_rx_ok + 1;
+        return 0;
+    }
+    if un_next_in_block() == 0 { un_rx_ok = un_rx_ok + 1; return 0; }
+    un_have = 0;
+    return -1;
+}
+
+fn un_irq() -> i64 { return -1; }
+fn un_ack() -> i64 { return 0; }
+
+fn un_set_mac(mac: i64) -> i64 {
+    if usbnet_ready == 0 { return -1; }
+    un_copy(un_mac, mac, 6);
+    return 0;
+}
+
+fn un_stop() -> i64 { return 0; }
+fn un_resume() -> i64 { return 0; }
+
+fn un_mode_name(m: i64) -> void {
+    if m == 1 { kv_puts("CDC-ECM"); return; }
+    if m == 2 { kv_puts("CDC-NCM"); return; }
+    if m == 3 { kv_puts("RNDIS"); return; }
+    if m == 4 { kv_puts("Realtek vendor mode (not driven)"); return; }
+    kv_puts("?");
+}
+
+fn un_status() -> i64 {
+    if p_mem_read64(UN_TAB) != 1 {
+        kv_puts("no USB network adapter found (usb lists what is on the bus)\n");
+        return 0;
+    }
+    kv_puts("adapter ");
+    kv_hex(p_mem_read64(UN_TAB + 0x10));
+    kv_puts(" in slot ");
+    kv_dec(p_mem_read64(UN_TAB + 8));
+    kv_puts("; it offers:");
+    var n: i64 = p_mem_read64(UN_TAB + 0x18);
+    var k: i64 = 0;
+    while k < n {
+        var w: i64 = UN_TAB + 0x20 + k * 64;
+        kv_puts(" ");
+        un_mode_name(p_mem_read64(w));
+        kv_puts(" (configuration ");
+        kv_dec(p_mem_read64(w + 8));
+        kv_puts(")");
+        if k == p_mem_read64(UN_TAB + 0x200) && p_mem_read64(UN_TAB + 0x208) != 0 { kv_puts(" <- used"); }
+        k = k + 1;
+    }
+    kv_putc(10);
+    if usbnet_ready == 0 {
+        kv_puts("  not started");
+        if un_why == 2 { kv_puts(": none of its ways is one this driver speaks"); }
+        if un_why == 3 { kv_puts(": no memory"); }
+        if un_why == 4 { kv_puts(": RNDIS did not initialise (step "); kv_dec(un_last); kv_puts(")"); }
+        if un_why == 5 { kv_puts(": RNDIS did not take its filter"); }
+        if un_why == 6 { kv_puts(": the adapter did not take its filter"); }
+        if un_why == 7 { kv_puts(": its endpoints could not be set up"); }
+        if un_why == 0 { kv_puts(" (the network starts it when it is first needed)"); }
+        kv_putc(10);
+        return 0;
+    }
+    kv_puts("  up, ");
+    un_mode_name(un_mode);
+    kv_puts(", MAC ");
+    var i: i64 = 0;
+    while i < 6 {
+        if i > 0 { kv_putc(58); }
+        kv_hex8(p_mem_read8(un_mac + i));
+        i = i + 1;
+    }
+    if un_mac_from == 1 { kv_puts(" (the adapter's)"); } else { kv_puts(" (made up)"); }
+    kv_puts("\n  frames: sent ");
+    kv_dec(un_tx_ok);
+    kv_puts(" (");
+    kv_dec(un_tx_bad);
+    kv_puts(" failed");
+    if un_tx_bad > 0 { kv_puts(", the last with code "); kv_dec(un_last); }
+    kv_puts("), received ");
+    kv_dec(un_rx_ok);
+    kv_puts(" (");
+    kv_dec(un_rx_bad);
+    kv_puts(" bad)\n");
+    return 0;
+}
+
+pub fn usbnet_register() -> i64 {
+    var r: i64 = kv_nic_begin(KV_DRV_USBNET, "usbnet" as i64, 0);
+    if r != 0 { return r; }
+    kv_nic_op(KV_OP_START, p_mem_read64(un_start as i64));
+    kv_nic_op(KV_OP_SEND, p_mem_read64(un_send as i64));
+    kv_nic_op(KV_OP_POLL, p_mem_read64(un_poll as i64));
+    kv_nic_op(KV_OP_RX_BUF, p_mem_read64(un_rx_buffer as i64));
+    kv_nic_op(KV_OP_RX_LEN, p_mem_read64(un_rx_length as i64));
+    kv_nic_op(KV_OP_IRQ, p_mem_read64(un_irq as i64));
+    kv_nic_op(KV_OP_ACK, p_mem_read64(un_ack as i64));
+    kv_nic_op(KV_OP_SET_MAC, p_mem_read64(un_set_mac as i64));
+    kv_nic_op(KV_OP_STOP, p_mem_read64(un_stop as i64));
+    kv_nic_op(KV_OP_RESUME, p_mem_read64(un_resume as i64));
+    kv_nic_op(KV_OP_STATUS, p_mem_read64(un_status as i64));
+    return kv_nic_end();
+}
+
+// `usbnet`: the adapter; `usbnet rndis` / `usbnet ecm`: which of its ways
+// to use, before the network starts
+pub fn cmd_usbnet_args(arg: i64, alen: i64) -> void {
+    kv_puts("\nUSB network: ");
+    if alen >= 3 && usbnet_ready == 0 {
+        var want: i64 = 0;
+        if p_mem_read8(arg) == 114 { want = 3; }
+        if p_mem_read8(arg) == 101 { want = 1; }
+        if p_mem_read8(arg) == 110 { want = 2; }
+        if want != 0 {
+            var n: i64 = p_mem_read64(UN_TAB + 0x18);
+            var k: i64 = 0;
+            var found: i64 = -1;
+            while k < n {
+                if p_mem_read64(UN_TAB + 0x20 + k * 64) == want { found = k; }
+                k = k + 1;
+            }
+            if found < 0 {
+                kv_puts("the adapter does not offer that way\n");
+            } else if xhci_net_use(found) != 0 {
+                kv_puts("the adapter did not take the change\n");
+            } else {
+                if want == 3 { xhci_net_prefer = 3; } else { xhci_net_prefer = 0; }
+                kv_puts("switched; ");
+            }
+        }
+    } else if alen >= 3 {
+        kv_puts("(the network runs through it already: a change takes a restart) ");
+    }
+    un_status();
 }
 
 pub fn cmd_usbnet() -> void {
-    con_puts("\nUSB Ethernet (CDC-ECM):\n");
-    if usbnet_ready == 0 {
-        con_puts("  No USB CDC-ECM Ethernet adapter attached.\n");
-        return;
-    }
-    con_puts("  Status: ready\n");
+    cmd_usbnet_args(0, 0);
 }

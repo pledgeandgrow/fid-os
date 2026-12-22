@@ -1,0 +1,396 @@
+// kernel/tick.fd — the kernel's clock, whatever the machine has to count with
+//
+// The kernel counts time in milliseconds (TICKS32, isr.fd's irq0 at vector
+// 0x20). Until December 20, 2026 the one source of that tick was the PIT,
+// the 8254 of the first PCs, raised to 1000 Hz (isr.fd's pit_init). Every
+// PC of 2015 and later still names one, and on many it still ticks; but a
+// newer firmware may gate its clock to save power (Intel's platforms of
+// 2019 on, with modern standby), a hypervisor may leave it out, and a
+// machine whose PIT does not tick is a machine on which every wait of the
+// kernel waits for ever.
+//
+// So at the start (tick_init, the first step of the boot) the kernel:
+//   1. finds a clock to measure the others with, the first of: the ACPI PM
+//      timer (3.579545 MHz, a port the FADT names), the HPET (a counter the
+//      HPET table places in memory, its period in femtoseconds), CPUID leaf
+//      0x15 (the crystal's frequency, Intel's processors of 2015 on), and
+//      the RTC (its seconds turn over once a second: slow, but every PC
+//      has one);
+//   2. measures with it how fast the local APIC's timer and the processor's
+//      time-stamp counter run;
+//   3. checks that the PIT ticks: 30 ms of the reference clock, in which
+//      the PIT must have given at least 10 of its 1 ms ticks;
+//   4. if it does not, the local APIC's timer takes its place: periodic,
+//      every millisecond, on the same vector, and the PIT's line masked.
+//
+// `tick` says what was found; `tick lapic` and `tick pit` change the
+// source by hand (to try one on a machine, or to see that the other works).
+
+module tick;
+
+use layout;
+use console;
+use apic;
+use acpi;
+use vm;
+use intr;
+use quirks;
+
+// The source of the tick: 0 the PIT, 1 the local APIC's timer
+pub var tick_src: i64 = 0;
+// The clock the others were measured with: 0 none, 1 the PM timer, 2 the
+// HPET, 3 CPUID 0x15, 4 the RTC
+pub var tick_ref: i64 = 0;
+// What the PIT did in its check: -1 not checked (interrupts were off),
+// else how many ticks it gave in 30 ms
+pub var tick_pit_seen: i64 = -1;
+// The local APIC's timer: counts a millisecond at divide 16 (0 unknown)
+pub var tick_lapic_per_ms: i64 = 0;
+// The time-stamp counter: counts a millisecond (0 unknown)
+pub var tick_tsc_per_ms: i64 = 0;
+// Why the source is what it is: 1 the PIT ticks; 2 the PIT gave nothing:
+// the local APIC took its place; 3 asked; 4 not checked; 5 the PIT gave
+// nothing and the local APIC's timer could not be measured
+pub var tick_why: i64 = 0;
+
+// The PM timer: its port, and whether it counts 32 bits (else 24)
+var pm_port: i64 = 0;
+var pm_wide: i64 = 0;
+// The HPET: its registers, and its period in femtoseconds
+var hpet_base: i64 = 0;
+var hpet_fs: i64 = 0;
+
+const PM_HZ: i64 = 3579545;
+
+// ─── The reference clocks ───────────────────────────────────────────────
+
+// The PM timer the FADT names: its X_ address (a generic address at 208,
+// space 1 = I/O) where the table is long enough to have it, else the port
+// at 76; none on a "hardware-reduced" machine (the flags at 112, bit 20)
+fn pm_find() -> i64 {
+    var fadt: i64 = acpi_fadt();
+    if fadt == 0 { return 0; }
+    var len: i64 = p_mem_read32(fadt + 4);
+    var flags: i64 = 0;
+    if len >= 116 { flags = p_mem_read32(fadt + 112); }
+    if (flags & (1 << 20)) != 0 { return 0; }
+    var port: i64 = 0;
+    if len >= 220 && p_mem_read8(fadt + 208) == 1 {
+        port = p_mem_read64(fadt + 212) & 0xFFFF;
+    }
+    if port == 0 && len >= 80 { port = p_mem_read32(fadt + 76) & 0xFFFF; }
+    if port == 0 { return 0; }
+    pm_port = port;
+    if (flags & (1 << 8)) != 0 { pm_wide = 1; }
+    // A port that answers all ones (nothing there) is no timer
+    if (p_inl(port) & 0xFFFFFF) == 0xFFFFFF {
+        var a: i64 = p_inl(port);
+        var b: i64 = p_inl(port);
+        if a == b { pm_port = 0; return 0; }
+    }
+    return 1;
+}
+
+fn pm_read() -> i64 {
+    if pm_wide == 1 { return p_inl(pm_port) & 0xFFFFFFFF; }
+    return p_inl(pm_port) & 0xFFFFFF;
+}
+
+// The PM timer's counts from `a` to `b`, across one wrap at most
+fn pm_diff(a: i64, b: i64) -> i64 {
+    if pm_wide == 1 { return (b - a) & 0xFFFFFFFF; }
+    return (b - a) & 0xFFFFFF;
+}
+
+// The HPET: its table gives a generic address at 40 (the address at 44)
+fn hpet_find() -> i64 {
+    var t: i64 = acpi_find("HPET" as i64);
+    if t == 0 { return 0; }
+    if p_mem_read8(t + 40) != 0 { return 0; }      // not in memory
+    var base: i64 = p_mem_read64(t + 44);
+    if base == 0 { return 0; }
+    if base < 0x100000000 {
+        vm_map(base - (base & 0x1FFFFF), base - (base & 0x1FFFFF), PTE_PCD);
+    } else {
+        if vm_map_identity(base, 0x1000) != 0 { return 0; }
+    }
+    var cap: i64 = p_mem_read64(base);
+    var fs: i64 = (cap >> 32) & 0xFFFFFFFF;
+    // A period of more than 100 ns, or none, is not a counter to trust
+    if fs == 0 || fs > 100000000 { return 0; }
+    hpet_base = base;
+    hpet_fs = fs;
+    // Its main counter on (bit 0 of the general configuration, at 0x10);
+    // the legacy routing (bit 1) is left as it was
+    p_mem_write64(base + 0x10, p_mem_read64(base + 0x10) | 1);
+    return 1;
+}
+
+fn hpet_read() -> i64 {
+    return p_mem_read64(hpet_base + 0xF0);
+}
+
+// The RTC: one of its registers (port 0x70 selects, 0x71 reads; bit 7 of
+// the select keeps the NMI as it is meant to be, off while it is read)
+fn rtc_reg(r: i64) -> i64 {
+    p_outb(0x70, 0x80 | r);
+    return p_inb(0x71);
+}
+
+// The moment the RTC's seconds turn over: the time-stamp counter then, or
+// -1 when they did not within about three seconds of the counter's
+fn rtc_edge() -> i64 {
+    var s0: i64 = rtc_reg(0);
+    var guard: i64 = 0;
+    while guard < 400000000 {
+        if rtc_reg(0) != s0 { return cpu_rdtsc(); }
+        guard = guard + 1;
+    }
+    return -1;
+}
+
+// ─── Measuring ──────────────────────────────────────────────────────────
+
+// Wait `ms` milliseconds by the reference clock (busy). 0, or -1 when there
+// is none to wait by.
+pub fn tick_ref_wait(ms: i64) -> i64 {
+    if tick_ref == 1 {
+        var want: i64 = (PM_HZ * ms) / 1000;
+        var t0: i64 = pm_read();
+        var acc: i64 = 0;
+        var last: i64 = t0;
+        while acc < want {
+            var now: i64 = pm_read();
+            acc = acc + pm_diff(last, now);
+            last = now;
+        }
+        return 0;
+    }
+    if tick_ref == 2 {
+        // femtoseconds: a millisecond is 10^12 of them
+        var want2: i64 = (ms * 1000000000000) / hpet_fs;
+        var h0: i64 = hpet_read();
+        while hpet_read() - h0 < want2 { }
+        return 0;
+    }
+    if tick_tsc_per_ms > 0 {
+        var c0: i64 = cpu_rdtsc();
+        while cpu_rdtsc() - c0 < tick_tsc_per_ms * ms { }
+        return 0;
+    }
+    return -1;
+}
+
+// Measure the local APIC's timer and the time-stamp counter over 20 ms of
+// the reference clock (PM timer or HPET)
+fn measure_by_ref() -> void {
+    var was: i64 = 0;
+    unsafe { was = asm!("pushfq; pop rax; cli", out("rax") was); }
+    lapic_write(LAPIC_REG_TIMER_DIV, 0x3);
+    lapic_write(LAPIC_REG_LVT_TIMER, 0x10000);          // masked, one-shot
+    lapic_write(LAPIC_REG_TIMER_INIT, 0xFFFFFFFF);
+    var c0: i64 = cpu_rdtsc();
+    tick_ref_wait(20);
+    var left: i64 = lapic_read(LAPIC_REG_TIMER_CUR);
+    var c1: i64 = cpu_rdtsc();
+    lapic_write(LAPIC_REG_TIMER_INIT, 0);
+    if (was & 0x200) != 0 { unsafe { asm!("sti"); } }
+    tick_lapic_per_ms = (0xFFFFFFFF - left) / 20;
+    tick_tsc_per_ms = (c1 - c0) / 20;
+}
+
+// CPUID 0x15: the crystal's frequency (ecx) and the counter's ratio to it
+// (ebx / eax). The local APIC's timer runs at the crystal's frequency where
+// the leaf gives it (Intel's manual, 10.5.4).
+fn measure_by_cpuid() -> i64 {
+    if cpuid_eax(0) < 0x15 { return 0; }
+    var den: i64 = cpuid_eax(0x15);
+    var num: i64 = cpuid_ebx(0x15);
+    var hz: i64 = cpuid_ecx(0x15);
+    if hz == 0 || den == 0 || num == 0 { return 0; }
+    tick_lapic_per_ms = hz / 16 / 1000;
+    tick_tsc_per_ms = (hz / 1000) * num / den;
+    return 1;
+}
+
+// The RTC: one second between two turns of its seconds, measured by the
+// counter; the local APIC's timer over the same second
+fn measure_by_rtc() -> i64 {
+    if rtc_edge() < 0 { return 0; }
+    lapic_write(LAPIC_REG_TIMER_DIV, 0x3);
+    lapic_write(LAPIC_REG_LVT_TIMER, 0x10000);
+    lapic_write(LAPIC_REG_TIMER_INIT, 0xFFFFFFFF);
+    var c0: i64 = cpu_rdtsc();
+    var c1: i64 = rtc_edge();
+    var left: i64 = lapic_read(LAPIC_REG_TIMER_CUR);
+    lapic_write(LAPIC_REG_TIMER_INIT, 0);
+    if c1 < 0 { return 0; }
+    tick_lapic_per_ms = (0xFFFFFFFF - left) / 1000;
+    tick_tsc_per_ms = (c1 - c0) / 1000;
+    return 1;
+}
+
+// ─── The source of the tick ─────────────────────────────────────────────
+
+// Whether interrupts are on
+fn irq_on() -> i64 {
+    var f: i64 = 0;
+    unsafe { f = asm!("pushfq; pop rax", out("rax") f); }
+    if (f & 0x200) != 0 { return 1; }
+    return 0;
+}
+
+// The local APIC's timer as the tick: periodic, a millisecond, vector 0x20;
+// the PIT's line masked at both controllers
+fn to_lapic() -> i64 {
+    if tick_lapic_per_ms <= 0 { return -1; }
+    p_outb(0x21, p_inb(0x21) | 1);
+    intr_route_timer = 0;
+    if ioapic != 0 { intr_mask_gsi(isa_gsi(0)); }
+    lapic_timer_enable(0x20, tick_lapic_per_ms);
+    tick_src = 1;
+    return 0;
+}
+
+// Back to the PIT (by hand: `timer pit`)
+fn to_pit() -> void {
+    lapic_timer_disable();
+    intr_route_timer = 1;
+    if ioapic != 0 {
+        intr_route(isa_gsi(0), 0x20);
+    } else {
+        p_outb(0x21, p_inb(0x21) & 0xFE);
+    }
+    tick_src = 0;
+}
+
+// How many ticks the kernel's counter gains in 30 ms of the reference
+fn pit_check() -> i64 {
+    var t0: i64 = p_mem_read32(TICKS32);
+    if tick_ref_wait(30) != 0 { return -1; }
+    return (p_mem_read32(TICKS32) - t0) & 0xFFFFFFFF;
+}
+
+// At the start, after isr.fd's pit_init: the reference, the measures, the
+// check, and the source
+pub fn tick_init() -> void {
+    lapic_setup();
+    tick_ref = 0;
+    if pm_find() == 1 {
+        tick_ref = 1;
+    } else if quirk_has(QK_NO_HPET) == 0 && hpet_find() == 1 {
+        tick_ref = 2;
+    }
+    if tick_ref == 1 || tick_ref == 2 {
+        measure_by_ref();
+    } else if measure_by_cpuid() == 1 {
+        tick_ref = 3;
+    } else if measure_by_rtc() == 1 {
+        tick_ref = 4;
+    }
+    if irq_on() == 0 {
+        // The PIT cannot be seen ticking with interrupts off: it stays
+        tick_why = 4;
+        return;
+    }
+    tick_pit_seen = pit_check();
+    if tick_pit_seen < 0 || tick_pit_seen >= 10 {
+        tick_why = 1;
+        return;
+    }
+    if to_lapic() == 0 {
+        tick_why = 2;
+    } else {
+        tick_why = 5;
+    }
+}
+
+// After a sleep (power.fd): the local APIC came back with its timer off
+pub fn tick_resume() -> void {
+    if tick_src == 1 {
+        intr_route_timer = 0;
+        if ioapic != 0 { intr_mask_gsi(isa_gsi(0)); }
+        p_outb(0x21, p_inb(0x21) | 1);
+        lapic_timer_enable(0x20, tick_lapic_per_ms);
+    }
+}
+
+// The time-stamp counter in microseconds since it started (0 when it was
+// not measured)
+pub fn tick_tsc_us() -> i64 {
+    if tick_tsc_per_ms <= 0 { return 0; }
+    return cpu_rdtsc() / (tick_tsc_per_ms / 1000 + 1);
+}
+
+// ─── `tick` ─────────────────────────────────────────────────────────────
+
+fn say_ref() -> void {
+    if tick_ref == 0 { con_puts("none"); }
+    if tick_ref == 1 {
+        con_puts("the ACPI PM timer at port ");
+        print_hex(pm_port);
+        if pm_wide == 1 { con_puts(" (32 bits)"); } else { con_puts(" (24 bits)"); }
+    }
+    if tick_ref == 2 {
+        con_puts("the HPET at ");
+        print_hex(hpet_base);
+        con_puts(", a count every ");
+        print_dec(hpet_fs);
+        con_puts(" fs");
+    }
+    if tick_ref == 3 { con_puts("CPUID 0x15 (the crystal's frequency)"); }
+    if tick_ref == 4 { con_puts("the RTC's seconds"); }
+}
+
+pub fn cmd_tick(arg: i64, arg_len: i64) -> void {
+    con_putc(10);
+    if arg_len == 5 && acpi_sig_is(arg, "lapic" as i64) == 1 {
+        if to_lapic() == 0 {
+            tick_why = 3;
+            con_puts("tick: the local APIC's timer is the tick now\n");
+        } else {
+            con_puts("tick: the local APIC's timer was never measured: the PIT stays\n");
+        }
+        return;
+    }
+    if arg_len == 3 && acpi_sig_is(arg, "pit" as i64) == 1 {
+        to_pit();
+        tick_why = 3;
+        con_puts("tick: the PIT is the tick now\n");
+        return;
+    }
+    con_puts("The tick (1 ms): ");
+    if tick_src == 1 { con_puts("the local APIC's timer"); } else { con_puts("the PIT"); }
+    if tick_why == 1 { con_puts(" (it ticks)"); }
+    if tick_why == 2 { con_puts(" (the PIT gave nothing in 30 ms: it took the PIT's place)"); }
+    if tick_why == 3 { con_puts(" (asked)"); }
+    if tick_why == 4 { con_puts(" (not checked: interrupts were off)"); }
+    if tick_why == 5 { con_puts(" (the PIT gave nothing, and the local APIC's timer could not be measured)"); }
+    con_puts("\n  measured by: ");
+    say_ref();
+    con_puts("\n  the PIT's check: ");
+    if tick_pit_seen < 0 { con_puts("not made"); } else {
+        print_dec(tick_pit_seen);
+        con_puts(" ticks in 30 ms");
+    }
+    con_puts("\n  the local APIC's timer: ");
+    print_dec(tick_lapic_per_ms * 16 / 1000);
+    con_puts(" MHz (");
+    print_dec(tick_lapic_per_ms);
+    con_puts(" a millisecond at divide 16)\n  the time-stamp counter: ");
+    print_dec(tick_tsc_per_ms / 1000);
+    con_puts(" MHz");
+    if cpuid_eax(0) >= 0x16 {
+        var base: i64 = cpuid_eax(0x16) & 0xFFFF;
+        if base > 0 {
+            con_puts(" (the processor says ");
+            print_dec(base);
+            con_puts(" MHz)");
+        }
+    }
+    con_puts("\n  local APIC: ");
+    lapic_say_mode();
+    con_puts("\n  uptime: ");
+    print_dec(p_mem_read32(TICKS32));
+    con_puts(" ms\n");
+}

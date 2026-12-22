@@ -7,8 +7,15 @@
 #   EFI/BOOT/BOOTX64.EFI   the boot loader (boot/efi/loader.c): the path
 #                          every UEFI firmware looks for on removable media
 #   kernel.bin             the kernel, as `fid emit --boot` makes it
+#   ROOTS.PEM              the certificates trusted for https: the stores
+#                          every browser trusts by default (assets/roots)
+#   FONT.TTF               the font pages are shown in (assets/fonts)
 #   README.TXT             what the stick is
 #
+# With the two files the stick works on its own: an https page opens, in a
+# real font, with nothing put on the stick by hand. A stick without them
+# (env NOASSETS=1, or a file of another name given for one of them) refuses
+# every https page and shows the kernel's own font.
 # Written to a stick as it is (balenaEtcher, Rufus in DD mode, dd), it
 # boots on any UEFI PC that is set to start from USB, with Secure Boot off:
 # the loader is not signed. For a PC that keeps Secure Boot on:
@@ -112,6 +119,21 @@ def main():
     else:
         volume.add_file(boot, 'BOOTX64.EFI', loader_bytes)
         volume.add_file(volume.root, 'kernel.bin', open(kernel, 'rb').read())
+    # More files: source=NAME, or source=FOLDER/NAME (a folder made once)
+    more = [arg.partition('=') for arg in sys.argv[4:]]
+    # What a stick works on its own with (assets/): the certificates trusted
+    # for https (kernel/x509.fd reads ROOTS.PEM of the volume it started
+    # from) and the font pages are shown in (kernel/pagefont.fd reads
+    # FONT.TTF). A file given above of one of the two names takes its place
+    assets = ''
+    if os.environ.get('NOASSETS') != '1':
+        here = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
+        given = {name.upper() for _s, _e, name in more}
+        for name, source in (('ROOTS.PEM', 'roots/ROOTS.PEM'), ('FONT.TTF', 'fonts/Roboto-Regular.ttf')):
+            path = os.path.join(here, 'assets', source)
+            if name not in given and os.path.exists(path):
+                more.append((path, '=', name))
+                assets = assets + (', ' if assets else '') + name
     readme = (
         b"Fides OS on a USB stick\r\n"
         b"\r\n"
@@ -133,6 +155,14 @@ def main():
             b"the other systems are put back in its setup. Where the firmware has\r\n"
             b"another's keys and no way to clear them, switch Secure Boot off there.\r\n")
     readme += b"Made by scripts/mkusb.sh.\r\n"
+    if assets:
+        readme += (
+            b"\r\n"
+            b"The stick works on its own: " + assets.encode('ascii') + b" go with it.\r\n"
+            b"ROOTS.PEM holds the certificates trusted for https (the ones every\r\n"
+            b"browser trusts by default); FONT.TTF is the font pages are shown in\r\n"
+            b"(Roboto). A stick without them refuses every https page and shows the\r\n"
+            b"kernel's own font.\r\n")
     volume.add_file(volume.root, 'README.TXT', readme)
     if os.environ.get('FIRSTBOOT') == '1':
         # A stick for a machine that is new: at its start the menu of
@@ -140,9 +170,16 @@ def main():
         # (boot/startup-firstboot.txt)
         first = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'boot', 'startup-firstboot.txt')
         volume.add_file(volume.root, 'STARTUP.TXT', open(first, 'rb').read())
-    for arg in sys.argv[4:]:
-        source, _, name = arg.partition('=')
-        volume.add_file(volume.root, name, open(source, 'rb').read())
+    # More files: source=NAME, or source=FOLDER/NAME (a folder made once)
+    folders = {}
+    for source, _, name in more:
+        where = volume.root
+        if '/' in name:
+            folder, _, name = name.rpartition('/')
+            if folder not in folders:
+                folders[folder] = volume.mkdir(volume.root, folder)
+            where = folders[folder]
+        volume.add_file(where, name, open(source, 'rb').read())
     partition = volume.finish()
 
     out = bytearray(START * SECTOR)
@@ -150,9 +187,9 @@ def main():
     out += partition
     with open(image, 'wb') as f:
         f.write(out)
-    print('%s: %d MB, EFI system partition; BOOTX64.EFI %d bytes%s, kernel.bin %d bytes' % (
+    print('%s: %d MB, EFI system partition; BOOTX64.EFI %d bytes%s, kernel.bin %d bytes%s' % (
         image, len(out) // (1 << 20), len(loader_bytes), ' (signed)' if sign else '',
-        os.path.getsize(kernel)))
+        os.path.getsize(kernel), ('; with ' + assets) if assets else ''))
 
 
 if __name__ == '__main__':

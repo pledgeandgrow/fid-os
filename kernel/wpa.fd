@@ -1,0 +1,1013 @@
+// kernel/wpa.fd — WPA2-Personal's cryptography (RSN with CCMP)
+//
+// What the 802.11 station (wlan.fd) needs to join a network that has a
+// passphrase, IEEE 802.11-2016 chapter 12:
+//
+//   wpa_pmk        the pairwise master key: PBKDF2-HMAC-SHA1(passphrase,
+//                  SSID, 4096 rounds), 32 bytes (12.7.1.3, annex J.4)
+//   wpa_prf        the PRF of 12.7.1.2: HMAC-SHA1 over label, 0, data and
+//                  a counter byte, as many digests as asked for
+//   wpa_ptk        the pairwise transient key of CCMP: PRF-384 over "Pairwise
+//                  key expansion" and the two addresses and nonces, smaller
+//                  first: KCK (0..16), KEK (16..32), TK (32..48)
+//   wpa_mic        the MIC of an EAPOL-Key frame, descriptor version 2:
+//                  HMAC-SHA1 under the KCK, its first 16 bytes
+//   wpa_wrap/unwrap  AES key wrap (RFC 3394) under the KEK: the key data of
+//                  message 3 of the 4-way handshake (the GTK)
+//   ccmp_encrypt/decrypt  CCMP (12.5.3): AES-CCM, an 8-byte MIC, a 2-byte
+//                  length, over one MPDU, its header's masked fields signed
+//
+// SHA-1 is written again here (wk_compress) rather than taken from
+// secops.fd: PBKDF2 asks for 16384 compressions, and real implementations
+// keep the two pads' states of the key and start every HMAC from them, so a
+// round of PBKDF2 is two compressions of one block whose 20 bytes of digest
+// are the only thing that changes. The state and the message's words are
+// kept as words, not bytes, in that loop. AES is aesgcm.fd's (ag_expand
+// makes its tables when they are not made yet).
+//
+// `wpa test` checks every function against vectors: IEEE 802.11's own
+// (annex J), RFC 2202's and RFC 3394's, and some computed on the host with
+// Python's hashlib, hmac and `cryptography` (AESCCM, aes_key_wrap) — the
+// simulator scripts/tests/wifisim.py has the same arithmetic and its
+// --selftest checks it the same way. `wpa pmk <ssid> <passphrase>` prints a
+// network's PMK and how long it took.
+//
+// Every buffer is an address and a length; nothing is kept between calls
+// but the scratch of LM_WPA.
+
+module wpa;
+
+use layout;
+use console;
+use aesgcm;
+use sched;
+
+// ─── LM_WPA (8 KB) ────────────────────────────────────────────────────────
+
+const WK_W: i64 = 0x000;        // 64 bytes: SHA-1's sixteen words of message (a ring)
+const WK_CS: i64 = 0x060;       // 20 bytes: the state of the digest being made (5 words)
+const WK_CLEN: i64 = 0x078;     // 8: how many bytes it has taken (the pad's 64 counted)
+const WK_CN: i64 = 0x080;       // 8: how many bytes wait in its block
+const WK_CB: i64 = 0x088;       // 64: the block that waits
+const WK_IPAD: i64 = 0x0D0;     // 20: the state after the key ^ 0x36
+const WK_OPAD: i64 = 0x0F0;     // 20: the state after the key ^ 0x5c
+const WK_KEY: i64 = 0x110;      // 64: the key's block (a pad, or a long key's digest)
+const WK_DIG: i64 = 0x150;      // 20: the inner digest
+const WK_H: i64 = 0x180;        // 20: PBKDF2: the state a round works on (words)
+const WK_U: i64 = 0x1A0;        // 20: PBKDF2: U, as words
+const WK_T: i64 = 0x1C0;        // 20: PBKDF2: T, as words
+const WK_INT: i64 = 0x1E0;      // 4: PBKDF2: the block's number, big-endian
+const WK_BYTE: i64 = 0x200;     // 2: a 0 and the PRF's counter
+const WK_PD: i64 = 0x210;       // 20: a digest of the PRF
+const WK_PTKD: i64 = 0x240;     // 76: the data of the PTK's PRF
+const WK_RK: i64 = 0x2A0;       // 176: AES-128's round keys
+const WK_NONCE: i64 = 0x360;    // 16: CCM's nonce (13)
+const WK_X: i64 = 0x370;        // 16: CBC-MAC's running block
+const WK_BLK: i64 = 0x380;      // 16: a block being made
+const WK_A: i64 = 0x390;        // 16: a counter block
+const WK_S: i64 = 0x3A0;        // 16: a block of key stream
+const WK_AAD: i64 = 0x3B0;      // 32: the length and the AAD, padded
+const WK_S0: i64 = 0x3D0;       // 16: E(A0), which hides the MIC
+const WK_MIC: i64 = 0x3E0;      // 16: a MIC
+const WK_KW: i64 = 0x400;       // 16: the key wrap's block (A, R[i])
+const WK_TEST: i64 = 0x800;     // 6 KB: the self-test's and the command's buffers
+
+const WK_TA: i64 = 0x800;       // 256: what came out
+const WK_TB: i64 = 0x900;       // 256: what is wanted
+const WK_TC: i64 = 0xA00;       // 256: an input
+const WK_TD: i64 = 0xB00;       // 256: another
+const WK_TE: i64 = 0xC00;       // 256: another
+const WK_TF: i64 = 0xD00;       // 256: what came back
+const WK_TG: i64 = 0xE00;       // 256: a frame's header
+
+// ─── Bytes ────────────────────────────────────────────────────────────────
+
+fn wk_copy(from: i64, to: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(to + i, p_mem_read8(from + i));
+        i = i + 1;
+    }
+}
+
+// The same, from the last byte down (`to` may lie after `from`)
+fn wk_copy_down(from: i64, to: i64, n: i64) -> void {
+    var i: i64 = n - 1;
+    while i >= 0 {
+        p_mem_write8(to + i, p_mem_read8(from + i));
+        i = i - 1;
+    }
+}
+
+fn wk_zero(at: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(at + i, 0);
+        i = i + 1;
+    }
+}
+
+// 1 when the n bytes are the same (every byte looked at)
+fn wk_same(a: i64, b: i64, n: i64) -> i64 {
+    var d: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        d = d | (p_mem_read8(a + i) ^ p_mem_read8(b + i));
+        i = i + 1;
+    }
+    if d == 0 { return 1; }
+    return 0;
+}
+
+// A big-endian word of 4 bytes
+fn wk_be32(p: i64) -> i64 {
+    return (p_mem_read8(p) << 24) | (p_mem_read8(p + 1) << 16) | (p_mem_read8(p + 2) << 8) | p_mem_read8(p + 3);
+}
+
+fn wk_put_be32(p: i64, v: i64) -> void {
+    p_mem_write8(p, (v >> 24) & 0xFF);
+    p_mem_write8(p + 1, (v >> 16) & 0xFF);
+    p_mem_write8(p + 2, (v >> 8) & 0xFF);
+    p_mem_write8(p + 3, v & 0xFF);
+}
+
+// ─── SHA-1 (FIPS 180-4) ───────────────────────────────────────────────────
+// Words of 32 bits in 64-bit places, every sum masked: nothing overflows.
+
+// One block (the sixteen words at WK_W, which it uses up) into the five
+// words at `h`
+fn wk_compress(h: i64) -> void {
+    var w: i64 = LM_WPA + WK_W;
+    var a: i64 = p_mem_read32(h);
+    var b: i64 = p_mem_read32(h + 4);
+    var c: i64 = p_mem_read32(h + 8);
+    var d: i64 = p_mem_read32(h + 12);
+    var e: i64 = p_mem_read32(h + 16);
+    var t: i64 = 0;
+    var wt: i64 = 0;
+    var x: i64 = 0;
+    var tmp: i64 = 0;
+    while t < 80 {
+        if t < 16 {
+            wt = p_mem_read32(w + t * 4);
+        } else {
+            x = p_mem_read32(w + ((t + 13) & 15) * 4) ^ p_mem_read32(w + ((t + 8) & 15) * 4) ^
+                p_mem_read32(w + ((t + 2) & 15) * 4) ^ p_mem_read32(w + (t & 15) * 4);
+            wt = ((x << 1) | (x >> 31)) & 0xFFFFFFFF;
+            p_mem_write32(w + (t & 15) * 4, wt);
+        }
+        if t < 20 {
+            tmp = (d ^ (b & (c ^ d))) + 0x5A827999;
+        } else if t < 40 {
+            tmp = (b ^ c ^ d) + 0x6ED9EBA1;
+        } else if t < 60 {
+            tmp = ((b & c) | (d & (b | c))) + 0x8F1BBCDC;
+        } else {
+            tmp = (b ^ c ^ d) + 0xCA62C1D6;
+        }
+        tmp = (tmp + (((a << 5) | (a >> 27)) & 0xFFFFFFFF) + e + wt) & 0xFFFFFFFF;
+        e = d;
+        d = c;
+        c = ((b << 30) | (b >> 2)) & 0xFFFFFFFF;
+        b = a;
+        a = tmp;
+        t = t + 1;
+    }
+    p_mem_write32(h, (p_mem_read32(h) + a) & 0xFFFFFFFF);
+    p_mem_write32(h + 4, (p_mem_read32(h + 4) + b) & 0xFFFFFFFF);
+    p_mem_write32(h + 8, (p_mem_read32(h + 8) + c) & 0xFFFFFFFF);
+    p_mem_write32(h + 12, (p_mem_read32(h + 12) + d) & 0xFFFFFFFF);
+    p_mem_write32(h + 16, (p_mem_read32(h + 16) + e) & 0xFFFFFFFF);
+}
+
+// The 64 bytes at `p` as the sixteen words of a block
+fn wk_load(p: i64) -> void {
+    var i: i64 = 0;
+    while i < 16 {
+        p_mem_write32(LM_WPA + WK_W + i * 4, wk_be32(p + i * 4));
+        i = i + 1;
+    }
+}
+
+// A digest begun from the five words at `state`, `done` bytes already in it
+fn wk_begin(state: i64, done: i64) -> void {
+    wk_copy(state, LM_WPA + WK_CS, 20);
+    p_mem_write64(LM_WPA + WK_CLEN, done);
+    p_mem_write64(LM_WPA + WK_CN, 0);
+}
+
+// A digest begun from SHA-1's own start
+fn wk_begin_iv() -> void {
+    var s: i64 = LM_WPA + WK_CS;
+    p_mem_write32(s, 0x67452301);
+    p_mem_write32(s + 4, 0xEFCDAB89);
+    p_mem_write32(s + 8, 0x98BADCFE);
+    p_mem_write32(s + 12, 0x10325476);
+    p_mem_write32(s + 16, 0xC3D2E1F0);
+    p_mem_write64(LM_WPA + WK_CLEN, 0);
+    p_mem_write64(LM_WPA + WK_CN, 0);
+}
+
+// `n` bytes at `p` more into the digest
+fn wk_update(p: i64, n: i64) -> void {
+    var cb: i64 = LM_WPA + WK_CB;
+    var held: i64 = p_mem_read64(LM_WPA + WK_CN);
+    p_mem_write64(LM_WPA + WK_CLEN, p_mem_read64(LM_WPA + WK_CLEN) + n);
+    var i: i64 = 0;
+    while i < n {
+        if held == 0 && n - i >= 64 {
+            // A whole block straight from where it is
+            wk_load(p + i);
+            wk_compress(LM_WPA + WK_CS);
+            i = i + 64;
+        } else {
+            p_mem_write8(cb + held, p_mem_read8(p + i));
+            held = held + 1;
+            i = i + 1;
+            if held == 64 {
+                wk_load(cb);
+                wk_compress(LM_WPA + WK_CS);
+                held = 0;
+            }
+        }
+    }
+    p_mem_write64(LM_WPA + WK_CN, held);
+}
+
+// The digest's end: a 1 bit, zeros, the length in bits; 20 bytes at `out`
+fn wk_final(out: i64) -> void {
+    var cb: i64 = LM_WPA + WK_CB;
+    var held: i64 = p_mem_read64(LM_WPA + WK_CN);
+    var bits: i64 = p_mem_read64(LM_WPA + WK_CLEN) * 8;
+    p_mem_write8(cb + held, 0x80);
+    held = held + 1;
+    if held > 56 {
+        while held < 64 { p_mem_write8(cb + held, 0); held = held + 1; }
+        wk_load(cb);
+        wk_compress(LM_WPA + WK_CS);
+        held = 0;
+    }
+    while held < 56 { p_mem_write8(cb + held, 0); held = held + 1; }
+    wk_put_be32(cb + 56, (bits >> 32) & 0xFFFFFFFF);
+    wk_put_be32(cb + 60, bits & 0xFFFFFFFF);
+    wk_load(cb);
+    wk_compress(LM_WPA + WK_CS);
+    var i: i64 = 0;
+    while i < 5 {
+        wk_put_be32(out + i * 4, p_mem_read32(LM_WPA + WK_CS + i * 4));
+        i = i + 1;
+    }
+}
+
+// ─── HMAC-SHA1 (RFC 2104) ─────────────────────────────────────────────────
+
+// The key's two pads, compressed once: the states every HMAC under it starts from
+fn wk_hmac_key(key: i64, klen: i64) -> void {
+    var kb: i64 = LM_WPA + WK_KEY;
+    wk_zero(kb, 64);
+    if klen > 64 {
+        wk_begin_iv();
+        wk_update(key, klen);
+        wk_final(kb);
+    } else {
+        wk_copy(key, kb, klen);
+    }
+    var i: i64 = 0;
+    while i < 64 {
+        p_mem_write8(kb + i, p_mem_read8(kb + i) ^ 0x36);
+        i = i + 1;
+    }
+    wk_begin_iv();
+    wk_load(kb);
+    wk_compress(LM_WPA + WK_CS);
+    wk_copy(LM_WPA + WK_CS, LM_WPA + WK_IPAD, 20);
+    i = 0;
+    while i < 64 {
+        // (0x36 ^ 0x5c = 0x6a)
+        p_mem_write8(kb + i, p_mem_read8(kb + i) ^ 0x6A);
+        i = i + 1;
+    }
+    wk_begin_iv();
+    wk_load(kb);
+    wk_compress(LM_WPA + WK_CS);
+    wk_copy(LM_WPA + WK_CS, LM_WPA + WK_OPAD, 20);
+    wk_zero(kb, 64);
+}
+
+// An HMAC under the key of wk_hmac_key begun: the message goes in with wk_update
+fn wk_hmac_begin() -> void {
+    wk_begin(LM_WPA + WK_IPAD, 64);
+}
+
+// ... and ended: 20 bytes at `out`
+fn wk_hmac_end(out: i64) -> void {
+    wk_final(LM_WPA + WK_DIG);
+    wk_begin(LM_WPA + WK_OPAD, 64);
+    wk_update(LM_WPA + WK_DIG, 20);
+    wk_final(out);
+}
+
+// HMAC-SHA1 of `mlen` bytes at `m` under `klen` bytes of `key`: 20 bytes at `out`
+pub fn wpa_hmac_sha1(key: i64, klen: i64, m: i64, mlen: i64, out: i64) -> void {
+    wk_hmac_key(key, klen);
+    wk_hmac_begin();
+    wk_update(m, mlen);
+    wk_hmac_end(out);
+}
+
+// ─── PBKDF2 and the PMK ───────────────────────────────────────────────────
+
+// The 16 words of a block that holds a digest of 20 bytes (the words at
+// `dig`) after a pad: the digest, a 1 bit, zeros, 84 × 8 bits
+fn wk_pad20(dig: i64) -> void {
+    var w: i64 = LM_WPA + WK_W;
+    var i: i64 = 0;
+    while i < 5 {
+        p_mem_write32(w + i * 4, p_mem_read32(dig + i * 4));
+        i = i + 1;
+    }
+    p_mem_write32(w + 20, 0x80000000);
+    i = 6;
+    while i < 15 {
+        p_mem_write32(w + i * 4, 0);
+        i = i + 1;
+    }
+    p_mem_write32(w + 60, 672);
+}
+
+// One round of PBKDF2: U = HMAC(P, U), all in words; T ^= U
+fn wk_round() -> void {
+    var h: i64 = LM_WPA + WK_H;
+    var u: i64 = LM_WPA + WK_U;
+    var t: i64 = LM_WPA + WK_T;
+    wk_copy(LM_WPA + WK_IPAD, h, 20);
+    wk_pad20(u);
+    wk_compress(h);
+    wk_pad20(h);
+    wk_copy(LM_WPA + WK_OPAD, h, 20);
+    wk_compress(h);
+    var i: i64 = 0;
+    while i < 5 {
+        var v: i64 = p_mem_read32(h + i * 4);
+        p_mem_write32(u + i * 4, v);
+        p_mem_write32(t + i * 4, p_mem_read32(t + i * 4) ^ v);
+        i = i + 1;
+    }
+}
+
+// Block `blk` of PBKDF2-HMAC-SHA1 (the key's pads made): 20 bytes at `out`
+fn wk_pbkdf2_block(salt: i64, slen: i64, blk: i64, rounds: i64, out: i64) -> void {
+    wk_put_be32(LM_WPA + WK_INT, blk);
+    wk_hmac_begin();
+    wk_update(salt, slen);
+    wk_update(LM_WPA + WK_INT, 4);
+    wk_hmac_end(out);
+    // U1 and T as words
+    var i: i64 = 0;
+    while i < 5 {
+        var v: i64 = wk_be32(out + i * 4);
+        p_mem_write32(LM_WPA + WK_U + i * 4, v);
+        p_mem_write32(LM_WPA + WK_T + i * 4, v);
+        i = i + 1;
+    }
+    var r: i64 = 1;
+    while r < rounds {
+        wk_round();
+        r = r + 1;
+    }
+    i = 0;
+    while i < 5 {
+        wk_put_be32(out + i * 4, p_mem_read32(LM_WPA + WK_T + i * 4));
+        i = i + 1;
+    }
+}
+
+// The PMK of a network: PBKDF2-HMAC-SHA1(passphrase, SSID, 4096), 32 bytes
+// at `out` (IEEE 802.11-2016 J.4.1). The passphrase is 8 to 63 characters,
+// the SSID up to 32 bytes; neither is checked here.
+pub fn wpa_pmk(pass: i64, plen: i64, ssid: i64, slen: i64, out: i64) -> void {
+    var tmp: i64 = LM_WPA + WK_PD;
+    wk_hmac_key(pass, plen);
+    wk_pbkdf2_block(ssid, slen, 1, 4096, tmp);
+    wk_copy(tmp, out, 20);
+    wk_pbkdf2_block(ssid, slen, 2, 4096, tmp);
+    wk_copy(tmp, out + 20, 12);
+    wk_zero(tmp, 20);
+}
+
+// ─── The PRF, the PTK, the MIC ────────────────────────────────────────────
+
+// IEEE 802.11's PRF-n (12.7.1.2): HMAC-SHA1(key, label || 0 || data || i)
+// for i = 0, 1, ... until `outlen` bytes are at `out`
+pub fn wpa_prf(key: i64, klen: i64, label: i64, llen: i64, data: i64, dlen: i64, out: i64, outlen: i64) -> void {
+    var b: i64 = LM_WPA + WK_BYTE;
+    var d: i64 = LM_WPA + WK_PD;
+    wk_hmac_key(key, klen);
+    p_mem_write8(b, 0);
+    var done: i64 = 0;
+    var i: i64 = 0;
+    while done < outlen {
+        p_mem_write8(b + 1, i);
+        wk_hmac_begin();
+        wk_update(label, llen);
+        wk_update(b, 1);
+        wk_update(data, dlen);
+        wk_update(b + 1, 1);
+        wk_hmac_end(d);
+        var n: i64 = outlen - done;
+        if n > 20 { n = 20; }
+        wk_copy(d, out + done, n);
+        done = done + n;
+        i = i + 1;
+    }
+    wk_zero(d, 20);
+}
+
+// -1, 0 or 1 as `a` sorts before, with or after `b` (n bytes, the first counts most)
+fn wk_cmp(a: i64, b: i64, n: i64) -> i64 {
+    var i: i64 = 0;
+    while i < n {
+        var x: i64 = p_mem_read8(a + i);
+        var y: i64 = p_mem_read8(b + i);
+        if x < y { return -1; }
+        if x > y { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The PTK of CCMP, 48 bytes at `out`: PRF-384(PMK, "Pairwise key expansion",
+// Min(AA,SPA) || Max(AA,SPA) || Min(ANonce,SNonce) || Max(ANonce,SNonce))
+// (12.7.1.3). KCK = out[0..16], KEK = out[16..32], TK = out[32..48].
+pub fn wpa_ptk(pmk: i64, aa: i64, spa: i64, anonce: i64, snonce: i64, out: i64) -> void {
+    var d: i64 = LM_WPA + WK_PTKD;
+    if wk_cmp(aa, spa, 6) < 0 {
+        wk_copy(aa, d, 6);
+        wk_copy(spa, d + 6, 6);
+    } else {
+        wk_copy(spa, d, 6);
+        wk_copy(aa, d + 6, 6);
+    }
+    if wk_cmp(anonce, snonce, 32) < 0 {
+        wk_copy(anonce, d + 12, 32);
+        wk_copy(snonce, d + 44, 32);
+    } else {
+        wk_copy(snonce, d + 12, 32);
+        wk_copy(anonce, d + 44, 32);
+    }
+    wpa_prf(pmk, 32, "Pairwise key expansion" as i64, 22, d, 76, out, 48);
+    wk_zero(d, 76);
+}
+
+// The MIC of an EAPOL-Key frame of descriptor version 2 (the frame from its
+// version byte on, the MIC field zero in it): HMAC-SHA1 under the KCK, its
+// first 16 bytes at `out`
+pub fn wpa_mic(kck: i64, data: i64, len: i64, out: i64) -> void {
+    var d: i64 = LM_WPA + WK_PD;
+    wpa_hmac_sha1(kck, 16, data, len, d);
+    wk_copy(d, out, 16);
+    wk_zero(d, 20);
+}
+
+// ─── AES key wrap (RFC 3394) ──────────────────────────────────────────────
+
+// `srclen` bytes (a multiple of 8, at least 16) wrapped under the 16-byte
+// KEK: srclen + 8 bytes at `out` (which may be `src`)
+pub fn wpa_wrap(kek: i64, src: i64, srclen: i64, out: i64) -> void {
+    var rk: i64 = LM_WPA + WK_RK;
+    var blk: i64 = LM_WPA + WK_KW;
+    var n: i64 = srclen / 8;
+    ag_expand(kek, rk);
+    wk_copy_down(src, out + 8, srclen);
+    var i: i64 = 0;
+    while i < 8 { p_mem_write8(blk + i, 0xA6); i = i + 1; }
+    var j: i64 = 0;
+    while j < 6 {
+        i = 1;
+        while i <= n {
+            wk_copy(out + i * 8, blk + 8, 8);
+            ag_encrypt(rk, blk, blk);
+            var t: i64 = n * j + i;
+            p_mem_write8(blk + 7, p_mem_read8(blk + 7) ^ (t & 0xFF));
+            p_mem_write8(blk + 6, p_mem_read8(blk + 6) ^ ((t >> 8) & 0xFF));
+            wk_copy(blk + 8, out + i * 8, 8);
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    wk_copy(blk, out, 8);
+    wk_zero(blk, 16);
+    wk_zero(rk, 176);
+}
+
+// `srclen` bytes unwrapped under the 16-byte KEK: srclen - 8 bytes at `out`
+// (which may be `src`). 0 when the integrity value came back (A6 × 8), else
+// -1 (and `out` zeroed)
+pub fn wpa_unwrap(kek: i64, src: i64, srclen: i64, out: i64) -> i64 {
+    if srclen < 24 || (srclen % 8) != 0 { return -1; }
+    var rk: i64 = LM_WPA + WK_RK;
+    var blk: i64 = LM_WPA + WK_KW;
+    var n: i64 = srclen / 8 - 1;
+    ag_expand(kek, rk);
+    wk_copy(src, blk, 8);
+    wk_copy(src + 8, out, srclen - 8);
+    var j: i64 = 5;
+    while j >= 0 {
+        var i: i64 = n;
+        while i >= 1 {
+            var t: i64 = n * j + i;
+            p_mem_write8(blk + 7, p_mem_read8(blk + 7) ^ (t & 0xFF));
+            p_mem_write8(blk + 6, p_mem_read8(blk + 6) ^ ((t >> 8) & 0xFF));
+            wk_copy(out + (i - 1) * 8, blk + 8, 8);
+            ag_decrypt(rk, blk, blk);
+            wk_copy(blk + 8, out + (i - 1) * 8, 8);
+            i = i - 1;
+        }
+        j = j - 1;
+    }
+    var bad: i64 = 0;
+    var k: i64 = 0;
+    while k < 8 {
+        bad = bad | (p_mem_read8(blk + k) ^ 0xA6);
+        k = k + 1;
+    }
+    wk_zero(blk, 16);
+    wk_zero(rk, 176);
+    if bad != 0 {
+        wk_zero(out, srclen - 8);
+        return -1;
+    }
+    return 0;
+}
+
+// ─── CCMP (IEEE 802.11-2016 12.5.3) ───────────────────────────────────────
+
+// The 48-bit packet number of a CCMP header (PN0 PN1 rsvd keyid PN2..PN5)
+pub fn ccmp_pn(body: i64) -> i64 {
+    return p_mem_read8(body) | (p_mem_read8(body + 1) << 8) | (p_mem_read8(body + 4) << 16) |
+           (p_mem_read8(body + 5) << 24) | (p_mem_read8(body + 6) << 32) | (p_mem_read8(body + 7) << 40);
+}
+
+// The round keys of the TK, the nonce and the AAD of the MPDU whose header
+// is at `hdr` (12.5.3.3.3, 12.5.3.3.4):
+//   AAD = FC (data: subtype bits 4-6 masked; Retry, PwrMgt, MoreData masked;
+//         Protected set; Order masked when there is a QoS Control field)
+//         || A1 || A2 || A3 || SC (fragment number kept, sequence masked)
+//         || A4 (ToDS and FromDS) || QC (QoS data: the TID only)
+//   nonce = priority (the TID; 0x10 for a management frame) || A2 || PN5..PN0
+// The header's own length is not needed: its fields say what it holds.
+fn wk_ccm_setup(tk: i64, hdr: i64, pn: i64) -> void {
+    var aad: i64 = LM_WPA + WK_AAD;
+    var nonce: i64 = LM_WPA + WK_NONCE;
+    ag_expand(tk, LM_WPA + WK_RK);
+    var fc0: i64 = p_mem_read8(hdr);
+    var fc1: i64 = p_mem_read8(hdr + 1);
+    var ftype: i64 = (fc0 >> 2) & 3;
+    var qos: i64 = 0;
+    if ftype == 2 && (fc0 & 0x80) != 0 { qos = 1; }
+    var a4: i64 = 0;
+    if (fc1 & 3) == 3 { a4 = 1; }
+    var m0: i64 = fc0;
+    if ftype == 2 { m0 = fc0 & 0x8F; }
+    var m1: i64 = (fc1 & 0xC7) | 0x40;
+    if qos == 1 { m1 = m1 & 0x7F; }
+    wk_zero(aad, 32);
+    var alen: i64 = 22;
+    p_mem_write8(aad + 2, m0);
+    p_mem_write8(aad + 3, m1);
+    wk_copy(hdr + 4, aad + 4, 18);
+    p_mem_write8(aad + 22, p_mem_read8(hdr + 22) & 0x0F);
+    p_mem_write8(aad + 23, 0);
+    var qc: i64 = hdr + 24;
+    if a4 == 1 {
+        wk_copy(hdr + 24, aad + 24, 6);
+        alen = 28;
+        qc = hdr + 30;
+    }
+    var prio: i64 = 0;
+    if qos == 1 {
+        prio = p_mem_read8(qc) & 0x0F;
+        p_mem_write8(aad + 2 + alen, prio);
+        p_mem_write8(aad + 3 + alen, 0);
+        alen = alen + 2;
+    }
+    if ftype == 0 { prio = prio | 0x10; }
+    p_mem_write8(aad, 0);
+    p_mem_write8(aad + 1, alen);
+    wk_zero(nonce, 16);
+    p_mem_write8(nonce, prio);
+    wk_copy(hdr + 10, nonce + 1, 6);
+    var i: i64 = 0;
+    while i < 6 {
+        p_mem_write8(nonce + 7 + i, (pn >> ((5 - i) * 8)) & 0xFF);
+        i = i + 1;
+    }
+}
+
+// The counter block A_i = 0x01 || nonce || i, through AES, at WK_S
+fn wk_ccm_stream(i: i64) -> void {
+    var a: i64 = LM_WPA + WK_A;
+    p_mem_write8(a, 0x01);
+    wk_copy(LM_WPA + WK_NONCE, a + 1, 13);
+    p_mem_write8(a + 14, (i >> 8) & 0xFF);
+    p_mem_write8(a + 15, i & 0xFF);
+    ag_encrypt(LM_WPA + WK_RK, a, LM_WPA + WK_S);
+}
+
+// X = E(X ^ the 16 bytes at `p`)
+fn wk_cbc(p: i64) -> void {
+    var x: i64 = LM_WPA + WK_X;
+    var i: i64 = 0;
+    while i < 16 {
+        p_mem_write8(x + i, p_mem_read8(x + i) ^ p_mem_read8(p + i));
+        i = i + 1;
+    }
+    ag_encrypt(LM_WPA + WK_RK, x, x);
+}
+
+// The CBC-MAC of the text (`len` bytes at `p`) after B0 and the AAD:
+// its MIC (8 bytes, hidden by S0) at WK_MIC
+fn wk_ccm_mac(p: i64, len: i64) -> void {
+    var x: i64 = LM_WPA + WK_X;
+    var blk: i64 = LM_WPA + WK_BLK;
+    p_mem_write8(x, 0x59);              // Adata, M = 8, L = 2
+    wk_copy(LM_WPA + WK_NONCE, x + 1, 13);
+    p_mem_write8(x + 14, (len >> 8) & 0xFF);
+    p_mem_write8(x + 15, len & 0xFF);
+    ag_encrypt(LM_WPA + WK_RK, x, x);
+    wk_cbc(LM_WPA + WK_AAD);
+    wk_cbc(LM_WPA + WK_AAD + 16);
+    var at: i64 = 0;
+    while at < len {
+        var n: i64 = len - at;
+        if n > 16 { n = 16; }
+        wk_zero(blk, 16);
+        wk_copy(p + at, blk, n);
+        wk_cbc(blk);
+        at = at + 16;
+    }
+    wk_ccm_stream(0);
+    var i: i64 = 0;
+    while i < 8 {
+        p_mem_write8(LM_WPA + WK_MIC + i, p_mem_read8(x + i) ^ p_mem_read8(LM_WPA + WK_S + i));
+        i = i + 1;
+    }
+}
+
+// `len` bytes from `src` to `dst` through the key stream A_1, A_2, ...
+// (`dst` may be `src`, or lie up to 8 bytes before it)
+fn wk_ccm_ctr(src: i64, dst: i64, len: i64) -> void {
+    var s: i64 = LM_WPA + WK_S;
+    var at: i64 = 0;
+    var ctr: i64 = 1;
+    while at < len {
+        wk_ccm_stream(ctr);
+        var n: i64 = len - at;
+        if n > 16 { n = 16; }
+        var i: i64 = 0;
+        while i < n {
+            p_mem_write8(dst + at + i, p_mem_read8(src + at + i) ^ p_mem_read8(s + i));
+            i = i + 1;
+        }
+        at = at + 16;
+        ctr = ctr + 1;
+    }
+}
+
+fn wk_ccm_clean() -> void {
+    wk_zero(LM_WPA + WK_RK, 176);
+    wk_zero(LM_WPA + WK_X, 0x60);   // X, BLK, A, S, AAD
+    wk_zero(LM_WPA + WK_S0, 32);    // S0, MIC
+}
+
+// One MPDU protected with CCMP under the 16-byte TK: at `out`, the CCMP
+// header (PN0, PN1, 0, 0x20 | keyid << 6, PN2..PN5), the text encrypted, the
+// 8-byte MIC. Returns plen + 16. `hdr` (hlen bytes: 24, 30 with Addr4, + 2
+// for QoS) is not changed: the caller sets Protected in its own copy. `out`
+// + 8 may be `plain` (in place).
+pub fn ccmp_encrypt(tk: i64, hdr: i64, hlen: i64, pn: i64, keyid: i64, plain: i64, plen: i64, out: i64) -> i64 {
+    if hlen < 24 || plen < 0 || plen > 0xFFFF { return -1; }
+    wk_ccm_setup(tk, hdr, pn);
+    wk_ccm_mac(plain, plen);
+    p_mem_write8(out, pn & 0xFF);
+    p_mem_write8(out + 1, (pn >> 8) & 0xFF);
+    p_mem_write8(out + 2, 0);
+    p_mem_write8(out + 3, 0x20 | ((keyid & 3) << 6));
+    p_mem_write8(out + 4, (pn >> 16) & 0xFF);
+    p_mem_write8(out + 5, (pn >> 24) & 0xFF);
+    p_mem_write8(out + 6, (pn >> 32) & 0xFF);
+    p_mem_write8(out + 7, (pn >> 40) & 0xFF);
+    wk_ccm_ctr(plain, out + 8, plen);
+    wk_copy(LM_WPA + WK_MIC, out + 8 + plen, 8);
+    wk_ccm_clean();
+    return plen + 16;
+}
+
+// The MPDU whose header is at `hdr` and whose body (from its CCMP header,
+// `blen` bytes with the MIC) is at `body`, decrypted under the TK: the text
+// at `out` (which may be `body` or `body` + 8). Returns its length (blen -
+// 16), or -1 when the body is too short, has no Extended IV bit, or its MIC
+// is wrong (and then `out` is zeroed). The PN (ccmp_pn) is the caller's to
+// check against replays.
+pub fn ccmp_decrypt(tk: i64, hdr: i64, hlen: i64, body: i64, blen: i64, out: i64) -> i64 {
+    if hlen < 24 || blen < 16 { return -1; }
+    if (p_mem_read8(body + 3) & 0x20) == 0 { return -1; }
+    var clen: i64 = blen - 16;
+    var pn: i64 = ccmp_pn(body);
+    wk_ccm_setup(tk, hdr, pn);
+    // The MIC as it came, before `out` may cover it
+    wk_copy(body + 8 + clen, LM_WPA + WK_S0, 8);
+    wk_ccm_ctr(body + 8, out, clen);
+    wk_ccm_mac(out, clen);
+    var ok: i64 = wk_same(LM_WPA + WK_MIC, LM_WPA + WK_S0, 8);
+    wk_ccm_clean();
+    if ok != 1 {
+        wk_zero(out, clen);
+        return -1;
+    }
+    return clen;
+}
+
+// ─── The self-test ────────────────────────────────────────────────────────
+
+fn wk_hexval(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    return -1;
+}
+
+// The hex digits of a 0-ended string (spaces skipped) as bytes at `out`: how many
+fn wk_unhex(s: i64, out: i64) -> i64 {
+    var n: i64 = 0;
+    var i: i64 = 0;
+    var hi: i64 = -1;
+    while p_mem_read8(s + i) != 0 {
+        var v: i64 = wk_hexval(p_mem_read8(s + i));
+        if v >= 0 {
+            if hi < 0 {
+                hi = v;
+            } else {
+                p_mem_write8(out + n, hi * 16 + v);
+                n = n + 1;
+                hi = -1;
+            }
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn wk_print_hex(p: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        print_hex8(p_mem_read8(p + i));
+        i = i + 1;
+    }
+}
+
+fn wk_strlen(s: i64) -> i64 {
+    var n: i64 = 0;
+    while p_mem_read8(s + n) != 0 { n = n + 1; }
+    return n;
+}
+
+// The line of one vector: 1 when it passed
+fn wk_report(name: str, ok: i64) -> i64 {
+    con_puts("  ");
+    con_puts(name);
+    if ok == 1 {
+        con_puts(": ok\n");
+        return 1;
+    }
+    con_puts(": FAILED\n");
+    return 0;
+}
+
+// `n` bytes at `got` against the hex of `want`; what came, when it differs
+fn wk_check(name: str, got: i64, want: str, n: i64) -> i64 {
+    var tb: i64 = LM_WPA + WK_TB;
+    var wn: i64 = wk_unhex(want as i64, tb);
+    var ok: i64 = 0;
+    if wn == n && wk_same(got, tb, n) == 1 { ok = 1; }
+    if ok == 0 {
+        con_puts("  ");
+        con_puts(name);
+        con_puts(" gave ");
+        wk_print_hex(got, n);
+        con_puts("\n");
+    }
+    return wk_report(name, ok);
+}
+
+var wk_pmk_ms: i64 = 0;
+
+fn wk_test_pmk(name: str, pass: str, ssid: str, want: str) -> i64 {
+    var ta: i64 = LM_WPA + WK_TA;
+    var t0: i64 = p_mem_read32(TICKS32);
+    wpa_pmk(pass as i64, wk_strlen(pass as i64), ssid as i64, wk_strlen(ssid as i64), ta);
+    wk_pmk_ms = (p_mem_read32(TICKS32) - t0) & 0xFFFFFFFF;
+    return wk_check(name, ta, want, 32);
+}
+
+// RFC 3394 4.1: wrap, unwrap back, and a changed byte refused
+fn wk_test_wrap() -> i64 {
+    var ta: i64 = LM_WPA + WK_TA;
+    var tc: i64 = LM_WPA + WK_TC;
+    var td: i64 = LM_WPA + WK_TD;
+    var tf: i64 = LM_WPA + WK_TF;
+    wk_unhex("000102030405060708090A0B0C0D0E0F" as i64, tc);
+    wk_unhex("00112233445566778899AABBCCDDEEFF" as i64, td);
+    wpa_wrap(tc, td, 16, ta);
+    var ok: i64 = wk_check("aes-wrap rfc3394", ta, "1FA68B0A8112B447AEF34BD8FB5A7B829D3E862371D2CFE5", 24);
+    var back: i64 = wpa_unwrap(tc, ta, 24, tf);
+    var ok2: i64 = 0;
+    if back == 0 && wk_same(tf, td, 16) == 1 { ok2 = 1; }
+    p_mem_write8(ta + 13, p_mem_read8(ta + 13) ^ 0x01);
+    if wpa_unwrap(tc, ta, 24, tf) != -1 { ok2 = 0; }
+    var r: i64 = wk_report("aes-unwrap and tamper", ok2);
+    if ok == 1 && r == 1 { return 1; }
+    return 0;
+}
+
+// A CCMP vector: encrypt, compare, decrypt back, and a bit changed refused
+fn wk_test_ccmp(name: str, tk: str, hdr: str, pn: i64, plain: str, want: str) -> i64 {
+    var ta: i64 = LM_WPA + WK_TA;
+    var tc: i64 = LM_WPA + WK_TC;
+    var td: i64 = LM_WPA + WK_TD;
+    var tf: i64 = LM_WPA + WK_TF;
+    var tg: i64 = LM_WPA + WK_TG;
+    wk_unhex(tk as i64, tc);
+    var hl: i64 = wk_unhex(hdr as i64, tg);
+    var pl: i64 = wk_unhex(plain as i64, td);
+    var n: i64 = ccmp_encrypt(tc, tg, hl, pn, 0, td, pl, ta);
+    var ok: i64 = 0;
+    if n == pl + 16 { ok = wk_check(name, ta, want, n); }
+    else { wk_report(name, 0); }
+    var ok2: i64 = 1;
+    if ccmp_pn(ta) != pn { ok2 = 0; }
+    var m: i64 = ccmp_decrypt(tc, tg, hl, ta, n, tf);
+    if m != pl || wk_same(tf, td, pl) != 1 { ok2 = 0; }
+    p_mem_write8(ta + 10, p_mem_read8(ta + 10) ^ 0x04);
+    if ccmp_decrypt(tc, tg, hl, ta, n, tf) != -1 { ok2 = 0; }
+    p_mem_write8(ta + 10, p_mem_read8(ta + 10) ^ 0x04);
+    // In place, from the body to itself
+    if ccmp_decrypt(tc, tg, hl, ta, n, ta + 8) != pl || wk_same(ta + 8, td, pl) != 1 { ok2 = 0; }
+    con_puts("  ");
+    con_puts(name);
+    if ok2 == 1 { con_puts(" decrypt, in place, tamper: ok\n"); }
+    else { con_puts(" decrypt, in place, tamper: FAILED\n"); }
+    if ok == 1 && ok2 == 1 { return 1; }
+    return 0;
+}
+
+// Every vector: how many failed
+pub fn wpa_selftest() -> i64 {
+    var ta: i64 = LM_WPA + WK_TA;
+    var tc: i64 = LM_WPA + WK_TC;
+    var td: i64 = LM_WPA + WK_TD;
+    var te: i64 = LM_WPA + WK_TE;
+    var passed: i64 = 0;
+    var total: i64 = 0;
+
+    // 1, 2: IEEE 802.11-2016 J.4.2
+    passed = passed + wk_test_pmk("pmk password/IEEE", "password", "IEEE",
+        "f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e");
+    var ms1: i64 = wk_pmk_ms;
+    passed = passed + wk_test_pmk("pmk ThisIsAPassword/ThisIsASSID", "ThisIsAPassword", "ThisIsASSID",
+        "0dc0d6eb90555ed6419756b9a15ec3e3209b63df707dd508d14581f8982721af");
+    total = total + 2;
+
+    // 3: RFC 2202, HMAC-SHA1 case 1
+    var i: i64 = 0;
+    while i < 20 { p_mem_write8(tc + i, 0x0B); i = i + 1; }
+    wpa_hmac_sha1(tc, 20, "Hi There" as i64, 8, ta);
+    passed = passed + wk_check("hmac-sha1 rfc2202 #1", ta, "b617318655057264e28bc0b6fb378c8ef146be00", 20);
+    total = total + 1;
+
+    // 4: RFC 2202 case 7: a key longer than a block, a message of two blocks
+    i = 0;
+    while i < 80 { p_mem_write8(td + i, 0xAA); i = i + 1; }
+    wpa_hmac_sha1(td, 80, "Test Using Larger Than Block-Size Key and Larger Than One Block-Size Data" as i64, 73, ta);
+    passed = passed + wk_check("hmac-sha1 rfc2202 #7", ta, "e8e99d0f45237d786d6bbaa7965c7808bbff1a91", 20);
+    total = total + 1;
+
+    // 5: IEEE 802.11 J.3.2 (from RFC 2202 #1): PRF-192
+    wpa_prf(tc, 20, "prefix" as i64, 6, "Hi There" as i64, 8, ta, 24);
+    passed = passed + wk_check("prf-192 802.11 J.3", ta, "bcd4c650b30b9684951829e0d75f9d54b862175ed9f00606", 24);
+    total = total + 1;
+
+    // 6: RFC 3394 4.1
+    passed = passed + wk_test_wrap();
+    total = total + 1;
+
+    // 7: IEEE 802.11-2016 J.6.4: CCMP, a data frame without QoS
+    passed = passed + wk_test_ccmp("ccmp 802.11 J.6.4", "c97c1f67ce371185514a8a19f2bdd52f",
+        "08 48 c3 2c 0f d2 e1 28 a5 7c 50 30 f1 84 44 08 ab ae a5 b8 fc ba 80 33", 0xB5039776E70C,
+        "f8ba1a55d02f85ae967bb62fb6cda8eb7e78a050",
+        "0ce70020769703b5 f3d0a2fe9a3dbf2342a643e43246e80c3c04d019 7845ce0b16f97623");
+    total = total + 1;
+
+    // 8: the PTK. Computed on the host (Python: hashlib.pbkdf2_hmac and hmac,
+    // the PRF of 12.7.1.2): PMK of "fides-lab-pass" on "FidesLab", AA
+    // 02:fd:00:00:00:01, SPA 00:16:3e:11:22:33 (it sorts first), ANonce
+    // a0..bf, SNonce 10..2f (it sorts first)
+    wk_unhex("fbbc6d0a8e72915c386dd9c6f03631fb7efd447fbfe7ead613c8587c8dfed06c" as i64, tc);
+    wk_unhex("02fd00000001" as i64, td);
+    wk_unhex("00163e112233" as i64, td + 8);
+    i = 0;
+    while i < 32 {
+        p_mem_write8(td + 16 + i, 0xA0 + i);
+        p_mem_write8(td + 48 + i, 0x10 + i);
+        i = i + 1;
+    }
+    wpa_ptk(tc, td, td + 8, td + 16, td + 48, te);
+    passed = passed + wk_check("ptk (host-computed)", te,
+        "d7eb2925d36f98985321a45f440a7f14b172e340fd48c1d17fb4298dad8a7292dba1b414c811582a3ebbfc2f8c1acb82", 48);
+    total = total + 1;
+
+    // 9: the MIC of a message 2 of the 4-way handshake (121 bytes, the RSN
+    // IE of FidesLab as key data) under the KCK of that PTK. Computed on the
+    // host (Python's hmac)
+    var fl: i64 = wk_unhex("0103007502010a00000000000000000001101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001630140100000fac040100000fac040100000fac020000" as i64, td);
+    wpa_mic(te, td, fl, ta);
+    passed = passed + wk_check("eapol mic (host-computed)", ta, "9a205e29df2ba7f8505b47442364da25", 16);
+    total = total + 1;
+
+    // 10: CCMP of a QoS data frame (TID 5 in the nonce, Retry/PwrMgt/MoreData
+    // and the sequence number masked) under the TK of that PTK, PN 0x107ff.
+    // Computed on the host (cryptography's AESCCM, the AAD and nonce built
+    // by the rules of 12.5.3.3)
+    passed = passed + wk_test_ccmp("ccmp qos (host-computed)", "dba1b414c811582a3ebbfc2f8c1acb82",
+        "88793a0102fd0000000100163e11223302fd000000015a13a500", 0x107FF,
+        "aaaa030000000800000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627",
+        "ff07002001000000 5400359f12639de266482d9d3bbbbb3993998f801b7e0d0eb7f1bc34c7ec6ea3c3b9f50eb6a03eb73f346ffb00af905d8d a7d61ebb52e5bb");
+    total = total + 1;
+
+    con_puts("wpa: ");
+    print_dec(passed);
+    con_puts(" of ");
+    print_dec(total);
+    con_puts(" vectors passed\n");
+    con_puts("wpa: a PMK took ");
+    print_dec(ms1);
+    con_puts(" ms\n");
+    return total - passed;
+}
+
+// ─── The command ──────────────────────────────────────────────────────────
+
+// Is the text at `p` (n bytes) the word `lit` (k letters)?
+fn wk_word(p: i64, n: i64, lit: i64, k: i64) -> i64 {
+    if n < k { return 0; }
+    if n > k && p_mem_read8(p + k) != 32 { return 0; }
+    var i: i64 = 0;
+    while i < k {
+        if p_mem_read8(p + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn wk_usage() -> void {
+    con_puts("\nusage: wpa test                     WPA2's cryptography against its vectors\n");
+    con_puts("       wpa pmk <ssid> <passphrase>  a network's PMK (PBKDF2-HMAC-SHA1, 4096)\n");
+}
+
+// wpa pmk <ssid> <passphrase>: the SSID is the first word, the passphrase the rest
+fn wk_cmd_pmk(p: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n && p_mem_read8(p + i) == 32 { i = i + 1; }
+    var s0: i64 = i;
+    while i < n && p_mem_read8(p + i) != 32 { i = i + 1; }
+    var slen: i64 = i - s0;
+    while i < n && p_mem_read8(p + i) == 32 { i = i + 1; }
+    var plen: i64 = n - i;
+    if slen == 0 || slen > 32 || plen < 8 || plen > 63 {
+        con_puts("\nwpa: an SSID of 1 to 32 bytes and a passphrase of 8 to 63 characters\n");
+        return;
+    }
+    var out: i64 = LM_WPA + WK_TA;
+    var t0: i64 = p_mem_read32(TICKS32);
+    wpa_pmk(p + i, plen, p + s0, slen, out);
+    var ms: i64 = (p_mem_read32(TICKS32) - t0) & 0xFFFFFFFF;
+    con_puts("\npmk ");
+    wk_print_hex(out, 32);
+    con_puts("\nwpa: ");
+    print_dec(ms);
+    con_puts(" ms\n");
+    wk_zero(out, 32);
+}
+
+pub fn cmd_wpa(arg: i64, arg_len: i64) -> void {
+    if wk_word(arg, arg_len, "test" as i64, 4) == 1 {
+        con_puts("\n");
+        wpa_selftest();
+        return;
+    }
+    if wk_word(arg, arg_len, "pmk" as i64, 3) == 1 {
+        wk_cmd_pmk(arg + 3, arg_len - 3);
+        return;
+    }
+    wk_usage();
+}

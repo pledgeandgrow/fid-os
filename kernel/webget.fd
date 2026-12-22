@@ -1,7 +1,8 @@
 // kernel/webget.fd — a page brought into memory: addresses, and the ways of
 // fetching them
 //
-//   wg_get(url, ulen)   the body at wg_buf (at most 2 MB: what fit is kept,
+//   wg_get(url, ulen)   the body at wg_buf (at most wg_cap: 2 MB, and more
+//                       on a machine with more memory; what fit is kept,
 //                       wg_why says 6), its length at wg_len, the HTTP status
 //                       at wg_status, and what went wrong at wg_why
 //
@@ -26,13 +27,15 @@
 // differing). Repaired then: the length in Content-Length was read as 0 (the
 // colon before it was not stepped over, and every second fetch came back
 // empty), the buffers of an address lay one over another, and wg_resolve
-// What was run: QEMU on 2026-12-06, pages and feeds over HTTP, nine kinds of
-// relative address (each asked of the server), and the same addresses in a
-// line-for-line Python model against urllib.parse.urljoin (39 cases, none
-// differing). Repaired then: the length in Content-Length was read as 0 (the
-// colon before it was not stepped over, and every second fetch came back
-// empty), the buffers of an address lay one over another, and wg_resolve
 // wrote through an offset as if it were an address.
+//
+// Every answer is asked for in gzip (Accept-Encoding: gzip; December 16,
+// 2026). One that comes so (Content-Encoding: gzip) is read into a wire
+// buffer of its own and made plain with zip.fd's inflater before anything
+// reads it: never more than wg_cap (the length in the trailer is read
+// first, so a small answer that would make more is refused undone), and
+// the check in the trailer (a CRC-32) must be right, else 16. A way of
+// sending that was not asked for is refused unread (16).
 //
 // For a person at the keyboard (December 12, 2026; the browser calls
 // wg_wait_begin around a load): Esc and five minutes cut every wait, and
@@ -43,6 +46,21 @@
 // with values of 1600 bytes, and honours Max-Age and Expires. A page's
 // script asks of the network its own origin only, unless the answer says any
 // page may read it (wg_same_origin, wg_acao_ok).
+//
+// Since December 22, 2026, as a private browser does without being asked:
+// - A cookie is kept, and sent, for the page's own site only (wg_cookies_ok):
+//   what a picture, a style sheet or a script of another site brings is
+//   dropped, so that site cannot follow the person from page to page.
+// - What a page asks of a host on the list of trackers (weblock.fd) is not
+//   asked for at all: no name is looked up and no connection is made (18).
+// - Every request says `Sec-GPC: 1` (Global Privacy Control): the site is
+//   asked not to sell or to share what it learns.
+// - An address in plain http on port 80 is tried first the secure way
+//   (wg_https_first); the plain way is gone only where no secure connection
+//   is accepted at all. A secure connection that is made and fails (a
+//   certificate that is not trusted) is said, never gone round.
+// - Words that are not an address are looked for at the engine's address, a
+//   setting (wg_engine_get, the command `search`).
 
 module webget;
 
@@ -58,21 +76,86 @@ use tcpstream;
 use tlsclient;
 use socksproxy;
 use timesync;
+use zip;
+use weblock;
 
-const WG_PAGES: i64 = 512;          // 2 MB for a body
+const WG_PAGES: i64 = 512;          // the least kept of a body: 2 MB (more when the machine has more: wg_cap_pages)
 const WG_CAP: i64 = WG_PAGES * 4096;
 const WG_URL: i64 = 2048;           // the longest address kept
 
 pub var wg_buf: i64 = 0;            // the body
 pub var wg_len: i64 = 0;
-pub var wg_cap: i64 = WG_CAP;      // how much of the body is kept (a page: 2 MB)
+pub var wg_cap: i64 = WG_CAP;      // how much of the body is kept (a page: from 2 MB to 16 MB)
 pub var wg_status: i64 = 0;         // 0 when there was no HTTP answer
 pub var wg_why: i64 = 0;            // 0 none; 1 no memory; 2 the address is not one;
                                     // 3 the name or the file was not found; 4 refused, or
                                     // the secure connection failed; 5 no answer; 6 too big;
-                                    // 7 a way of fetching that is not had
+                                    // 7 a way of fetching that is not had; 16 the answer came
+                                    // in gzip and could not be made plain (or in a way not asked for);
+                                    // 17 the answer came in gzip and, once made plain, is too big;
+                                    // 18 not asked for: a host on the list of trackers (weblock.fd)
 pub var wg_final: i64 = 0;          // the address fetched last (its length: wg_final_len)
 pub var wg_final_len: i64 = 0;
+
+// What a server sent in gzip is read into a buffer of its own before it is
+// made plain (one of deflate's streams cannot be undone in the place it is
+// in: what it makes is longer than what it is, and it is read ahead of what
+// is written). As large as the body it is to go to, and kept once made. While
+// the body is read, wg_buf, wg_cap and wg_len are the wire buffer's, and the
+// page's own are kept here
+var wg_zbuf: i64 = 0;
+var wg_zpages: i64 = 0;
+var wg_zscratch: i64 = 0;           // two pages: the inflater's own room
+var wg_own_buf: i64 = 0;
+var wg_own_cap: i64 = 0;
+var wg_own_len: i64 = 0;
+
+// How much is kept of a body: a sixteenth of the pool's pages, from 2 MB to 16 MB
+fn wg_cap_pages() -> i64 {
+    var p: i64 = vm_pool_total() / 16;
+    if p < WG_PAGES { p = WG_PAGES; }
+    if p > 4096 { p = 4096; }
+    return p;
+}
+
+// The body read into the wire buffer made plain into the page's own buffer,
+// and the buffers the caller's again. `short`: the body was cut off. 0 when
+// the page is whole; else wg_why says why nothing of it is shown
+fn wg_gz_end(short: i64) -> i64 {
+    var wire: i64 = wg_buf;
+    var wlen: i64 = wg_len;
+    wg_buf = wg_own_buf;
+    wg_cap = wg_own_cap;
+    wg_len = 0;
+    if short == 1 { wg_why = wg_wait_why(13); return -1; }
+    if wlen == 0 { return 0; }
+    var head: i64 = z_gzip_head(wire, wlen);
+    // The trailer: four bytes of the check of what it makes, four of how long it is
+    if head < 0 || wlen < head + 9 { wg_why = 16; return -1; }
+    var want: i64 = p_mem_read8(wire + wlen - 4) | (p_mem_read8(wire + wlen - 3) << 8) | (p_mem_read8(wire + wlen - 2) << 16) | (p_mem_read8(wire + wlen - 1) << 24);
+    // Said before anything is undone: a small answer that would make pages more than fit is refused at once
+    if want > wg_cap { wg_why = 17; return -1; }
+    var n: i64 = z_inflate(wire + head, wlen - head - 8, wg_buf, wg_cap, wg_zscratch);
+    if n != want { wg_why = 16; return -1; }
+    if z_crc32(wg_buf, n) != (p_mem_read8(wire + wlen - 8) | (p_mem_read8(wire + wlen - 7) << 8) | (p_mem_read8(wire + wlen - 6) << 16) | (p_mem_read8(wire + wlen - 5) << 24)) { wg_why = 16; return -1; }
+    wg_len = n;
+    return 0;
+}
+
+// What a Content-Encoding says: 1 gzip (or the older x-gzip), 0 nothing (or
+// identity), -1 a way this browser cannot undo, as it was not asked for
+fn wg_encoding(val: i64, vlen: i64) -> i64 {
+    var i: i64 = 0;
+    while i < vlen && (wg_c(val + i) == 32 || wg_c(val + i) == 9) { i = i + 1; }
+    var n: i64 = vlen;
+    while n > i && (wg_c(val + n - 1) == 32 || wg_c(val + n - 1) == 9) { n = n - 1; }
+    var l: i64 = n - i;
+    if l == 0 { return 0; }
+    if l == 4 && wg_eq_ci(val + i, 4, "gzip" as i64, 4) == 1 { return 1; }
+    if l == 6 && wg_eq_ci(val + i, 6, "x-gzip" as i64, 6) == 1 { return 1; }
+    if l == 8 && wg_eq_ci(val + i, 8, "identity" as i64, 8) == 1 { return 0; }
+    return -1;
+}
 
 // The jar of cookies (RFC 6265, a part): WG_CJ_MAX records of WG_CJ_REC
 // bytes (288 KB of the pool's, taken once). A record:
@@ -116,7 +199,12 @@ const WGU_LOC: i64 = 2048;          // what a Location: header says
 const WGU_RESOLVE: i64 = 4096;      // wg_resolve's work room
 const WGU_NEXT: i64 = 6144;         // where a redirect sends us
 const WGU_PLAIN: i64 = 8192;        // the address fetched, without its fragment
-const WGU_PARTS: i64 = 10240;       // an address split (48 bytes of 256 used)
+const WGU_HTTPS: i64 = 10240;       // the same address the secure way (wg_https_first; 2048)
+const WGU_PARTS: i64 = 12288;       // an address split (48 bytes of 256 used)
+// and [12800] the hosts that took no secure connection this session, that
+// are not tried again (16 of 128 bytes)
+const WGU_HTTPONLY: i64 = 12800;
+const WG_HTTPONLY_MAX: i64 = 16;
 // Four pages more (wg_line): [0..8191] the line a response's head is read
 // into (the longest address there is, and the cookies); [8192] what the last
 // answer said in Access-Control-Allow-Origin (256); [8448] the origin of the
@@ -136,7 +224,9 @@ const WGX_NXORG: i64 = 14848;
 
 pub fn wg_alloc() -> i64 {
     if wg_buf != 0 { return 0; }
-    var b: i64 = vm_alloc_pages(WG_PAGES);
+    // The page's own buffer, as large as the machine allows (wg_cap_pages)
+    wg_cap = wg_cap_pages() * 4096;
+    var b: i64 = vm_alloc_pages(wg_cap / 4096);
     var m: i64 = vm_alloc_pages(4);
     var cj: i64 = vm_alloc_pages(WG_CJ_PAGES);
     var ln: i64 = vm_alloc_pages(4);
@@ -148,6 +238,49 @@ pub fn wg_alloc() -> i64 {
     wg_line = ln;
     wg_final = m;
     wg_cj = cj;
+    ofl_set_room(wg_cap);
+    return 0;
+}
+
+// How much of a page is kept (what a fetch holds at the most): from 2 MB to 16 MB
+pub fn wg_page_cap() -> i64 {
+    if wg_own_cap > 0 { return wg_own_cap; }
+    return wg_cap;
+}
+
+// The body of an answer in gzip is to be read: into the wire buffer, as large
+// as the buffer it is to go to. 0 when that is ready, -1 when there is no
+// memory for it
+fn wg_gz_begin() -> i64 {
+    var pages: i64 = (wg_cap + 4095) / 4096;
+    if pages < 1 { pages = 1; }
+    if wg_zpages < pages {
+        // A larger one is wanted: the old is given back first
+        if wg_zbuf != 0 {
+            var k: i64 = 0;
+            while k < wg_zpages {
+                vm_free_page(wg_zbuf + k * 4096);
+                k = k + 1;
+            }
+            wg_zbuf = 0;
+            wg_zpages = 0;
+        }
+        var b: i64 = vm_alloc_pages(pages);
+        if b == 0 { return -1; }
+        wg_zbuf = b;
+        wg_zpages = pages;
+    }
+    if wg_zscratch == 0 {
+        var s: i64 = vm_alloc_pages(2);
+        if s == 0 { return -1; }
+        wg_zscratch = s;
+    }
+    wg_own_buf = wg_buf;
+    wg_own_cap = wg_cap;
+    wg_own_len = wg_len;
+    wg_buf = wg_zbuf;
+    wg_cap = wg_zpages * 4096;
+    wg_len = 0;
     return 0;
 }
 
@@ -515,6 +648,51 @@ pub fn wg_cookie_clear() -> void {
     while i < WG_CJ_MAX { p_mem_write64(wg_cj + i * WG_CJ_REC + CJ_FLAGS, 0); i = i + 1; }
 }
 
+// Everything the fetcher kept of what was asked for: the cookies, the last
+// body still in its buffer (what a page's source is shown from), the address
+// fetched last. For the browser's button that forgets (browser.fd). The hosts
+// that take no secure connection are not a trace of anyone: they stay
+pub fn wg_forget() -> void {
+    wg_cookie_clear();
+    var n: i64 = wg_len;
+    var b: i64 = wg_buf;
+    if wg_zbuf != 0 {
+        var zp: i64 = 0;
+        while zp < wg_zpages { vm_free_page(wg_zbuf + zp * 4096); zp = zp + 1; }
+        wg_zbuf = 0;
+        wg_zpages = 0;
+    }
+    if b != 0 && n > 0 {
+        if n > wg_cap { n = wg_cap; }
+        var i: i64 = 0;
+        while i + 8 <= n {
+            p_mem_write64(b + i, 0);
+            i = i + 8;
+        }
+        while i < n {
+            p_mem_write8(b + i, 0);
+            i = i + 1;
+        }
+    }
+    if wg_zscratch != 0 {
+        var s: i64 = 0;
+        while s < 4096 { p_mem_write64(wg_zscratch + s, 0); s = s + 8; }
+    }
+    wg_len = 0;
+    wg_status = 0;
+    if wg_m != 0 {
+        var k: i64 = 0;
+        while k < WG_URL { p_mem_write8(wg_final + k, 0); k = k + 1; }
+    }
+    wg_final_len = 0;
+    if wg_line != 0 {
+        p_mem_write8(wg_line + WGX_TLSWHY, 0);
+        p_mem_write8(wg_line + WGX_PAGE, 0);
+    }
+    wg_page_origin = 0;
+    wg_nx_clear();
+}
+
 pub fn wg_cookie_count() -> i64 {
     if wg_cj == 0 { return 0; }
     var n: i64 = 0;
@@ -570,11 +748,16 @@ fn wg_digit(c: i64) -> i64 {
     return 0;
 }
 
+// The decimal number at `at`. It is not read past a thousand billions: what
+// has more digits than that (a port, a length, from a server or a page) is
+// too large for anything here, and goes the way of what is too large. Until
+// December 17, 2026 the digits went on into the kernel's arithmetic, which
+// is checked: twenty of them from a server stopped the machine
 fn wg_number(at: i64, len: i64) -> i64 {
     var v: i64 = 0;
     var i: i64 = 0;
     while i < len && wg_digit(wg_c(at + i)) == 1 {
-        v = v * 10 + wg_c(at + i) - 48;
+        if v <= 109951162777 { v = v * 10 + wg_c(at + i) - 48; }
         i = i + 1;
     }
     return v;
@@ -1106,6 +1289,214 @@ fn wg_put_lit(dst: i64, p: i64, lit: i64) -> i64 {
     return p;
 }
 
+// ─── what is not sent, and what is not asked for ──────────────────────────
+//
+// Four rules, each in one place (December 22, 2026):
+//   wg_top           1 while the page a person asked for is fetched, or while
+//                    a command fetches (no page is shown): then everything is
+//                    allowed, as the person asked for it
+//   wg_cookies_ok    whether a cookie may be kept from this answer, and sent
+//                    with this request: the page's own site only
+//   wg_blocked_here  what is asked for here is a tracker of the page shown
+//                    (weblock.fd): not asked for at all
+//   wg_https_first   an address in plain http on port 80, tried the secure way
+
+// A cell of the work room (the part of the split address's room that nothing
+// uses): where the host of the page shown begins
+const WGU_CELL: i64 = WGU_PARTS + 64;
+
+fn wg_top() -> i64 {
+    if wg_asked == 1 { return 1; }
+    if wg_doc_way == -1 { return 1; }
+    return 0;
+}
+
+// The host of the page shown: where it begins is written to `out` (8 bytes);
+// its length, or -1 when no page of the Web is shown
+pub fn wg_page_host(out: i64) -> i64 {
+    if wg_page_origin <= 0 || wg_line == 0 { return -1; }
+    var o: i64 = wg_line + WGX_PAGE;
+    var p: i64 = 0;
+    var found: i64 = 0;
+    while p + 2 < wg_page_origin {
+        if wg_c(o + p) == 58 && wg_c(o + p + 1) == 47 && wg_c(o + p + 2) == 47 {
+            found = 1;
+            p = p + 3;
+            break;
+        }
+        p = p + 1;
+    }
+    if found == 0 { return -1; }
+    var h0: i64 = p;
+    while p < wg_page_origin {
+        var c: i64 = wg_c(o + p);
+        if c == 58 || c == 47 || c == 63 || c == 35 { break; }
+        p = p + 1;
+    }
+    if p == h0 { return -1; }
+    p_mem_write64(out, o + h0);
+    return p - h0;
+}
+
+// Whether a cookie may be kept from the answer to a request of `host`, and
+// sent with it: for the page a person asked for, always; for what a page
+// asks of another site (a picture, a style sheet, a script, a film), never.
+// What a page's script asks of another origin carried none before; its
+// answer sets none now either
+fn wg_cookies_ok(host: i64, hlen: i64) -> i64 {
+    if wg_xorigin != 0 { return 0; }
+    if wg_top() == 1 { return 1; }
+    var ph: i64 = wg_page_host(wg_m + WGU_CELL);
+    if ph < 0 { return 1; }
+    return wl_same_site(host, hlen, p_mem_read64(wg_m + WGU_CELL), ph);
+}
+
+// Whether what is asked for here is a tracker of the page shown (the host is
+// on the list of weblock.fd, the page is of another site, and the person has
+// not allowed it for this site): then nothing is asked, and it is counted
+fn wg_blocked_here(url: i64, parts: i64) -> i64 {
+    if wg_top() == 1 { return 0; }
+    if wl_on == 0 { return 0; }
+    var ph: i64 = wg_page_host(wg_m + WGU_CELL);
+    if ph < 0 { return 0; }
+    var host: i64 = url + p_mem_read64(parts + 8);
+    var hlen: i64 = p_mem_read64(parts + 16);
+    if wl_refuse(host, hlen, p_mem_read64(wg_m + WGU_CELL), ph) == 0 { return 0; }
+    wl_note(host, hlen);
+    wg_why = 18;
+    wg_status = 0;
+    wg_len = 0;
+    return 1;
+}
+
+// ─── the secure way first ──────────────────────────────────────────────────
+//
+// An address in plain http, on port 80 (a port named in the address is left
+// as it is: 8080 is rarely a door for a secure connection): the host is
+// asked for a secure connection first, and the page is fetched over it. Only
+// where the host accepts no connection on port 443 at all is the plain way
+// gone (and the host is not tried again in this session). A secure
+// connection that is made and fails is a failure, said as such: nothing goes
+// the plain way (a certificate this machine refuses must not turn into plain
+// http a line later). A name of one word (localhost, a machine of a local
+// network) is left the plain way.
+var wg_tls_ready: i64 = 0;       // 1: the secure connection is made (wg_tls_sid)
+var wg_tls_sid: i64 = -1;
+pub var wg_upgraded: i64 = 0;    // 1: the page asked for was in plain http and fetched the secure way
+pub var wg_fellback: i64 = 0;    // 1: the secure way was tried first for the page asked for, and its host
+                                 //    takes no secure connection (the plain way was gone)
+                                 // (both of the page a person asked for: wg_asked; what a page asks of
+                                 // others does not touch them)
+
+// Whether the host took no secure connection in this session
+fn wg_httponly_hit(host: i64, hlen: i64) -> i64 {
+    var i: i64 = 0;
+    while i < WG_HTTPONLY_MAX {
+        var at: i64 = wg_m + WGU_HTTPONLY + i * 128;
+        var l: i64 = p_mem_read64(at);
+        if l == hlen {
+            var same: i64 = 1;
+            var k: i64 = 0;
+            while k < l {
+                if wg_c(at + 8 + k) != wg_c(host + k) { same = 0; }
+                k = k + 1;
+            }
+            if same == 1 { return 1; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn wg_httponly_note(host: i64, hlen: i64) -> void {
+    if hlen <= 0 || hlen > 119 { return; }
+    var i: i64 = 0;
+    var at: i64 = 0;
+    while i < WG_HTTPONLY_MAX {
+        if p_mem_read64(wg_m + WGU_HTTPONLY + i * 128) == 0 {
+            at = wg_m + WGU_HTTPONLY + i * 128;
+            break;
+        }
+        i = i + 1;
+    }
+    // Full: the first makes room
+    if at == 0 { at = wg_m + WGU_HTTPONLY; }
+    p_mem_write64(at, hlen);
+    var k: i64 = 0;
+    while k < hlen {
+        p_mem_write8(at + 8 + k, wg_lower_ch(wg_c(host + k)));
+        k = k + 1;
+    }
+}
+
+// The page at `url` (plain http, port 80) tried the secure way. 0: the body
+// is there, fetched over a secure connection (as wg_http_core leaves things);
+// -1: the plain way is to be gone; -2: a secure connection was made and
+// failed, and wg_why says how
+fn wg_https_first(url: i64, ulen: i64, parts: i64, hops: i64) -> i64 {
+    var host: i64 = url + p_mem_read64(parts + 8);
+    var hlen: i64 = p_mem_read64(parts + 16);
+    if wg_line == 0 || ulen > 2040 { return -1; }
+    // A name of one word: a machine of here
+    var k: i64 = 0;
+    var dotted: i64 = 0;
+    while k < hlen {
+        if wg_c(host + k) == 46 { dotted = 1; }
+        k = k + 1;
+    }
+    if dotted == 0 { return -1; }
+    if wg_httponly_hit(host, hlen) == 1 { return -1; }
+    // The reason of the client of TLS is this attempt's only
+    p_mem_write8(wg_line + WGX_TLSWHY, 0);
+    // The clock, before a certificate is read (as tls_open asks for it):
+    // when nothing gives the time, no secure connection can be checked
+    if tm_ensure(host, hlen, 0) == 0 { return -1; }
+    var ip: i64 = 0;
+    if sp_on() == 0 {
+        ip = tls_resolve(host, hlen);
+        if ip < 0 { return -1; }
+    }
+    var sid: i64 = sp_connect(host, hlen, ip, 443);
+    if sid < 0 {
+        // Nobody answers there the secure way: the plain way, and no more trying
+        wg_httponly_note(host, hlen);
+        if wg_asked == 1 { wg_fellback = 1; }
+        return -1;
+    }
+    var r: i64 = tls_starttls(sid, host, hlen, ip, 443);
+    if r != 0 {
+        tls_close_session();
+        wg_why = 4;
+        wg_keep_tls_why();
+        return -2;
+    }
+    // The same address, the secure way ("https://" is one letter longer)
+    var t: i64 = wg_m + WGU_HTTPS;
+    var lit: i64 = "https://" as i64;
+    var i: i64 = 0;
+    while i < 8 {
+        p_mem_write8(t + i, p_mem_read8(lit + i));
+        i = i + 1;
+    }
+    var n: i64 = 8;
+    i = 7;
+    while i < ulen && n < WG_URL - 1 {
+        p_mem_write8(t + n, wg_c(url + i));
+        n = n + 1;
+        i = i + 1;
+    }
+    p_mem_write8(t + n, 0);
+    if wg_split(t, n, parts) != 0 {
+        tls_close_session();
+        wg_why = 2;
+        return -2;
+    }
+    wg_keep_final(t, n);
+    wg_tls_sid = sid;
+    wg_tls_ready = 1;
+    return wg_http_core(1, t, n, parts, hops);
+}
+
 // Unified HTTP/1.1 client over plain TCP (is_tls=0) or TLS 1.3 (is_tls=1).
 // Supports GET & POST, Cookie/Set-Cookie jar, redirects (up to 5 hops),
 // Content-Length, Transfer-Encoding: chunked, and EOF-delimited bodies.
@@ -1121,6 +1512,10 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
     var sid: i64 = -1;
     var n: i64 = 0;
     var i: i64 = 0;
+    // 1 when this is the secure connection wg_https_first made of a plain
+    // address: the page that comes was asked for the plain way and is had
+    // the secure way (said to the browser, which shows that address)
+    var upgraded: i64 = 0;
 
     // Stopped already (Esc, or the time, while another part of the page was fetched)
     if wg_person == 1 && ts_stop != 0 {
@@ -1136,7 +1531,12 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
         return -1;
     }
 
-    if is_tls == 1 {
+    if wg_tls_ready == 1 {
+        // Made by wg_https_first, for this request: not to be made again
+        wg_tls_ready = 0;
+        sid = wg_tls_sid;
+        upgraded = 1;
+    } else if is_tls == 1 {
         // The reason of the last time is not this time's: the client of TLS
         // writes its reason from its handshake on, and a name not answered or
         // a connection not made comes before (nothing is said then)
@@ -1204,13 +1604,16 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
         p_mem_write8(line + p, 58); p = p + 1;
         p = wg_put_number(line, port, p);
     }
-    p = wg_put_lit(line, p, "\r\nUser-Agent: FidesOS/1.0\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n" as i64);
+    // Sec-GPC: Global Privacy Control, as a private browser sends it (December 22, 2026):
+    // the site is told not to sell or to share what it learns of this visit
+    p = wg_put_lit(line, p, "\r\nUser-Agent: FidesOS/1.0\r\nAccept: */*\r\nAccept-Encoding: gzip\r\nSec-GPC: 1\r\nConnection: close\r\n" as i64);
 
     // The cookies that go: as many of them as the line has room for. Not for
     // what a page's script asks of another origin (wg_xorigin): that is asked
-    // for the page, not for the person
+    // for the page, not for the person. Not for another site either
+    // (wg_cookies_ok): only the page's own site may follow the person
     var ck_off: i64 = p + 8;
-    if wg_xorigin == 0 && ck_off + 128 < WG_LINE_MAX {
+    if wg_xorigin == 0 && wg_cookies_ok(host, host_len) == 1 && ck_off + 128 < WG_LINE_MAX {
         var ckl: i64 = wg_cookie_build(host, host_len, req_path, req_plen, is_tls, 0, line + ck_off, WG_LINE_MAX - ck_off - 32);
         if ckl > 0 {
             p = wg_put_lit(line, p, "Cookie: " as i64);
@@ -1274,6 +1677,7 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
     // The head ends with an empty line: a stream that ends before it, a wait that is cut, or a head of more than 1024 lines, is no head
     var length: i64 = -1;
     var chunked: i64 = 0;
+    var enc: i64 = 0;       // what Content-Encoding says of the body (wg_encoding): asked for was gzip only
     var loc: i64 = wg_m + WGU_LOC;
     // From the second hop on, the page's own address is that same buffer: the
     // place to go to is kept apart then, or it would be written over the
@@ -1299,8 +1703,12 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
         if at >= 0 { length = wg_number(line + at, n - at); }
         at = wg_header(line, n, "transfer-encoding" as i64);
         if at >= 0 && wg_has_word(line + at, n - at, "chunked" as i64) == 1 { chunked = 1; }
+        at = wg_header(line, n, "content-encoding" as i64);
+        if at >= 0 { enc = wg_encoding(line + at, n - at); }
         at = wg_header(line, n, "set-cookie" as i64);
-        if at >= 0 { wg_cookie_set(host, host_len, line + at, n - at); }
+        // Kept for the page's own site only (wg_cookies_ok): what another
+        // site's server sends back is dropped, and never sent to it
+        if at >= 0 && wg_cookies_ok(host, host_len) == 1 { wg_cookie_set(host, host_len, line + at, n - at); }
         at = wg_header(line, n, "location" as i64);
         if at >= 0 {
             loc_len = n - at;
@@ -1352,6 +1760,29 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
     }
 
     wg_post_on = 0;
+    // Said once the answer is this request's (not a place to go to): the page
+    // that comes was had the secure way of a plain address, or was not
+    // (said for the page a person asked for; what a page asks of others leaves
+    // it, and a place it was sent on to leaves it as it was)
+    if wg_asked == 1 && upgraded == 1 { wg_upgraded = 1; }
+
+    // The body comes in gzip: it is read into the wire buffer and made plain
+    // after (wg_gz_end). A way of sending it that was not asked for cannot be
+    // undone: nothing of the body is shown
+    var gz: i64 = 0;
+    if enc != 0 && wg_status != 204 && wg_status != 304 {
+        if enc < 0 {
+            wg_tr_close(is_tls, sid);
+            wg_why = 16;
+            return -1;
+        }
+        if wg_gz_begin() != 0 {
+            wg_tr_close(is_tls, sid);
+            wg_why = 1;
+            return -1;
+        }
+        gz = 1;
+    }
 
     var carry: i64 = 0;
     if is_tls == 0 && chunked == 0 {
@@ -1376,7 +1807,9 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
                 var c: i64 = wg_c(line + i);
                 if c >= 97 { c = c - 87; } else if c >= 65 { c = c - 55; } else { c = c - 48; }
                 if c < 0 || c > 15 { break; }
-                size = size * 16 + c;
+                // (not read past a thousand billions, as wg_number: a chunk
+                // is at most what a page may be)
+                if size <= 68719476735 { size = size * 16 + c; }
                 i = i + 1;
             }
             if size == 0 {
@@ -1401,10 +1834,16 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
             wg_len = wg_len + got;
         }
         if length >= 0 && wg_len < length { short = 1; }
+        // More came than the length said: the body is what the length says.
+        // (The last read takes all the stream holds: the beginning of a
+        // second answer, on a server that writes two on one connection, once
+        // came with the end of the first, and a page in gzip lost its trailer)
+        if length >= 0 && wg_len > length { wg_len = length; }
     }
     // A body with no length said ends where the stream does: a wait that was cut is not that end
     if wg_person == 1 && ts_stop != 0 { short = 1; }
     wg_tr_close(is_tls, sid);
+    if gz == 1 { return wg_gz_end(short); }
     if short == 1 {
         wg_why = wg_wait_why(13);
         return -1;
@@ -1505,6 +1944,18 @@ pub fn wg_is_web(url: i64, ulen: i64) -> i64 {
     if wg_starts(url, ulen, "http://" as i64) == 1 { return 1; }
     if wg_starts(url, ulen, "https://" as i64) == 1 { return 1; }
     return 0;
+}
+
+// Whether the page shown came over a secure connection (1), in plain http
+// (0), or is not of the Web (-1): what the browser's lock shows
+pub fn wg_page_secure() -> i64 {
+    if wg_page_origin <= 0 || wg_line == 0 { return -1; }
+    var o: i64 = wg_line + WGX_PAGE;
+    if wg_c(o) == 104 && wg_c(o + 1) == 116 && wg_c(o + 2) == 116 && wg_c(o + 3) == 112 {
+        if wg_c(o + 4) == 58 { return 0; }
+        return 1;
+    }
+    return -1;
 }
 
 // Whether a page's request for the network is to be refused before it is
@@ -1731,11 +2182,28 @@ fn wg_fetch_inner(url: i64, ulen: i64, hops: i64) -> i64 {
         if wg_doc_way == 1 { wg_why = 8; } else { wg_why = 9; }
         return -1;
     }
+    if hops == 0 && wg_asked == 1 {
+        wg_upgraded = 0;
+        wg_fellback = 0;
+    }
     var r: i64 = 0;
+    // What a page asks of a tracker of another site is not asked for at all
+    // (weblock.fd): the place is asked nothing, not even the name
+    if (way == 1 || way == 2) && wg_blocked_here(u, parts) == 1 { return -1; }
     if way == 1 || way == 2 {
         if way == 1 {
             r = wg_http_core(1, u, ul, parts, hops);
         } else {
+            // A page's address, and what a page asks for: not a command's
+            // fetch, which goes where it is told
+            if p_mem_read64(parts + 24) == 80 && wg_doc_way >= 0 {
+                // Plain http on its own port: the secure way first, where the
+                // host takes one (wg_https_first). -2: a secure connection was
+                // made and failed: said, and the plain way is not gone
+                var hr: i64 = wg_https_first(u, ul, parts, hops);
+                if hr == -2 { return -1; }
+                if hr >= 0 { return hr; }
+            }
             r = wg_http_core(0, u, ul, parts, hops);
         }
         // (the page that came is the answer: the first probe of this patch
@@ -1963,6 +2431,177 @@ pub fn wg_post_into(url: i64, ulen: i64, body: i64, blen: i64, ctype: i64, ctlen
     return r;
 }
 
+// ─── where plain words go ──────────────────────────────────────────────────
+//
+// Words typed that are not an address (wg_is_words) are looked for: the
+// engine's address, a setting, says where. In it %s is where the words go,
+// written as a query is (a space is +; what is not a letter, a digit or
+// - _ . ~ is %XX). The one by default is the results page of DuckDuckGo in
+// its plain form, HTML without a script of the page. Nothing is asked of any
+// engine until words are typed (December 22, 2026).
+//
+//   search               the engine
+//   search ADDRESS       another one (with %s once, where the words go)
+//   search default       the one by default
+//
+// `settings save` keeps it in FIDES.CFG (search=ADDRESS).
+var wg_engine: i64 = 0;              // a page: the engine's address, ending in 0
+const WG_ENGINE_MAX: i64 = 200;
+const WG_ENGINE_DEFAULT: str = "https://lite.duckduckgo.com/lite/?q=%s";
+
+// The engine's address (ending in 0): the one by default when there was no
+// page for a setting, or none was set
+pub fn wg_engine_get() -> i64 {
+    if wg_engine == 0 {
+        wg_engine = vm_alloc_page();
+        if wg_engine == 0 { return WG_ENGINE_DEFAULT as i64; }
+        wg_engine_default();
+    }
+    return wg_engine;
+}
+
+// How long the engine's address is
+pub fn wg_engine_len() -> i64 {
+    var e: i64 = wg_engine_get();
+    var n: i64 = 0;
+    while p_mem_read8(e + n) != 0 && n < WG_ENGINE_MAX { n = n + 1; }
+    return n;
+}
+
+// The setting is the one by default
+fn wg_engine_default() -> void {
+    var i: i64 = 0;
+    while p_mem_read8(WG_ENGINE_DEFAULT as i64 + i) != 0 {
+        p_mem_write8(wg_engine + i, p_mem_read8(WG_ENGINE_DEFAULT as i64 + i));
+        i = i + 1;
+    }
+    p_mem_write8(wg_engine + i, 0);
+}
+
+// Another engine: 0 when it is set; -1 when it is too long, has a sign an
+// address cannot have, or no %s (or more than one)
+pub fn wg_engine_set(at: i64, len: i64) -> i64 {
+    if len <= 0 || len >= WG_ENGINE_MAX { return -1; }
+    var i: i64 = 0;
+    var marks: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(at + i);
+        if c <= 32 || c > 126 { return -1; }
+        if c == 37 && i + 1 < len && p_mem_read8(at + i + 1) == 115 { marks = marks + 1; }
+        i = i + 1;
+    }
+    if marks != 1 { return -1; }
+    if wg_engine_get() == 0 || wg_engine == 0 { return -1; }
+    i = 0;
+    while i < len {
+        p_mem_write8(wg_engine + i, p_mem_read8(at + i));
+        i = i + 1;
+    }
+    p_mem_write8(wg_engine + len, 0);
+    return 0;
+}
+
+// Whether what was typed is words to look for, and not an address: no way
+// is named and no port is (no colon), and there is a space in it, or it is
+// one word with neither a dot nor a slash. (Whether it names a file of the
+// volume mounted is for the browser to say first: br_complete_url)
+pub fn wg_is_words(at: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    var space: i64 = 0;
+    var dot: i64 = 0;
+    var colon: i64 = 0;
+    var slash: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(at + i);
+        if c == 32 { space = 1; }
+        if c == 46 { dot = 1; }
+        if c == 58 { colon = 1; }
+        if c == 47 { slash = 1; }
+        i = i + 1;
+    }
+    if len == 0 || colon == 1 { return 0; }
+    if space == 1 { return 1; }
+    if dot == 1 || slash == 1 { return 0; }
+    return 1;
+}
+
+// The address where `words` (their length) are looked for, at `out` (its
+// room `max`, with the 0): its length, or -1 when it does not fit
+pub fn wg_search_url(words: i64, wlen: i64, out: i64, max: i64) -> i64 {
+    var e: i64 = wg_engine_get();
+    var p: i64 = 0;
+    var i: i64 = 0;
+    while p_mem_read8(e + i) != 0 {
+        var c: i64 = p_mem_read8(e + i);
+        if c == 37 && p_mem_read8(e + i + 1) == 115 {
+            // The words, as a query is written
+            var k: i64 = 0;
+            while k < wlen {
+                var d: i64 = p_mem_read8(words + k);
+                var room: i64 = 1;
+                // A letter, a digit or - _ . ~ goes as it is; a space as +;
+                // anything else as %XX. (The + a space makes is not encoded
+                // again: the first run of the case `brpriv` sent %2B for it)
+                var plain: i64 = 0;
+                if (d >= 65 && d <= 90) || (d >= 97 && d <= 122) || (d >= 48 && d <= 57) || d == 45 || d == 95 || d == 46 || d == 126 { plain = 1; }
+                if d == 32 {
+                    d = 43;
+                    plain = 1;
+                }
+                if plain == 0 { room = 3; }
+                if p + room >= max { return -1; }
+                if room == 3 {
+                    var hi: i64 = d >> 4;
+                    var lo: i64 = d & 15;
+                    if hi < 10 { p_mem_write8(out + p + 1, 48 + hi); } else { p_mem_write8(out + p + 1, 55 + hi); }
+                    if lo < 10 { p_mem_write8(out + p + 2, 48 + lo); } else { p_mem_write8(out + p + 2, 55 + lo); }
+                    p_mem_write8(out + p, 37);
+                } else {
+                    p_mem_write8(out + p, d);
+                }
+                p = p + room;
+                k = k + 1;
+            }
+            i = i + 2;
+        } else {
+            if p + 1 >= max { return -1; }
+            p_mem_write8(out + p, c);
+            p = p + 1;
+            i = i + 1;
+        }
+    }
+    p_mem_write8(out + p, 0);
+    return p;
+}
+
+// The command (its word begins at the seventh letter of the line)
+pub fn cmd_search(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = 6;
+    while s < input_len && p_mem_read8(INPUT_BUF_ADDR + s) == 32 { s = s + 1; }
+    var e: i64 = input_len;
+    while e > s && p_mem_read8(INPUT_BUF_ADDR + e - 1) == 32 { e = e - 1; }
+    if e > s {
+        var l: i64 = e - s;
+        var dflt: i64 = 0;
+        if l == 7 { dflt = 1; }
+        var i: i64 = 0;
+        while i < l && i < 7 {
+            if p_mem_read8(INPUT_BUF_ADDR + s + i) != p_mem_read8("default" as i64 + i) { dflt = 0; }
+            i = i + 1;
+        }
+        if dflt == 1 {
+            if wg_engine_get() != 0 && wg_engine != 0 { wg_engine_default(); }
+        } else if wg_engine_set(INPUT_BUF_ADDR + s, l) != 0 {
+            con_puts("search ADDRESS: an address of at most 199 signs, with %s once, where the words go (search default: the one by default)\n");
+            return;
+        }
+    }
+    con_puts("Search: words that are not an address go to ");
+    con_putn(wg_engine_get(), wg_engine_len());
+    con_puts(" (settings save keeps it in FIDES.CFG)\n");
+}
+
 // Why nothing came, said in a line for the browser's screen
 pub fn wg_why_text(out: i64) -> i64 {
     var text: i64 = "the page could not be fetched" as i64;
@@ -1980,10 +2619,40 @@ pub fn wg_why_text(out: i64) -> i64 {
     if wg_why == 13 { text = "the server's answer was cut off before its end" as i64; }
     if wg_why == 14 { text = "sent on and on: five redirects are enough" as i64; }
     if wg_why == 15 { text = "that place was not reached a moment ago in this load (its name was not answered, or it did not answer), and nothing more is asked of it until the page is asked for anew" as i64; }
+    if wg_why == 16 { text = "the server sent the page compressed, and it could not be made plain here (it was not sent in gzip, as was asked, or its check failed)" as i64; }
+    // A tracker not asked for (weblock.fd): the name, and how many on this page
+    if wg_why == 18 {
+        var nm: i64 = wl_last_name();
+        var nn: i64 = 0;
+        var w18: i64 = wg_put_lit(out, 0, "not asked for: " as i64);
+        while nm != 0 && p_mem_read8(nm + nn) != 0 && nn < 120 && w18 < 150 {
+            p_mem_write8(out + w18, p_mem_read8(nm + nn));
+            w18 = w18 + 1;
+            nn = nn + 1;
+        }
+        w18 = wg_put_lit(out, w18, " is on the list of trackers (" as i64);
+        w18 = wg_put_number(out, wl_blocked_here(), w18);
+        w18 = wg_put_lit(out, w18, " not asked for on this page)" as i64);
+        p_mem_write8(out + w18, 0);
+        return w18;
+    }
     var i: i64 = 0;
-    while p_mem_read8(text + i) != 0 && i < 200 {
-        p_mem_write8(out + i, p_mem_read8(text + i));
+    // How much is kept depends on the machine: the number is said
+    if wg_why == 6 {
+        i = wg_put_lit(out, 0, "the page is larger than what fits in memory (the first " as i64);
+        i = wg_put_number(out, wg_page_cap() / 1048576, i);
+        text = " MB are shown)" as i64;
+    }
+    if wg_why == 17 {
+        i = wg_put_lit(out, 0, "the page came in gzip and, once made plain, is larger than what fits in memory (" as i64);
+        i = wg_put_number(out, wg_page_cap() / 1048576, i);
+        text = " MB on this machine)" as i64;
+    }
+    var k: i64 = 0;
+    while p_mem_read8(text + k) != 0 && i < 200 {
+        p_mem_write8(out + i, p_mem_read8(text + k));
         i = i + 1;
+        k = k + 1;
     }
     // Why the secure connection failed, as the client of it says it
     var w: i64 = wg_line + WGX_TLSWHY;

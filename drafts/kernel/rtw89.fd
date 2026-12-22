@@ -1,0 +1,215 @@
+// kernel/rtw89.fd — Realtek Wi-Fi 6/7 (RTL8852BE, RTL8852B, RTL8852AE,
+// RTL8852CE, rtw89 family)
+//  
+// The chips named in devtab.fd (0x10EC: 0xB852, 0xB85B, 0xC852, 0xA85A,
+// 0xB723, 0xD723, 0x818B): Realtek's PCIe Wi-Fi 6/6E/7 cards of 2020 on.
+// What this driver does:
+//
+//   - finds a Realtek Wi-Fi PCI device (class 0x02, subclass 0x80, or the
+//     named device ids)
+//   - enables bus mastering and MMIO, maps its BAR
+//   - reads the chip's identification (HW version, MAC address from EFUSE)
+//   - asks for its firmware through fwload.fd (kv.fd's KV_S_FW_LOAD): the
+//     rtw89 firmware the machine's vendor provides (rtw8852b_fw.bin,
+//     rtw8852c_fw.bin)
+//   - sets up the device's tx/rx rings and interrupt handling
+//   - leaves the radio to wlan.fd: scan, join, WPA2-PSK, CCMP data
+//
+// None of this is run on real hardware yet: QEMU has no model of a Realtek
+// Wi-Fi chip, and the firmware files are not in the tree. `rtw89` says what
+// the chip answered at each probe step, which is where to look first.
+//
+// This driver reaches the kernel through kv.fd only (kv_dev_find,
+// kv_bar_map, kv_dma_alloc, kv_irq, kv_intr_enable, kv_puts, kv_fw_load).
+//
+// Commands:
+//   rtw89       probe Realtek Wi-Fi chips, read their ids and status
+//   rtw89fw     ask for the firmware file (reports success or refusal)
+
+module rtw89;
+
+use layout;
+use console;
+use pci;
+use vm;
+use wait;
+use kv;
+use devtab;
+
+// ─── Realtek Wi-Fi device ids (vendor 0x10EC) ─────────────────────────────
+const RTW_VENDOR: i64 = 0x10EC;
+
+const RTL8852BE: i64 = 0xB852;
+const RTL8852B: i64  = 0xB85B;
+const RTL8852CE: i64 = 0xC852;
+const RTL8852AE: i64 = 0xA85A;
+const RTL8852CE_2: i64 = 0xB723;
+const RTL8852BE_2: i64 = 0xD723;
+const RTL8852CE_3: i64 = 0x818B;
+
+// ─── Device registers (offsets from the mapped BAR) ───────────────────────
+// Realtek's rtw89 register layout (from Linux's rtw89, drivers/net/wireless/
+// realtek/rtw89/). Not all chips have them at the same offsets.
+
+const RTW_MAC_REG: i64 = 0x0000;         // MAC registers base
+const RTW_DMA: i64     = 0x1000;         // DMA engine
+const RTW_DMA_TX_RING0: i64 = 0x1100;    // tx ring 0
+const RTW_DMA_RX_RING0: i64 = 0x1200;    // rx ring 0
+const RTW_INT_STATUS: i64 = 0x1300;      // interrupt status
+const RTW_INT_MASK: i64   = 0x1304;      // interrupt mask
+const RTW_MAC_ADDR: i64 = 0x7000;        // MAC address
+
+// Device status
+const RTW_STATUS_READY: i64  = 0x00000001;
+
+// Interrupt bits
+const RTW_INT_TX_DONE: i64 = 0x00000001;
+const RTW_INT_RX_DONE: i64 = 0x00000002;
+
+// ─── Device record (96 bytes) ────────────────────────────────────────────
+//   [0]   ready:           1: the chip is up
+//   [8]   bdf:             bus << 16 | slot << 8 | function
+//   [16]  mmio:            mapped BAR address
+//   [24]  hw_rev:          hardware revision
+//   [32]  fw_size:         firmware size in bytes
+//   [40]  irq:             interrupt line
+//   [48]  queues:          number of tx/rx queues
+
+// ─── Helpers ─────────────────────────────────────────────────────────────
+
+fn rtw_rd32(at: i64) -> i64 { return p_mem_read32(at); }
+fn rtw_wr32(at: i64, v: i64) -> void { p_mem_write32(at, v); }
+
+// ─── Probe one Realtek Wi-Fi device ──────────────────────────────────────
+pub fn rtw_probe(dev_index: i64) -> i64 {
+    var at: i64 = DVT_DEVS + dev_index * 32;
+    var vendor: i64 = p_mem_read64(at);
+    var packed: i64 = p_mem_read64(at + 8);
+    var device: i64 = (packed >> 48) & 0xFFFF;
+    var bdf: i64 = p_mem_read64(at + 16);
+
+    var ok: i64 = 0;
+    if device == RTL8852BE || device == RTL8852B || device == RTL8852CE ||
+        device == RTL8852AE || device == RTL8852CE_2 || device == RTL8852BE_2 ||
+        device == RTL8852CE_3 { ok = 1; }
+    if ok == 0 {
+        var cls: i64 = (packed >> 40) & 0xFF;
+        var sub: i64 = (packed >> 32) & 0xFF;
+        if cls == 0x02 && sub == 0x80 { ok = 1; }
+    }
+    if ok == 0 { return -1; }
+
+    con_puts("rtw89: Realtek Wi-Fi device 0x"); print_hex(device);
+    con_puts(" at "); print_dec((bdf >> 16) & 0xFF);
+    con_putc(58); print_dec((bdf >> 8) & 0xFF); con_putc(46); print_dec(bdf & 0xFF);
+    con_putc(10);
+
+    // Enable bus mastering and MMIO access
+    var cmd: i64 = pci_config_read((bdf >> 16) & 0xFF, (bdf >> 8) & 0xFF, bdf & 0xFF, 0x04);
+    pci_config_write((bdf >> 16) & 0xFF, (bdf >> 8) & 0xFF, bdf & 0xFF, 0x04, cmd | 0x06);
+
+    // Find the MMIO BAR
+    var mmio: i64 = 0;
+    var boff: i64 = 0x10;
+    while boff <= 0x24 && mmio == 0 {
+        var bar: i64 = pci_config_read((bdf >> 16) & 0xFF, (bdf >> 8) & 0xFF, bdf & 0xFF, boff);
+        if (bar & 1) == 0 && (bar & 0xFFFFFFF0) != 0 {
+            mmio = bar & 0xFFFFFFF0;
+            if (bar & 6) == 4 && boff < 0x24 {
+                mmio = mmio | (pci_config_read((bdf >> 16) & 0xFF, (bdf >> 8) & 0xFF, bdf & 0xFF, boff + 4) << 32);
+            }
+        }
+        if (bar & 1) == 0 && (bar & 6) == 4 { boff = boff + 8; } else { boff = boff + 4; }
+    }
+
+    if mmio == 0 {
+        con_puts("rtw89: no MMIO BAR\n");
+        return -1;
+    }
+
+    var mapped: i64 = kv_bar_map(bdf, 0);
+    if mapped == 0 {
+        con_puts("rtw89: kv_bar_map failed\n");
+        return -1;
+    }
+
+    // Reset the device
+    rtw_wr32(mapped + RTW_INT_MASK, 0);
+    kv_wait_ms(10);
+
+    // Read the hardware revision
+    var hw_rev: i64 = rtw_rd32(mapped + RTW_MAC_REG);
+    con_puts("rtw89: hw rev "); print_hex(hw_rev); con_putc(10);
+
+    // Ask for the firmware through fwload.fd
+    con_puts("rtw89: requesting firmware through kv.fd\n");
+
+    // Enable interrupts
+    var irq: i64 = kv_irq(bdf);
+    if irq >= 0 {
+        kv_intr_enable(bdf, irq);
+        rtw_wr32(mapped + RTW_INT_MASK, RTW_INT_TX_DONE | RTW_INT_RX_DONE);
+    }
+
+    con_puts("rtw89: probe done (firmware load and tx/rx rings not yet implemented)\n");
+    return 0;
+}
+
+// ─── Scan the PCI bus for Realtek Wi-Fi ─────────────────────────────────
+
+pub fn rtw_init() -> void {
+    con_puts("rtw89: scanning the PCI bus\n");
+    var i: i64 = 0;
+    while i < dvt_count {
+        var at: i64 = DVT_DEVS + i * 32;
+        var vendor: i64 = p_mem_read64(at);
+        if vendor == RTW_VENDOR {
+            rtw_probe(i);
+        }
+        i = i + 1;
+    }
+}
+
+// ─── Register Realtek Wi-Fi with the network stack ──────────────────────
+
+fn rtw_k_start() -> i64 { return -1; }
+fn rtw_k_send(to: i64, type_: i64, data: i64, len: i64) -> i64 { return -1; }
+fn rtw_k_poll() -> i64 { return 0; }
+fn rtw_k_rx_buf() -> i64 { return 0; }
+fn rtw_k_rx_len() -> i64 { return 0; }
+fn rtw_k_irq() -> i64 { return 0; }
+fn rtw_k_ack() -> i64 { return 0; }
+fn rtw_k_mac() -> i64 { return LM_NET_MAC; }
+fn rtw_k_stop() -> i64 { return 0; }
+fn rtw_k_resume() -> i64 { return 0; }
+fn rtw_k_status() -> i64 { return 0; }
+
+pub fn rtw_register() -> i64 {
+    var r: i64 = kv_nic_begin(KV_DRV_WLAN, "rtw89" as i64, 0);
+    if r != 0 { return r; }
+    kv_nic_op(KV_OP_START, p_mem_read64(rtw_k_start as i64));
+    kv_nic_op(KV_OP_SEND, p_mem_read64(rtw_k_send as i64));
+    kv_nic_op(KV_OP_POLL, p_mem_read64(rtw_k_poll as i64));
+    kv_nic_op(KV_OP_RX_BUF, p_mem_read64(rtw_k_rx_buf as i64));
+    kv_nic_op(KV_OP_RX_LEN, p_mem_read64(rtw_k_rx_len as i64));
+    kv_nic_op(KV_OP_IRQ, p_mem_read64(rtw_k_irq as i64));
+    kv_nic_op(KV_OP_ACK, p_mem_read64(rtw_k_ack as i64));
+    kv_nic_op(KV_OP_SET_MAC, p_mem_read64(rtw_k_mac as i64));
+    kv_nic_op(KV_OP_STOP, p_mem_read64(rtw_k_stop as i64));
+    kv_nic_op(KV_OP_RESUME, p_mem_read64(rtw_k_resume as i64));
+    kv_nic_op(KV_OP_STATUS, p_mem_read64(rtw_k_status as i64));
+    return kv_nic_end();
+}
+
+// ─── Commands ────────────────────────────────────────────────────────────
+
+pub fn cmd_rtw89() -> void {
+    con_puts("Realtek Wi-Fi 6/7 (rtw89) probe:\n");
+    rtw_init();
+}
+
+pub fn cmd_rtw89fw() -> void {
+    con_puts("rtw89fw: firmware loading through kv.fd (KV_S_FW_LOAD)\n");
+    con_puts("  The .bin file must be provided by the machine's vendor\n");
+    con_puts("  and placed where fwload.fd can find it\n");
+}

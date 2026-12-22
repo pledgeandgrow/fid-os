@@ -1,0 +1,1363 @@
+// kernel/truetype.fd — TrueType fonts: a reader and a glyph rasterizer
+//
+// A font file (the "sfnt" wrapper, version 1.0 or "true"; CFF outlines and
+// collections are refused) holds a directory of tables. This module reads
+// `head` (units per em, the form of `loca`), `maxp` (the glyph count and
+// the bounds it declares for its own glyphs), `loca` and `glyf` (the
+// outlines: quadratic B-splines), `cmap` (code point to glyph: formats 12,
+// 4, 6 and 0, in that order of preference), `hhea` and `hmtx` (the line
+// metrics and the advances), and `kern` (format 0 pairs only; the OpenType
+// and the Apple layout of the table are both taken). GPOS kerning, hinting
+// (the glyphs' instructions are skipped, never run), bitmap strikes,
+// variable fonts (a default instance is not chosen: an `fvar` table is
+// ignored, the outlines are the default ones) and CFF/OTF are out of scope.
+// Table checksums are not verified.
+//
+// Everything is computed in integers. A face is one record (TT_FACE bytes)
+// in memory the caller owns, zeroed before the first tt_open; the file
+// itself is the caller's bytes. All the work of a render goes through one
+// scratch block (`work`) the caller owns; nothing is allocated and no
+// global state is kept, so a render depends only on (face, glyph, ppem,
+// work) and its result can be cached by the caller. A truncated or hostile
+// file gives an error code, never a fault: every value read is bounded
+// before it is added or multiplied, every loop is bounded by a count and
+// by a table's end.
+//
+// Coordinates. Font units map to pixels by ppem/upem. A point is stored as
+// 16.16 fixed pixels with y growing DOWN (raster order): x16 = floor(x·ppem·65536/upem),
+// y16 = floor(−y·ppem·65536/upem) — the minus is the rule for the baseline:
+// the baseline is raster y = 0, and both axes truncate toward zero after
+// the sign is applied. The mask's place is then
+//   left = floor(min x16 / 65536)          (whole pixels, floored)
+//   w    = ceil(max x16 / 65536) − left
+//   top  = ceil(−min y16 / 65536)          (rows of the top row above the
+//                                           baseline; negative when the
+//                                           glyph reaches no row above it)
+//   h    = ceil(max y16 / 65536) + top
+// and pixel (i, j) of the mask is at (pen_x + left + i, baseline_y − top + j).
+//
+// Rasterization. Curves are flattened to chords (the chord of one piece is
+// at most about a quarter pixel, the piece count from the control
+// polygon's length, at most 12), then the outline is filled by a scanline
+// of exact trapezoid areas (the way FreeType's smooth rasterizer does):
+// every edge is walked band by band and column by column, and each cell of
+// the mask accumulates one word — the doubled trapezoid area in the low
+// 32 bits, the signed vertical flux (the winding carried across the cell)
+// in the high 32 bits. A cell's coverage is |winding_at_right·512 − area| >> 9,
+// 0..255 (the non-zero rule; a hole of a composite contour winds the other
+// way and cancels). The work a render needs is
+//   24·pts_max + 8·ends_max + 8·(w+2)·h  bytes
+// where pts_max/ends_max are the face's point and contour bounds (from
+// maxp, or from the size of `glyf` when maxp declares none); tt_render
+// answers −3 (and writes nothing) when the caller's block is smaller.
+
+module truetype;
+
+// ─── The face record ──────────────────────────────────────────────────────
+// i64 fields. The caller zeroes the whole record before the first tt_open;
+// tt_open fills the first half, and the second half is scratch that only
+// holds values during one tt_render or tt_advance call.
+
+pub const TT_FACE: i64 = 512;
+
+const TF_DATA: i64 = 0;        // the file's first byte
+const TF_LEN: i64 = 8;         // the file's length
+const TF_HEAD: i64 = 16;
+const TF_HEADLEN: i64 = 24;
+const TF_MAXP: i64 = 32;
+const TF_MAXPLEN: i64 = 40;
+const TF_LOCA: i64 = 48;
+const TF_LOCALEN: i64 = 56;
+const TF_GLYF: i64 = 64;
+const TF_GLYFLEN: i64 = 72;
+const TF_CMAP: i64 = 80;
+const TF_CMAPLEN: i64 = 88;
+const TF_HHEA: i64 = 96;
+const TF_HHEALEN: i64 = 104;
+const TF_HMTX: i64 = 112;
+const TF_HMTXLEN: i64 = 120;
+const TF_KERN: i64 = 128;      // the kern table's offset, -1 when none
+const TF_KERNLEN: i64 = 136;
+const TF_KFMT: i64 = 144;      // 0 none, 1 OpenType layout, 2 Apple layout
+const TF_KPAIRS: i64 = 152;    // the pairs of the one horizontal subtable
+const TF_KNPAIRS: i64 = 160;
+const TF_UPEM: i64 = 168;
+const TF_ILOC: i64 = 176;      // head.indexToLocFormat: 0 short, 1 long
+const TF_NGLYPHS: i64 = 184;
+const TF_PTS: i64 = 192;       // the work bound: points of one render
+const TF_ENDS: i64 = 200;      // the work bound: contours of one render
+const TF_ASC: i64 = 208;       // hhea.ascender, font units
+const TF_DESC: i64 = 216;      // hhea.descender (negative), font units
+const TF_GAP: i64 = 224;       // hhea.lineGap, font units
+const TF_NHM: i64 = 232;       // hhea.numberOfHMetrics
+const TF_C12: i64 = 240;       // cmap format 12 subtable, -1 when none
+const TF_C12LEN: i64 = 248;
+const TF_C4: i64 = 256;        // cmap format 4 subtable, -1 when none
+const TF_C4LEN: i64 = 264;
+const TF_C06: i64 = 272;       // cmap format 0 or 6 subtable, -1 when none
+const TF_C06LEN: i64 = 280;
+const TF_C06FMT: i64 = 288;    // 0 or 6
+// scratch (only during one call)
+const TS_WORK: i64 = 296;
+const TS_NP: i64 = 304;        // points loaded so far
+const TS_NE: i64 = 312;        // contours loaded so far
+const TS_METG: i64 = 320;      // the USE_MY_METRICS glyph of a composite
+const TS_PTS: i64 = 328;       // the point bound of this render
+const TS_ENDS: i64 = 336;      // the contour bound of this render
+const TS_GSTART: i64 = 344;    // the glyph's first byte (absolute)
+const TS_GEND: i64 = 352;      // one past its last byte
+const TS_MINX: i64 = 360;      // the scaled outline's bounds, 16.16
+const TS_MAXX: i64 = 368;
+const TS_MINY: i64 = 376;
+const TS_MAXY: i64 = 384;
+const TS_PPEM: i64 = 392;
+const TS_LEFT16: i64 = 424;    // the mask's origin: left * 65536, top * 65536
+const TS_TOP16: i64 = 432;
+const TF_C12S: i64 = 400;      // the score of the subtable kept (best first)
+const TF_C4S: i64 = 408;
+const TF_C06S: i64 = 416;
+
+// work block layout: four point arrays, then the cells (one word each:
+// doubled area in the low 32 bits, cover in the high 32)
+const TW_PX: i64 = 0;
+const TW_PTS: i64 = 24;        // bytes a point takes in the three arrays
+
+// glyf flags
+const G_ON: i64 = 1;
+const G_XSHORT: i64 = 2;
+const G_YSHORT: i64 = 4;
+const G_REPEAT: i64 = 8;
+const G_XSAME: i64 = 16;
+const G_YSAME: i64 = 32;
+// composite component flags
+const C_WORDS: i64 = 1;
+const C_SCALE: i64 = 8;
+const C_MORE: i64 = 32;
+const C_XYSCALE: i64 = 64;
+const C_2X2: i64 = 128;
+const C_INSTR: i64 = 256;
+const C_METRICS: i64 = 512;
+const C_SCALEDOFF: i64 = 2048;    // offsets scaled by the transform
+const C_UNSCALEDOFF: i64 = 4096;  // offsets not scaled (the default)
+const C_DEPTH: i64 = 16;          // the hardest nesting taken
+const C_MAXCOMP: i64 = 256;       // the most components of one composite
+
+// ─── Small reads and divisions ────────────────────────────────────────────
+
+fn tt_u16(at: i64) -> i64 {
+    return (p_mem_read8(at) << 8) | p_mem_read8(at + 1);
+}
+
+fn tt_s16(at: i64) -> i64 {
+    var v: i64 = tt_u16(at);
+    if v >= 32768 { return v - 65536; }
+    return v;
+}
+
+fn tt_u32(at: i64) -> i64 {
+    return (p_mem_read8(at) << 24) | (p_mem_read8(at + 1) << 16) | (p_mem_read8(at + 2) << 8) | p_mem_read8(at + 3);
+}
+
+fn tt_s32(at: i64) -> i64 {
+    var v: i64 = tt_u32(at);
+    if v >= 2147483648 { return v - 4294967296; }
+    return v;
+}
+
+// Whether the four bytes at `at` are the four given ones
+fn tt_tag(at: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
+    if p_mem_read8(at) != a { return 0; }
+    if p_mem_read8(at + 1) != b { return 0; }
+    if p_mem_read8(at + 2) != c { return 0; }
+    if p_mem_read8(at + 3) != d { return 0; }
+    return 1;
+}
+
+// Floor of a/b (b > 0): Fid's / truncates toward zero, this does not
+fn tt_fd(a: i64, b: i64) -> i64 {
+    if a >= 0 { return a / b; }
+    return -((-a + b - 1) / b);
+}
+
+// Ceiling of a/b (b > 0)
+fn tt_cd(a: i64, b: i64) -> i64 {
+    return -tt_fd(-a, b);
+}
+
+// a/b rounded to the nearest, halves up (a ≥ 0, b > 0)
+fn tt_rd(a: i64, b: i64) -> i64 {
+    if a >= 0 { return (a + b / 2) / b; }
+    return -((-a + b / 2) / b);
+}
+
+fn tt_fget(face: i64, f: i64) -> i64 { return p_mem_read64(face + f); }
+
+fn tt_fset(face: i64, f: i64, v: i64) -> void {
+    p_mem_write64(face + f, v);
+    return;
+}
+
+// ─── tt_open: the directory and the tables ────────────────────────────────
+
+// Reads the tables' places into the face. 0 when the font is one this
+// module reads, -1 when it is not (no sfnt wrapper, CFF outlines, a table
+// out of bounds, a broken required table).
+pub fn tt_open(face: i64, data: i64, len: i64) -> i64 {
+    if len < 12 { return -1; }
+    var ver: i64 = tt_u32(data);
+    if ver != 65536 && ver != 1953658213 { return -1; }   // 1.0 or "true"
+    var n: i64 = tt_u16(data + 4);
+    if n < 1 { return -1; }
+    if (12 + n * 16) > len { return -1; }
+    // the tables this module needs; kern is optional
+    var head: i64 = -1;
+    var headlen: i64 = 0;
+    var maxp: i64 = -1;
+    var maxplen: i64 = 0;
+    var loca: i64 = -1;
+    var localen: i64 = 0;
+    var glyf: i64 = -1;
+    var glyflen: i64 = 0;
+    var cmap: i64 = -1;
+    var cmaplen: i64 = 0;
+    var hhea: i64 = -1;
+    var hhealen: i64 = 0;
+    var hmtx: i64 = -1;
+    var hmtxlen: i64 = 0;
+    var kern: i64 = -1;
+    var kernlen: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        var rec: i64 = data + 12 + i * 16;
+        var off: i64 = tt_u32(rec + 8);
+        var tlen: i64 = tt_u32(rec + 12);
+        if off > len { return -1; }
+        if tlen > (len - off) { return -1; }
+        if tt_tag(rec, 104, 101, 97, 100) == 1 {       // head
+            head = data + off;
+            headlen = tlen;
+        }
+        if tt_tag(rec, 109, 97, 120, 112) == 1 {       // maxp
+            maxp = data + off;
+            maxplen = tlen;
+        }
+        if tt_tag(rec, 108, 111, 99, 97) == 1 {        // loca
+            loca = data + off;
+            localen = tlen;
+        }
+        if tt_tag(rec, 103, 108, 121, 102) == 1 {      // glyf
+            glyf = data + off;
+            glyflen = tlen;
+        }
+        if tt_tag(rec, 99, 109, 97, 112) == 1 {        // cmap
+            cmap = data + off;
+            cmaplen = tlen;
+        }
+        if tt_tag(rec, 104, 104, 101, 97) == 1 {       // hhea
+            hhea = data + off;
+            hhealen = tlen;
+        }
+        if tt_tag(rec, 104, 109, 116, 120) == 1 {      // hmtx
+            hmtx = data + off;
+            hmtxlen = tlen;
+        }
+        if tt_tag(rec, 107, 101, 114, 110) == 1 {      // kern
+            kern = data + off;
+            kernlen = tlen;
+        }
+        i = i + 1;
+    }
+    if head < 0 { return -1; }
+    if maxp < 0 { return -1; }
+    if loca < 0 { return -1; }
+    if glyf < 0 { return -1; }
+    if cmap < 0 { return -1; }
+    if hhea < 0 { return -1; }
+    if hmtx < 0 { return -1; }
+    // head: units per em and the form of loca
+    if headlen < 54 { return -1; }
+    var upem: i64 = tt_u16(head + 18);
+    if upem < 16 || upem > 16384 { return -1; }
+    var iloc: i64 = tt_s16(head + 50);
+    if iloc != 0 && iloc != 1 { return -1; }
+    // maxp: the glyph count, and the bounds when the version declares them
+    if maxplen < 6 { return -1; }
+    var ng: i64 = tt_u16(maxp + 4);
+    var mpv: i64 = tt_u32(maxp);
+    var pts: i64 = 0;
+    var ends: i64 = 0;
+    if mpv == 65536 && maxplen >= 32 {
+        pts = tt_u16(maxp + 6) + tt_u16(maxp + 10);        // maxPoints + maxCompositePoints
+        ends = tt_u16(maxp + 8) + tt_u16(maxp + 12);       // maxContours + maxCompositeContours
+    } else {
+        if mpv != 20480 { return -1; }                     // version 0.5: only numGlyphs
+    }
+    // bound also by what a glyph of this `glyf` can hold at all (a point
+    // costs at least three bytes, a contour at least two)
+    var by3: i64 = glyflen / 3 + 16;
+    var by2: i64 = glyflen / 2 + 16;
+    if pts < by3 { pts = by3; }
+    if ends < by2 { ends = by2; }
+    if pts > 16384 { pts = 16384; }
+    if ends > 16384 { ends = 16384; }
+    // loca covers numGlyphs + 1 entries
+    var need: i64 = (ng + 1) * 2;
+    if iloc == 1 { need = (ng + 1) * 4; }
+    if localen < need { return -1; }
+    // hhea and hmtx
+    if hhealen < 36 { return -1; }
+    var nhm: i64 = tt_u16(hhea + 34);
+    need = nhm * 4;
+    if ng > nhm { need = need + (ng - nhm) * 2; }
+    if hmtxlen < need { return -1; }
+    tt_fset(face, TF_DATA, data);
+    tt_fset(face, TF_LEN, len);
+    tt_fset(face, TF_HEAD, head);
+    tt_fset(face, TF_HEADLEN, headlen);
+    tt_fset(face, TF_MAXP, maxp);
+    tt_fset(face, TF_MAXPLEN, maxplen);
+    tt_fset(face, TF_LOCA, loca);
+    tt_fset(face, TF_LOCALEN, localen);
+    tt_fset(face, TF_GLYF, glyf);
+    tt_fset(face, TF_GLYFLEN, glyflen);
+    tt_fset(face, TF_CMAP, cmap);
+    tt_fset(face, TF_CMAPLEN, cmaplen);
+    tt_fset(face, TF_HHEA, hhea);
+    tt_fset(face, TF_HHEALEN, hhealen);
+    tt_fset(face, TF_HMTX, hmtx);
+    tt_fset(face, TF_HMTXLEN, hmtxlen);
+    tt_fset(face, TF_UPEM, upem);
+    tt_fset(face, TF_ILOC, iloc);
+    tt_fset(face, TF_NGLYPHS, ng);
+    tt_fset(face, TF_PTS, pts);
+    tt_fset(face, TF_ENDS, ends);
+    tt_fset(face, TF_ASC, tt_s16(hhea + 4));
+    tt_fset(face, TF_DESC, tt_s16(hhea + 6));
+    tt_fset(face, TF_GAP, tt_s16(hhea + 8));
+    tt_fset(face, TF_NHM, nhm);
+    // kern: the one horizontal format-0 subtable, OpenType or Apple layout
+    tt_fset(face, TF_KERN, -1);
+    tt_fset(face, TF_KERNLEN, 0);
+    tt_fset(face, TF_KFMT, 0);
+    tt_fset(face, TF_KPAIRS, 0);
+    tt_fset(face, TF_KNPAIRS, 0);
+    if kern >= 0 && kernlen >= 4 {
+        tt_kern_open(face, kern, kernlen);
+    }
+    tt_fset(face, TF_C12, -1);
+    tt_fset(face, TF_C12LEN, 0);
+    tt_fset(face, TF_C12S, 0);
+    tt_fset(face, TF_C4, -1);
+    tt_fset(face, TF_C4LEN, 0);
+    tt_fset(face, TF_C4S, 0);
+    tt_fset(face, TF_C06, -1);
+    tt_fset(face, TF_C06LEN, 0);
+    tt_fset(face, TF_C06FMT, 0);
+    tt_fset(face, TF_C06S, 0);
+    tt_cmap_open(face, cmap, cmaplen);
+    return 0;
+}
+
+// The kern table: takes the first subtable that gives horizontal format-0
+// pairs, in either the OpenType (version 0, u16 counts) or the Apple
+// (version 1.0, u32 counts) layout
+fn tt_kern_open(face: i64, kern: i64, kernlen: i64) -> void {
+    var ver: i64 = tt_u32(kern);
+    var sub: i64 = 0;
+    var fmt: i64 = 0;
+    if ver == 65536 {
+        // Apple: version u32, nTables u32, subtable: length u32, coverage u16
+        if kernlen < 20 { return; }
+        sub = kern + 8;
+        var cov: i64 = tt_u16(sub + 4);
+        fmt = cov & 255;
+        if ((cov >> 15) & 1) != 0 { return; }          // vertical
+        if ((cov >> 14) & 1) != 0 { return; }          // cross-stream
+        if fmt != 0 { return; }
+        var np: i64 = tt_u16(sub + 8);
+        var pairs: i64 = sub + 16;
+        if (pairs + np * 6) > (kern + kernlen) { return; }
+        tt_fset(face, TF_KFMT, 2);
+        tt_fset(face, TF_KPAIRS, pairs);
+        tt_fset(face, TF_KNPAIRS, np);
+        return;
+    }
+    if (ver >> 16) != 0 { return; }                    // OpenType: version u16 == 0
+    var nt: i64 = ver & 65535;
+    if nt < 1 { return; }
+    if kernlen < 18 { return; }
+    sub = kern + 4;
+    var cov2: i64 = tt_u16(sub + 4);
+    fmt = cov2 >> 8;
+    if (cov2 & 1) != 1 { return; }                     // not horizontal
+    if ((cov2 >> 2) & 1) != 0 { return; }              // cross-stream
+    if fmt != 0 { return; }
+    var np2: i64 = tt_u16(sub + 6);
+    var pairs2: i64 = sub + 14;
+    if (pairs2 + np2 * 6) > (kern + kernlen) { return; }
+    tt_fset(face, TF_KFMT, 1);
+    tt_fset(face, TF_KPAIRS, pairs2);
+    tt_fset(face, TF_KNPAIRS, np2);
+    return;
+}
+
+// The cmap: of every record that points at a subtable of a format taken,
+// the best per class is kept (Windows Unicode first, then the rest)
+fn tt_cmap_open(face: i64, cmap: i64, cmaplen: i64) -> void {
+    if cmaplen < 4 { return; }
+    var n: i64 = tt_u16(cmap + 2);
+    if n < 1 { return; }
+    if (4 + n * 8) > cmaplen { return; }
+    var i: i64 = 0;
+    while i < n {
+        var rec: i64 = cmap + 4 + i * 8;
+        var plat: i64 = tt_u16(rec);
+        var enc: i64 = tt_u16(rec + 2);
+        var off: i64 = tt_u32(rec + 4);
+        if (off + 4) <= cmaplen {
+            var sub: i64 = cmap + off;
+            var fmt: i64 = tt_u16(sub);
+            var score: i64 = 0;
+            if fmt == 12 {
+                score = 1;
+                if plat == 0 && enc >= 4 { score = 2; }
+                if plat == 3 && enc == 10 { score = 3; }
+                if score > tt_fget(face, TF_C12S) {
+                    tt_fset(face, TF_C12S, score);
+                    tt_fset(face, TF_C12, sub);
+                    tt_fset(face, TF_C12LEN, cmaplen - off);
+                }
+            }
+            if fmt == 4 {
+                score = 1;
+                if plat == 0 && enc <= 3 { score = 2; }
+                if plat == 3 && enc == 1 { score = 3; }
+                if score > tt_fget(face, TF_C4S) {
+                    tt_fset(face, TF_C4S, score);
+                    tt_fset(face, TF_C4, sub);
+                    tt_fset(face, TF_C4LEN, cmaplen - off);
+                }
+            }
+            if fmt == 0 || fmt == 6 {
+                score = 1;
+                if plat == 1 && enc == 0 { score = 2; }
+                if plat == 3 && enc == 0 { score = 2; }
+                if fmt == 6 { score = 1; }
+                if score > tt_fget(face, TF_C06S) {
+                    tt_fset(face, TF_C06S, score);
+                    tt_fset(face, TF_C06, sub);
+                    tt_fset(face, TF_C06LEN, cmaplen - off);
+                    tt_fset(face, TF_C06FMT, fmt);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+// ─── Metrics ──────────────────────────────────────────────────────────────
+
+pub fn tt_upem(face: i64) -> i64 {
+    return tt_fget(face, TF_UPEM);
+}
+
+// Font units to whole pixels, rounded: one shared rule for the line metrics
+fn tt_px(face: i64, units: i64) -> i64 {
+    var upem: i64 = tt_fget(face, TF_UPEM);
+    if upem < 1 { return 0; }
+    return tt_rd(units, upem);
+}
+
+pub fn tt_ascent(face: i64, ppem: i64) -> i64 {
+    if ppem < 1 || ppem > 4096 { return 0; }
+    return tt_px(face, tt_fget(face, TF_ASC) * ppem);
+}
+
+// Positive: how far the descender reaches below the baseline
+pub fn tt_descent(face: i64, ppem: i64) -> i64 {
+    if ppem < 1 || ppem > 4096 { return 0; }
+    return tt_px(face, -tt_fget(face, TF_DESC) * ppem);
+}
+
+pub fn tt_linegap(face: i64, ppem: i64) -> i64 {
+    if ppem < 1 || ppem > 4096 { return 0; }
+    return tt_px(face, tt_fget(face, TF_GAP) * ppem);
+}
+
+pub fn tt_glyph_count(face: i64) -> i64 {
+    return tt_fget(face, TF_NGLYPHS);
+}
+
+// The bytes a render at the most (a mask of 96 by 96 at the largest size)
+// needs of the work block: 24·pts_max + 8·ends_max + 8·(98·96). A glyph
+// whose outline reaches further than that at 96 ppem can need a little more:
+// tt_render answers -3 and nothing is written, and the caller can grow the
+// block and call again.
+pub fn tt_work_need(face: i64) -> i64 {
+    return tt_fget(face, TF_PTS) * TW_PTS + tt_fget(face, TF_ENDS) * 8 + 8 * 98 * 96;
+}
+
+// ─── The cmap lookups ─────────────────────────────────────────────────────
+
+pub fn tt_glyph(face: i64, cp: i64) -> i64 {
+    var g: i64 = 0;
+    if tt_fget(face, TF_C12) >= 0 {
+        g = tt_cmap12(face, cp);
+        if g > 0 { return g; }
+    }
+    if tt_fget(face, TF_C4) >= 0 && cp >= 0 && cp <= 65535 {
+        g = tt_cmap4(face, cp);
+        if g > 0 { return g; }
+    }
+    if tt_fget(face, TF_C06) >= 0 && cp >= 0 && cp <= 65535 {
+        g = tt_cmap06(face, cp);
+        if g > 0 { return g; }
+    }
+    return 0;
+}
+
+pub fn tt_has(face: i64, cp: i64) -> i64 {
+    if tt_glyph(face, cp) > 0 { return 1; }
+    return 0;
+}
+
+// Format 12: groups of (start, end, startGlyphId)
+fn tt_cmap12(face: i64, cp: i64) -> i64 {
+    var sub: i64 = tt_fget(face, TF_C12);
+    var slen: i64 = tt_fget(face, TF_C12LEN);
+    if slen < 16 { return 0; }
+    var n: i64 = tt_u32(sub + 12);
+    if (16 + n * 12) > slen { return 0; }
+    var i: i64 = 0;
+    while i < n {
+        var rec: i64 = sub + 16 + i * 12;
+        var s: i64 = tt_u32(rec);
+        var e: i64 = tt_u32(rec + 4);
+        if cp >= s && cp <= e {
+            var g: i64 = tt_u32(rec + 8) + (cp - s);
+            if g >= tt_fget(face, TF_NGLYPHS) { return 0; }
+            return g;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Format 4: segments with a delta or an offset into a glyph id array
+fn tt_cmap4(face: i64, cp: i64) -> i64 {
+    var sub: i64 = tt_fget(face, TF_C4);
+    var slen: i64 = tt_fget(face, TF_C4LEN);
+    if slen < 16 { return 0; }
+    var sc2: i64 = tt_u16(sub + 6);
+    if (sc2 & 1) != 0 { return 0; }
+    var sc: i64 = sc2 / 2;
+    if sc < 1 { return 0; }
+    if (16 + sc2 * 4) > slen { return 0; }
+    var ends: i64 = sub + 14;
+    var starts: i64 = sub + 16 + sc2;
+    var deltas: i64 = sub + 16 + sc2 * 2;
+    var rngs: i64 = sub + 16 + sc2 * 3;
+    var i: i64 = 0;
+    while i < sc {
+        var e: i64 = tt_u16(ends + i * 2);
+        if cp <= e {
+            var s: i64 = tt_u16(starts + i * 2);
+            if cp < s { return 0; }
+            var ro: i64 = tt_u16(rngs + i * 2);
+            var dv: i64 = tt_s16(deltas + i * 2);
+            var g: i64 = 0;
+            if ro == 0 {
+                g = (cp + dv) & 65535;
+            } else {
+                var at: i64 = rngs + i * 2 + ro + (cp - s) * 2;
+                if (at + 2) > (sub + slen) { return 0; }
+                g = tt_u16(at);
+                if g != 0 { g = (g + dv) & 65535; }
+            }
+            if g >= tt_fget(face, TF_NGLYPHS) { return 0; }
+            return g;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Format 0 (a byte map of the first 256 code points) or format 6 (a
+// trimmed map of a range)
+fn tt_cmap06(face: i64, cp: i64) -> i64 {
+    var sub: i64 = tt_fget(face, TF_C06);
+    var slen: i64 = tt_fget(face, TF_C06LEN);
+    var fmt: i64 = tt_fget(face, TF_C06FMT);
+    if fmt == 0 {
+        if slen < 262 { return 0; }
+        if cp > 255 { return 0; }
+        var g: i64 = p_mem_read8(sub + 6 + cp);
+        if g >= tt_fget(face, TF_NGLYPHS) { return 0; }
+        return g;
+    }
+    if slen < 10 { return 0; }
+    var first: i64 = tt_u16(sub + 6);
+    var cnt: i64 = tt_u16(sub + 8);
+    if (10 + cnt * 2) > slen { return 0; }
+    if cp < first { return 0; }
+    if cp >= (first + cnt) { return 0; }
+    var g2: i64 = tt_u16(sub + 10 + (cp - first) * 2);
+    if g2 >= tt_fget(face, TF_NGLYPHS) { return 0; }
+    return g2;
+}
+
+// ─── Advances and kerning ─────────────────────────────────────────────────
+
+// The advance of a glyph in 26.6 pixels. A composite takes the metrics of
+// the component that asks for them (USE_MY_METRICS) when there is one.
+pub fn tt_advance(face: i64, glyph: i64, ppem: i64) -> i64 {
+    if ppem < 1 || ppem > 4096 { return 0; }
+    var ng: i64 = tt_fget(face, TF_NGLYPHS);
+    if glyph < 0 || glyph >= ng { return 0; }
+    var g: i64 = tt_metrics_glyph(face, glyph, 0);
+    return tt_hmtx(face, g, ppem);
+}
+
+// The glyph whose hmtx entry is the composite's advance: the first
+// component (of the top level, then of the one it names, and so on, four
+// levels at most) that sets USE_MY_METRICS
+fn tt_metrics_glyph(face: i64, glyph: i64, depth: i64) -> i64 {
+    if depth > 4 { return glyph; }
+    if tt_span(face, glyph) != 0 { return glyph; }
+    var p: i64 = tt_fget(face, TS_GSTART);
+    var gend: i64 = tt_fget(face, TS_GEND);
+    if p == gend { return glyph; }
+    var ncont: i64 = tt_s16(p);
+    if ncont >= 0 { return glyph; }
+    if gend < (p + 14) { return glyph; }
+    var ip: i64 = p + 10;
+    var more: i64 = 1;
+    var cnt: i64 = 0;
+    while more == 1 {
+        cnt = cnt + 1;
+        if cnt > C_MAXCOMP { return glyph; }
+        if ip > (gend - 4) { return glyph; }
+        var flags: i64 = tt_u16(ip);
+        var idx: i64 = tt_u16(ip + 2);
+        ip = ip + 4;
+        if (flags & C_WORDS) != 0 {
+            if ip > (gend - 4) { return glyph; }
+            ip = ip + 4;
+        } else {
+            if ip > (gend - 2) { return glyph; }
+            ip = ip + 2;
+        }
+        if (flags & C_SCALE) != 0 {
+            if ip > (gend - 2) { return glyph; }
+            ip = ip + 2;
+        }
+        if (flags & C_XYSCALE) != 0 {
+            if ip > (gend - 4) { return glyph; }
+            ip = ip + 4;
+        }
+        if (flags & C_2X2) != 0 {
+            if ip > (gend - 8) { return glyph; }
+            ip = ip + 8;
+        }
+        if (flags & C_METRICS) != 0 {
+            return tt_metrics_glyph(face, idx, depth + 1);
+        }
+        more = 0;
+        if (flags & C_MORE) != 0 { more = 1; }
+    }
+    return glyph;
+}
+
+// The advance of one glyph straight from hmtx, 26.6
+fn tt_hmtx(face: i64, glyph: i64, ppem: i64) -> i64 {
+    var ng: i64 = tt_fget(face, TF_NGLYPHS);
+    if glyph < 0 || glyph >= ng { return 0; }
+    var nhm: i64 = tt_fget(face, TF_NHM);
+    if nhm < 1 { return 0; }
+    var idx: i64 = glyph;
+    if idx >= nhm { idx = nhm - 1; }
+    var adv: i64 = tt_u16(tt_fget(face, TF_HMTX) + idx * 4);
+    var upem: i64 = tt_fget(face, TF_UPEM);
+    if upem < 1 { return 0; }
+    return (adv * ppem * 64) / upem;
+}
+
+// The kerning of a pair from the format-0 subtable, 26.6 (0 when the font
+// has no kerning for the pair, or none this module reads)
+pub fn tt_kern(face: i64, g1: i64, g2: i64, ppem: i64) -> i64 {
+    if ppem < 1 || ppem > 4096 { return 0; }
+    var fmt: i64 = tt_fget(face, TF_KFMT);
+    if fmt == 0 { return 0; }
+    var ng: i64 = tt_fget(face, TF_NGLYPHS);
+    if g1 < 0 || g2 < 0 || g1 >= ng || g2 >= ng { return 0; }
+    var pairs: i64 = tt_fget(face, TF_KPAIRS);
+    var n: i64 = tt_fget(face, TF_KNPAIRS);
+    var i: i64 = 0;
+    while i < n {
+        var rec: i64 = pairs + i * 6;
+        if tt_u16(rec) == g1 && tt_u16(rec + 2) == g2 {
+            var v: i64 = tt_s16(rec + 4);
+            var upem: i64 = tt_fget(face, TF_UPEM);
+            if upem < 1 { return 0; }
+            if v < 0 { return -((-v * ppem * 64 + upem / 2) / upem); }
+            return (v * ppem * 64 + upem / 2) / upem;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ─── Loading a glyph's points ─────────────────────────────────────────────
+
+// The glyph's byte range from loca: TS_GSTART/TS_GEND, or -1 (a bad glyph
+// id, an entry out of the table's bounds, or the entries out of order)
+fn tt_span(face: i64, glyph: i64) -> i64 {
+    var ng: i64 = tt_fget(face, TF_NGLYPHS);
+    if glyph < 0 || glyph >= ng { return -1; }
+    var loca: i64 = tt_fget(face, TF_LOCA);
+    var v1: i64 = 0;
+    var v2: i64 = 0;
+    if tt_fget(face, TF_ILOC) == 0 {
+        v1 = tt_u16(loca + glyph * 2) * 2;
+        v2 = tt_u16(loca + glyph * 2 + 2) * 2;
+    } else {
+        v1 = tt_u32(loca + glyph * 4);
+        v2 = tt_u32(loca + glyph * 4 + 4);
+    }
+    var glen: i64 = tt_fget(face, TF_GLYFLEN);
+    if v2 < v1 { return -1; }
+    if v2 > glen { return -1; }
+    if v1 > glen { return -1; }
+    tt_fset(face, TS_GSTART, tt_fget(face, TF_GLYF) + v1);
+    tt_fset(face, TS_GEND, tt_fget(face, TF_GLYF) + v2);
+    return 0;
+}
+
+// Loads a glyph's points, transformed and scaled, onto the work arrays.
+// (a,b,c,d) is a 2×2 transform in F2Dot14 numerators, (dx,dy) the offset
+// in font units × 16384. 0 when it worked, -1 when the glyph is broken or
+// too big for the work block.
+fn tt_load_glyph(face: i64, work: i64, gid: i64, depth: i64, a: i64, b: i64, c: i64, d: i64, dx: i64, dy: i64) -> i64 {
+    var ng: i64 = tt_fget(face, TF_NGLYPHS);
+    if gid < 0 || gid >= ng { return -1; }
+    if tt_span(face, gid) != 0 { return -1; }
+    var p: i64 = tt_fget(face, TS_GSTART);
+    var gend: i64 = tt_fget(face, TS_GEND);
+    if p == gend { return 0; }                         // an empty glyph
+    if gend < (p + 10) { return -1; }
+    var ncont: i64 = tt_s16(p);
+    if ncont >= 0 {
+        return tt_load_simple(face, work, a, b, c, d, dx, dy);
+    }
+    return tt_load_comp(face, work, depth, a, b, c, d, dx, dy);
+}
+
+// A simple glyph: contour ends, instructions (skipped), flags with
+// repeats, x and y deltas, then the transform onto the work arrays
+fn tt_load_simple(face: i64, work: i64, a: i64, b: i64, c: i64, d: i64, dx: i64, dy: i64) -> i64 {
+    var p: i64 = tt_fget(face, TS_GSTART);
+    var gend: i64 = tt_fget(face, TS_GEND);
+    var ncont: i64 = tt_s16(p);
+    var np: i64 = tt_fget(face, TS_NP);
+    var ne: i64 = tt_fget(face, TS_NE);
+    var ptsmax: i64 = tt_fget(face, TS_PTS);
+    var endmax: i64 = tt_fget(face, TS_ENDS);
+    if ncont > (endmax - ne) { return -1; }
+    if (p + 8 + ncont * 2) >= gend { return -1; }
+    var px: i64 = work + TW_PX;
+    var py: i64 = work + ptsmax * 8;
+    var fl: i64 = work + ptsmax * 16;
+    var en: i64 = work + ptsmax * 24;
+    // the contour ends: strictly growing, and the point count with them
+    var i: i64 = 0;
+    var prev: i64 = -1;
+    while i < ncont {
+        var e: i64 = tt_u16(p + 10 + i * 2);
+        if e <= prev { return -1; }
+        p_mem_write64(en + (ne + i) * 8, np + e);
+        prev = e;
+        i = i + 1;
+    }
+    var npts: i64 = prev + 1;
+    if (np + npts) > ptsmax { return -1; }
+    // instructions: their length is read, the bytes skipped, never run
+    var ip: i64 = p + 10 + ncont * 2;
+    var ilen: i64 = tt_u16(ip);
+    ip = ip + 2 + ilen;
+    if ip > gend { return -1; }
+    // flags, with the repeat form
+    var k: i64 = 0;
+    while k < npts {
+        if ip >= gend { return -1; }
+        var f: i64 = p_mem_read8(ip);
+        ip = ip + 1;
+        p_mem_write64(fl + (np + k) * 8, f);
+        k = k + 1;
+        if (f & G_REPEAT) != 0 {
+            if ip >= gend { return -1; }
+            var rep: i64 = p_mem_read8(ip);
+            ip = ip + 1;
+            var r: i64 = 0;
+            while r < rep {
+                if k >= npts { return -1; }
+                p_mem_write64(fl + (np + k) * 8, f);
+                k = k + 1;
+                r = r + 1;
+            }
+        }
+    }
+    // x deltas, accumulated in place. (A short vector is one unsigned byte,
+    // 0 to 255, and its sign is the SAME flag's: negative when the flag is
+    // clear. Until December 17, 2026 a short vector was read as a signed byte
+    // and not negated: every glyph of a real font came out wrong — a font
+    // written with two-byte deltas only, as the test font is, never met it)
+    var x: i64 = 0;
+    k = 0;
+    while k < npts {
+        var f2: i64 = p_mem_read64(fl + (np + k) * 8);
+        var dd: i64 = 0;
+        if (f2 & G_XSHORT) != 0 {
+            if ip >= gend { return -1; }
+            dd = p_mem_read8(ip);
+            ip = ip + 1;
+            if (f2 & G_XSAME) == 0 {
+                dd = 0 - dd;
+            }
+        } else {
+            if (f2 & G_XSAME) == 0 {
+                if (ip + 2) > gend { return -1; }
+                dd = tt_s16(ip);
+                ip = ip + 2;
+            }
+        }
+        x = x + dd;
+        p_mem_write64(px + (np + k) * 8, x);
+        k = k + 1;
+    }
+    // y deltas
+    var y: i64 = 0;
+    k = 0;
+    while k < npts {
+        var f3: i64 = p_mem_read64(fl + (np + k) * 8);
+        var de: i64 = 0;
+        if (f3 & G_YSHORT) != 0 {
+            if ip >= gend { return -1; }
+            de = p_mem_read8(ip);
+            ip = ip + 1;
+            if (f3 & G_YSAME) == 0 {
+                de = 0 - de;
+            }
+        } else {
+            if (f3 & G_YSAME) == 0 {
+                if (ip + 2) > gend { return -1; }
+                de = tt_s16(ip);
+                ip = ip + 2;
+            }
+        }
+        y = y + de;
+        p_mem_write64(py + (np + k) * 8, y);
+        k = k + 1;
+    }
+    tt_xform(face, work, np, np + npts, a, b, c, d, dx, dy);
+    tt_fset(face, TS_NP, np + npts);
+    tt_fset(face, TS_NE, ne + ncont);
+    return 0;
+}
+
+// A composite: components, each with its own transform composed onto the
+// running one, offsets included, until the nesting bound or the point
+// bound stops it
+fn tt_load_comp(face: i64, work: i64, depth: i64, a: i64, b: i64, c: i64, d: i64, dx: i64, dy: i64) -> i64 {
+    if depth >= C_DEPTH { return -1; }
+    var p: i64 = tt_fget(face, TS_GSTART);
+    var gend: i64 = tt_fget(face, TS_GEND);
+    var ip: i64 = p + 10;
+    var more: i64 = 1;
+    var cnt: i64 = 0;
+    var lastflags: i64 = 0;
+    while more == 1 {
+        cnt = cnt + 1;
+        if cnt > C_MAXCOMP { return -1; }
+        if ip > (gend - 4) { return -1; }
+        var flags: i64 = tt_u16(ip);
+        var idx: i64 = tt_u16(ip + 2);
+        if idx >= tt_fget(face, TF_NGLYPHS) { return -1; }
+        ip = ip + 4;
+        // the offsets: words or bytes, in font units
+        var ox: i64 = 0;
+        var oy: i64 = 0;
+        if (flags & C_WORDS) != 0 {
+            if ip > (gend - 4) { return -1; }
+            ox = tt_s16(ip) * 16384;
+            oy = tt_s16(ip + 2) * 16384;
+            ip = ip + 4;
+        } else {
+            if ip > (gend - 2) { return -1; }
+            var e1: i64 = p_mem_read8(ip);
+            var e2: i64 = p_mem_read8(ip + 1);
+            if e1 > 127 { e1 = e1 - 256; }
+            if e2 > 127 { e2 = e2 - 256; }
+            ox = e1 * 16384;
+            oy = e2 * 16384;
+            ip = ip + 2;
+        }
+        // the component's own transform (F2Dot14 numerators)
+        var ca: i64 = 16384;
+        var cb: i64 = 0;
+        var cc: i64 = 0;
+        var cd: i64 = 16384;
+        if (flags & C_SCALE) != 0 {
+            if ip > (gend - 2) { return -1; }
+            ca = tt_s16(ip);
+            cd = ca;
+            ip = ip + 2;
+        } else {
+            if (flags & C_XYSCALE) != 0 {
+                if ip > (gend - 4) { return -1; }
+                ca = tt_s16(ip);
+                cd = tt_s16(ip + 2);
+                ip = ip + 4;
+            } else {
+                if (flags & C_2X2) != 0 {
+                    if ip > (gend - 8) { return -1; }
+                    ca = tt_s16(ip);
+                    cb = tt_s16(ip + 2);
+                    cc = tt_s16(ip + 4);
+                    cd = tt_s16(ip + 6);
+                    ip = ip + 8;
+                }
+            }
+        }
+        // SCALED_COMPONENT_OFFSET (and not UNSCALED): the offset goes
+        // through the component's transform as well
+        if (flags & C_SCALEDOFF) != 0 {
+            if (flags & C_UNSCALEDOFF) == 0 {
+                var sx: i64 = (ca * ox + cb * oy) / 16384;
+                var sy: i64 = (cc * ox + cd * oy) / 16384;
+                ox = sx;
+                oy = sy;
+            }
+        }
+        // compose: the child's transform, then the running one
+        var na: i64 = (a * ca + b * cc) / 16384;
+        var nb: i64 = (a * cb + b * cd) / 16384;
+        var nc: i64 = (c * ca + d * cc) / 16384;
+        var nd: i64 = (c * cb + d * cd) / 16384;
+        var nox: i64 = (a * ox + b * oy) / 16384 + dx;
+        var noy: i64 = (c * ox + d * oy) / 16384 + dy;
+        if depth == 0 && (flags & C_METRICS) != 0 {
+            tt_fset(face, TS_METG, idx);
+        }
+        if tt_load_glyph(face, work, idx, depth + 1, na, nb, nc, nd, nox, noy) != 0 {
+            return -1;
+        }
+        lastflags = flags;
+        more = 0;
+        if (flags & C_MORE) != 0 { more = 1; }
+    }
+    // instructions after the components: skipped, never run
+    if (lastflags & C_INSTR) != 0 {
+        if ip > (gend - 2) { return -1; }
+        var ilen: i64 = tt_u16(ip);
+        ip = ip + 2 + ilen;
+        if ip > gend { return -1; }
+    }
+    return 0;
+}
+
+// Transforms the points [from,to) of the work arrays in place: font units
+// to 16.16 raster pixels (y down), by (a,b,c,d,dx,dy) and the face's ppem
+fn tt_xform(face: i64, work: i64, from: i64, to: i64, a: i64, b: i64, c: i64, d: i64, dx: i64, dy: i64) -> void {
+    var px: i64 = work + TW_PX;
+    var py: i64 = work + tt_fget(face, TS_PTS) * 8;
+    var mul: i64 = tt_fget(face, TS_PPEM) * 4;
+    var upem: i64 = tt_fget(face, TF_UPEM);
+    if upem < 1 { return; }
+    var k: i64 = from;
+    while k < to {
+        var x: i64 = p_mem_read64(px + k * 8);
+        var y: i64 = p_mem_read64(py + k * 8);
+        var tx: i64 = a * x + b * y + dx;
+        var ty: i64 = c * x + d * y + dy;
+        p_mem_write64(px + k * 8, tt_fd(tx * mul, upem));
+        p_mem_write64(py + k * 8, tt_fd(-ty * mul, upem));
+        k = k + 1;
+    }
+    return;
+}
+
+// The scaled points' bounds, into TS_MINX/MAXX/MINY/MAXY
+fn tt_bbox(face: i64, work: i64, np: i64) -> void {
+    var px: i64 = work + TW_PX;
+    var py: i64 = work + tt_fget(face, TS_PTS) * 8;
+    var mnx: i64 = p_mem_read64(px);
+    var mxx: i64 = mnx;
+    var k: i64 = 1;
+    while k < np {
+        var v: i64 = p_mem_read64(px + k * 8);
+        if v < mnx { mnx = v; }
+        if v > mxx { mxx = v; }
+        k = k + 1;
+    }
+    var mny: i64 = p_mem_read64(py);
+    var mxy: i64 = mny;
+    k = 1;
+    while k < np {
+        var v2: i64 = p_mem_read64(py + k * 8);
+        if v2 < mny { mny = v2; }
+        if v2 > mxy { mxy = v2; }
+        k = k + 1;
+    }
+    tt_fset(face, TS_MINX, mnx);
+    tt_fset(face, TS_MAXX, mxx);
+    tt_fset(face, TS_MINY, mny);
+    tt_fset(face, TS_MAXY, mxy);
+    return;
+}
+
+// ─── tt_render ────────────────────────────────────────────────────────────
+
+// The whole work of one render needs
+//   24·pts_max + 8·ends_max + 8·(w+2)·h  bytes
+// (pts_max and ends_max are the face's bounds; w and h the mask's size,
+// known only once the glyph is loaded). The mask itself is written to
+// `out` only when out_cap holds the 32-byte header and all of it.
+pub fn tt_render(face: i64, glyph: i64, ppem: i64, work: i64, work_len: i64, out: i64, out_cap: i64) -> i64 {
+    if ppem < 6 || ppem > 96 { return -2; }
+    if tt_fget(face, TF_LEN) == 0 { return -1; }       // tt_open never wrote the face
+    tt_fset(face, TS_WORK, work);
+    tt_fset(face, TS_NP, 0);
+    tt_fset(face, TS_NE, 0);
+    tt_fset(face, TS_METG, -1);
+    tt_fset(face, TS_PTS, tt_fget(face, TF_PTS));
+    tt_fset(face, TS_ENDS, tt_fget(face, TF_ENDS));
+    tt_fset(face, TS_PPEM, ppem);
+    var r: i64 = tt_span(face, glyph);
+    if r != 0 { return -1; }
+    var gstart: i64 = tt_fget(face, TS_GSTART);
+    var gend: i64 = tt_fget(face, TS_GEND);
+    if gstart == gend {
+        return tt_empty(face, out, out_cap);
+    }
+    var ncont: i64 = tt_s16(gstart);
+    if ncont >= 0 {
+        r = tt_load_simple(face, work, 16384, 0, 0, 16384, 0, 0);
+    } else {
+        r = tt_load_comp(face, work, 0, 16384, 0, 0, 16384, 0, 0);
+    }
+    if r != 0 { return -1; }
+    var np: i64 = tt_fget(face, TS_NP);
+    if np == 0 { return tt_empty(face, out, out_cap); }
+    tt_bbox(face, work, np);
+    var left: i64 = tt_fd(tt_fget(face, TS_MINX), 65536);
+    var w: i64 = tt_cd(tt_fget(face, TS_MAXX), 65536) - left;
+    var top: i64 = -tt_fd(tt_fget(face, TS_MINY), 65536);
+    var h: i64 = tt_cd(tt_fget(face, TS_MAXY), 65536) + top;
+    tt_fset(face, TS_LEFT16, left * 65536);
+    tt_fset(face, TS_TOP16, top * 65536);
+    if w <= 0 || h <= 0 { return tt_empty(face, out, out_cap); }
+    if w > 4096 || h > 4096 { return -1; }
+    var cb: i64 = tt_fget(face, TF_PTS) * TW_PTS + tt_fget(face, TF_ENDS) * 8;
+    var need: i64 = cb + (w + 2) * h * 8;
+    if work_len < need { return -3; }
+    // the header goes out as soon as there is room for it, so a caller can
+    // learn (w, h, left, top) without the rasterization; the mask itself
+    // only when the whole of it fits
+    if out_cap >= 32 {
+        p_mem_write64(out, w);
+        p_mem_write64(out + 8, h);
+        p_mem_write64(out + 16, left);
+        p_mem_write64(out + 24, top);
+    }
+    if out_cap < (32 + w * h) { return w * h; }
+    tt_zero(work, cb, (w + 2) * h);
+    var ne: i64 = tt_fget(face, TS_NE);
+    var en: i64 = work + tt_fget(face, TF_PTS) * TW_PTS;
+    var i: i64 = 0;
+    var cs: i64 = 0;
+    while i < ne {
+        var ce: i64 = p_mem_read64(en + i * 8);
+        tt_contour(face, work, cs, ce, cb, w, h);
+        cs = ce + 1;
+        i = i + 1;
+    }
+    tt_sweep(work, cb, w, h, out + 32);
+    return w * h;
+}
+
+// An empty mask (no contours, or no area): the header at zeros
+fn tt_empty(face: i64, out: i64, out_cap: i64) -> i64 {
+    if out_cap < 32 { return 0; }
+    p_mem_write64(out, 0);
+    p_mem_write64(out + 8, 0);
+    p_mem_write64(out + 16, 0);
+    p_mem_write64(out + 24, 0);
+    return 0;
+}
+
+fn tt_zero(work: i64, at: i64, n: i64) -> void {
+    var k: i64 = 0;
+    while k < n {
+        p_mem_write64(work + at + k * 8, 0);
+        k = k + 1;
+    }
+    return;
+}
+
+// ─── The outline: contours to chords ─────────────────────────────────────
+
+// A point of the work arrays, moved into the mask's coordinates (the
+// outline is raster-relative before this; the mask's top left corner is
+// (left, -top) of it)
+fn tt_ptx(face: i64, base: i64, k: i64) -> i64 {
+    return p_mem_read64(base + k * 8) - tt_fget(face, TS_LEFT16);
+}
+
+fn tt_pty(face: i64, base: i64, k: i64) -> i64 {
+    return p_mem_read64(base + k * 8) + tt_fget(face, TS_TOP16);
+}
+
+// One contour, points [cs,ce] (both in): lines between on-curve points,
+// quadratic pieces elsewhere, with the implied on-curve midpoints
+fn tt_contour(face: i64, work: i64, cs: i64, ce: i64, cb: i64, w: i64, h: i64) -> void {
+    var cnt: i64 = ce - cs + 1;
+    if cnt < 2 { return; }
+    var px: i64 = work + TW_PX;
+    var py: i64 = work + tt_fget(face, TS_PTS) * 8;
+    var fl: i64 = work + tt_fget(face, TS_PTS) * 16;
+    // the first on-curve point, or -1 when there is none
+    var first: i64 = -1;
+    var k: i64 = 0;
+    while k < cnt {
+        var f: i64 = p_mem_read64(fl + (cs + k) * 8);
+        if (f & G_ON) != 0 {
+            first = k;
+            k = cnt;
+        }
+        k = k + 1;
+    }
+    if first < 0 {
+        // every point off-curve: the anchors are the implied midpoints
+        var ax: i64 = (tt_ptx(face, px, ce) + tt_ptx(face, px, cs)) / 2;
+        var ay: i64 = (tt_pty(face, py, ce) + tt_pty(face, py, cs)) / 2;
+        var cx: i64 = ax;
+        var cy: i64 = ay;
+        var i: i64 = cs;
+        while i < ce {
+            var nx: i64 = (tt_ptx(face, px, i) + tt_ptx(face, px, i + 1)) / 2;
+            var ny: i64 = (tt_pty(face, py, i) + tt_pty(face, py, i + 1)) / 2;
+            tt_quad(work, cb, w, h, cx, cy, tt_ptx(face, px, i), tt_pty(face, py, i), nx, ny);
+            cx = nx;
+            cy = ny;
+            i = i + 1;
+        }
+        tt_quad(work, cb, w, h, cx, cy, tt_ptx(face, px, ce), tt_pty(face, py, ce), ax, ay);
+        return;
+    }
+    // the walk starts at the on-curve point and comes round to it
+    var curx: i64 = tt_ptx(face, px, cs + first);
+    var cury: i64 = tt_pty(face, py, cs + first);
+    var m: i64 = 1;
+    while m <= cnt {
+        var j: i64 = (first + m) - (first + m) / cnt * cnt;
+        var jx: i64 = tt_ptx(face, px, cs + j);
+        var jy: i64 = tt_pty(face, py, cs + j);
+        var fj: i64 = p_mem_read64(fl + (cs + j) * 8);
+        if (fj & G_ON) != 0 {
+            tt_line(work, cb, w, h, curx, cury, jx, jy);
+            curx = jx;
+            cury = jy;
+            m = m + 1;
+        } else {
+            var nj: i64 = (first + m + 1) - (first + m + 1) / cnt * cnt;
+            var nx2: i64 = tt_ptx(face, px, cs + nj);
+            var ny2: i64 = tt_pty(face, py, cs + nj);
+            var fnj: i64 = p_mem_read64(fl + (cs + nj) * 8);
+            if (fnj & G_ON) != 0 {
+                tt_quad(work, cb, w, h, curx, cury, jx, jy, nx2, ny2);
+                curx = nx2;
+                cury = ny2;
+                m = m + 2;
+            } else {
+                var mx: i64 = (jx + nx2) / 2;
+                var my: i64 = (jy + ny2) / 2;
+                tt_quad(work, cb, w, h, curx, cury, jx, jy, mx, my);
+                curx = mx;
+                cury = my;
+                m = m + 1;
+            }
+        }
+    }
+    return;
+}
+
+// A straight piece, 16.16 coordinates
+fn tt_line(work: i64, cb: i64, w: i64, h: i64, x0: i64, y0: i64, x1: i64, y1: i64) -> void {
+    tt_rline(work, cb, w, h, x0 >> 8, y0 >> 8, x1 >> 8, y1 >> 8);
+    return;
+}
+
+// A quadratic piece (p0, c, p2), 16.16, flattened to chords: the piece
+// count from the control polygon's length, at most 12, so that one chord
+// is at most about a quarter pixel long
+fn tt_quad(work: i64, cb: i64, w: i64, h: i64, x0: i64, y0: i64, cx: i64, cy: i64, x2: i64, y2: i64) -> void {
+    var dx1: i64 = cx - x0;
+    var dy1: i64 = cy - y0;
+    var dx2: i64 = x2 - cx;
+    var dy2: i64 = y2 - cy;
+    if dx1 < 0 { dx1 = -dx1; }
+    if dy1 < 0 { dy1 = -dy1; }
+    if dx2 < 0 { dx2 = -dx2; }
+    if dy2 < 0 { dy2 = -dy2; }
+    var est: i64 = ((dx1 + dy1 + dx2 + dy2) >> 8) / 2;
+    var n: i64 = est / 48 + 1;
+    if n > 12 { n = 12; }
+    var n2: i64 = n * n;
+    var lastx: i64 = x0;
+    var lasty: i64 = y0;
+    var i: i64 = 1;
+    while i <= n {
+        var a: i64 = n - i;
+        var qx: i64 = (a * a * x0 + 2 * i * a * cx + i * i * x2) / n2;
+        var qy: i64 = (a * a * y0 + 2 * i * a * cy + i * i * y2) / n2;
+        tt_rline(work, cb, w, h, lastx >> 8, lasty >> 8, qx >> 8, qy >> 8);
+        lastx = qx;
+        lasty = qy;
+        i = i + 1;
+    }
+    return;
+}
+
+// ─── The scanline fill ────────────────────────────────────────────────────
+// One edge through the bands and columns of the mask: every piece adds its
+// doubled trapezoid area and its signed vertical span to its cell's word.
+
+fn tt_rline(work: i64, cb: i64, w: i64, h: i64, x0: i64, y0: i64, x1: i64, y1: i64) -> void {
+    if y0 == y1 { return; }
+    var sign: i64 = 1;
+    var xa: i64 = x0;
+    var xb: i64 = x1;
+    var ya: i64 = y0;
+    var yb: i64 = y1;
+    if y1 < y0 {
+        sign = -1;
+        xa = x1;
+        xb = x0;
+        ya = y1;
+        yb = y0;
+    }
+    var k0: i64 = ya >> 8;
+    if k0 < 0 { k0 = 0; }
+    var k1: i64 = (yb - 1) >> 8;
+    if k1 > (h - 1) { k1 = h - 1; }
+    var k: i64 = k0;
+    while k <= k1 {
+        var yt: i64 = k * 256;
+        if yt < ya { yt = ya; }
+        var yb2: i64 = k * 256 + 256;
+        if yb2 > yb { yb2 = yb; }
+        var dyb: i64 = yb2 - yt;
+        var xt: i64 = xa + (xb - xa) * (yt - ya) / (yb - ya);
+        var xb2: i64 = xa + (xb - xa) * (yb2 - ya) / (yb - ya);
+        // The piece is taken as vertical when it does not cross a whole
+        // unit of x in this band — whether the edge is vertical or only
+        // nearly so. (Until December 17, 2026 the test was on the whole
+        // edge: a slanted edge that stood still within a band was walked
+        // from its left end to the same point, and nothing was written: the
+        // row lost that edge's winding, and the legs of a pi were joined.)
+        if xb2 == xt {
+            // vertical: one cell
+            var colv: i64 = xt >> 8;
+            if colv < -1 { colv = -1; }
+            if colv > w { colv = w; }
+            var fxv: i64 = xt - colv * 256;
+            tt_cell(work, cb, w, k, colv, dyb * sign, (fxv + fxv) * dyb * sign);
+        } else {
+            // walk the columns the segment touches, from the left end; the
+            // segment may run left-to-right or right-to-left across the
+            // band: each column piece's y-span comes from the line through
+            // (xt, yt), (xb2, yb2), and the pieces tile the band exactly
+            // (the last one takes what is left of dyb)
+            var lo: i64 = xt;
+            if xb2 < lo { lo = xb2; }
+            var hi: i64 = xt;
+            if xb2 > hi { hi = xb2; }
+            var at: i64 = lo;
+            var used: i64 = 0;
+            var guard: i64 = 0;
+            var bx: i64 = xb2 - xt;
+            while at < hi {
+                guard = guard + 1;
+                if guard > (w + 4) { at = hi; } else {
+                    var col: i64 = at >> 8;
+                    if col < -1 { col = -1; }
+                    if col > w { col = w; }
+                    var colend: i64 = (col + 1) * 256;
+                    var xe: i64 = hi;
+                    if colend < hi { xe = colend; }
+                    // y across the band: the band's own x-span scales it
+                    var ypa: i64 = yt + (at - xt) * dyb / bx;
+                    var ypb: i64 = yt + (xe - xt) * dyb / bx;
+                    var dys: i64 = ypb - ypa;
+                    if dys < 0 { dys = -dys; }
+                    used = used + dys;
+                    if xe == hi { dys = dyb - used + dys; }
+                    var fx1: i64 = at - col * 256;
+                    var fx2: i64 = xe - col * 256;
+                    tt_cell(work, cb, w, k, col, dys * sign, (fx1 + fx2) * dys * sign);
+                    at = xe;
+                }
+            }
+        }
+        k = k + 1;
+    }
+    return;
+}
+
+// Adds one piece to the cell (row, col): `dcov` the signed vertical span,
+// `darea` its doubled trapezoid area (already signed by the direction).
+// The two are kept in one word, the span above, the area below, and are
+// taken out and put back as two signed numbers: added to the word as it
+// is, a negative area borrowed from the span (a cell's winding came out one
+// unit short for every upward edge in it, and the row carried the shortfall
+// on to the right of the glyph: a faint haze, seen against FreeType on
+// December 17, 2026)
+fn tt_cell(work: i64, cb: i64, w: i64, row: i64, col: i64, dcov: i64, darea: i64) -> void {
+    var idx: i64 = cb + (row * (w + 2) + col + 1) * 8;
+    var v: i64 = p_mem_read64(work + idx);
+    var cov: i64 = v >> 32;
+    var area: i64 = v & 4294967295;
+    if area >= 2147483648 { area = area - 4294967296; }
+    cov = cov + dcov;
+    area = area + darea;
+    p_mem_write64(work + idx, (cov << 32) + (area & 4294967295));
+    return;
+}
+
+// The sweep: one row after another, the winding carried from the left,
+// each cell's coverage |winding_at_right·512 − area| >> 9, into the mask
+fn tt_sweep(work: i64, cb: i64, w: i64, h: i64, mask: i64) -> void {
+    var stride: i64 = w + 2;
+    var r: i64 = 0;
+    while r < h {
+        var rowbase: i64 = work + cb + r * stride * 8;
+        var wind: i64 = p_mem_read64(rowbase) >> 32;
+        var c: i64 = 0;
+        while c < w {
+            var v: i64 = p_mem_read64(rowbase + (c + 1) * 8);
+            var cov: i64 = v >> 32;
+            var area: i64 = v & 4294967295;
+            if area >= 2147483648 { area = area - 4294967296; }
+            wind = wind + cov;
+            var t: i64 = wind * 512 - area;
+            if t < 0 { t = -t; }
+            var cv: i64 = t >> 9;
+            if cv > 255 { cv = 255; }
+            p_mem_write8(mask + r * w + c, cv);
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    return;
+}

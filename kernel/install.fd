@@ -1,0 +1,561 @@
+// kernel/install.fd — Fides OS put on a disk of the machine
+//
+//   install                 what it would do, and what it needs
+//   install <disk> YES      the disk is made one Fides OS starts from
+//
+// The disk named is erased: a GPT goes on it (parted.fd), with an EFI
+// system partition of 64 MB in slot 1 and the rest of the disk as one data
+// partition in slot 2. Both are made FAT32 volumes (mkfs.fd). The files of
+// the volume the system was started from (the stick) are copied onto the
+// first: the loader EFI/BOOT/BOOTX64.EFI (its folders made), the kernel
+// One of the files of Secure Boot (FIDES.CER, FIDES.PK, ENROLL.EFI) are
+// copied when the stick has them, and the two a stick works on its own
+// with since December 22, 2026 (ROOTS.PEM, the certificates trusted for
+// https; FONT.TTF, the font pages are shown in). STARTUP.TXT and
+// README.TXT are not copied: an installed system starts straight into the
+// shell. Every file copied is read back from the disk and compared with
+// its source, byte for byte; a difference is said, and the install is
+// called unfinished.
+//
+// One volume is mounted at a time: as `copy` to another disk does, the
+// mount changes between the stick and the EFI system partition for every
+// piece, and back to read the source. The stick's mount is saved before
+// the first thing is written, and put back at the end, whatever the end
+// was. The disk the system itself runs from is refused.
+//
+// Each step is said on the console before it is done, and is checked
+// before the next is begun; Esc ends the copy of the file that is going,
+// and the install. The last lines say how the machine is started from the
+// disk, what Secure Boot asks to be done first, and that the stick may be
+// taken out.
+
+module install;
+
+use layout;
+use console;
+use block;
+use fs;
+use vfs;
+use vm;
+use mkfs;
+use parted;
+
+// The install's own state, shared by the few functions below
+var st_disk: i64 = -1;           // the disk being installed onto
+var st_esp_start: i64 = 0;       // where its EFI system partition starts
+var st_esp_blocks: i64 = 0;      // and how many sectors it has
+var st_data_blocks: i64 = 0;     // the data partition's sectors
+var st_src_disk: i64 = -1;       // the volume the system was started from
+var st_src_start: i64 = 0;
+var st_src_blocks: i64 = 0;
+var st_src_rw: i64 = 0;
+var st_stage1: i64 = 0;          // 256 KB: a piece of the file, from the source
+var st_stage2: i64 = 0;          // 256 KB: the same piece, from the copy
+
+const ST_STAGE_PAGES: i64 = 64;  // two stages of 256 KB, pages of the pool
+const ST_STAGE_SIZE: i64 = 262144;
+
+// ─── The line's words ─────────────────────────────────────────────────────
+
+fn in_wstart(at: i64, lim: i64) -> i64 {
+    while at < lim && p_mem_read8(INPUT_BUF_ADDR + at) == 32 { at = at + 1; }
+    return at;
+}
+
+fn in_wlen(at: i64, lim: i64) -> i64 {
+    var e: i64 = at;
+    while e < lim && p_mem_read8(INPUT_BUF_ADDR + e) != 32 { e = e + 1; }
+    return e - at;
+}
+
+// A decimal number where the word is: -1 when it is not one
+fn in_num(at: i64, len: i64) -> i64 {
+    if len <= 0 || len > 9 { return -1; }
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        var c: i64 = p_mem_read8(INPUT_BUF_ADDR + at + i);
+        if c < 48 || c > 57 { return -1; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+// Whether the word at `at` (`len` bytes) is the word at `lit`
+fn in_eq(at: i64, len: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len {
+        if p_mem_read8(lit + i) == 0 { return 0; }
+        if p_mem_read8(INPUT_BUF_ADDR + at + i) != p_mem_read8(lit + i) { return 0; }
+        i = i + 1;
+    }
+    if p_mem_read8(lit + i) != 0 { return 0; }
+    return 1;
+}
+
+// Whether Esc was pressed since the last look (as mkfs.fd reads the ring;
+// the other keys are left where they are)
+fn in_esc() -> i64 {
+    var tail: i64 = p_mem_read8(LM_SCANCODE_TAIL);
+    var head: i64 = p_mem_read8(LM_SCANCODE_HEAD);
+    while tail != head {
+        var next: i64 = tail + 1;
+        if next >= 16 { next = 0; }
+        if p_mem_read64(LM_SCANCODE_RING + tail * 8) == 0x01 {
+            p_mem_write8(LM_SCANCODE_TAIL, next);
+            return 1;
+        }
+        tail = next;
+    }
+    return 0;
+}
+
+// ─── The two mounts of a copy ─────────────────────────────────────────────
+
+// The volume the system was started from, mounted again (the copy's
+// source): 0, or -1
+fn in_mount_src() -> i64 {
+    blk_mount(st_src_disk, st_src_start, st_src_blocks, st_src_rw);
+    return disk_fs_init();
+}
+
+// The EFI system partition, mounted writable and started as FAT32: 0, or -1
+fn in_mount_esp() -> i64 {
+    blk_mount(st_disk, st_esp_start, st_esp_blocks, 1);
+    if disk_fs_init() != 0 { return -1; }
+    if p_mem_read8(FAT_INITIALIZED) != 1 { return -1; }
+    if fat32_writable() != 1 { return -1; }
+    return 0;
+}
+
+// The loader's folders made on the EFI system partition (found ones are
+// left as they are, so an install taken up again goes on): 0, or -1
+fn in_make_folders() -> i64 {
+    if fs_lookup("EFI" as i64, 3) == FS_NONE {
+        if fat32_mkdir("EFI" as i64, 3) != 0 { return -1; }
+    }
+    if fs_lookup("EFI/BOOT" as i64, 8) == FS_NONE {
+        if fat32_mkdir("EFI/BOOT" as i64, 8) != 0 { return -1; }
+    }
+    return 0;
+}
+
+// ─── The copy of one file, and its reading back ───────────────────────────
+
+// One file copied from the stick to the EFI system partition, a piece at a
+// time, the mount changing between them: 0, or -1 (said). The name is the
+// source's and the copy's; every one is of the short form (8.3), so the
+// copy has the name as it is.
+fn in_copy_one(name: i64, len: i64) -> i64 {
+    if in_mount_src() != 0 {
+        con_puts("install: the stick's volume could not be started again\n");
+        return -1;
+    }
+    var kind: i64 = fs_lookup(name, len);
+    if kind != FS_DISK {
+        con_puts("install: not found on the stick: ");
+        con_putn(name, len);
+        con_putc(10);
+        return -1;
+    }
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    var size: i64 = p_mem_read64(LM_FS_SIZE);
+    if in_mount_esp() != 0 {
+        con_puts("install: the EFI system partition could not be started as a FAT32 volume\n");
+        return -1;
+    }
+    // A file of the name there already (an install taken up again): gone,
+    // for the writer makes none over one
+    if fs_lookup(name, len) != FS_NONE {
+        if fat32_delete_file(name, len) != 0 {
+            con_puts("install: the file of the name on the disk could not be replaced: ");
+            con_putn(name, len);
+            con_putc(10);
+            return -1;
+        }
+    }
+    var at: i64 = 0;
+    var r: i64 = 0;
+    fat_writer_begin();
+    while at < size && r == 0 {
+        var want: i64 = size - at;
+        if want > ST_STAGE_SIZE { want = ST_STAGE_SIZE; }
+        var got: i64 = 0;
+        if in_mount_src() != 0 {
+            con_puts("install: the stick's volume could not be started again\n");
+            r = -1;
+        }
+        if r == 0 {
+            got = fs_read_at(kind, ref, size, at, st_stage1, want);
+            if got <= 0 {
+                con_puts("install: the source could not be read at byte ");
+                print_dec(at);
+                con_putc(10);
+                r = -1;
+            }
+        }
+        if r == 0 {
+            if in_mount_esp() != 0 {
+                con_puts("install: the EFI system partition could not be started again\n");
+                r = -1;
+            } else {
+                if fat_writer_write(st_stage1, got) != 0 {
+                    con_puts("install: the copy could not be written (no more room, or a write failed)\n");
+                    r = -1;
+                }
+            }
+        }
+        if r == 0 {
+            at = at + got;
+            if in_esc() == 1 {
+                con_putc(10);
+                con_puts("install: ended by Esc\n");
+                r = -1;
+            }
+        }
+    }
+    if r == 0 {
+        if fat_writer_end(name, len) != 0 {
+            con_puts("install: the copy's entry could not be written: ");
+            con_putn(name, len);
+            con_putc(10);
+            r = -1;
+        }
+    }
+    if r != 0 {
+        // What was taken for the file is given back, under its own mount
+        if in_mount_esp() == 0 { fat_writer_abort(); }
+        in_mount_src();
+        return -1;
+    }
+    con_puts("install: ");
+    con_putn(name, len);
+    con_puts(" copied, ");
+    print_dec(size);
+    con_puts(" bytes\n");
+    return 0;
+}
+
+// One of the files a signed stick has, copied when it is there: 0 (copied,
+// or rightly left out), or -1
+fn in_copy_optional(name: i64, len: i64) -> i64 {
+    if in_mount_src() != 0 {
+        con_puts("install: the stick's volume could not be started again\n");
+        return -1;
+    }
+    if fs_lookup(name, len) == FS_NONE {
+        con_puts("install: ");
+        con_putn(name, len);
+        con_puts(" is not on the stick (a signed one has it): left out\n");
+        return 0;
+    }
+    return in_copy_one(name, len);
+}
+
+// One of the two files a stick works on its own with (a stick made by
+// scripts/mkusb.sh has them), copied when it is there: 0, or -1
+fn in_copy_asset(name: i64, len: i64) -> i64 {
+    if in_mount_src() != 0 {
+        con_puts("install: the stick's volume could not be started again\n");
+        return -1;
+    }
+    if fs_lookup(name, len) == FS_NONE {
+        con_puts("install: ");
+        con_putn(name, len);
+        con_puts(" is not on the stick: left out\n");
+        return 0;
+    }
+    return in_copy_one(name, len);
+}
+
+// The copy of one file read back from the EFI system partition and
+// compared with its source, a piece at a time: 0, or -1 (a difference, or
+// a read that failed: said)
+fn in_verify_one(name: i64, len: i64) -> i64 {
+    if in_mount_src() != 0 {
+        con_puts("install: the stick's volume could not be started again\n");
+        return -1;
+    }
+    var kind: i64 = fs_lookup(name, len);
+    if kind != FS_DISK {
+        con_puts("install: the source is gone from the stick: ");
+        con_putn(name, len);
+        con_putc(10);
+        return -1;
+    }
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    var size: i64 = p_mem_read64(LM_FS_SIZE);
+    if in_mount_esp() != 0 {
+        con_puts("install: the EFI system partition could not be started again\n");
+        return -1;
+    }
+    var kind2: i64 = fs_lookup(name, len);
+    if kind2 != FS_DISK {
+        con_puts("install: the copy is not on the disk: ");
+        con_putn(name, len);
+        con_putc(10);
+        return -1;
+    }
+    var ref2: i64 = p_mem_read64(LM_FS_REF);
+    var size2: i64 = p_mem_read64(LM_FS_SIZE);
+    if size2 != size {
+        con_puts("install: THE COPY DIFFERS in its length: ");
+        con_putn(name, len);
+        con_puts(", the copy ");
+        print_dec(size2);
+        con_puts(" bytes, the source ");
+        print_dec(size);
+        con_putc(10);
+        return -1;
+    }
+    var at: i64 = 0;
+    while at < size {
+        var want: i64 = size - at;
+        if want > ST_STAGE_SIZE { want = ST_STAGE_SIZE; }
+        if in_mount_src() != 0 {
+            con_puts("install: the stick's volume could not be started again\n");
+            return -1;
+        }
+        var g1: i64 = fs_read_at(kind, ref, size, at, st_stage1, want);
+        if g1 <= 0 {
+            con_puts("install: the source could not be read at byte ");
+            print_dec(at);
+            con_putc(10);
+            return -1;
+        }
+        if in_mount_esp() != 0 {
+            con_puts("install: the EFI system partition could not be started again\n");
+            return -1;
+        }
+        var g2: i64 = fs_read_at(kind2, ref2, size, at, st_stage2, want);
+        if g2 != g1 {
+            con_puts("install: the copy could not be read back at byte ");
+            print_dec(at);
+            con_puts(": ");
+            con_putn(name, len);
+            con_putc(10);
+            return -1;
+        }
+        var i: i64 = 0;
+        while i < g1 {
+            if p_mem_read8(st_stage1 + i) != p_mem_read8(st_stage2 + i) {
+                con_puts("install: THE COPY DIFFERS from the source at byte ");
+                print_dec(at + i);
+                con_puts(": ");
+                con_putn(name, len);
+                con_putc(10);
+                return -1;
+            }
+            i = i + 1;
+        }
+        at = at + g1;
+    }
+    con_puts("install: ");
+    con_putn(name, len);
+    con_puts(" read back, the same in every byte\n");
+    return 0;
+}
+
+// One of the files a signed stick has, read back when it was copied: 0, or -1
+fn in_verify_optional(name: i64, len: i64) -> i64 {
+    if in_mount_src() != 0 {
+        con_puts("install: the stick's volume could not be started again\n");
+        return -1;
+    }
+    if fs_lookup(name, len) == FS_NONE { return 0; }
+    return in_verify_one(name, len);
+}
+
+// ─── The end, and the ways it can go wrong ────────────────────────────────
+
+// The pages of the two stages given back
+fn in_free_stages() -> void {
+    if st_stage1 != 0 {
+        var i: i64 = 0;
+        while i < ST_STAGE_PAGES {
+            vm_free_page(st_stage1 + i * 4096);
+            i = i + 1;
+        }
+        st_stage1 = 0;
+    }
+    if st_stage2 != 0 {
+        var i: i64 = 0;
+        while i < ST_STAGE_PAGES {
+            vm_free_page(st_stage2 + i * 4096);
+            i = i + 1;
+        }
+        st_stage2 = 0;
+    }
+}
+
+// A step failed: the stick's mount put back, the state said. The disk
+// holds what was written up to here, and the same line begins anew.
+fn in_unfinished() -> void {
+    in_free_stages();
+    if st_src_disk >= 0 { in_mount_src(); }
+    con_puts("install: unfinished. What was written up to here is on the disk; run the same line again to begin anew (everything on it is erased again).\n");
+    con_flush();
+}
+
+// ─── The command ──────────────────────────────────────────────────────────
+
+pub fn cmd_install(input_len: i64) -> void {
+    con_putc(10);
+    var s1: i64 = in_wstart(8, input_len); var l1: i64 = in_wlen(s1, input_len);
+    var s2: i64 = in_wstart(s1 + l1, input_len); var l2: i64 = in_wlen(s2, input_len);
+    if l1 == 0 {
+        con_puts("install puts Fides OS on one of the machine's disks, so that the machine starts from it instead of the stick.\n");
+        con_puts("usage: install <disk> YES\n");
+        con_puts("A GPT goes on the disk: an EFI system partition of 64 MB, and the rest of the disk one data partition. Both are made FAT32 volumes. The loader (EFI/BOOT/BOOTX64.EFI), the kernel (kernel.bin) and, when the stick has them, the files of Secure Boot (FIDES.CER, FIDES.PK, ENROLL.EFI), the certificates trusted for https (ROOTS.PEM) and the font of the pages (FONT.TTF) are copied from the volume the system was started from, each read back and compared. Everything on the disk is erased; the disk the system itself runs from is refused.\n");
+        return;
+    }
+    var disk: i64 = in_num(s1, l1);
+    if disk < 0 || disk >= blk_count() || blk_kind(disk) == 0 {
+        con_puts("usage: install <disk> YES (`disks` lists them)\n");
+        return;
+    }
+    if l2 == 0 || in_eq(s2, l2, "YES" as i64) == 0 {
+        con_puts("install: everything on disk ");
+        print_dec(disk);
+        con_puts(" (");
+        con_putz(blk_name(disk));
+        con_puts(", ");
+        mk_bytes(blk_blocks(disk) * 512);
+        con_puts(") will be erased: type the line again with YES at its end\n");
+        return;
+    }
+    if blk_writable(disk) != 1 {
+        con_puts("install: that disk cannot be written\n");
+        return;
+    }
+    if disk == blk_mounted() {
+        con_puts("install: that is the disk the system runs from: run the system from the stick and install onto another disk\n");
+        return;
+    }
+    // Where the partitions go: the EFI system partition of 64 MB from the
+    // first megabyte (as parted's mkpart lays one out), the data partition
+    // to the GPT's last usable sector
+    var blocks: i64 = blk_blocks(disk);
+    var esp_start: i64 = 2048;
+    var esp_end: i64 = esp_start + 131072 - 1;
+    var data_start: i64 = esp_end + 1;
+    var data_end: i64 = blocks - 34;
+    var data_secs: i64 = data_end - data_start + 1;
+    if data_secs < 68000 {
+        // What a FAT32 at least needs: 65525 clusters, and a FAT for them
+        con_puts("install: the disk is too small: past the EFI system partition there is not room for a FAT32 volume (a disk of about 100 MB or more)\n");
+        return;
+    }
+    // The stick's mount saved first: every copy goes from it and back
+    st_disk = disk;
+    st_esp_start = esp_start;
+    st_esp_blocks = esp_end - esp_start + 1;
+    st_data_blocks = data_secs;
+    st_src_disk = blk_mounted();
+    st_src_start = blk_mount_start_block();
+    st_src_blocks = blk_mount_blocks();
+    st_src_rw = blk_mount_writable();
+    if st_src_disk < 0 {
+        con_puts("install: no volume is mounted to copy the system from (the stick the system was started from)\n");
+        return;
+    }
+    st_stage1 = vm_alloc_pages(ST_STAGE_PAGES);
+    st_stage2 = vm_alloc_pages(ST_STAGE_PAGES);
+    if st_stage1 == 0 || st_stage2 == 0 {
+        in_free_stages();
+        con_puts("install: not enough memory free for the pieces of a copy\n");
+        return;
+    }
+
+    con_puts("install: the disk is disk ");
+    print_dec(disk);
+    con_puts(" (");
+    con_putz(blk_name(disk));
+    con_puts(", ");
+    mk_bytes(blocks * 512);
+    con_puts("); everything on it will be erased\n");
+    con_flush();
+
+    con_puts("install: 1. A GPT on the disk\n");
+    con_flush();
+    if parted_mklabel_gpt(disk) != 0 {
+        con_puts("install: the GPT could not be written\n");
+        in_unfinished();
+        return;
+    }
+    con_puts("install: 2. The partitions are in: an EFI system partition of 64 MB (slot 1), the rest of the disk one data partition (slot 2)\n");
+    con_flush();
+    if parted_mkpart_gpt(disk, 1, esp_start, esp_end, 1) != 0 {
+        con_puts("install: the EFI system partition could not be made\n");
+        in_unfinished();
+        return;
+    }
+    if parted_mkpart_gpt(disk, 2, data_start, data_end, 2) != 0 {
+        con_puts("install: the data partition could not be made\n");
+        in_unfinished();
+        return;
+    }
+
+    con_puts("install: 3. The EFI system partition made a FAT32 volume\n");
+    con_flush();
+    if mkfs_format(disk, 1, 0, "" as i64, 0) != 0 {
+        con_puts("install: the EFI system partition could not be made a FAT32 volume\n");
+        in_unfinished();
+        return;
+    }
+
+    con_puts("install: 4. The files copied from ");
+    con_putz(blk_name(st_src_disk));
+    con_puts(", the volume the system was started from\n");
+    con_flush();
+    if in_mount_esp() != 0 {
+        con_puts("install: the EFI system partition could not be started as a FAT32 volume\n");
+        in_unfinished();
+        return;
+    }
+    if in_make_folders() != 0 {
+        con_puts("install: the loader's folders could not be made on the disk\n");
+        in_unfinished();
+        return;
+    }
+    if in_copy_one("EFI/BOOT/BOOTX64.EFI" as i64, 20) != 0 { in_unfinished(); return; }
+    if in_copy_one("KERNEL.BIN" as i64, 10) != 0 { in_unfinished(); return; }
+    if in_copy_optional("EFI/BOOT/FIDES.CER" as i64, 18) != 0 { in_unfinished(); return; }
+    if in_copy_optional("EFI/BOOT/FIDES.PK" as i64, 17) != 0 { in_unfinished(); return; }
+    if in_copy_optional("EFI/BOOT/ENROLL.EFI" as i64, 19) != 0 { in_unfinished(); return; }
+    if in_copy_asset("ROOTS.PEM" as i64, 9) != 0 { in_unfinished(); return; }
+    if in_copy_asset("FONT.TTF" as i64, 8) != 0 { in_unfinished(); return; }
+
+    con_puts("install: 5. Every file read back from the disk and compared with its source\n");
+    con_flush();
+    if in_verify_one("EFI/BOOT/BOOTX64.EFI" as i64, 20) != 0 { in_unfinished(); return; }
+    if in_verify_one("KERNEL.BIN" as i64, 10) != 0 { in_unfinished(); return; }
+    if in_verify_optional("EFI/BOOT/FIDES.CER" as i64, 18) != 0 { in_unfinished(); return; }
+    if in_verify_optional("EFI/BOOT/FIDES.PK" as i64, 17) != 0 { in_unfinished(); return; }
+    if in_verify_optional("EFI/BOOT/ENROLL.EFI" as i64, 19) != 0 { in_unfinished(); return; }
+    if in_verify_optional("ROOTS.PEM" as i64, 9) != 0 { in_unfinished(); return; }
+    if in_verify_optional("FONT.TTF" as i64, 8) != 0 { in_unfinished(); return; }
+
+    con_puts("install: 6. The data partition made a FAT32 volume\n");
+    con_flush();
+    if mkfs_format(disk, 2, 0, "" as i64, 0) != 0 {
+        con_puts("install: the data partition could not be made a FAT32 volume\n");
+        in_unfinished();
+        return;
+    }
+
+    in_mount_src();
+    con_puts("install: done. Fides OS is on disk ");
+    print_dec(disk);
+    con_puts(": the loader and the kernel on the EFI system partition (slot 1), checked against the stick; an empty FAT32 volume for files on the data partition (slot 2, ");
+    print_dec(st_data_blocks / 2048);
+    con_puts(" MB, `mount ");
+    print_dec(disk);
+    con_puts(" 2 rw` mounts it).\n");
+    con_puts("To start the machine from the disk: the firmware's one-time boot menu (as the machine starts, often F12, F9 or Esc), and the disk chosen in it; from then on the machine starts from the disk.\n");
+    con_puts("With Secure Boot kept on, the key of Fides OS goes in first: start from the stick once and press E at the loader's menu (a signed stick carries FIDES.CER, FIDES.PK and ENROLL.EFI for that; where the stick had them, they are on the disk too).\n");
+    con_puts("The stick may be taken out: what is on the disk starts without it.\n");
+    con_flush();
+    in_free_stages();
+}

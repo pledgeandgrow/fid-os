@@ -41,6 +41,8 @@ if [ "$BUILD" = 1 ]; then
   fi
   [ -n "$FID" ] || { echo "error: no fid (set FID)"; exit 2; }
   mkdir -p "$WORK"
+  # (scripts/fid-env.sh: what the compiler is told for the kernel)
+  . scripts/fid-env.sh
   "$FID" emit kernel/shell.fd --boot --load 0x1000000 -o "$WORK/kernel.bin" > "$WORK/shell.build.log" 2>&1 \
     || { grep -v '^\[' "$WORK/shell.build.log" | head -20; exit 1; }
   # The image fits where it goes (scripts/kernel-size.sh)

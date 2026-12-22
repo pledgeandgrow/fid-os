@@ -5,25 +5,43 @@
 
 ## Status
 
-State on November 28, 2026. The five phases exist as tables and functions
-with self-test commands (`caps`, `capfs`, `capcon`, `capnet`, `capkbd`,
-`capfb`, `caprtc`, `cappci`, `msg`, `msgfs`, `msgcon`, `msgproc`,
-`vmproc`, `domains`, `domtest`, `drivers`, `drvtest`, `drvtest2`). None of
-them changes how the kernel runs.
+State on December 18, 2026.
+
+**What is real today**
+
+- Hardware grants, checked when the kernel is built: 151 modules hold one
+  (`use x with { Port, PhysMem, Irq, Paging }` in `kernel/shell.fd`), and the
+  compiler refuses a module a call it was not given.
+- Programs are outside the kernel: ring 3, an address space of each, a gate
+  with grants (`kernel/user.fd`).
+- Most kernel faults end the thread or the command, not the machine.
+
+**What is only the name**
+
+- The commands, file systems, network stack and drivers run in ring 0, in one
+  address space, by direct calls: a fault in any of them is a kernel fault.
+- 150 of the 151 modules with a grant take memory by a raw address. The
+  interfaces between modules hand out addresses, so the grant confines
+  nothing.
+- The five phases exist as tables and functions with self-test commands
+  (`caps`, `capfs`, `capcon`, `capnet`, `capkbd`, `capfb`, `caprtc`,
+  `cappci`, `msg`, `msgfs`, `msgcon`, `msgproc`, `vmproc`, `domains`,
+  `domtest`, `drivers`, `drvtest`, `drvtest2`). None of them changes how the
+  kernel runs.
 
 | Phase | What exists | What is missing |
 |-------|-------------|-----------------|
-| 1. Capabilities | `capability.fd`: a global table of 128 entries, create, check, grant, revoke; gated wrappers for the console, disk, network, keyboard, framebuffer, RTC and PCI | The checks run only in the `cap*` tests. Every real path calls the subsystem directly, a handle is a plain integer, and the table is ordinary memory |
+| 1. Capabilities | `capability.fd`: a global table of 128 entries, create, check, grant, revoke; gated wrappers for the console, disk, network, keyboard, framebuffer, RTC and PCI; the compiler's check of the grants in `shell.fd` | The checks of the table run only in the `cap*` tests. Every real path calls the subsystem directly, a handle is a plain integer, and the table is ordinary memory |
 | 2. Messages | `msg.fd`: 8 endpoints of 15 messages, send and receive | No waiter: both are non-blocking, and the "servers" are functions the test calls in the same thread |
-| 3. Address spaces | `vm.fd`: per-process PML4s with private page tables for their own mappings, a switch into one | Only `vmproc` uses them; no process runs in one |
+| 3. Address spaces | `vm.fd`, `user.fd`: page tables of each process, switched at each change of thread; programs run in ring 3 in them | Only the programs: no kernel module runs outside the kernel's own tables |
 | 4. Domains | `domain.fd`: 16 rows with a parent, a capability mask and a memory range | Nothing owns a scheduler, a heap or endpoints; the rows are written and read back |
-| 5. Drivers | `driver.fd`: 8 rows with a domain, an endpoint and a state | No execution context; `driver_send` queues into the driver's own ring |
+| 5. Drivers | `driver.fd`: 8 rows with a domain, an endpoint and a state | No execution context; `driver_send` queues into the driver's own ring. (A driver as a program in ring 3, with only its device in reach and a manager that starts it again when it dies, exists in a harness copy of another session's work and is not in this tree.) |
 
-The first real step is on the language side: giving the bare-metal
-intrinsics hardware capabilities in the compiler, granted per module
-(`compiler-patch/`), so that a module cannot touch a device the root did
-not grant it. That is the "no ambient authority" principle, checked at
-compile time; the tables above would then have something to enforce.
+The first real step was on the language side: the bare-metal intrinsics take
+hardware capabilities in the compiler, granted per module (`compiler-patch/`),
+so that a module cannot touch a device the root did not grant it. That is
+the "no ambient authority" principle, checked at compile time. The tables
+above would then have something to enforce.
 
 ## What is a Fractal Kernel?
 
@@ -31,7 +49,7 @@ A fractal kernel has **self-similarity at every level of scale**. The same
 architectural patterns, interfaces, and security model apply whether you're
 looking at the whole OS, a single subsystem, or a single process.
 
-Like a mathematical fractal: zoom in or out, the structure looks the same.
+Like a mathematical fractal: zoom in or zoom out, the structure looks the same.
 
 ## The Five Principles
 
@@ -111,19 +129,72 @@ Every level manages its own resources:
 The kernel bootstraps the root capability domain. Everything else is spawned
 from it, with explicit capabilities passed down.
 
+## Four Tests of the Word
+
+The word is a fact only when these can be shown, each one in the suite. Until
+then it is the name of a direction.
+
+1. **The same code in another place.** A component (a file system, a disk
+   driver) runs unchanged inside the kernel's binary and outside it in ring 3,
+   with only the module that carries its calls swapped, and its callers do
+   not change.
+2. **A group is a component.** The network stack, or a whole desktop, wrapped
+   up, has the same kind of interface from outside as one driver, and can be
+   nested inside another group.
+3. **Nothing global.** A component reaches only what it was handed: memory,
+   devices, the ones it may talk to. A picture of the whole system and a
+   picture of one leaf are drawn with the same lines.
+4. **One rule for failure at every level.** A driver, a file system or a
+   subsystem that dies is restarted or routed around by its parent, the same
+   way each time.
+
+A fractal kernel always has a bottom: the hardware is flat (memory, interrupt
+lines, ports), and something must hold the root. The real meaning is a root
+small enough to read in a day, with everything else the same shape. This is in
+the microkernel family; what is its own is that nothing changes with the
+level.
+
+## The Rule for New Code (December 18, 2026)
+
+A new module reads or writes no memory by a raw address when the module that
+owns that memory can give it an interface. It takes `PhysMem` for what it
+must touch itself (its own device's registers, the pages it manages) and for
+nothing else. A new module talks to the others by their functions, never by
+an address one of them handed out.
+
+## The Number to Watch
+
+**150** modules take memory by a raw address today (152 on December 17; 151
+modules hold a grant in all). The count is the compiler's: with a raw access
+put back into a module that holds no grant, the build stops with
+`Capability error: 'p_mem_read32()' requires 'PhysMem' capability (not granted to module ...)`.
+
+- December 18: `dma` asks `pci.fd` for the kernel's table of PCI devices
+  (`pci_dev_vendor`, `pci_dev_packed`) instead of reading it at its address;
+  `wait` asks `isr.fd` for the uptime (`timer_ticks32`) instead of reading the
+  counter at its. Two modules fewer.
+
+The count falls by giving a module an interface, never by taking a grant
+away: every one of the 150 calls for memory today, so each one is a change to
+how the module is given what it uses. A module freed of the grant is one that
+could be moved out of the kernel's address space without a line of its memory
+access changing. The grant is a rule kept when the kernel is built, not a wall
+while it runs: in ring 0 every module still shares one address space, and a
+module without the grant still calls functions that touch memory.
+
 ## Current Architecture vs. Fractal Ideal
 
 | Principle | Current State | Gap |
 |-----------|--------------|-----|
 | Self-similarity | Flat modules with `use` imports — one level, no nesting | No recursive structure — can't host a kernel inside a process |
-| Capability-based | 80+ hardcoded addresses — any module reads/writes any memory | No capability system — everything is ambient authority |
+| Capability-based | The grants are checked when the kernel is built; 150 modules still take memory by a raw address, and the interfaces hand out addresses | No capability confines anything while the kernel runs |
 | Uniform messaging | Direct function calls (`con_putc`, `e1000_send_frame`) | No message-passing protocol — modules are statically linked |
-| Recursive composability | `fork()` shares the same address space | No process can be a kernel for its children |
-| No global state | Every address is hardcoded in architecture.md | The entire memory layout is global state |
+| Recursive composability | A program has page tables of its own and `fork()` copies them | No process can be a kernel for its children |
+| No global state | Every address is a constant in `layout.fd` | The entire memory layout is global state |
 
 ## What the Current Architecture Actually Is
 
-A **modular monolithic kernel** — modular in source (27 modules),
+A **modular monolithic kernel** — modular in source (176 modules),
 monolithic in runtime (one address space, one binary, direct calls).
 
 This is a legitimate design (Linux is this), but it's not fractal. The
@@ -132,52 +203,51 @@ modularity is a source-code organization, not a runtime architecture.
 ## Path to Fractal (Incremental)
 
 This is a fundamental redesign, not a refactor. But it can be done
-incrementally:
+incrementally. The order below is the one of December 18, 2026; the phases
+are those of the table above.
 
-### Phase 1: Capability System (foundation)
-- Define a capability type: `(resource_id, permissions)`
-- Replace hardcoded addresses with capability lookups
-- Start with the most exposed subsystems: network (E1000 MMIO), disk (ATA ports)
-- A capability table per process, passed at fork time
+1. **Interfaces instead of addresses.** The modules that own memory stop
+   handing out its address and give a function instead, module by module,
+   starting with those that touch the least: the number above goes down, each
+   step with the whole regression run.
+2. **One subsystem by messages.** A message protocol (sender, receiver,
+   operation, payload) and one subsystem — the file system — asked by it from
+   the shell's commands. The pattern proven there, then the others.
+3. **Drivers outside the kernel.** Each driver a program in ring 3 with only
+   its device in reach, started again when it dies, its device unable to write
+   where it was not told (an IOMMU). The work is under way in another
+   session's harness; it comes into this tree with its two whole runs.
+4. **A process that is a kernel to its children.** The same six calls at every
+   level; a process that gives its children a subset of what it holds.
 
-### Phase 2: Message Passing (one subsystem as proof)
-- Define a message protocol: `(sender_cap, receiver_cap, op, payload)`
-- Convert ONE subsystem to message-passing (e.g., the filesystem)
-- The shell sends a message to the FS capability instead of calling `vfs_open()` directly
-- Prove the pattern works, then expand to other subsystems
+### What was called the phases (November 28)
 
-### Phase 3: Per-Process Page Tables (isolation)
-- Each process gets its own PML4 (not shared identity-mapped)
-- `fork()` copies page tables (or creates new ones)
-- The kernel maps itself into every process's address space (or uses separate ranges)
-- Needs a page-fault handler (the kernel has none)
-
-### Phase 4: Recursive Processes (the fractal moment)
-- A process can call `fork()` to create children
-- Children get a subset of the parent's capabilities
-- Children can call `fork()` to create grandchildren
-- The syscall interface is the same at every level
-- This is where it becomes fractal — the pattern repeats
-
-### Phase 5: Driver Isolation (fully fractal)
-- Drivers run in their own capability domains (not kernel space)
-- Drivers communicate via message passing
-- A crashed driver doesn't take down the kernel
-- This is the microkernel end-state, but reached incrementally
+- Phase 1: Capability System (foundation)
+- Phase 2: Message Passing (one subsystem as proof)
+- Phase 3: Per-Process Page Tables (isolation) — done for programs: each runs
+  in page tables of its own in ring 3, a fault in one ends it and not the kernel
+- Phase 4: Recursive Processes (the fractal moment) — `fork`, `exec` and
+  `wait` exist for programs; a process is not yet a kernel to its children
+- Phase 5: Driver Isolation (fully fractal) — in a harness copy, not here
 
 ## Blockers
 
-1. **No user mode** — the compiler's boot code gives ring 3 no system-call
-   gate, no kernel mapping and no stack page, so no program can run
-   isolated and return
-2. **No page-fault handler** — demand paging and copy-on-write need one
-3. **No capability checks on hardware in the language** — Fid has
-   capabilities on imports, but its bare-metal intrinsics need none today;
-   the hardware-capability patch (`compiler-patch/`) is the first step
+Of November 28, all three are gone: user mode exists (the gate, SMEP, SMAP),
+a page fault is handled, and the compiler checks the hardware grants.
+
+What blocks now:
+
+1. **Interfaces hand out raw addresses.** Until they give functions instead,
+   the grant confines nothing (the number above).
+2. **No message between two modules on a real path.** `msg.fd` is an exercise.
+3. **No driver outside the kernel in this tree.**
+4. **DMA is not confined.** A driver that can program its device can make it
+   write anywhere until an IOMMU does the confining; the emulator has one of
+   each kind (`intel-iommu`, `amd-iommu`) to build against.
 
 ## Non-Goals
 
-- **Not a microkernel** (initially) — microkernels put everything in user
+- **Not a microkernel** (to begin with) — microkernels put everything in user
   space. Fractal kernels can start monolithic and decompose incrementally.
 - **Not a unikernel** — unikernels compile everything into one binary with
   no protection. Fractal kernels have isolation at every level.
@@ -190,3 +260,5 @@ incrementally:
 - **Fuchsia/Zircon** — capability-based, message-passing kernel
 - **Barrelfish** — multikernel (per-core kernels, message passing)
 - **HelenOS** — capability-based, microkernel, hierarchical
+- **Genode** — the nearest neighbour: a recursive tree of components where
+  each is given only what its parent hands it, and a subsystem is a parent

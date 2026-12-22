@@ -32,7 +32,7 @@ of this, on the Lenovo 83JG and not only in the emulator:
 
 | Needed | Today |
 |---|---|
-| Boots from USB, and installs | USB boot runs in QEMU under OVMF: unsigned with Secure Boot off, or signed (`EFISIGN`, loader + `kernel.bin` verified, key enrollment from the loader's menu `E` in Setup Mode). Never tried on a real PC (a PC whose setup cannot clear its Secure Boot keys needs Secure Boot switched off). There is no installer. |
+| Boots from USB, and installs | USB boot runs in QEMU under OVMF: unsigned with Secure Boot off, or signed (`EFISIGN`, loader + `kernel.bin` verified, key enrollment from the loader's menu `E` in Setup Mode). Never tried on a real PC (a PC whose setup cannot clear its Secure Boot keys needs Secure Boot switched off). The installer is the shell's `install` command (December 18, 2026): with the system running from the stick, `install <disk> YES` erases the disk named, puts a GPT on it with an EFI system partition of 64 MB and a data partition, makes both FAT32, copies the loader and the kernel over and reads every copy back. Run in QEMU under OVMF in two boots (the install onto a blank disk, then the machine started from that disk alone, a file written on the data volume); not tried on a real disk. |
 | The laptop's hardware works | Keyboard, NVMe, USB and the sound controller run in QEMU, and S3 sleep; the display is the firmware's own mode (1920 by 1200 tried on December 7, 2026). The touchpad's driver (`i2chid.fd`) has never run (no emulator has a touchpad), Wi-Fi is a probe, the Realtek Ethernet is written and untested, and there is no driver for the graphics chip. None of it on the laptop. |
 | Reaches the network safely | E1000, DHCP, DNS, TCP, IPv6 and TLS 1.3 run in QEMU (a page over `https` on December 7, 2026); the RTL8168 is not verified. The firewall and the kill-switch are real since December 1 and ran in QEMU on December 6. The clock is set from a time server or the site's Date line before a connection over TLS when it cannot be right, and a clock that says nothing fails a certificate's dates (December 7, 2026; run in QEMU). |
 | Reads and writes the files people have | FAT32, exFAT and ext4 are written and read back, in QEMU, by tools written from their specifications; NTFS is read-only. No volume that a camera, a phone or Windows wrote has been tried. |
@@ -89,19 +89,23 @@ global state.
 entry module's `use` lines and checked by the compiler
 (`use serial with { Port };` in `shell.fd`). A module cannot use a port
 instruction, physical memory, paging or an interrupt instruction it was not
-granted. In `shell.fd` today 124 modules hold a grant: 123 may touch physical
-memory, 17 may use ports, 2 may change paging, 4 may control interrupts; none
-holds one it never calls (`scripts/capability-audit.py` says of each). On
-December 1, 62 grants that were never called were taken back.
+granted. In `shell.fd` today (December 18, 2026) 151 modules hold a grant:
+150 may touch physical memory, 18 may use ports, 2 may change paging, 6 may
+control interrupts; none holds one it never calls
+(`scripts/capability-audit.py` says of each). On December 1, 62 grants that
+were never called were taken back; on December 18, `dma` and `wait` gave the
+memory grant back, asking `pci.fd` and `isr.fd` for what they read at
+addresses before.
 
 **Where it falls short:**
-1. **Memory is open to almost everything.** 123 modules of 124 may read and
+1. **Memory is open to almost everything.** 150 modules of 151 may read and
    write any physical address, because the kernel's own interfaces hand out
    raw addresses: the typed line at `INPUT_BUF_ADDR`, a file's reference at
    `LM_FS_REF`, and 32 KB at `LM_GAME_SCRATCH` that every tool uses as its
    scratch. The memory map in `layout.fd` is one global table. Of the five
    principles, "no global state" is the furthest from the code.
-   `docs/threat-model.md` has the numbers.
+   `docs/threat-model.md` has the numbers, and `docs/fractal-vision.md` keeps
+   the number to watch and the rule for new code.
 2. **The tables enforce nothing.** `capability.fd`, `msg.fd`, `domain.fd` and
    `driver.fd` are exercises with self-test commands, as the vision document
    says: every real path calls the subsystem directly.
@@ -130,7 +134,7 @@ A recommendation, not a decision:
    to do: all of it on the machine, and a tool that reclaims what a power
    cut leaves on a volume.
 3. Boot on the real laptop: Secure Boot, NVMe, touchpad, Wi-Fi, sleep.
-4. An installer, a Live image, and packages with public-key signatures.
+4. The installer on a real machine (the `install` command of December 18, 2026 does the work in QEMU: the install onto a blank disk through OVMF, then the machine started from that disk), a Live image, and packages with public-key signatures.
 5. Run writing on exFAT and on ext4 in QEMU; write NTFS.
 6. Reproducible builds; an address in `SECURITY.md`; a review from outside;
    and the network stack fuzzed as the system-call gate was.

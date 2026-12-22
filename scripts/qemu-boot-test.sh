@@ -216,6 +216,7 @@ for k in "${KERNELS[@]}"; do
   case "$badsrc" in *" $src "*) echo "FAIL $k: build of kernel/$src.fd failed"; fail=$((fail + 1)); continue ;; esac
   if [ "$BUILD" = 1 ] && case "$built" in *" $src "*) false ;; *) true ;; esac; then
     rm -f "$bin"
+    . scripts/fid-env.sh
     if ! "$FID" emit "kernel/$src.fd" --boot --load "$LOAD" -o "$bin" > "build/$src.build.log" 2>&1 || [ ! -s "$bin" ]; then
       echo "FAIL $k: build"; grep -v '^\[' "build/$src.build.log" | head -20 | sed 's/^/    /'
       badsrc="$badsrc$src "; fail=$((fail + 1)); continue

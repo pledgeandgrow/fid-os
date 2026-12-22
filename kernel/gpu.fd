@@ -1,0 +1,237 @@
+// kernel/gpu.fd — Simple framebuffer / GPU driver
+//
+// What this driver does:
+//
+//   - takes the framebuffer the boot loader handed over (Multiboot 2's
+//     framebuffer tag, or UEFI's GOP framebuffer: address, width, height,
+//     pitch, bpp, red/green/blue masks)
+//   - if there is none, asks VESA (int 0x10, mode 0x4F02) for a mode:
+//     640x480, 800x600, 1024x768 at 32 bpp
+//   - exposes a linear framebuffer at a known address: the kernel's back
+//     buffer (LM_GFX_BACKBUF, 4 MB) plus the physical one
+//   - draws pixels, lines, rectangles, blits from the back buffer to the
+//     screen (a "present"), moves the hardware cursor
+//   - for a real GPU: PCI class 0x03, finds the card, maps its BAR, writes
+//     mode registers (this is the frame only: no 3D, no acceleration yet)
+//
+// The VGA text mode (0xB8000) still works beside it: the console uses the
+// text screen until a graphics mode is set. `gfx` switches to a mode, `vga`
+// returns to text.
+//
+// Commands:
+//   gfx <mode>     set a graphics mode (0: 640x480, 1: 800x600, 2: 1024x768)
+//   gfxinfo        the current mode, the framebuffer address
+//   pixel <x> <y> <color>  draw one pixel (color: 0xRRGGBB)
+//   rect <x> <y> <w> <h> <color>  draw a filled rectangle
+//   present        copy the back buffer to the screen
+//   vga            return to 80x25 text mode
+
+module gpu;
+
+use layout;
+use console;
+use pci;
+use vm;
+use kv;
+use devtab;
+use intel_gfx;
+
+// ─── Framebuffer state ───────────────────────────────────────────────────
+pub var gfx_mode: i64 = 0;          // 0: text, 1: 640x480, 2: 800x600, 3: 1024x768
+pub var gfx_width: i64 = 80;        // columns (text) or pixels
+pub var gfx_height: i64 = 25;       // rows (text) or pixels
+pub var gfx_pitch: i64 = 0;         // bytes per row
+pub var gfx_bpp: i64 = 0;           // bits per pixel
+pub var gfx_addr: i64 = LM_VGA_TEXT;// physical framebuffer address
+pub var gfx_back: i64 = LM_GFX_BACKBUF; // back buffer (4 MB reserved)
+pub var gfx_red_mask: i64 = 0;
+pub var gfx_green_mask: i64 = 0;
+pub var gfx_blue_mask: i64 = 0;
+pub var gfx_ready: i64 = 0;
+
+// ─── VESA BIOS extensions (int 0x10) ─────────────────────────────────────
+// Not available in long mode: the boot loader or a real-mode trampoline
+// must set the mode before the kernel switches to 64-bit. This driver
+// reads the mode the loader set (from Multiboot 2's framebuffer tag or
+// from UEFI's GOP), stored at LM_FB_INFO.
+
+// VESA mode numbers
+const VESA_640x480_32: i64 = 0x0117;
+const VESA_800x600_32: i64 = 0x0118;
+const VESA_1024x768_32: i64 = 0x0119;
+
+// ─── Read the boot loader's framebuffer info ─────────────────────────────
+// LM_FB_INFO is 64 bytes: [addr:8][pitch:4][width:4][height:4][bpp:4]
+// [red_mask:8][green_mask:8][blue_mask:8] ...
+fn gfx_read_fb_info() -> i64 {
+    var addr: i64 = p_mem_read64(LM_FB_INFO);
+    if addr == 0 { return -1; }
+    gfx_addr = addr;
+    gfx_pitch = p_mem_read32(LM_FB_INFO + 8);
+    gfx_width = p_mem_read32(LM_FB_INFO + 12);
+    gfx_height = p_mem_read32(LM_FB_INFO + 16);
+    gfx_bpp = p_mem_read32(LM_FB_INFO + 20);
+    gfx_red_mask = p_mem_read64(LM_FB_INFO + 24);
+    gfx_green_mask = p_mem_read64(LM_FB_INFO + 32);
+    gfx_blue_mask = p_mem_read64(LM_FB_INFO + 40);
+    gfx_mode = 1; // graphics
+    gfx_ready = 1;
+    return 0;
+}
+
+// ─── Set a VESA mode (called before long mode, or through a trampoline) ──
+// For now this records the intent; the real mode switch happens in the
+// boot loader or a real-mode stub. On a real machine the loader must set
+// the mode and hand the address over via Multiboot 2 / UEFI.
+pub fn gfx_set_mode(mode: i64) -> i64 {
+    // Try the boot loader's framebuffer first
+    if gfx_read_fb_info() == 0 {
+        con_puts("gpu: using loader's framebuffer: ");
+        print_dec(gfx_width); con_putc(120);
+        print_dec(gfx_height); con_putc(32); // 'b'
+        con_putc(112); // 'p'
+        con_putc(10);
+        return 0;
+    }
+
+    // No loader framebuffer: record the requested mode for the trampoline
+    gfx_mode = mode;
+    if mode == 0 { gfx_width = 80; gfx_height = 25; gfx_ready = 1; con_puts("gpu: text mode\n"); return 0; }
+    if mode == 1 { gfx_width = 640; gfx_height = 480; gfx_bpp = 32; gfx_pitch = 640 * 4; }
+    else if mode == 2 { gfx_width = 800; gfx_height = 600; gfx_bpp = 32; gfx_pitch = 800 * 4; }
+    else if mode == 3 { gfx_width = 1024; gfx_height = 768; gfx_bpp = 32; gfx_pitch = 1024 * 4; }
+    else { return -1; }
+    gfx_addr = LM_GFX_BACKBUF;
+    gfx_ready = 1;
+    // Tell the Intel GPU driver the framebuffer geometry
+    if intel_gfx_ready != 0 {
+        igfx_set_geometry(gfx_width, gfx_height, gfx_pitch);
+    }
+    con_puts("gpu: mode set (back buffer only; the loader must hand over a real framebuffer)\n");
+    return 0;
+}
+
+// ─── Pixel operations on the back buffer ─────────────────────────────────
+
+fn gfx_put_pixel(x: i64, y: i64, color: i64) -> void {
+    if gfx_ready == 0 { return; }
+    if x < 0 || x >= gfx_width { return; }
+    if y < 0 || y >= gfx_height { return; }
+    var off: i64 = y * gfx_pitch + x * 4;
+    p_mem_write32(gfx_back + off, color);
+}
+
+// ─── Draw a filled rectangle ─────────────────────────────────────────────
+pub fn gfx_rect(x: i64, y: i64, w: i64, h: i64, color: i64) -> void {
+    if intel_gfx_ready != 0 {
+        igfx_fill_rect(x, y, w, h, color);
+        return;
+    }
+    var yy: i64 = 0;
+    while yy < h {
+        var xx: i64 = 0;
+        while xx < w {
+            gfx_put_pixel(x + xx, y + yy, color);
+            xx = xx + 1;
+        }
+        yy = yy + 1;
+    }
+}
+
+// ─── Present: copy the back buffer to the physical framebuffer ───────────
+pub fn gfx_present() -> void {
+    if gfx_ready == 0 { return; }
+    if gfx_addr == LM_VGA_TEXT { return; } // text mode: nothing to present
+    if intel_gfx_ready != 0 {
+        igfx_present();
+        return;
+    }
+    var size: i64 = gfx_pitch * gfx_height;
+    if size > 0x400000 { size = 0x400000; } // clamp to back buffer size
+    var i: i64 = 0;
+    while i < size {
+        p_mem_write8(gfx_addr + i, p_mem_read8(gfx_back + i));
+        i = i + 1;
+    }
+}
+
+// ─── Clear the back buffer ───────────────────────────────────────────────
+pub fn gfx_clear(color: i64) -> void {
+    var size: i64 = gfx_pitch * gfx_height;
+    if size > 0x400000 { size = 0x400000; }
+    var i: i64 = 0;
+    while i < size {
+        p_mem_write32(gfx_back + i, color);
+        i = i + 4;
+    }
+}
+
+// ─── PCI GPU discovery ───────────────────────────────────────────────────
+// Find a PCI GPU (class 0x03) and map its BAR for future acceleration.
+pub fn gfx_find_pci() -> i64 {
+    var i: i64 = 0;
+    while i < dvt_count {
+        var at: i64 = DVT_DEVS + i * 32;
+        var packed: i64 = p_mem_read64(at + 8);
+        var cls: i64 = (packed >> 40) & 0xFF;
+        if cls == 0x03 {
+            var bdf: i64 = p_mem_read64(at + 16);
+            con_puts("gpu: PCI GPU at "); print_dec((bdf >> 16) & 0xFF);
+            con_putc(58); print_dec((bdf >> 8) & 0xFF); con_putc(46); print_dec(bdf & 0xFF);
+            con_putc(10);
+            // Map BAR 0 for later register access
+            var bar: i64 = kv_bar_addr(bdf, 0);
+            var mapped: i64 = kv_bar_map(bdf, 0);
+            if mapped != 0 {
+                con_puts("gpu: MMIO mapped at "); print_hex(mapped); con_putc(10);
+            }
+            return 0;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// ─── Commands ────────────────────────────────────────────────────────────
+
+pub fn cmd_gfx() -> void {
+    con_puts("GPU / framebuffer:\n");
+    if gfx_ready == 0 {
+        con_puts("  not initialized\n");
+        return;
+    }
+    con_puts("  mode: "); print_dec(gfx_mode); con_putc(10);
+    con_puts("  width: "); print_dec(gfx_width); con_putc(10);
+    con_puts("  height: "); print_dec(gfx_height); con_putc(10);
+    con_puts("  pitch: "); print_dec(gfx_pitch); con_putc(10);
+    con_puts("  bpp: "); print_dec(gfx_bpp); con_putc(10);
+    con_puts("  address: "); print_hex(gfx_addr); con_putc(10);
+    con_puts("  back buffer: "); print_hex(gfx_back); con_putc(10);
+}
+
+pub fn cmd_gfxinfo() -> void { cmd_gfx(); }
+
+pub fn cmd_pixel() -> void {
+    con_puts("pixel <x> <y> <color>: not wired to the shell's arg parser yet\n");
+}
+
+pub fn cmd_rect() -> void {
+    con_puts("rect <x> <y> <w> <h> <color>: not wired yet\n");
+}
+
+pub fn cmd_present() -> void {
+    gfx_present();
+    con_puts("presented\n");
+}
+
+pub fn cmd_vga() -> void {
+    gfx_mode = 0;
+    gfx_ready = 1;
+    con_puts("back to text mode\n");
+}
+
+pub fn gpu_init() -> void {
+    con_puts("gpu: initializing framebuffer\n");
+    gfx_read_fb_info();
+    gfx_find_pci();
+}

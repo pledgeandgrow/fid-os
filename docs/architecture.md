@@ -142,7 +142,7 @@ content, lowest address first (that file is the source of truth;
 | `0x1F2000` | `LM_BUDDY_FREE_LISTS` | 11 × 8 bytes |
 | `0x1F2100` | `LM_BUDDY_NEXT` | 1024 × 4 bytes |
 | `0x1F8000` | `LM_PAGE_POOL_BITMAP` | 1024 bytes: one bit a page of the page pool |
-| `0x200000` | `LM_PROGRAM_BUF` | 64 KB, to 0x20FFFF: an ELF or flat binary being loaded from a file (`LM_SHM_BASE` names the same address for shared memory, which nothing uses) |
+| `0x200000` | `LM_PROGRAM_BUF` | 64 KB, to 0x20FFFF: the first 64 KB of a program's file while it is loaded: an ELF's headers (its segments are read from the file a page at a time, so a program may be of any size), or a flat binary, 64 KB at most, whole (`LM_SHM_BASE` names the same address for shared memory, which nothing uses) |
 | `0x210000` | `LM_DOMAIN_TABLE` | 16 × 64 bytes |
 | `0x220000` | `LM_DRIVER_TABLE` | 8 × 48 bytes |
 | `0x230000` | `LM_PROC_PML4_DIR` | 64 × 16 bytes |
@@ -590,9 +590,19 @@ mapped passed a range check; `legacy_range_ok` now walks the tables).
   time, read-only unless `mount <disk> <partition> rw` says otherwise;
   `fat32_automount` mounts the first volume `disk_fs_init` reads (FAT32,
   ext4, exFAT or NTFS), read-only. The tables are pages of the pool.
-- `ata.fd`: one sector at a time over the primary ATA channel in PIO mode
-  (LBA28), its first drive only, with polling timeouts; `ata_identify`
-  for the disk's size.
+- `ata.fd`: the primary ATA channel in PIO mode (LBA28), its first drive
+  only: one sector or up to 64 with one command, each wait bounded in time
+  (`wait.fd`); `ata_identify` for the disk's size. Every write ends with a
+  flush of the disk's cache, and a flush is waited for thirty seconds of the
+  kernel's clock where a command's data has three: it is the one wait that a
+  slow medium, or under an emulator a busy host's disk, stretches into
+  seconds (December 17, 2026: a copy of 4 MB was given up at a flush while
+  the host's disk was busy; made again with sixteen writers flushing the
+  host's disk, and with the longer wait three copies of three ended whole,
+  flushes of up to 5.8 seconds beside them). A wait that ends, and an error
+  the disk reports, are said on the console — how long it kept busy, its
+  error register, after which command — unless a drive is only asked whether
+  it is there.
 - `ahci.fd`: SATA disks behind an AHCI controller (class 01, subclass
   06): BAR5 for the registers, the controller put into AHCI mode (with
   the BIOS hand-over), each port with a device stopped, identified and
@@ -867,16 +877,30 @@ mapped passed a range check; `legacy_range_ok` now walks the tables).
 - `smpp.fd`: `sms from to text` as UCS-2 (data coding 8), `smpp ip port`
   and `smppbind id password type` (10.0.2.2:2775, `fides`/`fides`).
 
-- `tlsclient.fd`: TLS 1.3 as a client (RFC 8446), one stream of
-  `tcpstream.fd` under it. X25519 (`curve.fd`) and two suites,
-  ChaCha20-Poly1305 (`crypt.fd`) and AES-128-GCM (`aesgcm.fd`: AES's
+- `tlsclient.fd`: TLS 1.3 and TLS 1.2 as a client, one stream of
+  `tcpstream.fd` under it. TLS 1.3 (RFC 8446): X25519 (`curve.fd`) or
+  secp256r1 (`ecdsa.fd`; a server that has the second alone asks with a
+  HelloRetryRequest, and a second Hello answers it), three suites,
+  ChaCha20-Poly1305 (`crypt.fd`), AES-128-GCM and AES-256-GCM
+  (`aesgcm.fd`: AES's
   block in four 32-bit words over the S-box, GHASH a nibble at a time
   with one shift of two words, the round keys and the hash table made
   once for a key); HKDF over
-  SHA-256 with the labels of the RFC; the server's certificates
-  (`x509.fd`) checked from its own up to one whose issuer is named in
-  `ROOTS.PEM` on the boot volume, each within its time, the first holding
-  the name or the address asked for; its signature in the handshake
+  SHA-256 or SHA-384 with the labels of the RFC. TLS 1.2 (RFC 5246; since
+  December 17, 2026): ECDHE on either curve with AES-128-GCM (RFC 5289) or
+  ChaCha20-Poly1305 (RFC 7905), the extended master secret (RFC 7627), the
+  server's key exchange signed with RSA (PKCS #1 v1.5 or PSS) or ECDSA; a
+  TLS 1.2 answer whose random carries the mark of a hello cut down on the
+  way is refused (RFC 8446, 4.1.3); no renegotiation. In both: the
+  server's certificates
+  (`x509.fd`) checked from its own up to one that a root of `ROOTS.PEM` on
+  the boot volume signed, or up below one that is a trusted root itself
+  (the same name and the same key, in the form another root signed it:
+  since December 22, 2026), each within its time, the first holding
+  the name or the address asked for, each signed with RSA or ECDSA on
+  P-256 or P-384 (both met real signatures in example.com's chain on
+  December 22, 2026); its
+  signature in the handshake
   (`rsa.fd`: RSA with SHA-256, PKCS #1 v1.5 or PSS) checked over the
   running hash of the messages. Then HTTP/1.1: a page by its length, in
   chunks, or up to the end of the stream; a redirection to another place,
@@ -885,11 +909,15 @@ mapped passed a range check; `legacy_range_ok` now walks the tables).
   mounted, which must be mounted `rw`, its body given to the file writer
   a whole record at a time; `fetchv` prints what the handshake
   derived, to compare with a server's key log. `tls test` runs every part
-  against `tlsvec.fd` (made by `scripts/tests/tls_vectors.py` from the
-  RFCs' and NIST's answers; RSA's confirmed by OpenSSL), and the servers of
-  `scripts/netlab.sh` (`scripts/mktlspki.py`) try the whole of it. Not:
-  SHA-384 or ECDSA (a certificate so signed is refused), sessions taken up
-  again, 0-RTT, client certificates, a second Hello; and the TCP layer
+  against `tlsvec.fd` (made by `scripts/tests/tls_vectors.py` and
+  `scripts/tests/tls_ske_vectors.py` from the RFCs', NIST's and OpenSSL's
+  answers), and the servers of `scripts/netlab.sh`
+  (`scripts/mktlspki.py`, `scripts/mkecpki.py`, and
+  `scripts/tests/tls_mitm.py` for the cut-down hello) try the whole of it.
+  Not: sessions taken up again, 0-RTT, client certificates, secp384r1 or
+  x448 for the key exchange, the RSA key exchange, suites of a MAC; the
+  length of a PSS signature's salt is not looked at; the point
+  multiplication is not constant-time; and the TCP layer
   sends each buffer as one segment, so the client hands it a thousand
   bytes at a time.
 
@@ -899,12 +927,113 @@ mapped passed a range check; `legacy_range_ok` now walks the tables).
 stream of `tcpstream.fd`, `https://` through `tlsclient.fd`, or a file of
 the volume mounted), lays it out (`webdoc.fd`: HTML, a part of CSS —
 lists, tables, forms, boxes, flex and grid, colours and sizes; JPEG and
-PNG images) and draws it on the framebuffer in one bitmap font (ASCII,
-Latin-1 and the Euro). Six tabs at most, thirty-two pages remembered in
+PNG images) and draws it on the framebuffer: in the kernel's bitmap font
+(ASCII, Latin-1 and the Euro), or in the volume's own font when it has
+`FONT.TTF` (below). Six tabs at most, thirty-two pages remembered in
 each, forms sent as GET or POST, and the console of a page's scripts.
-`browse -l <address>` lists the layout on the console instead of the
-screen, as laid out for a screen of 1920 by 1200 (each run of text with its
-place), which is how the suite sees it.
+The keys of every day (December 16, 2026; run in QEMU by the case
+`bkeys`): `/` looks for a word on the page — N the next place, Shift+N
+the one before, Esc done; `=` and `-` the size of the text (0: the usual
+size); Ctrl+U the page as it came, its source; M the page's address kept
+as a bookmark, once, in `BOOKMARKS.TXT` on the volume mounted (the
+browser's own page, H, lists them as links). A place found is brought 40
+pixels below the top of the page and coloured as a link chosen is, the
+other places paler; the bar's message is yellow, and none of it is left
+once a page is there. `browse -l <address>`
+lists the layout on the console instead of the screen, as laid out for a
+screen of 1920 by 1200 (each run of text with its
+place), which is how the suite sees it; before the address its options
+`-f <word>`, `-z <percent>`, `-b` and `view-source:` do what the keys do,
+and say it on the console.
+
+A page is laid out more than once (`br_lay_out`): plain, to learn what it
+names; then with its style sheets; and with its pictures when one was
+loaded. The arena of addresses (`wd_u` in `webdoc.fd`: every address and
+name of the page, decoded) is made anew at each layout, and nothing that
+outlives one layout may point into it: the page's scripts are named again at
+every one (`wd_nscripts` begins empty at `wd_begin`). Until December 22,
+2026 they were named at the first layout only and read after the last, so a
+script that came after a picture was asked for at the place of whatever the
+last layout had there — the picture's own address, then the tail of an older
+copy of the script's — and never ran. (Found by the case `brpriv`, which
+asks for a page whose script comes after its picture and looks for what the
+script prints.)
+
+The toolbar and the start page (December 22, 2026): under the tabs a bar of
+32 pixels holds four buttons (back, forward, the page again, the start page),
+the lock (shut when the page shown came over a secure connection, open when
+it came in plain http, none for a page of the disk), the address field, and
+Fire at the right end. The address is typed in the field: `br_edit_key` is
+the field's keys (the cursor, a choice of all, `Control+V`), `br_ed_suggest`
+looks for the rest of it among the addresses typed in the session
+(`br_typed_add`), `BOOKMARKS.TXT` and `HISTORY.TXT` (each read into a page
+when the typing begins), and `br_fit_from` and `br_fit_end` cut the text to
+the field with the widths the font really has. A key of the field draws the
+toolbar alone (`br_present_tool`): the page is not drawn again, nor the whole
+screen put on the display, for each one — until December 22, 2026 it was,
+which took a tenth of a second and more under the emulator, keys arrived
+faster than they were taken, the kernel's ring of sixteen scancodes lost
+one, and when the one lost was the release of Shift it stayed pressed.
+Words that are not an address
+(`wg_is_words`: no colon, and a space, or neither a dot nor a slash) are
+made the query of the engine's address (`wg_search_url`, a setting:
+`search`). The browser has addresses of its own — `fides:home`, the start
+page (a form whose action is `fides:search`, the bookmarks as favourites, the
+last places been to, the keys behind `fides:keys`); `br_load` makes them
+(`br_own_page`) without asking anything, and turns `fides:search?q=` into
+the engine's address before it goes. A form with one field to write in is
+sent by Enter in that field (`wd_field_sender`), as on the Web.
+
+What could follow what is typed in the address field is said after it
+(`br_ed_suggest`; `Tab` takes it): first the addresses typed since the
+browser was started (`br_typed`, the last first), then `BOOKMARKS.TXT`, then
+`HISTORY.TXT`, its last places first (the file is kept oldest first, so it
+is walked from its end). Enter in the field goes to the address even when
+it is the page shown (`br_force`: the page is asked for again, as in every
+browser; until December 22, 2026 nothing happened then, and an address
+completed to the page shown was not gone to); an address with a `#` of the
+page shown only moves to its place. Two faults of that day in this, both
+seen in the emulator: the list of those typed was measured to its first
+empty byte, the end of its first line, so that each address typed wrote
+over the third and two were all it kept; and the history was walked from
+its oldest place.
+
+For a person's privacy, without being asked (December 22, 2026; `webget.fd`
+and `weblock.fd`): a cookie is kept, and sent, for the page's own site only
+(`wg_cookies_ok`: the site is the last two names of the host, three under
+`co.uk` and its like); what a page asks of a host on the list of trackers
+and of another site is not asked for at all (`wg_blocked_here`: no name is
+looked up and no connection made; `D` lets a site's be asked for, for the
+session); every request says `Sec-GPC: 1`; no referrer is ever sent; and an
+address in plain http on port 80 is tried first the secure way
+(`wg_https_first`: `tls_starttls` on a socket already connected; the plain
+way is gone only where no connection on 443 is accepted, and that host is
+not tried again in the session; a certificate not trusted is an error and
+never a reason to go plain). Fire (`br_fire`: the key X, or the flame)
+forgets the session: every tab but one, the cookies and the fetcher's
+buffers (`wg_forget`), what the pages laid out hold (`wd_forget`), the
+script engine's (`js_reset`), `HISTORY.TXT` (written empty), the addresses
+typed, and the page shown; the start page comes; the bookmarks stay. The
+list of trackers is written by hand (`weblock.fd`: about 190 names, the
+best-known of those that follow people from site to site) — nothing like the
+lists of the common blockers, and no download; `adblock add HOST` adds a
+name for the session.
+
+The colours of the interface come from one table (`theme.fd`: light, dark,
+high contrast; the console's amber, green and blue are its own three), for
+the browser's bars, the desktop and the console, light by default. The
+console's text screen takes the table's two colours of a cell: when the
+theme changes, every cell's attribute is written again, on the screen and
+in the copy the kernel keeps of it, and what is written from then on has
+them (`vga_attr`, until December 22, 2026 a constant of the kernel's first
+colours). The desktop, when the volume has a font, draws its writing in it
+(`dt_text_font`): the places of the desktop are counted in the kernel's
+font, 8 pixels to a letter, so a text is made smaller until it fits the
+room that font gives it, but not under 11 pixels to the em — under that it
+is cut at the edge of a letter — and the edges of the letters are blended
+with the ground. A page of
+the Web that gives no ground is drawn as the theme has it; one that gives
+its ground keeps the colours made for a light one (`th_page`).
 
 What a page may not do (December 11 and 12, 2026; run in QEMU by the case
 `browser`): a page of the Web reads nothing of this machine's disk and
@@ -970,10 +1099,57 @@ was read as a script). In a listing (`browse
 -l`) a sheet, a script or a picture that was not fetched is named, with
 why and how long the asking took.
 
+A number that does not fit (December 17, 2026). The language's own `+`,
+`-` and `*` are checked: what overflows is a panic, and the machine
+halts. Until that day the engine counted with them, and one line of a
+page's script stopped the machine — `3037000500 * 3037000500`, a literal
+of nineteen digits, `Math.pow(5, 30)`, a number read out of a string —
+as did a `Content-Length` of twenty figures from a server, a chunk line
+of such length, and a page with such a number in its style (each seen in
+QEMU on the kernel of that morning: `panic: Integer overflow on
+multiplication`). Now every sum, difference, product, quotient and
+negation of a script's numbers goes through `js_nadd` and its kind
+(`js.fd`), and so does every number read out of text: a script's numbers
+are whole from −9223372036854775807 to 9223372036854775807, and what
+would not fit stops the script, with a line in its console. The numbers a
+page or a server gives are not read past a thousand billions where they
+are read — a length, a chunk size, a port, an address, a figure of a
+style sheet or of a colour, an entity (`webget.fd`, `webdoc.fd`,
+`websocket.fd`, `tcpstream.fd`, `tlsclient.fd`): what is longer is
+dealt with as too large, as not one, as cut off. The cases `browser` and
+`tls` hold pages and answers so made.
+
+The same day every other place in `kernel/` where a number is built into
+itself from its figures was read and sorted by where the figures come
+from: 80 places in 59 modules. Eighteen are safe by their form — a fixed
+count of figures, a bound before the multiplication, or a table of the
+kernel's own. Two readers took what the network or a file of someone
+else's gives, and stopped the machine the same way (each seen in QEMU on
+the kernel of that morning, before the cure): the torrent client's reading
+of bencoded numbers (`torrent.fd`: a `.torrent` file, a tracker's answer),
+whose reader of the file's structure also called itself as deep as the
+file is long (200,000 dictionaries one inside the other: caught by the
+stack's guard — the command was dropped, its pages not given back); and
+the drop's reading of the eight bytes of a head's size (`drop.fd`), made
+before anything of the head is verified, so anyone on the network could
+stop a machine that waited. Now the torrent's numbers are refused past
+fifteen figures and its nesting past sixteen levels; the drop's numbers
+are read by shifts, which the language does not check, so that a number
+past what 64 bits keep comes out less than nothing and is refused as no
+size is. The cases `torrent` and `drop` hold these inputs (neither
+feature was in the suite before). Not done: fifty-four places read what a
+person types — a number of twenty figures typed at a prompt still stops
+the machine — and three read the machine's own files (`FIDES.CFG`,
+`BUDGET.TXT`, the startup file); `devtab.fd` reads the ids of driver
+files so. Their cure is not in the readers but in what a fault costs: a
+command's fault should cost the command and not the machine, which is
+what a ring-3 command is for.
+
 What keeps it from the Web as it is:
 
 - Its JavaScript is a subset for small scripts: whole numbers only (no
-  fractions, no `NaN`), no exceptions, no timers, no closures that outlive
+  fractions, no `NaN`; a number that would not fit stops the script, and is
+  said), no exceptions, no timers, no closures that outlive
   the call they were made in, no regular expressions, no promises; for a
   page 80,000 steps and 20 calls deep, 256 variables, 64 functions, 32
   arrays of 32, 32 objects of 16 members, strings of 2,048 bytes in an
@@ -983,16 +1159,58 @@ What keeps it from the Web as it is:
   a class, a template string or `...` are not run at all, and are said
   not to be; the rest of today's syntax (a list gone through with `of`, a
   value taken apart, a getter, `async`) is still read as something else.
-- One font and no characters beyond Latin-1: a page in Greek, Cyrillic,
-  Arabic or Chinese cannot be read. No frames; no SVG, GIF, WebP or AVIF;
-  video as MJPEG only.
-- A page of 2 MB at most, 65,536 entries of layout, 1 MB of text, 2,048
-  links, 12 images loaded (1 MB each), 1,024 rules from 16 sheets, 64
-  fields whose values are 140 bytes, an address typed of 480 bytes.
-- HTTP/1.1 and nothing compressed (`Accept-Encoding: identity`); TLS 1.3
-  with X25519 only (no second Hello, no TLS 1.2), eight certificates in
-  24 KB, every trusted root RSA and 36 of them at most — and none is
-  shipped: `ROOTS.PEM` is whoever builds the volume's to put there; names
+- Without `FONT.TTF`, one font and no characters beyond Latin-1: a page in
+  Greek, Cyrillic, Arabic or Chinese cannot be read. (Every stick made
+  since December 22, 2026 has the file: Roboto, of `assets/fonts`, with
+  Latin, Greek and Cyrillic.) With it (since
+  December 16, 2026: `pagefont.fd` reads the file once, 2 MB at most, and
+  keeps up to 4,096 masks of glyphs in a megabyte, each made by
+  `truetype.fd` once — quadratic outlines, every curve a chord at a time,
+  filled as FreeType's smooth rasterizer is), every character the font
+  has is laid out by its own widths and drawn; and no more than that: no
+  kerning, no shaping (Arabic and the Indic scripts come out letter by
+  letter, not joined), no hinting, no bold face (bold is the glyph drawn
+  twice, a pixel apart), no right-to-left order (Hebrew and Arabic are
+  drawn from the left); a file of CFF outlines or a collection is
+  refused, and the kernel's font is used; and 2 MB is the most a font may
+  be, which no font of Chinese or Korean of a machine of Windows is under.
+  In QEMU the suite shows a font made for the test (Latin, Greek, Cyrillic,
+  Chinese and an emoji), and on December 17, 2026 Arial — read from the
+  machine's own fonts as test input, never put into the repository — was
+  put on a volume and seen on the screen: Latin, Greek and Cyrillic in
+  Arial's own shapes, bold, a link, a form, the source, at 100 and 150
+  percent. That day the rasterizer was held against FreeType with its
+  hinting off, on the host, over every glyph of Arial at 16 and 24
+  pixels: no pixel of any mask differs by more than 24 of 255. Two faults
+  were found so and repaired: a cell's area, when negative, borrowed from
+  the winding kept with it (every upward edge left a row one unit short,
+  and the shortfall went on to the glyph's right edge as a faint haze);
+  and an edge that was slanted but did not cross a whole unit of width
+  within a band was not written at all (the legs of a π came out joined).
+  No frames; no SVG, GIF, WebP or AVIF; video as MJPEG only.
+- A page of 2 MB at most on a machine of little memory, 16 MB on one with
+  more (`room.fd`: one, two or four times the least, by the pages of the
+  pool — the least is what a machine under 2 GB of memory has, for the
+  pool's second extent is the RAM above 2 GB); 65,536 entries of layout
+  (262,144), 1 MB of text (4 MB), 2,048 links, 12 images loaded (48, of
+  1 MB each on a small machine and 4 MB on a large one), 1,024 rules from
+  16 sheets, 64 fields whose values are 1,020 bytes (in UTF-8), an address
+  typed of 2,000 bytes.
+- HTTP/1.1, asking for what is in gzip (`Accept-Encoding: gzip`, since
+  December 16, 2026): an answer so sent is read into a wire buffer and made
+  plain by the inflater of `zip.fd` — the length its trailer tells is read
+  first, so a small answer that would make more than fits is refused
+  undone; what it makes must be that long and pass its CRC-32; anything
+  compressed another way is refused unread — and a body is what its
+  `Content-Length` says, never more. TLS 1.3 and TLS 1.2 on X25519 or
+  secp256r1 (neither secp384r1 nor x448), eight certificates in
+  24 KB, the roots RSA or ECDSA on P-256 and P-384 and 256 of them at
+  most. The stick ships with the stores of Mozilla's program (146 roots,
+  `assets/roots/ROOTS.PEM`, on every stick `scripts/mkusb.sh` makes since
+  December 22, 2026; until then none was shipped, at most 36 fit, and the
+  file was put on the volume by hand). Not checked of a root: its own end
+  day, and the day from which Mozilla distrusts one (a PEM file carries
+  neither), nor a certificate's key usage or `basicConstraints`; names
   are resolved by UDP with no way back to TCP, and an address of IPv6 is
   not read.
 - It is kernel code: a fault made by a page is a kernel fault (the
@@ -1167,6 +1385,11 @@ Two habits came out of that day and are worth keeping:
   `intr.fd`), the processor halting meanwhile, and every wait is bounded in
   time (`wait.fd`: a deadline in milliseconds and a pause between two reads
   of a register); a driver not named here may still count reads.
+  A wait of the ATA disk that ends is said on the console, and so is an
+  error the disk reports (`ata.fd`: how long it kept busy, or its error
+  register, after which command); a flush of its cache is given thirty
+  seconds where a command's data has three — the one wait that a slow
+  medium, or under an emulator a busy host's disk, stretches into seconds.
   The shell's stack, the threads' and the programs' kernel stacks have
   guards (section 4); the other processors' stacks (16 KB each) have
   none, and a double fault on one of them is still a reset.
@@ -1177,8 +1400,11 @@ Two habits came out of that day and are worth keeping:
   all of it but the kernel's reserve of 8 MB (`VM_RESERVE_PAGES`), which
   only the kernel's own allocations use.
   `fork` copies every page (nothing is
-  shared, nothing is copied on write); `exec` reads its file into the
-  one buffer every program is loaded from, 64 KB at most. No demand
+  shared, nothing is copied on write); `exec` reads the first 64 KB of the
+  file into the one buffer every program is loaded from: an ELF's headers,
+  its segments then read from the file a page at a time, so a program may
+  be of any size (until December 22, 2026 the whole file had to fit in the
+  64 KB); a flat binary, 64 KB at most, whole. No demand
   paging (a process's heap and `mmap` pages are mapped as `brk` and
   `mmap` ask, by the call); the kernel's side of a system call is not
   pre-empted. The random source is cryptographic only with a processor's

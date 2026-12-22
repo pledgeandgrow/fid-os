@@ -1,0 +1,535 @@
+// engine/lex.fd — the scanner: the next token from the source (the engine's
+// Phase 1, step 1; December 17, 2026). engine/lexbase.fd has the kinds and
+// the state, engine/lexlit.fd the literals.
+//
+//   var lx: Lex = Lex::new(src, len, 0);
+//   loop { val t: Tok = lex_scan(&mut lx); if t.kind == TK_EOF { break; } }
+//
+// The parser asks for the two things the lexer cannot know:
+//   lex_rescan_regex          where an expression is due and the token is /
+//                             or /=: the token again, as /pattern/flags
+//   lex_rescan_template_tail  after a substitution's }: the token again,
+//                             as }text${ or }text`
+// and goes back with mark() and reset() for a lookahead.
+//
+// Nothing of the core is used: the file builds in a bare image.
+
+module lex;
+
+use mem;
+use lexbase;
+use lexlit;
+
+// The next token
+pub fn lex_scan(lx: &mut Lex) -> Tok {
+    lx.begin();
+    lx.nl = false;
+    lx.skip_ws();
+    if lx.nl {
+        lx.flags = lx.flags | TF_NEWLINE;
+    }
+    if lx.err != 0 {
+        return lx.finish(TK_EOF);
+    }
+    lx.start = lx.pos;
+    val c: i64 = lx.peek();
+    if c < 0 {
+        return lx.finish(TK_EOF);
+    }
+    // #! at the very start of the source: a comment to the end of the line
+    if c == 35 && lx.at(1) == 33 && (lx.pos == 0 || (lx.pos == 3 && lx.bom())) {
+        lx.pos = lx.pos + 2;
+        lx.to_eol();
+        return lex_scan(lx);
+    }
+    if lx_is_id_start(c) || c == 92 {
+        lex_read_name(lx, false);
+        val k: i64 = lx.kind;
+        return lx.finish(k);
+    }
+    if lx_is_digit(c) || (c == 46 && lx_is_digit(lx.at(1))) {
+        lex_read_number(lx);
+        val k: i64 = lx.kind;
+        return lx.finish(k);
+    }
+    if c == 34 || c == 39 {
+        lex_read_string(lx, c);
+        return lx.finish(TK_STRING);
+    }
+    if c == 96 {
+        lx.pos = lx.pos + 1;
+        lex_read_template(lx, false);
+        val k: i64 = lx.kind;
+        return lx.finish(k);
+    }
+    if c == 35 {
+        // a private name: #name
+        lx.pos = lx.pos + 1;
+        val n: i64 = lx.peek();
+        if n != 92 && !lx_is_id_start(n) {
+            lx.fail(LE_PRIVATE, lx.pos);
+            return lx.finish(TK_EOF);
+        }
+        lex_read_name(lx, true);
+        return lx.finish(TK_PRIVATE);
+    }
+    lex_read_punct(lx)
+}
+
+// The token at `start` (the slash) again, as a regular expression literal
+// (the parser, where an expression is due and the token is / or /=). The
+// start is given, not taken from the lexer's last token: a look ahead that
+// was put back may have moved it (new /re/ read its pattern as `e`, until
+// December 22, 2026).
+pub fn lex_rescan_regex(lx: &mut Lex, start: i64) -> Tok {
+    val f: i64 = lx.flags;
+    lx.begin();
+    lx.flags = f;
+    lx.pos = start;
+    lx.start = start;
+    lex_read_pattern(lx);
+    return lx.finish(TK_REGEXP);
+}
+
+// The token at `start` (the brace that ends a substitution of a template)
+// again, as what follows it: }text${ or }text`
+pub fn lex_rescan_template_tail(lx: &mut Lex, start: i64) -> Tok {
+    val f: i64 = lx.flags;
+    lx.begin();
+    lx.flags = f;
+    lx.pos = start + 1;
+    lx.start = start;
+    lex_read_template(lx, true);
+    val k: i64 = lx.kind;
+    return lx.finish(k);
+}
+
+// ---- names ----
+
+fn lx_byte(w: i64, i: i64) -> i64 {
+    unsafe {
+        return rd8(w + i);
+    }
+}
+
+// Is the arena's text at `o` (`n` units) the word `w` (`wn` bytes)?
+fn lex_text_is(lx: &mut Lex, o: i64, n: i64, w: i64, wn: i64) -> bool {
+    if n != wn {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < n {
+        if lx.unit(o + i) != lx_byte(w, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// The keyword the text at `o` (`n` units) is: 0 when it is none. The words
+// that are keywords in some code only, and those the grammar asks about by
+// name, have a number too (the parser tells them by the mode).
+//
+// A word stands under the number of its letters, with that number written
+// once more at its comparison: tools/lexwords.py looks at both. (Until
+// December 22, 2026 `using` stood under 6 with 6 written, and `implements`
+// under 11 with 11: neither was a word the parser knew, and `public` was not
+// here at all. So `var implements = 1` was read in strict code, and `using
+// x = ...` was no declaration.)
+fn lex_keyword(lx: &mut Lex, o: i64, n: i64) -> i64 {
+    if n < 2 || n > 10 {
+        return 0;
+    }
+    val c0: i64 = lx.unit(o);
+    if n == 2 {
+        if c0 == 100 && lex_text_is(lx, o, n, "do" as i64, 2) { return KW_DO; }
+        if c0 == 105 {
+            if lex_text_is(lx, o, n, "if" as i64, 2) { return KW_IF; }
+            if lex_text_is(lx, o, n, "in" as i64, 2) { return KW_IN; }
+        }
+        if c0 == 111 && lex_text_is(lx, o, n, "of" as i64, 2) { return KW_OF; }
+        if c0 == 97 && lex_text_is(lx, o, n, "as" as i64, 2) { return KW_AS; }
+    } else if n == 3 {
+        if c0 == 102 && lex_text_is(lx, o, n, "for" as i64, 3) { return KW_FOR; }
+        if c0 == 110 && lex_text_is(lx, o, n, "new" as i64, 3) { return KW_NEW; }
+        if c0 == 116 && lex_text_is(lx, o, n, "try" as i64, 3) { return KW_TRY; }
+        if c0 == 118 && lex_text_is(lx, o, n, "var" as i64, 3) { return KW_VAR; }
+        if c0 == 108 && lex_text_is(lx, o, n, "let" as i64, 3) { return KW_LET; }
+        if c0 == 103 && lex_text_is(lx, o, n, "get" as i64, 3) { return KW_GET; }
+        if c0 == 115 && lex_text_is(lx, o, n, "set" as i64, 3) { return KW_SET; }
+    } else if n == 4 {
+        if c0 == 99 && lex_text_is(lx, o, n, "case" as i64, 4) { return KW_CASE; }
+        if c0 == 101 {
+            if lex_text_is(lx, o, n, "else" as i64, 4) { return KW_ELSE; }
+            if lex_text_is(lx, o, n, "enum" as i64, 4) { return KW_ENUM; }
+        }
+        if c0 == 110 && lex_text_is(lx, o, n, "null" as i64, 4) { return KW_NULL; }
+        if c0 == 116 {
+            if lex_text_is(lx, o, n, "this" as i64, 4) { return KW_THIS; }
+            if lex_text_is(lx, o, n, "true" as i64, 4) { return KW_TRUE; }
+        }
+        if c0 == 118 && lex_text_is(lx, o, n, "void" as i64, 4) { return KW_VOID; }
+        if c0 == 119 && lex_text_is(lx, o, n, "with" as i64, 4) { return KW_WITH; }
+        if c0 == 102 && lex_text_is(lx, o, n, "from" as i64, 4) { return KW_FROM; }
+    } else if n == 5 {
+        if c0 == 98 && lex_text_is(lx, o, n, "break" as i64, 5) { return KW_BREAK; }
+        if c0 == 99 {
+            if lex_text_is(lx, o, n, "catch" as i64, 5) { return KW_CATCH; }
+            if lex_text_is(lx, o, n, "class" as i64, 5) { return KW_CLASS; }
+            if lex_text_is(lx, o, n, "const" as i64, 5) { return KW_CONST; }
+        }
+        if c0 == 102 && lex_text_is(lx, o, n, "false" as i64, 5) { return KW_FALSE; }
+        if c0 == 115 && lex_text_is(lx, o, n, "super" as i64, 5) { return KW_SUPER; }
+        if c0 == 116 && lex_text_is(lx, o, n, "throw" as i64, 5) { return KW_THROW; }
+        if c0 == 119 && lex_text_is(lx, o, n, "while" as i64, 5) { return KW_WHILE; }
+        if c0 == 97 {
+            if lex_text_is(lx, o, n, "await" as i64, 5) { return KW_AWAIT; }
+            if lex_text_is(lx, o, n, "async" as i64, 5) { return KW_ASYNC; }
+        }
+        if c0 == 121 && lex_text_is(lx, o, n, "yield" as i64, 5) { return KW_YIELD; }
+        if c0 == 117 && lex_text_is(lx, o, n, "using" as i64, 5) { return KW_USING; }
+    } else if n == 6 {
+        if c0 == 100 && lex_text_is(lx, o, n, "delete" as i64, 6) { return KW_DELETE; }
+        if c0 == 101 && lex_text_is(lx, o, n, "export" as i64, 6) { return KW_EXPORT; }
+        if c0 == 105 && lex_text_is(lx, o, n, "import" as i64, 6) { return KW_IMPORT; }
+        if c0 == 112 && lex_text_is(lx, o, n, "public" as i64, 6) { return KW_PUBLIC; }
+        if c0 == 114 && lex_text_is(lx, o, n, "return" as i64, 6) { return KW_RETURN; }
+        if c0 == 115 {
+            if lex_text_is(lx, o, n, "switch" as i64, 6) { return KW_SWITCH; }
+            if lex_text_is(lx, o, n, "static" as i64, 6) { return KW_STATIC; }
+        }
+        if c0 == 116 && lex_text_is(lx, o, n, "typeof" as i64, 6) { return KW_TYPEOF; }
+    } else if n == 7 {
+        if c0 == 100 && lex_text_is(lx, o, n, "default" as i64, 7) { return KW_DEFAULT; }
+        if c0 == 101 && lex_text_is(lx, o, n, "extends" as i64, 7) { return KW_EXTENDS; }
+        if c0 == 102 && lex_text_is(lx, o, n, "finally" as i64, 7) { return KW_FINALLY; }
+        if c0 == 112 {
+            if lex_text_is(lx, o, n, "package" as i64, 7) { return KW_PACKAGE; }
+            if lex_text_is(lx, o, n, "private" as i64, 7) { return KW_PRIVATE; }
+        }
+    } else if n == 8 {
+        if c0 == 99 && lex_text_is(lx, o, n, "continue" as i64, 8) { return KW_CONTINUE; }
+        if c0 == 100 && lex_text_is(lx, o, n, "debugger" as i64, 8) { return KW_DEBUGGER; }
+        if c0 == 102 && lex_text_is(lx, o, n, "function" as i64, 8) { return KW_FUNCTION; }
+    } else if n == 9 {
+        if c0 == 105 && lex_text_is(lx, o, n, "interface" as i64, 9) { return KW_INTERFACE; }
+        if c0 == 112 && lex_text_is(lx, o, n, "protected" as i64, 9) { return KW_PROTECTED; }
+    } else if n == 10 {
+        if c0 == 105 {
+            if lex_text_is(lx, o, n, "implements" as i64, 10) { return KW_IMPLEMENTS; }
+            if lex_text_is(lx, o, n, "instanceof" as i64, 10) { return KW_INSTANCEOF; }
+        }
+    }
+    return 0;
+}
+
+// An identifier (private false), or the name after # (the scanner is past
+// the #). A keyword's kind, TK_NAME, or (private) TK_PRIVATE.
+fn lex_read_name(lx: &mut Lex, private: bool) {
+    val o: i64 = lx.units_n;
+    var first: bool = true;
+    loop {
+        if lx.err != 0 {
+            return;
+        }
+        val c: i64 = lx.peek();
+        if c == 92 {
+            // a Unicode escape
+            if lx.at(1) != 117 {
+                lx.fail(LE_ESCAPE, lx.start);
+                return;
+            }
+            lx.pos = lx.pos + 2;
+            val v: i64 = lex_unicode_escape(lx);
+            if v < 0 {
+                lx.fail(LE_UNICODE, lx.start);
+                return;
+            }
+            if first {
+                if !lx_is_id_start(v) {
+                    lx.fail(LE_ESCAPE, lx.start);
+                    return;
+                }
+            } else if !lx_is_id_cont(v) {
+                lx.fail(LE_ESCAPE, lx.start);
+                return;
+            }
+            lx.flags = lx.flags | TF_ESCAPED;
+            lx.put_cp(v);
+            first = false;
+            continue;
+        }
+        if first {
+            if !lx_is_id_start(c) {
+                break;
+            }
+        } else if !lx_is_id_cont(c) {
+            break;
+        }
+        lx.put_cp(c);
+        lx.skip();
+        first = false;
+    }
+    if first {
+        lx.fail(LE_PRIVATE, lx.start);
+        return;
+    }
+    lx.a = o;
+    lx.b = lx.units_n - o;
+    lx.kind = TK_NAME;
+    val kw: i64 = lex_keyword(lx, o, lx.b);
+    lx.c = kw;
+    // A keyword written with escapes is not one: it is a name the parser
+    // must refuse wherever a keyword is due (if is not an if: Node
+    // says "Keyword must not contain escaped characters"), and may take
+    // only where a name is allowed (a.if). An escaped word that is a
+    // keyword in some code only is a plain name (static is not static).
+    if !private && tk_is_reserved(kw) && (lx.flags & TF_ESCAPED) == 0 {
+        lx.kind = kw;
+    }
+}
+
+// ---- punctuators ----
+
+fn lex_read_punct(lx: &mut Lex) -> Tok {
+    val a: i64 = lx.at(0);
+    val b: i64 = lx.at(1);
+    val c: i64 = lx.at(2);
+    var k: i64 = -1;
+    if a == 123 {
+        lx.pos = lx.pos + 1;
+        k = TK_LBRACE;
+    } else if a == 125 {
+        lx.pos = lx.pos + 1;
+        k = TK_RBRACE;
+    } else if a == 40 {
+        lx.pos = lx.pos + 1;
+        k = TK_LPAREN;
+    } else if a == 41 {
+        lx.pos = lx.pos + 1;
+        k = TK_RPAREN;
+    } else if a == 91 {
+        lx.pos = lx.pos + 1;
+        k = TK_LBRACKET;
+    } else if a == 93 {
+        lx.pos = lx.pos + 1;
+        k = TK_RBRACKET;
+    } else if a == 59 {
+        lx.pos = lx.pos + 1;
+        k = TK_SEMI;
+    } else if a == 44 {
+        lx.pos = lx.pos + 1;
+        k = TK_COMMA;
+    } else if a == 126 {
+        lx.pos = lx.pos + 1;
+        k = TK_TILDE;
+    } else if a == 46 {
+        // . or ...
+        if b == 46 && c == 46 {
+            lx.pos = lx.pos + 3;
+            k = TK_ELLIPSIS;
+        } else {
+            lx.pos = lx.pos + 1;
+            k = TK_DOT;
+        }
+    } else if a == 63 {
+        // ? ?. ?? ??=   (a digit after ?. is a number: a ? .5 : 2)
+        if b == 46 && !(c >= 48 && c <= 57) {
+            lx.pos = lx.pos + 2;
+            k = TK_QDOT;
+        } else if b == 63 {
+            if c == 61 {
+                lx.pos = lx.pos + 3;
+                k = TK_QQEQ;
+            } else {
+                lx.pos = lx.pos + 2;
+                k = TK_QQ;
+            }
+        } else {
+            lx.pos = lx.pos + 1;
+            k = TK_QUESTION;
+        }
+    } else if a == 58 {
+        lx.pos = lx.pos + 1;
+        k = TK_COLON;
+    } else if a == 61 {
+        // = == === =>
+        if b == 61 {
+            if c == 61 {
+                lx.pos = lx.pos + 3;
+                k = TK_EQEQ;
+            } else {
+                lx.pos = lx.pos + 2;
+                k = TK_EQ;
+            }
+        } else if b == 62 {
+            lx.pos = lx.pos + 2;
+            k = TK_ARROW;
+        } else {
+            lx.pos = lx.pos + 1;
+            k = TK_ASSIGN;
+        }
+    } else if a == 33 {
+        // ! != !==
+        if b == 61 {
+            if c == 61 {
+                lx.pos = lx.pos + 3;
+                k = TK_NEQ;
+            } else {
+                lx.pos = lx.pos + 2;
+                k = TK_NE;
+            }
+        } else {
+            lx.pos = lx.pos + 1;
+            k = TK_BANG;
+        }
+    } else if a == 60 {
+        // < <= << <<=
+        if b == 61 {
+            lx.pos = lx.pos + 2;
+            k = TK_LE;
+        } else if b == 60 {
+            if c == 61 {
+                lx.pos = lx.pos + 3;
+                k = TK_SHLEQ;
+            } else {
+                lx.pos = lx.pos + 2;
+                k = TK_SHL;
+            }
+        } else {
+            lx.pos = lx.pos + 1;
+            k = TK_LT;
+        }
+    } else if a == 62 {
+        // > >= >> >>= >>> >>>=
+        if b == 61 {
+            lx.pos = lx.pos + 2;
+            k = TK_GE;
+        } else if b == 62 {
+            if c == 61 {
+                lx.pos = lx.pos + 3;
+                k = TK_SHREQ;
+            } else if c == 62 {
+                if lx.at(3) == 61 {
+                    lx.pos = lx.pos + 4;
+                    k = TK_USHREQ;
+                } else {
+                    lx.pos = lx.pos + 3;
+                    k = TK_USHR;
+                }
+            } else {
+                lx.pos = lx.pos + 2;
+                k = TK_SHR;
+            }
+        } else {
+            lx.pos = lx.pos + 1;
+            k = TK_GT;
+        }
+    } else if a == 43 {
+        // + ++ +=
+        if b == 43 {
+            lx.pos = lx.pos + 2;
+            k = TK_INC;
+        } else if b == 61 {
+            lx.pos = lx.pos + 2;
+            k = TK_PLUSEQ;
+        } else {
+            lx.pos = lx.pos + 1;
+            k = TK_PLUS;
+        }
+    } else if a == 45 {
+        // - -- -=
+        if b == 45 {
+            lx.pos = lx.pos + 2;
+            k = TK_DEC;
+        } else if b == 61 {
+            lx.pos = lx.pos + 2;
+            k = TK_MINUSEQ;
+        } else {
+            lx.pos = lx.pos + 1;
+            k = TK_MINUS;
+        }
+    } else if a == 42 {
+        // * ** **=
+        if b == 42 {
+            if c == 61 {
+                lx.pos = lx.pos + 3;
+                k = TK_POWEQ;
+            } else {
+                lx.pos = lx.pos + 2;
+                k = TK_POW;
+            }
+        } else if b == 61 {
+            lx.pos = lx.pos + 2;
+            k = TK_STAREQ;
+        } else {
+            lx.pos = lx.pos + 1;
+            k = TK_STAR;
+        }
+    } else if a == 47 {
+        // / /=  (a pattern when the parser asks for one again)
+        if b == 61 {
+            lx.pos = lx.pos + 2;
+            k = TK_SLASHEQ;
+        } else {
+            lx.pos = lx.pos + 1;
+            k = TK_SLASH;
+        }
+    } else if a == 37 {
+        if b == 61 {
+            lx.pos = lx.pos + 2;
+            k = TK_PERCENTEQ;
+        } else {
+            lx.pos = lx.pos + 1;
+            k = TK_PERCENT;
+        }
+    } else if a == 38 {
+        // & && &&=
+        if b == 38 {
+            if c == 61 {
+                lx.pos = lx.pos + 3;
+                k = TK_ANDEQ;
+            } else {
+                lx.pos = lx.pos + 2;
+                k = TK_ANDAND;
+            }
+        } else if b == 61 {
+            lx.pos = lx.pos + 2;
+            k = TK_AMPEQ;
+        } else {
+            lx.pos = lx.pos + 1;
+            k = TK_AMP;
+        }
+    } else if a == 124 {
+        // | || ||=
+        if b == 124 {
+            if c == 61 {
+                lx.pos = lx.pos + 3;
+                k = TK_OREQ;
+            } else {
+                lx.pos = lx.pos + 2;
+                k = TK_OROR;
+            }
+        } else if b == 61 {
+            lx.pos = lx.pos + 2;
+            k = TK_PIPEEQ;
+        } else {
+            lx.pos = lx.pos + 1;
+            k = TK_PIPE;
+        }
+    } else if a == 94 {
+        if b == 61 {
+            lx.pos = lx.pos + 2;
+            k = TK_CARETEQ;
+        } else {
+            lx.pos = lx.pos + 1;
+            k = TK_CARET;
+        }
+    }
+    if k < 0 {
+        lx.fail(LE_CHAR, lx.pos);
+        return lx.finish(TK_EOF);
+    }
+    return lx.finish(k);
+}

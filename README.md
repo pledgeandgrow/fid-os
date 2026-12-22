@@ -134,13 +134,21 @@ State on November 29, 2026.
 | `ping`, a TCP fetch, mail by SMTP (with `AUTH PLAIN`), SMS by SMPP | verified against local test servers |
 | Realtek RTL8168 Ethernet | **not verified**: the emulator has no model of the chip |
 | The Lenovo laptop's parts: touchpad, Wi-Fi, the Realtek codec's own quirks | not done or not verified |
+| Eight drivers more (December 20, 2026; `docs/drivers.md`, part 5): virtio (net, blk, input, rng), any USB HID device from its report descriptor, USB Attached SCSI, SD cards (SDHCI), USB audio (UAC1/UAC2), USB 2.0 controllers (EHCI) and their sticks, the SMBus and the memory modules' SPD, USB serial adapters (FTDI, CDC-ACM, CP210x, CH340) | verified in QEMU, each by a case of the suite (`virtio`, `hid`, `uas`, `uashs`, `sdhci`, `ehci`, `smbus`, `userial`, `uaudio`): disks mounted, written and read back over virtio, UAS (both speeds), SD and EHCI; the network over virtio-net; places given to a USB and a virtio tablet through VNC; a WAV played on usb-audio and its pitch checked; bytes both ways over an FTDI. **Not run**: UAC2, CDC-ACM, CP210x, CH340, AMD's FCH SMBus, Intel's xHCI port routing; **not written**: EHCI hubs, split transactions and periodic transfers, UHCI/OHCI, SDHCI's DMA and eMMC |
+| The hardware of 2015 on (December 20, 2026; `docs/drivers.md`, part 4): x2APIC, the tick without the PIT, PCI Express's extended space (MCFG), Intel e1000e (82571–I219) and igb/igc (82575–I226) cards, USB networking (CDC-ECM, CDC-NCM, RNDIS), the RTL8111/8168/8125 driver rewritten, MSI for the cards, quirks by SMBIOS and PCI id, every device on PCI, USB and ACPI listed with its driver (`buses`) and what has none (`hcl`), a red screen for a kernel fault, firmware files checked against a signed list, an 802.11 station with WPA2-PSK | verified in QEMU (the suite's cases `platform`, `igb`, `usbnet`, `wifi` and `devload`): the 82574L and the 82576 (DHCP, ping, TCP, MSI), `usb-net` in ECM and RNDIS, the PIT off on `q35`, x2APIC under KVM, quirks under SeaBIOS and OVMF; Wi-Fi joined over a **simulated** radio only. **Not verified**: the I219, the I225/I226, the RTL8168/8125, CDC-NCM, Intel VMD's notice, on any card. **Not written**: a driver for any Wi-Fi chip (Intel, MediaTek, Realtek, Qualcomm), the RTL8153's own USB mode, WPA3, I2C and GPIO controllers |
 | Secure Boot: a stick signed with Fides OS's own key, and the key put in from the loader's menu | verified under OVMF on December 7, 2026: the signed stick boots with Secure Boot on, an unsigned stick is refused by the firmware, a tampered kernel by the loader; on December 8, 2026, under the firmware with SMM, the stick's own volume is mounted and a kernel written by `update apply` starts |
 | The browser over `https` (TLS 1.3) on a screen of 1920 by 1200, and a part of style sheets | verified on December 7, 2026: against a TLS server of the test, and on five written pages read back with `browse -l` |
+| The browser's items of December 16, 2026: answers in gzip (asked for and made plain); the keys of every day (`/`, `=` and `-`, `Ctrl+U`, `m`); the room of a machine with more memory; a TrueType font on a volume (`FONT.TTF`); TLS 1.2 and a second Hello for secp256r1; the stale message of the bar | verified in QEMU on December 17, 2026 by the suite's cases `gzip`, `bkeys`, `room`, `font` and `tls`, and by pages seen in Arial (read from the machine's own fonts as test input, never put into the repository); the rasterizer against FreeType on the host over every glyph of Arial. **A page's number no longer stops the machine** (December 17, 2026): until that day one line of a page's script (`3037000500 * 3037000500`, a literal of nineteen digits), a `Content-Length` of twenty figures from a server, or a number of such length in a page's style halted the kernel with a panic on an overflow of its arithmetic (seen in QEMU); now the script is stopped and its console says so, and nine readers of what a page or a server gives stop at a thousand billions (seen in QEMU, before and after). **Not done:** of the 80 places in 59 modules that read a number so (each read, December 17), 54 read what a person types — a number of twenty figures typed at a prompt still stops the machine — and 3 read the machine's own files. **Built and not seen:** the white flash between pages (the first layout of a page is no longer shown; no screendump can catch a flash). **Not begun:** a ring-3 engine for a page's scripts, which stands on driver isolation that is not in this tree |
+| A number of the network or of a file that stopped the machine: the torrent's readers of bencoded numbers (`torrent.fd`), and the drop's reader of a head's size (`drop.fd`), read before anything of the head is verified; the torrent's nesting limited to sixteen levels | seen in QEMU on December 17, 2026 on the kernel of that morning (a `.torrent` with a length of twenty figures, a tracker's answer with such a length, a head whose size begins with a byte of 128: each a panic and the machine stopped; a file nested 200,000 deep: the command dropped by the stack's guard) and after the cure in the suite's new cases `torrent` (the 150000 bytes fetched whole, read back from the volume with the seeder's SHA-256; six refusals) and `drop` (the head refused and said; a head as a drop sends one shown with its words and refused by a key) |
+| A copy given up while the disk was still flushing its cache (`ata.fd`) | seen once, in the second whole run of a copy on December 17, 2026 (`copy: the volume has no more room (or a write failed): nothing kept`, at the copy's first write on a fresh volume), and made again under a load of the host's disk: the wait of three seconds given to a flush ended while the disk was still busy and reported no error — three seconds of the kernel's clock are a second and a half of the host's in the emulator, and the emulator answers a flush with a real flush on the host's disk; cured: a flush is waited for thirty seconds, and a wait that ends, or an error the disk reports, is said (how long the disk kept busy, its error register, after which command); seen in QEMU: under the same load the cured kernel copied 4 MB whole three times of three (flushes of up to 5.8 seconds beside the boots), and on a disk whose every flush, or every write, is made to fail by the emulator the error is said, the copy keeps nothing and the shell goes on. Not in the suite: a slow or a failing disk has no case of its own |
 | The reader of ACPI's language (`amlload`, `amldump`, `aml`): the emulator's whole table, and 25 methods written for it | verified on December 7, 2026 |
 | `sysreport FILE.TXT`, `acpidump FILE.BIN` | verified under OVMF on December 7, 2026 |
 | The device table (`devices`), the 8139 through the driver interface, and a driver file loaded by `devload` on a signed stick (not signed, another key, a byte changed after signing: each refused; the right one carrying the network; the load at the start from STARTUP.TXT) | verified in QEMU on December 8, 2026, on the emulator's model of the 8139; on no other machine |
 | The clock (`clock`, `ntp`): the time set from SNTP and from a site's Date line, through a proxy too; a certificate's dates never read against a clock that says nothing | verified on December 7, 2026, against a time server of the test and a clock chip started at 2000-01-01 |
 | With `proxy ... only`: nothing leaves the card but TCP to the proxy's port, from boot when STARTUP.TXT says so | verified on December 7, 2026 by a capture of the emulator's wire: 57 packets, every one to the proxy; `resolve`, `ping`, `ntp` and IPv6 refused; with the kill-switch on, nothing |
+| An installed system: `install <disk> YES` puts Fides OS on one of the machine's disks from the running stick — the disk erased, a GPT on it (an EFI system partition of 64 MB, the rest one data partition), both made FAT32; the loader, the kernel and, from a signed stick, the files of Secure Boot copied onto the first, each copy read back and compared byte for byte; the disk the system runs from is refused | verified under OVMF on December 18, 2026, in two boots (the suite's cases `install` and `installed`): `install 1 YES` onto a blank disk of 256 MB beside the stick (the six steps said on the console, `EFI/BOOT/BOOTX64.EFI` and `KERNEL.BIN` read back the same, the image the guest left passing sixteen checks of a reader written from the specification, `scripts/tests/install.py`), then that disk alone: the firmware starts the loader on it, the loader the installed kernel, the shell answers from the disk's own volume, and a file written on the data partition is read back. Not in the suite: an install from a signed stick, onto a disk that already holds files, Esc in the middle of a copy |
+| The browser for a person's privacy, and its toolbar (December 22, 2026): cookies of another site than the page's not kept; a list of trackers not asked for; `Sec-GPC` on every request; the secure way tried first; no referrer; Fire; search from the address bar; a start page; a field always shown with a lock | verified in QEMU on December 22, 2026 by the suite's case `brpriv` (58 checks of the log, and counts of what the servers of the test were asked after the boot); the toolbar and the keys by `browser`, `bkeys`, `font`, `gzip` and `room` on the same kernel. The search engine's own site is never asked by the suite: a server of the test answers in its place. Nothing of it on hardware |
+| One table of colours for the console, the desktop and the browser, light by default; the desktop's writing in the font of the volume when there is one | verified in QEMU on December 22, 2026: `brpriv` reads the pixels of the console and of the browser's toolbar in the light theme and in the dark one; the case `desk` reads two pictures of the desktop (light by default, dark after `theme dark`, the letters of a window's bar blended as the font draws them); seen besides by eye with Arial and with Roboto, read from this machine as test input |
 
 ## Quick start
 
@@ -259,6 +267,7 @@ bash scripts/qemu-regress.sh ext4 hub  # some of them
 | `jpeg` | eight JPEG images of `scripts/tests/jpeg` decoded by `view`, each with the digest of its pixels as `scripts/jpegref.py` gives it; a name not there; a progressive file refused and said so; a file cut short in its data, shown to where it ends; `slideshow` over the folder |
 | `power`, `reset` | `poweroff` and `reboot` as the ACPI tables say them |
 | `uefi` | the USB stick's image through OVMF, with a network card: the loader's hand-over (`boot`), `disks`, `ls`, `dhcp`, a program beside the shell |
+| `install`, `installed` | the stick through OVMF and a second, blank disk of 256 MB: `install 1` without `YES` (the warning only), `install 1 YES` (the six steps, both files copied and read back the same), the image kept and checked by `scripts/tests/install.py`; `installed` boots that image alone: the loader and the kernel from the disk, `ls` of its first partition, a file written on the second and read back |
 
 A case is three shell functions in the script — the QEMU arguments, the
 commands, and the checks (`has:`, `line:`, `nore:`, `qemu:`) — so adding
@@ -639,10 +648,10 @@ machine.** Two things are known about the first such try:
 | NVMe SSD (Samsung) | `nvme.fd` | verified in QEMU's NVMe device |
 | USB (`1022:15b9`… xHCI) | `xhci.fd` | verified in QEMU's `qemu-xhci` |
 | HD audio (`1022:15e3`, Realtek codec) | `hda.fd` | controller verified in QEMU; the codec's way to the speaker is found generically, untested on Realtek |
-| Ethernet (`10ec:8168`) | `rtl.fd` | written, untested |
+| Ethernet (`10ec:8168`) | `rtl.fd` | written again on December 20, 2026 (the PHY through the right register, the RTL8125's own registers); untested |
 | PS/2 keyboard | `keyboard.fd` | verified |
 | Display through the firmware | `framebuffer.fd` | verified under OVMF |
-| Touchpad (I2C-HID), Wi-Fi (`10ec:b852`) | none | out of reach for now (the Wi-Fi chip needs firmware blobs) |
+| Touchpad (I2C-HID), Wi-Fi (`10ec:b852`) | none | the touchpad: found only; Wi-Fi: the 802.11 station, WPA2 and the firmware loader exist (`wlan.fd`, `wpa.fd`, `fwload.fd`, run over a simulated radio), the RTL8852BE's own driver (rtw89) does not |
 
 ## Drivers added on November 28 and 29
 
@@ -653,7 +662,7 @@ machine.** Two things are known about the first such try:
 | `xhci.fd` | USB 3 host controllers | ports reset, each device addressed and described (through hubs: each port's route is in the slot's context, and a hub's ports are asked for a device, reset and given a feature by class requests); a boot keyboard and a boot mouse armed on their interrupt endpoints, a mass-storage device with its bulk endpoints (SCSI over USB: capacity, read, write); polled whenever a key or a move is looked for. `keyboard.fd` and `mouse.fd` take USB input as if it were PS/2 |
 | `block.fd` | the machine's disks | every disk the same from here up: a number of 512-byte blocks; partition tables (MBR, EFI) read; one volume mounted at a time, read-only unless `mount` says `rw` |
 | `hda.fd` | HD audio | a ring of commands to the codec and one of answers, the codec walked from the speaker's pin back to a converter, one output stream; each command ended by the codec's interrupt; `sound hz ms`, `hda` |
-| `rtl.fd` | Realtek RTL8168 | polled send and receive rings; used by the network stack when there is no E1000 and no 8139C+. **Untested** |
+| `rtl.fd` | Realtek RTL8111/8168, RTL8125 | polled send and receive rings, through the driver interface since December 20, 2026 (rewritten: the PHY by PHYAR or OCP, the RTL8125's 32-bit interrupt registers). **Untested** |
 | `rtl8139.fd` | Realtek RTL8139C+ | the C+ mode of the card: polled transmit and receive rings, in memory the kernel gives the device through the driver interface (`kv.fd`); the stack reaches the card through that interface only. The same file is built into the kernel and as a driver file (`drivers/rtl8139`, `scripts/mkdrv.py`). The emulator has the chip, so the whole IPv4 stack was exercised over it both ways; `rtl8139` says what the driver found |
 | `devtab.fd` | the device table | what each driver serves (PCI ids, or a class) and, after the bus is scanned, which device it took; `devices` lists them and names the ones without a driver (`docs/drivers.md`) |
 | `kv.fd` | the driver interface | the calls a driver makes on the kernel (its device, its registers, memory below 4 GB, text, time) and the calls a network card's driver gives back; a driver file has the same interface through a table of addresses (`drivers/kv.fd`) |
@@ -662,12 +671,26 @@ machine.** Two things are known about the first such try:
 | `wait.fd` | waiting for a device | a deadline in milliseconds and a pause between two reads of a register, never a count of reads; `wait_ms` |
 | `ata.fd` | the ATA disk, by interrupt | the disk's own interrupt (IRQ14, routed by `intr.fd`) ends each wait: the processor halts while the disk works; every wait is bounded in time |
 | `boot.fd` | the loader's note | `boot_keeps`, `boot_rsdp`, the `boot` command |
-| `tlsclient.fd` | TLS 1.3 | X25519 with ChaCha20-Poly1305 or AES-128-GCM, HKDF over SHA-256, the server's certificates checked to a root in `ROOTS.PEM` on the boot volume and its name against them, the server's signature in the handshake checked: `fetch https://host[:port]/path [file]`, `fetchv` (the same, printing what the handshake derived), `tls test` (26 vectors of `tlsvec.fd`) |
-| `bignum.fd`, `curve.fd`, `aesgcm.fd`, `rsa.fd`, `x509.fd` | the parts of the TLS client | 16-bit limbs with Montgomery's product and powers (RSA keys to 4096 bits); X25519 (RFC 7748); AES-128 and GCM (GHASH a nibble at a time); RSA signatures checked, PKCS #1 v1.5 and PSS with SHA-256; DER, the fields of a certificate, its names, its time, and the roots read from PEM |
+| `tlsclient.fd` | TLS 1.3 and TLS 1.2 | X25519 or secp256r1 with ChaCha20-Poly1305 or AES-128-GCM (AES-256-GCM in TLS 1.3), HKDF over SHA-256 or SHA-384, the extended master secret in TLS 1.2, the server's certificates checked to a root in `ROOTS.PEM` on the boot volume and its name against them, the server's signature in the handshake checked: `fetch https://host[:port]/path [file]`, `fetchv` (the same, printing what the handshake derived), `tls test` (66 vectors of `tlsvec.fd`) |
+| `bignum.fd`, `curve.fd`, `ecdsa.fd`, `aesgcm.fd`, `rsa.fd`, `x509.fd` | the parts of the TLS client | 16-bit limbs with Montgomery's product and powers (RSA keys to 4096 bits); X25519 (RFC 7748); secp256r1: ECDSA's signature checked and the point multiplied for the key exchange (not constant-time); AES-128, AES-256 and GCM (GHASH a nibble at a time); RSA signatures checked, PKCS #1 v1.5 and PSS with SHA-256; ECDSA on P-256 with SHA-256; DER, the fields of a certificate, its names, its time, and the roots read from PEM |
 | `netproto.fd` | DHCP, DNS, servers | the whole DHCP exchange (address, mask, gateway, name server, lease), a name to an address by DNS (`resolve`), a datagram answered (`udpecho`) and a page served over TCP (`serve`); on a stack that now keeps what comes in over UDP, listens (`net.fd`) and is asked for frames while the shell waits |
 | `intr.fd` | the I/O APIC | routes the timer, keyboard and mouse through it when ACPI gives one; the 8259 stays as the way in otherwise |
 | `ext4.fd` | ext4 volumes, read-only | the superblock, the group descriptors, inodes, a file's blocks through extents or the old pointers, folders as lists of checked entries; `ls`, `cd`, `pwd`, `cat` on it and a program's `open`; `ext4` says what is mounted or why it was refused |
 | `rng.fd` | random numbers | xorshift128+ seeded from the clock counter and the uptime; places a program's stack, heap and mapped pages; `random`, and system call 12 |
+| `tick.fd`, `pcie.fd` | the platform of 2015 on (December 20, 2026) | the 1 ms tick from the local APIC's timer, measured by the PM timer, the HPET, CPUID 0x15 or the RTC, when the PIT is gated off; MCFG's configuration space and the extended capabilities; x2APIC in `apic.fd` |
+| `e1000e.fd`, `igc.fd` | Intel Ethernet | 82571–82583 and I217–I219; 82575–I211 (igb) and I225/I226 (igc); through the driver interface, MSI by `intr.fd` |
+| `usbnet.fd` | USB networking | CDC-ECM, CDC-NCM and RNDIS over `xhci.fd`'s bulk endpoints |
+| `wpa.fd`, `wlan.fd` | Wi-Fi | WPA2's cryptography; the 802.11 station (scan, join, the 4-way handshake, CCMP, data frames) over a radio that is, so far, only the simulated `wlansim` |
+| `fwload.fd` | device firmware | files of `FIRMWARE`, given only when their SHA-256 is in a list signed with the kernel's key (`scripts/mkfw.py`); `kv_fw_load` for a driver file |
+| `quirks.fd`, `bus.fd`, `panicscr.fd` | what a new machine needs | SMBIOS read and quirks by model or PCI id; every device on PCI, USB and ACPI with its driver, and the hardware-compatibility lines of what has none (`buses`, `hcl`); a fault drawn into the framebuffer |
+| `virtio.fd` | a virtual machine's devices (December 20, 2026) | virtio 1.0 over PCI: net (a card of the driver interface), blk (`vd0`), input (keyboard, mouse, tablet), rng; polled; `virtio` |
+| `usbhid.fd`, `hidq.fd` | any USB HID device | the report descriptor read into fields; keys, moves, absolute places, consumer keys, a gamepad's axes; `hid`, `hid test` |
+| `xhci.fd` (UAS) | USB 3 disks | USB Attached SCSI: four pipes, streams on SuperSpeed, none at high speed; bulk-only if it will not come up |
+| `sdhci.fd` | SD card readers | the SD host controller interface (class 08/05): a card brought up, four lines at 25 MHz, PIO; `sd0`; `sdhci` |
+| `ehci.fd` | USB 2.0 controllers | taken from the firmware, ports reset, a high-speed stick as `ehci0` (bulk-only SCSI); no hubs, no periodic schedule; `ehci` |
+| `uaudio.fd`, `sndout.fd` | USB audio | UAC1 and UAC2, 16-bit stereo at 48 kHz on the isochronous endpoint; `play` goes to it where there is no HD Audio; `uaudio` |
+| `smbus.fd` | the chipset's SMBus | Intel i801/PCH, PIIX4, AMD FCH; addresses scanned, bytes read, the SPD of DDR3/4/5 decoded; written only on a virtual machine; `smbus`, `spd` |
+| `userial.fd` | serial adapters on USB | FTDI, CDC-ACM, CP210x, CH340; 8N1, a speed set, a 4 KB ring; `userial` |
 
 Each reports where it stopped if it does (`nvme`, `usb`, `hda`, `rtl`,
 `rtl8139`), which is the first thing to read on real hardware.
@@ -751,14 +774,23 @@ This needs a compiler with [compiler-patch/](compiler-patch/README.md)
 applied; one without it accepts the names and checks nothing.
 `make check-caps` tells which kind of compiler is on the PATH.
 
-On December 1, in the evening, 124 modules held a grant: 123 for physical
-memory, 17 for ports, 2 for address spaces, 4 for interrupts; none held one
-it never calls (`python3 scripts/capability-audit.py` says of each). On
-December 2, after the desktop, browser and network work of that night, 129
-modules held one: still none unused. Almost
+On December 18, 2026, 151 modules hold a grant: 150 for physical
+memory, 18 for ports, 6 for interrupts, 2 for address spaces; none holds one
+it never calls (`python3 scripts/capability-audit.py` says of each). Almost
 every module needs `PhysMem` because the kernel's interfaces hand out raw
 addresses; `docs/threat-model.md` has the numbers and `docs/editions.md` says
 what that means for the design in `docs/fractal-vision.md`.
+
+**The number to watch: 150.** That many modules still read or write memory by
+a raw address (152 on December 17). It falls when a module is given an
+interface by the module that owns the memory: `dma` asks `pci.fd` for the
+table of PCI devices and `wait` asks `isr.fd` for the uptime, the first two.
+The compiler keeps the number true: a raw access in a module that holds no
+grant stops the build ("Capability error: 'p_mem_read32()' requires 'PhysMem'
+capability"). It is a rule kept when the kernel is built, not a wall while it
+runs: in ring 0 every module still shares one address space. The rule for new
+code: a module takes `PhysMem` only for what it must touch itself. The four
+tests that would make "fractal" a fact are in `docs/fractal-vision.md`.
 
 ## Repository layout
 
@@ -783,7 +815,7 @@ Makefile
 
 ## Not in this kernel
 
-Guard pages; a keyboard for programs beside
+Guard pages under the stacks of the other processors; a keyboard for programs beside
 the shell; a socket API for programs (they get the kernel's mail and SMS
 clients through the gate, not the stack); recording sound; S4 and the
 modern idle sleep (S3 is entered and woken from in QEMU; the battery,
@@ -791,11 +823,11 @@ the lid and the temperature are read by name from the tables, not
 watched: nothing sleeps on a lid closing or wakes on one opening); the Realtek RTL8168 Ethernet
 chip (`rtl.fd`, written for it, untested: the emulator has no model of
 it; the 8139C+ is driven by `rtl8139.fd`); a TCP server over IPv6; the
-laptop's touchpad and Wi-Fi (`i2chid.fd` and `wifi.fd` find the devices
-and read their names, and no more: no pointer moves, nothing is sent or
-received over the air); anything written on an NTFS volume; a folder
+laptop's touchpad (`i2chid.fd` finds it, no pointer moves) and any Wi-Fi
+chip (the station and WPA2 of `wlan.fd` run over a simulated radio only:
+no chip's driver is written, so nothing is sent over the air); anything written on an NTFS volume; a folder
 indexed by hash on ext4 (it is read, not changed); long names on FAT32 files
-the kernel writes; TLS beyond one page at a time over HTTP/1.1 (no SHA-384 or ECDSA certificate is taken, no session is taken up again, no client certificate is sent, and records are read one at a time); progressive and arithmetic-coded JPEG; any
+the kernel writes; TLS beyond one page at a time over HTTP/1.1 (TLS 1.3 and 1.2; no session is taken up again, no client certificate is sent, and records are read one at a time); progressive and arithmetic-coded JPEG; any
 sound format but WAV's PCM, and a volume control. The random source is sound only with a
 processor's RDRAND: without one it is seeded by the clock's jitter, unique
 but not secret against someone who can replay a boot. Nothing has been

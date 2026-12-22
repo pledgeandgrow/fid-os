@@ -1,0 +1,839 @@
+// kernel/usbhid.fd — any USB HID device, read from its report descriptor
+//
+// A USB keyboard or mouse that offers the "boot" layout is taken by
+// xhci.fd itself (8 bytes of keys, 3 of movement). Everything else of the
+// HID class is not: tablets and touch screens (absolute places), mice and
+// keyboards that offer no boot layout, gamepads and joysticks, the media
+// keys of a keyboard's second interface, the buttons of a headset. Each of
+// them says what its reports hold in a report descriptor: a list of items
+// (usage pages and usages, the size and count of each field, its logical
+// range, whether it is absolute or relative, a variable or an array of
+// codes, under which report number and in which collection). This driver
+// reads that list into a table of fields, takes each report the device
+// sends on its interrupt endpoint apart by the table, and gives what it
+// found to the rest of the kernel:
+//   - keys of the keyboard page (7): pressed and let go, as a boot keyboard's
+//     would be (hidq.fd, then keyboard.fd);
+//   - X, Y and the wheel of a mouse, a pointer, a tablet or a touch screen,
+//     relative or absolute, with the buttons (hidq.fd, then mouse.fd);
+//   - the media keys of the consumer page (0x0C): volume, mute, play;
+//   - a gamepad's or joystick's axes, hat and buttons: kept, and shown by
+//     `hid` (nothing in the kernel plays yet).
+//
+// The device is one xhci.fd left free (xhci_claim). Written December 20,
+// 2026; run in QEMU on its usb-tablet (absolute X and Y and buttons, moved
+// through QEMU's VNC server by scripts/tests/vncpoint.py: the monitor's
+// mouse_move is relative only and never reaches a tablet), there at the
+// start and plugged in after it; the gamepad, the consumer keys and a
+// non-boot keyboard only by `hid test`, against descriptors of those kinds
+// and reports made up for them.
+//
+// Commands:
+//   hid        the HID devices taken, their fields, a gamepad's state
+//   hid test   the parser and the report reader against four descriptors
+
+module usbhid;
+
+use layout;
+use console;
+use vm;
+use xhci;
+use hidq;
+
+const UH_MAX: i64 = 6;                 // interfaces taken
+const UH_FIELDS: i64 = 48;             // fields of one interface
+// An interface's record: a page.
+//   [0] the slot  [8] its endpoint's number  [16] the interface
+//   [24] how many fields  [32] the packet size  [40] report numbers used (1)
+//   [48] the kinds of its collections (bits: UH_K_*)  [56] reports taken
+//   [64] the keys down (256 bits: 32 bytes)  [96] the buttons down
+//   [104] errors in a row  [112] the gamepad's buttons  [120] its hat
+//   [128] its axes: 8 × 8 (X, Y, Z, Rx, Ry, Rz, slider, dial)
+//   [256] the fields, 40 bytes each:
+//     [0] the report number | flags << 8 | size << 16 | count << 24 |
+//         the collection's kind << 40
+//     [8] the bit where it starts (in the report, after its number)
+//     [16] the usage page << 16 | the first usage (or the minimum)
+//     [24] the logical minimum (signed)   [32] the logical maximum
+//   [2304] the usages listed for the next main item (32 words)
+//   [2560] the bit each report number has come to (16 words)
+//   [2688] the keys down by the report being read (32 bytes)
+//   [2752] the last pointer report: dx, dy, x, y, the wheel; [2792] the
+//          last report's length, [2800] its first 8 bytes
+//   [3584] the report's buffer (512 bytes)
+const UH_F: i64 = 256;
+const UH_BUF: i64 = 3584;
+
+const UH_K_MOUSE: i64 = 1;             // 1:2 mouse, 1:1 pointer
+const UH_K_KEYBOARD: i64 = 2;          // 1:6, 1:7
+const UH_K_GAME: i64 = 4;              // 1:4 joystick, 1:5 gamepad
+const UH_K_CONSUMER: i64 = 8;          // 0C:01
+const UH_K_DIGITIZER: i64 = 16;        // 0D:xx (a touch screen, a pen)
+const UH_K_OTHER: i64 = 32;
+
+var uh_tab: i64 = 0;                   // a page: the records' addresses
+pub var uh_count: i64 = 0;
+var uh_busy: i64 = 0;
+var uh_test: i64 = 0;                  // 1 while `hid test` runs: nothing is given on
+var uh_scratch: i64 = 0;               // a page: descriptors read
+pub var uh_why: i64 = 0;               // why the last device was not taken (0: it was)
+
+fn uh_rec(i: i64) -> i64 { return p_mem_read64(uh_tab + i * 8); }
+
+// ─── The report descriptor ───────────────────────────────────────────────
+
+// An item's data, `n` bytes (0, 1, 2 or 4) at `at`: unsigned
+fn uh_u(at: i64, n: i64) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        v = v | (p_mem_read8(at + i) << (8 * i));
+        i = i + 1;
+    }
+    return v;
+}
+
+// The same, signed
+fn uh_s(at: i64, n: i64) -> i64 {
+    var v: i64 = uh_u(at, n);
+    if n == 1 && v >= 0x80 { v = v - 0x100; }
+    if n == 2 && v >= 0x8000 { v = v - 0x10000; }
+    if n == 4 && v >= 0x80000000 { v = v - 0x100000000; }
+    return v;
+}
+
+// The kind of an application collection by its usage
+fn uh_kind_of(page: i64, usage: i64) -> i64 {
+    if page == 1 && (usage == 1 || usage == 2) { return UH_K_MOUSE; }
+    if page == 1 && (usage == 6 || usage == 7) { return UH_K_KEYBOARD; }
+    if page == 1 && (usage == 4 || usage == 5) { return UH_K_GAME; }
+    if page == 0x0C { return UH_K_CONSUMER; }
+    if page == 0x0D { return UH_K_DIGITIZER; }
+    return UH_K_OTHER;
+}
+
+// The descriptor of `len` bytes at `d` read into the record `r`'s fields.
+// The number of fields, or -1 when it is not well formed
+fn uh_parse(r: i64, d: i64, len: i64) -> i64 {
+    var page: i64 = 0;
+    var lmin: i64 = 0;
+    var lmax: i64 = 0;
+    var rsize: i64 = 0;
+    var rcount: i64 = 0;
+    var rid: i64 = 0;
+    var umin: i64 = -1;
+    var umax: i64 = -1;
+    var nus: i64 = 0;                  // usages listed since the last main item
+    var us: i64 = r + 2304;     // their list, for the main item to come (up to 32)
+    var depth: i64 = 0;
+    var app: i64 = 0;
+    var kinds: i64 = 0;
+    var nf: i64 = 0;
+    var ids: i64 = 0;
+    // The bit each report number has come to (up to 16 numbers)
+    var off: i64 = r + 2560;
+    var i: i64 = 0;
+    while i < 16 { p_mem_write64(off + i * 8, 0); i = i + 1; }
+    // (Push and pop are not kept: the globals stay as they are)
+    var at: i64 = 0;
+    while at < len {
+        var b: i64 = p_mem_read8(d + at);
+        if b == 0xFE {
+            // A long item: skipped
+            if at + 2 >= len { return -1; }
+            at = at + 3 + p_mem_read8(d + at + 1);
+        } else {
+            var n: i64 = b & 3;
+            if n == 3 { n = 4; }
+            var typ: i64 = (b >> 2) & 3;
+            var tag: i64 = b >> 4;
+            if at + 1 + n > len { return -1; }
+            var dat: i64 = d + at + 1;
+            if typ == 1 {
+                if tag == 0 { page = uh_u(dat, n); }
+                if tag == 1 { lmin = uh_s(dat, n); }
+                if tag == 2 {
+                    lmax = uh_s(dat, n);
+                    // A maximum written unsigned (above a signed range of its size)
+                    if lmax < lmin { lmax = uh_u(dat, n); }
+                }
+                if tag == 7 { rsize = uh_u(dat, n); }
+                if tag == 8 {
+                    rid = uh_u(dat, n);
+                    ids = 1;
+                }
+                if tag == 9 { rcount = uh_u(dat, n); }
+            }
+            if typ == 2 {
+                var u: i64 = uh_u(dat, n);
+                // A usage of 4 bytes carries its page in its top half
+                if n < 4 { u = (page << 16) | u; }
+                if tag == 0 && nus < 32 {
+                    p_mem_write64(us + nus * 8, u);
+                    nus = nus + 1;
+                }
+                if tag == 1 { umin = u; }
+                if tag == 2 { umax = u; }
+            }
+            if typ == 0 {
+                if tag == 0x0A {
+                    // A collection: an application's says what the device is
+                    var ctype: i64 = uh_u(dat, n);
+                    if ctype == 1 && depth == 0 {
+                        var cu: i64 = 0;
+                        if nus > 0 { cu = p_mem_read64(us); }
+                        app = uh_kind_of(cu >> 16, cu & 0xFFFF);
+                        kinds = kinds | app;
+                    }
+                    depth = depth + 1;
+                }
+                if tag == 0x0C && depth > 0 { depth = depth - 1; }
+                if tag == 8 {
+                    // An input item: its fields, at the report's next bits
+                    var flags: i64 = uh_u(dat, n);
+                    var slot: i64 = rid & 15;
+                    var bit: i64 = p_mem_read64(off + slot * 8);
+                    var constant: i64 = flags & 1;
+                    var variable: i64 = (flags >> 1) & 1;
+                    if constant == 0 && rsize >= 1 && rsize <= 32 && rcount >= 1 {
+                        if variable == 1 {
+                            // Each field its own usage: from the list (the last
+                            // one again when it runs out), or the range
+                            var k: i64 = 0;
+                            while k < rcount && nf < UH_FIELDS {
+                                var uu: i64 = 0;
+                                if nus > 0 {
+                                    var ix: i64 = k;
+                                    if ix >= nus { ix = nus - 1; }
+                                    uu = p_mem_read64(us + ix * 8);
+                                } else if umin >= 0 {
+                                    uu = umin + k;
+                                    if umax >= 0 && uu > umax { uu = umax; }
+                                }
+                                var f: i64 = r + UH_F + nf * 40;
+                                p_mem_write64(f, rid | (flags << 8) | (rsize << 16) | (1 << 24) | (app << 40));
+                                p_mem_write64(f + 8, bit + k * rsize);
+                                p_mem_write64(f + 16, uu);
+                                p_mem_write64(f + 24, lmin);
+                                p_mem_write64(f + 32, lmax);
+                                nf = nf + 1;
+                                k = k + 1;
+                            }
+                        } else if nf < UH_FIELDS {
+                            // An array: `count` codes, each a usage from the minimum
+                            var base: i64 = umin;
+                            if base < 0 && nus > 0 { base = p_mem_read64(us); }
+                            if base < 0 { base = page << 16; }
+                            var f2: i64 = r + UH_F + nf * 40;
+                            p_mem_write64(f2, rid | (flags << 8) | (rsize << 16) | (rcount << 24) | (app << 40));
+                            p_mem_write64(f2 + 8, bit);
+                            p_mem_write64(f2 + 16, base);
+                            p_mem_write64(f2 + 24, lmin);
+                            p_mem_write64(f2 + 32, lmax);
+                            nf = nf + 1;
+                        }
+                    }
+                    p_mem_write64(off + slot * 8, bit + rsize * rcount);
+                }
+                if tag == 9 || tag == 0x0B {
+                    // Output and feature items take no bits of an input report
+                }
+                // A main item ends the local items
+                nus = 0;
+                umin = -1;
+                umax = -1;
+            }
+            at = at + 1 + n;
+        }
+    }
+    p_mem_write64(r + 24, nf);
+    p_mem_write64(r + 40, ids);
+    p_mem_write64(r + 48, kinds);
+    return nf;
+}
+
+// ─── A report taken apart ────────────────────────────────────────────────
+
+// `size` bits of the report at `buf` from bit `bit` (at most 32)
+fn uh_bits(buf: i64, len: i64, bit: i64, size: i64) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < size {
+        var b: i64 = bit + i;
+        if (b >> 3) < len {
+            v = v | (((p_mem_read8(buf + (b >> 3)) >> (b & 7)) & 1) << i);
+        }
+        i = i + 1;
+    }
+    return v;
+}
+
+// The field's value, signed when its logical minimum is below 0
+fn uh_value(buf: i64, len: i64, f: i64, k: i64) -> i64 {
+    var w: i64 = p_mem_read64(f);
+    var size: i64 = (w >> 16) & 0xFF;
+    var v: i64 = uh_bits(buf, len, p_mem_read64(f + 8) + k * size, size);
+    if p_mem_read64(f + 24) < 0 && size < 64 && ((v >> (size - 1)) & 1) == 1 {
+        v = v - (1 << size);
+    }
+    return v;
+}
+
+// A media key of the consumer page as a PS/2 code (after 0xE0), or 0
+fn uh_consumer_code(u: i64) -> i64 {
+    if u == 0xE9 { return 0x130; }     // volume up
+    if u == 0xEA { return 0x12E; }     // volume down
+    if u == 0xE2 { return 0x120; }     // mute
+    if u == 0xCD { return 0x122; }     // play / pause
+    if u == 0xB5 { return 0x119; }     // next
+    if u == 0xB6 { return 0x110; }     // previous
+    if u == 0xB7 { return 0x124; }     // stop
+    return 0;
+}
+
+// The keys of a report (its keyboard page) compared with those down before:
+// each change given on
+fn uh_keys(r: i64, now: i64) -> void {
+    var i: i64 = 0;
+    while i < 32 {
+        var was: i64 = p_mem_read8(r + 64 + i);
+        var nowb: i64 = p_mem_read8(now + i);
+        if was != nowb {
+            var k: i64 = 0;
+            while k < 8 {
+                var a: i64 = (was >> k) & 1;
+                var b: i64 = (nowb >> k) & 1;
+                if a != b && uh_test == 0 { hidq_key(1, i * 8 + k, b); }
+                k = k + 1;
+            }
+            p_mem_write8(r + 64 + i, nowb);
+        }
+        i = i + 1;
+    }
+}
+
+// One report of `len` bytes, in the record's buffer: taken apart
+fn uh_report(r: i64, len: i64) -> void {
+    var buf: i64 = r + UH_BUF;
+    var rid: i64 = 0;
+    var data: i64 = buf;
+    var dlen: i64 = len;
+    if p_mem_read64(r + 40) == 1 {
+        if len < 1 { return; }
+        rid = p_mem_read8(buf);
+        data = buf + 1;
+        dlen = len - 1;
+    }
+    p_mem_write64(r + 56, p_mem_read64(r + 56) + 1);
+    // The last report kept as it came (its length, its first 8 bytes)
+    p_mem_write64(r + 2792, len);
+    var cp: i64 = 0;
+    while cp < 8 {
+        var cb: i64 = 0;
+        if cp < len { cb = p_mem_read8(buf + cp); }
+        p_mem_write8(r + 2800 + cp, cb);
+        cp = cp + 1;
+    }
+    var keys: i64 = r + 2688;           // the keys down by this report
+    var has_keys: i64 = 0;
+    var i: i64 = 0;
+    while i < 32 { p_mem_write8(keys + i, 0); i = i + 1; }
+    var dx: i64 = 0;
+    var dy: i64 = 0;
+    var wheel: i64 = 0;
+    var ax: i64 = -1;
+    var ay: i64 = -1;
+    var rel: i64 = 0;
+    var buttons: i64 = 0;
+    var has_ptr: i64 = 0;
+    var gbuttons: i64 = 0;
+    var nf: i64 = p_mem_read64(r + 24);
+    var n: i64 = 0;
+    while n < nf {
+        var f: i64 = r + UH_F + n * 40;
+        var w: i64 = p_mem_read64(f);
+        if (w & 0xFF) == rid {
+            var flags: i64 = (w >> 8) & 0xFF;
+            var count: i64 = (w >> 24) & 0xFFFF;
+            var app: i64 = (w >> 40) & 0xFF;
+            var u: i64 = p_mem_read64(f + 16);
+            var pg: i64 = u >> 16;
+            var us: i64 = u & 0xFFFF;
+            var lmin: i64 = p_mem_read64(f + 24);
+            var lmax: i64 = p_mem_read64(f + 32);
+            if ((flags >> 1) & 1) == 0 {
+                // An array: each code a usage from the base
+                var k: i64 = 0;
+                while k < count {
+                    var v: i64 = uh_value(data, dlen, f, k);
+                    if v >= lmin && v <= lmax {
+                        var uu: i64 = us + (v - lmin);
+                        if pg == 7 && uu >= 4 && uu < 256 {
+                            p_mem_write8(keys + (uu >> 3), p_mem_read8(keys + (uu >> 3)) | (1 << (uu & 7)));
+                            has_keys = 1;
+                        }
+                        if pg == 7 && uu == 0 { has_keys = 1; }
+                        if pg == 0x0C && uu != 0 {
+                            var cc: i64 = uh_consumer_code(uu);
+                            if cc != 0 && uh_test == 0 {
+                                hidq_key(2, cc, 1);
+                                hidq_key(2, cc, 0);
+                            }
+                            p_mem_write64(r + 120, uu);
+                        }
+                    }
+                    if pg == 7 { has_keys = 1; }
+                    k = k + 1;
+                }
+            } else {
+                var v2: i64 = uh_value(data, dlen, f, 0);
+                if pg == 7 && us >= 0xE0 && us <= 0xE7 {
+                    if v2 != 0 { p_mem_write8(keys + 28, p_mem_read8(keys + 28) | (1 << (us - 0xE0))); }
+                    has_keys = 1;
+                }
+                if pg == 7 && us >= 4 && us < 0xE0 && v2 != 0 {
+                    p_mem_write8(keys + (us >> 3), p_mem_read8(keys + (us >> 3)) | (1 << (us & 7)));
+                    has_keys = 1;
+                }
+                if pg == 9 && us >= 1 && us <= 32 && v2 != 0 {
+                    if app == UH_K_GAME { gbuttons = gbuttons | (1 << (us - 1)); }
+                    else { buttons = buttons | (1 << (us - 1)); }
+                }
+                // A touch screen's finger on the glass is its left button
+                if pg == 0x0D && us == 0x42 && v2 != 0 { buttons = buttons | 1; }
+                if pg == 0x0C && v2 != 0 && (lmax - lmin) == 1 {
+                    var cc2: i64 = uh_consumer_code(us);
+                    if cc2 != 0 && uh_test == 0 {
+                        hidq_key(2, cc2, 1);
+                        hidq_key(2, cc2, 0);
+                    }
+                    p_mem_write64(r + 120, us);
+                }
+                if pg == 1 && app == UH_K_GAME {
+                    if us >= 0x30 && us <= 0x37 { p_mem_write64(r + 128 + (us - 0x30) * 8, v2); }
+                    if us == 0x39 { p_mem_write64(r + 120, v2); }
+                }
+                if pg == 1 && app != UH_K_GAME {
+                    if us == 0x30 || us == 0x31 {
+                        has_ptr = 1;
+                        if ((flags >> 2) & 1) == 1 {
+                            rel = 1;
+                            if us == 0x30 { dx = v2; } else { dy = v2; }
+                        } else {
+                            // Absolute: made 0..65535 of its range
+                            var span: i64 = lmax - lmin;
+                            var a: i64 = 0;
+                            if span > 0 { a = (v2 - lmin) * 65535 / span; }
+                            if a < 0 { a = 0; }
+                            if a > 65535 { a = 65535; }
+                            if us == 0x30 { ax = a; } else { ay = a; }
+                        }
+                    }
+                    if us == 0x38 { wheel = v2; has_ptr = 1; }
+                }
+            }
+        }
+        n = n + 1;
+    }
+    if has_keys == 1 {
+        // The modifiers were gathered at byte 28 (usages 0xE0..0xE7 are its bits)
+        uh_keys(r, keys);
+    }
+    if gbuttons != 0 || (p_mem_read64(r + 48) & UH_K_GAME) != 0 { p_mem_write64(r + 112, gbuttons); }
+    var was: i64 = p_mem_read64(r + 96);
+    if has_ptr == 1 || buttons != was {
+        p_mem_write64(r + 96, buttons);
+        if uh_test == 0 {
+            if ax >= 0 && ay >= 0 { hidq_ptr(4, ax, ay, buttons); }
+            else if rel == 1 || has_ptr == 1 || buttons != was { hidq_ptr(3, dx, dy, buttons); }
+        }
+        p_mem_write64(r + 2752, dx);
+        p_mem_write64(r + 2760, dy);
+        p_mem_write64(r + 2768, ax);
+        p_mem_write64(r + 2776, ay);
+        p_mem_write64(r + 2784, wheel);
+    }
+}
+
+// ─── The devices ─────────────────────────────────────────────────────────
+
+fn uh_pages() -> i64 {
+    if uh_tab == 0 { uh_tab = vm_alloc_page(); }
+    if uh_scratch == 0 { uh_scratch = vm_alloc_page(); }
+    if uh_tab == 0 || uh_scratch == 0 { return -1; }
+    return 0;
+}
+
+// A record made for interface `iface` of `slot`: its address, or 0
+fn uh_new(slot: i64, iface: i64) -> i64 {
+    if uh_count >= UH_MAX { return 0; }
+    var r: i64 = uh_rec(uh_count);
+    if r == 0 {
+        r = vm_alloc_page();
+        if r == 0 { return 0; }
+        p_mem_write64(uh_tab + uh_count * 8, r);
+    }
+    var i: i64 = 0;
+    while i < 4096 { p_mem_write64(r + i, 0); i = i + 8; }
+    p_mem_write64(r, slot);
+    p_mem_write64(r + 16, iface);
+    return r;
+}
+
+// The configuration of a free device read: are there HID interfaces? Each
+// one with an interrupt endpoint in taken: its report descriptor read and
+// parsed, the endpoint opened, the first report asked for. How many
+fn uh_take(slot: i64) -> i64 {
+    var c: i64 = uh_scratch;
+    var total: i64 = xhci_config_read(slot, 0, c, 2048);
+    if total < 9 { uh_why = 1; return 0; }
+    // HID interfaces at all? (A sound device's buttons are uaudio.fd's)
+    var at: i64 = 0;
+    var any: i64 = 0;
+    var audio: i64 = 0;
+    while at + 2 <= total {
+        var dl: i64 = p_mem_read8(c + at);
+        if dl < 2 { at = total; } else {
+            if p_mem_read8(c + at + 1) == 4 && at + 9 <= total {
+                var cl: i64 = p_mem_read8(c + at + 5);
+                if cl == 3 { any = 1; }
+                if cl == 1 { audio = 1; }
+            }
+            at = at + dl;
+        }
+    }
+    if any == 0 { uh_why = 2; return 0; }
+    if audio == 1 { uh_why = 3; return 0; }
+    if xhci_claim(slot, XHCI_ROLE_HID) != 0 { uh_why = 4; return 0; }
+    var cfg: i64 = p_mem_read8(c + 5);
+    if xhci_control_to(slot, 0x00000900 | (cfg << 16), 0, 0, 0, 0) != 1 { uh_why = 5; return 0; }
+    // The interfaces: each HID one's report length (its HID descriptor,
+    // type 0x21) and its interrupt endpoint in. (The descriptor is read
+    // into the second half of the scratch page, so the configuration in
+    // the first half must be kept: copied to the record as it is used)
+    var taken: i64 = 0;
+    at = 0;
+    var iface: i64 = -1;
+    var sub: i64 = 0;
+    var rlen: i64 = 0;
+    var cur: i64 = 0;
+    while at + 2 <= total {
+        var dlen: i64 = p_mem_read8(c + at);
+        var dtype: i64 = p_mem_read8(c + at + 1);
+        if dlen < 2 { at = total; } else {
+            if dtype == 4 && at + 9 <= total {
+                iface = -1;
+                if p_mem_read8(c + at + 5) == 3 && p_mem_read8(c + at + 3) == 0 {
+                    iface = p_mem_read8(c + at + 2);
+                    sub = p_mem_read8(c + at + 6);
+                    rlen = 0;
+                }
+            }
+            if dtype == 0x21 && iface >= 0 && at + 9 <= total {
+                if p_mem_read8(c + at + 6) == 0x22 { rlen = p_mem_read8(c + at + 7) | (p_mem_read8(c + at + 8) << 8); }
+            }
+            if dtype == 5 && iface >= 0 && at + 7 <= total {
+                var addr: i64 = p_mem_read8(c + at + 2);
+                var attrs: i64 = p_mem_read8(c + at + 3) & 3;
+                if (addr & 0x80) != 0 && attrs == 3 && rlen > 0 && rlen <= 2048 {
+                    var mps: i64 = (p_mem_read8(c + at + 4) | (p_mem_read8(c + at + 5) << 8)) & 0x7FF;
+                    var iv: i64 = p_mem_read8(c + at + 6);
+                    cur = uh_one(slot, iface, sub, rlen, addr, mps, iv);
+                    if cur == 1 { taken = taken + 1; }
+                    iface = -1;
+                }
+            }
+            at = at + dlen;
+        }
+    }
+    if taken == 0 { uh_why = 6; }
+    return taken;
+}
+
+// One HID interface taken: 1, or 0
+fn uh_one(slot: i64, iface: i64, sub: i64, rlen: i64, addr: i64, mps: i64, iv: i64) -> i64 {
+    var r: i64 = uh_new(slot, iface);
+    if r == 0 { return 0; }
+    // No report again until something changes (SET_IDLE 0); a boot device
+    // told to send its full reports (SET_PROTOCOL 1). Either may be
+    // refused (a stall): nothing is lost
+    xhci_control_to(slot, 0x00000A21, iface, 0, 0, 0);
+    if sub == 1 { xhci_control_to(slot, 0x00010B21, iface, 0, 0, 0); }
+    var d: i64 = uh_scratch + 2048;
+    var rc: i64 = xhci_control_to(slot, 0x22000681, iface | (rlen << 16), d, rlen, 1);
+    if rc != 1 && rc != 13 { return 0; }
+    if uh_parse(r, d, rlen) <= 0 { return 0; }
+    var k: i64 = xhci_ep_open(slot, addr, 3, mps, iv);
+    if k < 0 { return 0; }
+    if mps > 512 { mps = 512; }
+    p_mem_write64(r + 8, k);
+    p_mem_write64(r + 32, mps);
+    xhci_xfer(slot, k, r + UH_BUF, mps);
+    uh_count = uh_count + 1;
+    return 1;
+}
+
+// At the start (and after a device came): every free device with HID
+// interfaces taken
+pub fn usbhid_init() -> i64 {
+    if xhci_ready == 0 { return 0; }
+    if uh_pages() != 0 { return 0; }
+    var n: i64 = 0;
+    var s: i64 = xhci_next_free(0);
+    while s != 0 {
+        n = n + uh_take(s);
+        s = xhci_next_free(s);
+    }
+    return n;
+}
+
+// The reports that came, taken apart and given on (keyboard.fd and
+// mouse.fd call this whenever they look for input). Each report's
+// transfer is asked for again
+pub fn usbhid_step() -> void {
+    if uh_count == 0 || uh_busy == 1 { return; }
+    uh_busy = 1;
+    var i: i64 = 0;
+    while i < uh_count {
+        var r: i64 = uh_rec(i);
+        var slot: i64 = p_mem_read64(r);
+        var k: i64 = p_mem_read64(r + 8);
+        var got: i64 = xhci_xfer_done(slot, k);
+        var guard: i64 = 0;
+        while got != -1 && guard < 8 {
+            if got >= 0 {
+                p_mem_write64(r + 104, 0);
+                uh_report(r, got);
+            } else {
+                p_mem_write64(r + 104, p_mem_read64(r + 104) + 1);
+            }
+            // (A device that only fails is left alone after 50 in a row)
+            if p_mem_read64(r + 104) < 50 {
+                xhci_xfer(slot, k, r + UH_BUF, p_mem_read64(r + 32));
+                got = xhci_xfer_done(slot, k);
+            } else {
+                got = -1;
+            }
+            guard = guard + 1;
+        }
+        i = i + 1;
+    }
+    uh_busy = 0;
+}
+
+// ─── `hid` ───────────────────────────────────────────────────────────────
+
+fn uh_kinds_say(k: i64) -> void {
+    if (k & UH_K_KEYBOARD) != 0 { con_puts(" keyboard"); }
+    if (k & UH_K_MOUSE) != 0 { con_puts(" pointer"); }
+    if (k & UH_K_GAME) != 0 { con_puts(" gamepad"); }
+    if (k & UH_K_CONSUMER) != 0 { con_puts(" media-keys"); }
+    if (k & UH_K_DIGITIZER) != 0 { con_puts(" touch"); }
+    if (k & UH_K_OTHER) != 0 { con_puts(" other"); }
+}
+
+fn uh_game_say(r: i64) -> void {
+    con_puts("    axes X ");
+    print_dec(p_mem_read64(r + 128));
+    con_puts(" Y ");
+    print_dec(p_mem_read64(r + 136));
+    con_puts(" Z ");
+    print_dec(p_mem_read64(r + 144));
+    con_puts(" Rz ");
+    print_dec(p_mem_read64(r + 168));
+    con_puts(" buttons ");
+    print_hex(p_mem_read64(r + 112));
+    con_puts(" hat ");
+    print_dec(p_mem_read64(r + 120));
+    con_putc(10);
+}
+
+fn uh_ptr_say(r: i64) -> void {
+    con_puts("    pointer: buttons ");
+    print_dec(p_mem_read64(r + 96));
+    var ax: i64 = p_mem_read64(r + 2768);
+    if ax >= 0 {
+        con_puts(", at ");
+        print_dec(ax);
+        con_putc(44);
+        print_dec(p_mem_read64(r + 2776));
+        con_puts(" of 65535");
+    } else {
+        con_puts(", moved by ");
+        print_dec(p_mem_read64(r + 2752));
+        con_putc(44);
+        print_dec(p_mem_read64(r + 2760));
+    }
+    con_puts(", wheel ");
+    print_dec(p_mem_read64(r + 2784));
+    con_putc(10);
+}
+
+pub fn cmd_hid(arg: i64, alen: i64) -> void {
+    con_putc(10);
+    if alen >= 4 && p_mem_read8(arg) == 116 && p_mem_read8(arg + 1) == 101 {
+        uh_selftest();
+        return;
+    }
+    // Devices plugged in since the start
+    xhci_hotplug_all();
+    usbhid_init();
+    usbhid_step();
+    con_puts("USB HID (from report descriptors): ");
+    print_dec(uh_count);
+    con_puts(" interface(s)");
+    if xhci_ready == 0 { con_puts(" (no USB controller)"); }
+    con_putc(10);
+    var i: i64 = 0;
+    while i < uh_count {
+        var r: i64 = uh_rec(i);
+        con_puts("  slot ");
+        print_dec(p_mem_read64(r));
+        con_puts(" interface ");
+        print_dec(p_mem_read64(r + 16));
+        con_puts(":");
+        uh_kinds_say(p_mem_read64(r + 48));
+        con_puts("; ");
+        print_dec(p_mem_read64(r + 24));
+        con_puts(" fields");
+        if p_mem_read64(r + 40) == 1 { con_puts(", numbered reports"); }
+        con_puts("; ");
+        print_dec(p_mem_read64(r + 56));
+        con_puts(" reports taken; endpoint ");
+        print_hex(xhci_ep_state(p_mem_read64(r), p_mem_read64(r + 8)));
+        con_putc(10);
+        var kinds: i64 = p_mem_read64(r + 48);
+        if (kinds & UH_K_GAME) != 0 { uh_game_say(r); }
+        if (kinds & (UH_K_MOUSE | UH_K_DIGITIZER)) != 0 { uh_ptr_say(r); }
+        if p_mem_read64(r + 56) > 0 {
+            con_puts("    the last report: ");
+            print_dec(p_mem_read64(r + 2792));
+            con_puts(" bytes:");
+            var bi: i64 = 0;
+            while bi < 8 && bi < p_mem_read64(r + 2792) {
+                con_putc(32);
+                print_hex8(p_mem_read8(r + 2800 + bi));
+                bi = bi + 1;
+            }
+            con_putc(10);
+        }
+        i = i + 1;
+    }
+    if uh_why != 0 && uh_count == 0 {
+        con_puts("  (the last device looked at was not taken: step ");
+        print_dec(uh_why);
+        con_puts(")\n");
+    }
+}
+
+// ─── `hid test` ──────────────────────────────────────────────────────────
+// Descriptors of the four kinds the emulator has no device of, and reports
+// made up for them, through the same parser and reader: what each found,
+// and whether it is what the report holds
+
+fn uh_nib(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    return -1;
+}
+
+// Hexadecimal text into bytes at `dst`: how many
+fn uh_hex(dst: i64, text: str) -> i64 {
+    var t: i64 = text as i64;
+    var n: i64 = 0;
+    var i: i64 = 0;
+    var hi: i64 = -1;
+    while p_mem_read8(t + i) != 0 {
+        var v: i64 = uh_nib(p_mem_read8(t + i));
+        if v >= 0 {
+            if hi < 0 { hi = v; } else {
+                p_mem_write8(dst + n, (hi << 4) | v);
+                n = n + 1;
+                hi = -1;
+            }
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+var uh_ok: i64 = 0;
+var uh_bad: i64 = 0;
+
+fn uh_check(what: str, got: i64, want: i64) -> void {
+    con_puts("  ");
+    con_puts(what);
+    con_puts(": ");
+    print_dec(got);
+    if got == want { con_puts(" ok\n"); uh_ok = uh_ok + 1; } else {
+        con_puts(" BAD (want ");
+        print_dec(want);
+        con_puts(")\n");
+        uh_bad = uh_bad + 1;
+    }
+}
+
+fn uh_selftest() -> void {
+    if uh_pages() != 0 { return; }
+    var r: i64 = vm_alloc_page();
+    if r == 0 { return; }
+    uh_test = 1;
+    uh_ok = 0;
+    uh_bad = 0;
+    var d: i64 = uh_scratch;
+    // A gamepad: X, Y, Z, Rz (8 bits each), 16 buttons, a hat of 4 bits
+    var n: i64 = uh_hex(d, "05010905a101150026ff007508950409300931093209358102050919012910150025017501951081020501093915002507750495018142750495018103c0");
+    var i: i64 = 0;
+    while i < 4096 { p_mem_write64(r + i, 0); i = i + 8; }
+    con_puts("A gamepad:\n");
+    uh_check("fields", uh_parse(r, d, n), 21);
+    uh_check("is a gamepad", (p_mem_read64(r + 48) & UH_K_GAME) / UH_K_GAME, 1);
+    var rl: i64 = uh_hex(r + UH_BUF, "807f00ff058003");
+    uh_report(r, rl);
+    uh_check("X", p_mem_read64(r + 128), 128);
+    uh_check("Y", p_mem_read64(r + 136), 127);
+    uh_check("Rz", p_mem_read64(r + 168), 255);
+    uh_check("buttons (1, 3 and 16)", p_mem_read64(r + 112), 0x8005);
+    uh_check("hat", p_mem_read64(r + 120), 3);
+    // A keyboard without the boot layout's promise: modifiers, then six key codes
+    n = uh_hex(d, "05010906a101050719e029e71500250175019508810295017508810195057501050819012905910295017503910195067508150025650507190029658100c0");
+    i = 0;
+    while i < 4096 { p_mem_write64(r + i, 0); i = i + 8; }
+    con_puts("A keyboard:\n");
+    uh_check("fields", uh_parse(r, d, n), 9);
+    rl = uh_hex(r + UH_BUF, "0200040000000000");
+    uh_report(r, rl);
+    uh_check("left shift down", (p_mem_read8(r + 64 + 28) & 2) / 2, 1);
+    uh_check("key a (usage 4) down", (p_mem_read8(r + 64) >> 4) & 1, 1);
+    rl = uh_hex(r + UH_BUF, "0000000000000000");
+    uh_report(r, rl);
+    uh_check("and let go", (p_mem_read8(r + 64) >> 4) & 1, 0);
+    // Media keys: the consumer page, one code of 16 bits
+    n = uh_hex(d, "050c0901a1011500263c0219002a3c02751095018100c0");
+    i = 0;
+    while i < 4096 { p_mem_write64(r + i, 0); i = i + 8; }
+    con_puts("Media keys:\n");
+    uh_check("fields", uh_parse(r, d, n), 1);
+    rl = uh_hex(r + UH_BUF, "e900");
+    uh_report(r, rl);
+    uh_check("volume up (usage 0xE9)", p_mem_read64(r + 120), 0xE9);
+    // A tablet, as QEMU's: buttons, absolute X and Y of 0..32767, a wheel
+    n = uh_hex(d, "05010902a1010901a10005091901290315002501950375018102950175058101050109300931150026ff7f350046ff7f751095028102050109381581257f35004500750895018106c0c0");
+    i = 0;
+    while i < 4096 { p_mem_write64(r + i, 0); i = i + 8; }
+    con_puts("A tablet:\n");
+    uh_check("fields", uh_parse(r, d, n), 6);
+    rl = uh_hex(r + UH_BUF, "01ff7f000000");
+    uh_report(r, rl);
+    uh_check("left button", p_mem_read64(r + 96), 1);
+    uh_check("X (of 65535)", p_mem_read64(r + 2768), 65535);
+    uh_check("Y (of 65535)", p_mem_read64(r + 2776), 0);
+    uh_test = 0;
+    vm_free_page(r);
+    con_puts("hid test: ");
+    print_dec(uh_ok);
+    con_puts(" of ");
+    print_dec(uh_ok + uh_bad);
+    con_puts(" as they should be\n");
+}

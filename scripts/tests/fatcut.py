@@ -135,7 +135,13 @@ def main():
     else:
         # the cut must have found the write under way: the file shorter than it
         # was to be, or clusters given to it that no file names any more
-        say(partly or bool(lost), text + ' (' + ('the cut found it being written' if partly or lost else 'nothing was written yet: cut later') + ')')
+        if partly or lost:
+            how = 'the cut found it being written'
+        elif cutu in files and whole is not None and files[cutu][1] >= whole:
+            how = 'the copy had ended before the cut: the cut came too late'
+        else:
+            how = 'nothing was written yet: the cut came too early'
+        say(partly or bool(lost), text + ' (' + how + ')')
     sys.exit(1 if bad else 0)
 
 

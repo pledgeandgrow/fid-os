@@ -1,0 +1,549 @@
+// engine/parsescope.fd — what the parser keeps for the errors the grammar
+// states on names: a name declared twice, a label not defined, a private
+// name not declared (the engine's Phase 1, step 2; December 18, 2026).
+//
+// A scope is a record whose bindings are a chain (the last declared first).
+// A block also keeps the names declared var in it and in the blocks inside
+// it: the grammar says that no lexical name of a block (let, const, class,
+// a function declared in the block) may be among those.
+//
+// V8 is followed where it says more than the text, as it was asked on
+// December 22, 2026: a var declared again as a var is allowed; a var may
+// have the name of a catch's plain parameter, in strict code too and in a
+// block inside the catch; a var beside a function declared in the same
+// block is refused, in sloppy code too.
+
+module parsescope;
+
+use mem;
+use lexbase;
+use names;
+use ast;
+use parsebase;
+
+// The binding of `name` in the scope `s`: its number, or -1
+pub fn ps_find_bind(p: &Parser, s: i64, name: i64) -> i64 {
+    var b: i64 = re_get(&p.scopes, s, SO_BINDS);
+    while b >= 0 {
+        if re_get(&p.binds, b, BI_NAME) == name {
+            return b;
+        }
+        b = re_get(&p.binds, b, BI_NEXT);
+    }
+    return -1;
+}
+
+// Is `name` among the var names of the scope `s` (its own and those of the
+// blocks inside it)?
+pub fn ps_find_var(p: &Parser, s: i64, name: i64) -> bool {
+    var v: i64 = re_get(&p.scopes, s, SO_VARS);
+    while v >= 0 {
+        if re_get(&p.vars, v, VN_NAME) == name {
+            return true;
+        }
+        v = re_get(&p.vars, v, VN_NEXT);
+    }
+    return false;
+}
+
+fn ps_add_var(p: &mut Parser, s: i64, name: i64, pos: i64) {
+    val v: i64 = p.vars.push();
+    if v < 0 {
+        return;
+    }
+    re_set(&mut p.vars, v, VN_NAME, name);
+    re_set(&mut p.vars, v, VN_POS, pos);
+    re_set(&mut p.vars, v, VN_NEXT, re_get(&p.scopes, s, SO_VARS));
+    re_set(&mut p.scopes, s, SO_VARS, v);
+}
+
+// A scope opened: it is the current one
+pub fn ps_scope_open(p: &mut Parser, kind: i64) -> i64 {
+    val i: i64 = p.scopes.push();
+    if i < 0 {
+        return -1;
+    }
+    re_set(&mut p.scopes, i, SO_PARENT, p.scope);
+    re_set(&mut p.scopes, i, SO_KIND, kind);
+    re_set(&mut p.scopes, i, SO_BINDS, -1);
+    re_set(&mut p.scopes, i, SO_VARS, -1);
+    re_set(&mut p.scopes, i, SO_SIMPLE, 0);
+    p.scope = i;
+    return i;
+}
+
+// The current scope closed. A block's var names go into its parent's: a
+// let of the parent must not have one of them. Not a function's, a module's
+// or a static block's: their vars are their own (until December 22, 2026 a
+// var of a function expression was taken for one of the block around it,
+// and `(function () { var d; }); const d = 1;` was refused).
+pub fn ps_scope_close(p: &mut Parser) {
+    val s: i64 = p.scope;
+    if s < 0 {
+        return;
+    }
+    val parent: i64 = re_get(&p.scopes, s, SO_PARENT);
+    val vars: i64 = re_get(&p.scopes, s, SO_VARS);
+    val kind: i64 = re_get(&p.scopes, s, SO_KIND);
+    val own: bool = kind == SK_FUNCTION || kind == SK_MODULE || kind == SK_CLASS_STATIC;
+    if parent >= 0 && vars >= 0 && !own {
+        var v: i64 = re_get(&p.scopes, parent, SO_VARS);
+        if v < 0 {
+            re_set(&mut p.scopes, parent, SO_VARS, vars);
+        } else {
+            loop {
+                val n: i64 = re_get(&p.vars, v, VN_NEXT);
+                if n < 0 {
+                    break;
+                }
+                v = n;
+            }
+            re_set(&mut p.vars, v, VN_NEXT, vars);
+        }
+    }
+    p.scope = parent;
+}
+
+// The nearest scope where a var goes: a function's, a program's, a
+// module's, a static block's
+pub fn ps_var_scope(p: &Parser) -> i64 {
+    var s: i64 = p.scope;
+    loop {
+        val k: i64 = re_get(&p.scopes, s, SO_KIND);
+        if k == SK_FUNCTION || k == SK_MODULE || k == SK_CLASS_STATIC {
+            return s;
+        }
+        val parent: i64 = re_get(&p.scopes, s, SO_PARENT);
+        if parent < 0 {
+            return s;
+        }
+        s = parent;
+    }
+}
+
+// A binding of the current scope, the chain read to its end
+fn ps_add_bind(p: &mut Parser, s: i64, name: i64, kind: i64, pos: i64) {
+    val b: i64 = p.binds.push();
+    if b < 0 {
+        return;
+    }
+    re_set(&mut p.binds, b, BI_NAME, name);
+    re_set(&mut p.binds, b, BI_KIND, kind);
+    re_set(&mut p.binds, b, BI_POS, pos);
+    re_set(&mut p.binds, b, BI_NEXT, re_get(&p.scopes, s, SO_BINDS));
+    re_set(&mut p.scopes, s, SO_BINDS, b);
+}
+
+// The name `name` (a number in the table of names) is declared at `pos`:
+// BK_VAR (a var, or a function declared where var goes), BK_LEX (let, const,
+// class, using), BK_BLOCK_FUNCTION, BK_PARAM, BK_CATCH or BK_IMPORT.
+pub fn ps_declare(p: &mut Parser, name: i64, kind: i64, pos: i64) {
+    if p.err != 0 || name == 0 {
+        return;
+    }
+    if kind == BK_VAR {
+        val target: i64 = ps_var_scope(p);
+        var s: i64 = p.scope;
+        loop {
+            val b: i64 = ps_find_bind(p, s, name);
+            if b >= 0 {
+                val bk: i64 = re_get(&p.binds, b, BI_KIND);
+                // a var is declared again as a var as often as code likes (until
+                // December 22, 2026 the second was refused)
+                var allowed: bool = bk == BK_PARAM || bk == BK_VAR;
+                if bk == BK_CATCH {
+                    // A var may have the name of a catch's plain parameter,
+                    // in strict code too and in a block inside the catch (V8
+                    // reads all three); not the name of one of a pattern's
+                    allowed = re_get(&p.scopes, s, SO_SIMPLE) != 0;
+                }
+                if !allowed {
+                    ps_fail(p, PE_DUPLICATE, pos);
+                    return;
+                }
+            }
+            if s == target {
+                break;
+            }
+            val parent: i64 = re_get(&p.scopes, s, SO_PARENT);
+            if parent < 0 {
+                break;
+            }
+            s = parent;
+        }
+        if ps_find_bind(p, target, name) < 0 {
+            ps_add_bind(p, target, name, BK_VAR, pos);
+        }
+        ps_add_var(p, p.scope, name, pos);
+        return;
+    }
+    val s: i64 = p.scope;
+    if kind == BK_LEX {
+        if ps_find_var(p, s, name) {
+            ps_fail(p, PE_DUPLICATE, pos);
+            return;
+        }
+    }
+    if kind == BK_BLOCK_FUNCTION && s != ps_var_scope(p) {
+        // a function in a block: a var of the block is not allowed with it, in
+        // sloppy code too (V8 refuses `{ function f() {} var f; }` and the
+        // other way round)
+        if ps_find_var(p, s, name) {
+            ps_fail(p, PE_DUPLICATE, pos);
+            return;
+        }
+    }
+    val b: i64 = ps_find_bind(p, s, name);
+    if b >= 0 {
+        // two functions in a block, in sloppy code
+        val twice: bool = kind == BK_BLOCK_FUNCTION && re_get(&p.binds, b, BI_KIND) == BK_BLOCK_FUNCTION
+            && (p.ctx & CF_STRICT) == 0;
+        if !twice {
+            ps_fail(p, PE_DUPLICATE, pos);
+            return;
+        }
+    }
+    ps_add_bind(p, s, name, kind, pos);
+}
+
+// The names of a binding (an identifier or a pattern) are declared
+pub fn ps_declare_pattern(p: &mut Parser, id: i64, kind: i64) {
+    if id == 0 || p.err != 0 {
+        return;
+    }
+    val k: i64 = n_kind(&p.ast, id);
+    if k == NK_IDENTIFIER {
+        ps_declare(p, n_op(&p.ast, id), kind, n_start(&p.ast, id));
+        return;
+    }
+    if k == NK_OBJECT_PATTERN {
+        var q: i64 = n_a(&p.ast, id);
+        while q != 0 && p.err == 0 {
+            var v: i64 = n_b(&p.ast, q);
+            if n_kind(&p.ast, q) == NK_REST_ELEMENT {
+                v = n_a(&p.ast, q);
+            }
+            ps_declare_pattern(p, v, kind);
+            q = n_next(&p.ast, q);
+        }
+        return;
+    }
+    if k == NK_ARRAY_PATTERN {
+        var q: i64 = n_a(&p.ast, id);
+        while q != 0 && p.err == 0 {
+            ps_declare_pattern(p, q, kind);
+            q = n_next(&p.ast, q);
+        }
+        return;
+    }
+    if k == NK_ASSIGNMENT_PATTERN {
+        ps_declare_pattern(p, n_a(&p.ast, id), kind);
+        return;
+    }
+    if k == NK_REST_ELEMENT {
+        ps_declare_pattern(p, n_a(&p.ast, id), kind);
+    }
+}
+
+// Where a name is bound twice in a chain of patterns (the binding places
+// only): the second's place, or 0.
+pub fn ps_twice_in_chain(p: &mut Parser, head: i64) -> i64 {
+    var e: i64 = head;
+    while e != 0 {
+        val at: i64 = ps_twice_in_one(p, e, head, e);
+        if at != 0 {
+            return at;
+        }
+        e = n_next(&p.ast, e);
+    }
+    return 0;
+}
+
+// A binding of the pattern `e` whose name is bound in a pattern of the chain
+// from `head` to `stop` (not it): where it is in `e`, or 0
+fn ps_twice_in_one(p: &mut Parser, e: i64, head: i64, stop: i64) -> i64 {
+    val k: i64 = n_kind(&p.ast, e);
+    if k == NK_IDENTIFIER {
+        val name: i64 = n_op(&p.ast, e);
+        var q: i64 = head;
+        while q != stop && q != 0 {
+            if ps_pattern_has_name(p, q, name) {
+                return n_start(&p.ast, e);
+            }
+            q = n_next(&p.ast, q);
+        }
+        return 0;
+    }
+    if k == NK_ASSIGNMENT_PATTERN || k == NK_REST_ELEMENT {
+        return ps_twice_in_one(p, n_a(&p.ast, e), head, stop);
+    }
+    if k == NK_OBJECT_PATTERN {
+        var q: i64 = n_a(&p.ast, e);
+        while q != 0 {
+            var v: i64 = n_b(&p.ast, q);
+            if n_kind(&p.ast, q) == NK_REST_ELEMENT {
+                v = n_a(&p.ast, q);
+            }
+            val at: i64 = ps_twice_in_one(p, v, head, stop);
+            if at != 0 {
+                return at;
+            }
+            q = n_next(&p.ast, q);
+        }
+        return 0;
+    }
+    if k == NK_ARRAY_PATTERN {
+        var q: i64 = n_a(&p.ast, e);
+        while q != 0 {
+            val at: i64 = ps_twice_in_one(p, q, head, stop);
+            if at != 0 {
+                return at;
+            }
+            q = n_next(&p.ast, q);
+        }
+    }
+    return 0;
+}
+
+// Is the name among the binding places of the pattern `e`?
+pub fn ps_pattern_has_name(p: &Parser, e: i64, name: i64) -> bool {
+    val k: i64 = n_kind(&p.ast, e);
+    if k == NK_IDENTIFIER {
+        return n_op(&p.ast, e) == name;
+    }
+    if k == NK_ASSIGNMENT_PATTERN || k == NK_REST_ELEMENT {
+        return ps_pattern_has_name(p, n_a(&p.ast, e), name);
+    }
+    if k == NK_OBJECT_PATTERN {
+        var q: i64 = n_a(&p.ast, e);
+        while q != 0 {
+            if n_kind(&p.ast, q) == NK_REST_ELEMENT {
+                if ps_pattern_has_name(p, n_a(&p.ast, q), name) {
+                    return true;
+                }
+            } else if ps_pattern_has_name(p, n_b(&p.ast, q), name) {
+                return true;
+            }
+            q = n_next(&p.ast, q);
+        }
+        return false;
+    }
+    if k == NK_ARRAY_PATTERN {
+        var q: i64 = n_a(&p.ast, e);
+        while q != 0 {
+            if ps_pattern_has_name(p, q, name) {
+                return true;
+            }
+            q = n_next(&p.ast, q);
+        }
+    }
+    return false;
+}
+
+// Is a name bound in the scopes from `from` to the top (the module's names
+// an export names)?
+pub fn ps_bound_above(p: &Parser, from: i64, name: i64) -> bool {
+    var s: i64 = from;
+    loop {
+        if ps_find_bind(p, s, name) >= 0 {
+            return true;
+        }
+        val parent: i64 = re_get(&p.scopes, s, SO_PARENT);
+        if parent < 0 {
+            return false;
+        }
+        s = parent;
+    }
+}
+
+// The names of a parameter are bound in the current scope, a name that is
+// already there left alone (the error of a name twice among the parameters
+// is said by the reader of the parameters, with the rules of its own)
+pub fn ps_declare_pattern_quiet(p: &mut Parser, id: i64, kind: i64) {
+    if id == 0 {
+        return;
+    }
+    val k: i64 = n_kind(&p.ast, id);
+    if k == NK_IDENTIFIER {
+        if ps_find_bind(p, p.scope, n_op(&p.ast, id)) < 0 {
+            ps_declare(p, n_op(&p.ast, id), kind, n_start(&p.ast, id));
+        }
+        return;
+    }
+    if k == NK_OBJECT_PATTERN {
+        var q: i64 = n_a(&p.ast, id);
+        while q != 0 {
+            var v: i64 = n_b(&p.ast, q);
+            if n_kind(&p.ast, q) == NK_REST_ELEMENT {
+                v = n_a(&p.ast, q);
+            }
+            ps_declare_pattern_quiet(p, v, kind);
+            q = n_next(&p.ast, q);
+        }
+        return;
+    }
+    if k == NK_ARRAY_PATTERN {
+        var q: i64 = n_a(&p.ast, id);
+        while q != 0 {
+            ps_declare_pattern_quiet(p, q, kind);
+            q = n_next(&p.ast, q);
+        }
+        return;
+    }
+    if k == NK_ASSIGNMENT_PATTERN || k == NK_REST_ELEMENT {
+        ps_declare_pattern_quiet(p, n_a(&p.ast, id), kind);
+    }
+}
+
+// ---- labels ----
+
+pub fn ps_label_push(p: &mut Parser, name: i64, pos: i64) -> i64 {
+    val i: i64 = p.labels.push();
+    if i < 0 {
+        return -1;
+    }
+    re_set(&mut p.labels, i, LA_NAME, name);
+    re_set(&mut p.labels, i, LA_POS, pos);
+    return i;
+}
+
+// The labels from `base` on are labels of an iteration statement
+pub fn ps_label_iteration(p: &mut Parser, base: i64) {
+    var i: i64 = base;
+    while i < p.labels.n {
+        re_set(&mut p.labels, i, LA_ITER, 1);
+        i = i + 1;
+    }
+}
+
+// Is the name among the labels from `base` on?
+pub fn ps_label_in_chain(p: &Parser, name: i64, base: i64) -> bool {
+    var i: i64 = base;
+    while i < p.labels.n {
+        if re_get(&p.labels, i, LA_NAME) == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// A label the code may go to by name: its number, or -1. With `iteration`
+// it must be a label of an iteration statement (continue).
+pub fn ps_label_find(p: &Parser, name: i64, iteration: bool) -> i64 {
+    var i: i64 = p.labels.n - 1;
+    while i >= 0 {
+        if re_get(&p.labels, i, LA_NAME) == name {
+            if !iteration || re_get(&p.labels, i, LA_ITER) != 0 {
+                return i;
+            }
+            return -1;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+// ---- classes and private names ----
+
+// A class body begins
+pub fn ps_class_open(p: &mut Parser) {
+    val i: i64 = p.classes.push();
+    if i < 0 {
+        return;
+    }
+    re_set(&mut p.classes, i, CL_PRIVATES, -1);
+}
+
+// A private name declared in the current class: twice is an error, unless
+// one that declares it is a getter and the other a setter, both static or
+// both not (acc: 0 anything else; stat: 1 a static member's). (Until
+// December 22, 2026 `get #g() {} set #g(v) {}` was refused.)
+pub fn ps_private_declare(p: &mut Parser, name: i64, pos: i64, acc: i64, stat: i64) {
+    if p.err != 0 || p.classes.n == 0 {
+        return;
+    }
+    val c: i64 = p.classes.n - 1;
+    var v: i64 = re_get(&p.classes, c, CL_PRIVATES);
+    while v >= 0 {
+        if re_get(&p.privs, v, PV_NAME) == name {
+            val old: i64 = re_get(&p.privs, v, PV_ACC);
+            if re_get(&p.privs, v, PV_STATIC) == stat && ((acc == 1 && old == 2) || (acc == 2 && old == 1)) {
+                re_set(&mut p.privs, v, PV_ACC, 3);
+                return;
+            }
+            ps_fail_detail(p, PE_CLASS, CL_PRIVATE_TWICE, pos);
+            return;
+        }
+        v = re_get(&p.privs, v, PV_NEXT);
+    }
+    val n: i64 = p.privs.push();
+    if n < 0 {
+        return;
+    }
+    re_set(&mut p.privs, n, PV_NAME, name);
+    re_set(&mut p.privs, n, PV_POS, pos);
+    re_set(&mut p.privs, n, PV_ACC, acc);
+    re_set(&mut p.privs, n, PV_STATIC, stat);
+    re_set(&mut p.privs, n, PV_NEXT, re_get(&p.classes, c, CL_PRIVATES));
+    re_set(&mut p.classes, c, CL_PRIVATES, n);
+    re_set(&mut p.classes, c, CL_NPRIVATE, re_get(&p.classes, c, CL_NPRIVATE) + 1);
+}
+
+// A private name used: it must be declared by the class it is in, or by one
+// around that. The look is made when a class body ends, since a name may be
+// declared after its use.
+pub fn ps_private_use(p: &mut Parser, name: i64, pos: i64) {
+    if p.err != 0 {
+        return;
+    }
+    val u: i64 = p.puses.push();
+    if u < 0 {
+        return;
+    }
+    re_set(&mut p.puses, u, PU_NAME, name);
+    re_set(&mut p.puses, u, PU_POS, pos);
+    re_set(&mut p.puses, u, PU_DEPTH, p.classes.n);
+    if p.classes.n == 0 {
+        // outside every class: nowhere it could be declared
+        ps_fail_detail(p, PE_CLASS, CL_PRIVATE_NOT_DECLARED, pos);
+    }
+}
+
+fn ps_class_declares(p: &Parser, c: i64, name: i64) -> bool {
+    var v: i64 = re_get(&p.classes, c, CL_PRIVATES);
+    while v >= 0 {
+        if re_get(&p.privs, v, PV_NAME) == name {
+            return true;
+        }
+        v = re_get(&p.privs, v, PV_NEXT);
+    }
+    return false;
+}
+
+// A class body ended: the uses it can answer are answered. The outermost
+// class ended: a use not answered is not declared anywhere.
+pub fn ps_class_close(p: &mut Parser) {
+    if p.classes.n == 0 {
+        return;
+    }
+    val c: i64 = p.classes.n - 1;
+    var u: i64 = 0;
+    var first: i64 = -1;
+    while u < p.puses.n {
+        if re_get(&p.puses, u, PU_RESOLVED) == 0 && re_get(&p.puses, u, PU_DEPTH) > c {
+            if ps_class_declares(p, c, re_get(&p.puses, u, PU_NAME)) {
+                re_set(&mut p.puses, u, PU_RESOLVED, 1);
+            } else {
+                if c == 0 && first < 0 {
+                    first = re_get(&p.puses, u, PU_POS);
+                }
+            }
+        }
+        u = u + 1;
+    }
+    p.classes.n = c;
+    if first >= 0 {
+        ps_fail_detail(p, PE_CLASS, CL_PRIVATE_NOT_DECLARED, first);
+    }
+}

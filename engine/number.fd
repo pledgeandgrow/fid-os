@@ -1,0 +1,470 @@
+// engine/number.fd — numbers: the text of a numeric literal to the exact
+// double (the engine's Phase 1; begun December 17, 2026, for the lexer).
+// The printing of doubles (the shortest text that comes back to the same
+// double) is to be here too.
+//
+// The conversion is exact: the value is rounded once, to nearest, a tie to
+// the even one, as ECMAScript asks and as Node does. A decimal value
+// D × 10^k is D × 5^k × 2^k:
+//   - k above zero: a big integer holds D × 5^k exactly;
+//   - k below zero: D is shifted left and divided by five |k| times, the
+//     shift chosen so that the quotient has fewer than 64 bits (nothing of
+//     it is lost below the window then).
+// The first 780 significant digits are taken; the rest weigh below 10^-777
+// of the value and only say that something lies below. The double is
+// rounded from the highest 64 bits: when anything lies below them, their
+// lowest bit is made one (round-to-odd), which can never look like a tie,
+// so the one rounding is right in every case. (The first version kept
+// nineteen digits with a single "something below" bit, and
+// 1.0000000000000001111 came out one double low: December 17, 2026.)
+//
+// The limbs are 32-bit words in raw memory. Nothing of the core is used:
+// the file builds in a bare image. tools/numtest.py holds it against Node,
+// literal by literal.
+
+module number;
+
+use mem;
+
+// The limbs of a big integer: 108 of 32 bits (3456: 780 digits times 5^308
+// need 3308), the digits that are taken of a literal, and a spare
+const NB_LIMBS: i64 = 108;
+const NB_DIGITS: i64 = 780;
+
+// The bits of +infinity
+pub const NUM_INF: i64 = 0x7FF0000000000000;
+
+// ---- the big integer ----
+
+@unsafe
+fn nb_get(p: i64, i: i64) -> u32 {
+    val q: *mut u32 = (p + i * 4) as *mut u32;
+    return *q;
+}
+
+@unsafe
+fn nb_set(p: i64, i: i64, v: u32) {
+    val q: *mut u32 = (p + i * 4) as *mut u32;
+    *q = v;
+}
+
+// The limbs N uses, its highest not zero
+@unsafe
+fn nb_trim(p: i64, n: i64) -> i64 {
+    var k: i64 = n;
+    while k > 0 && nb_get(p, k - 1) == 0 {
+        k = k - 1;
+    }
+    return k;
+}
+
+// N = N * m + a, m below 2^32. The limbs N uses after; -1 when N would
+// pass the limbs (an integer too large for any double: infinity).
+@unsafe
+fn nb_mul_add(p: i64, n: i64, m: u64, a: u64) -> i64 {
+    var carry: u64 = a;
+    var i: i64 = 0;
+    var top: i64 = n;
+    while i < n {
+        val t: u64 = (nb_get(p, i) as u64) * m + carry;
+        nb_set(p, i, t as u32);
+        carry = t >> 32;
+        i = i + 1;
+    }
+    if carry != 0 {
+        if top >= NB_LIMBS {
+            return -1;
+        }
+        nb_set(p, top, carry as u32);
+        top = top + 1;
+    }
+    return top;
+}
+
+// N = N << m (bits). The limbs N uses after. (N has the limbs to grow by.)
+@unsafe
+fn nb_shl(p: i64, n: i64, m: i64) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    val ls: i64 = m >> 5;
+    val bs: i64 = m & 31;
+    var i: i64 = n - 1;
+    while i >= 0 {
+        nb_set(p, i + ls, nb_get(p, i));
+        i = i - 1;
+    }
+    i = 0;
+    while i < ls {
+        nb_set(p, i, 0);
+        i = i + 1;
+    }
+    var top: i64 = n + ls;
+    if bs != 0 {
+        var carry: u32 = 0;
+        i = ls;
+        while i < top {
+            val v: u64 = nb_get(p, i) as u64;
+            nb_set(p, i, ((v << bs) as u32) | carry);
+            carry = (v >> (32 - bs)) as u32;
+            i = i + 1;
+        }
+        if carry != 0 {
+            nb_set(p, top, carry);
+            top = top + 1;
+        }
+    }
+    return top;
+}
+
+// N = N / m (m small), from the top; the remainder
+@unsafe
+fn nb_div_small(p: i64, n: i64, m: u64) -> u64 {
+    var rem: u64 = 0;
+    var i: i64 = n - 1;
+    while i >= 0 {
+        val cur: u64 = (rem << 32) | (nb_get(p, i) as u64);
+        nb_set(p, i, (cur / m) as u32);
+        rem = cur % m;
+        i = i - 1;
+    }
+    return rem;
+}
+
+// How many bits N has
+@unsafe
+fn nb_bits(p: i64, n: i64) -> i64 {
+    val k: i64 = nb_trim(p, n);
+    if k <= 0 {
+        return 0;
+    }
+    var t: u64 = nb_get(p, k - 1) as u64;
+    var b: i64 = 0;
+    while t != 0 {
+        b = b + 1;
+        t = t >> 1;
+    }
+    return (k - 1) * 32 + b;
+}
+
+// The 64 bits of N that begin at bit `sh`
+@unsafe
+fn nb_top(p: i64, sh: i64) -> u64 {
+    val l: i64 = sh >> 5;
+    val b: i64 = sh & 31;
+    val w0: u64 = (nb_get(p, l) as u64) | ((nb_get(p, l + 1) as u64) << 32);
+    if b == 0 {
+        return w0;
+    }
+    val w1: u64 = nb_get(p, l + 2) as u64;
+    return (w0 >> b) | (w1 << (64 - b));
+}
+
+// Is any bit of N below `sh` set?
+@unsafe
+fn nb_low_any(p: i64, n: i64, sh: i64) -> bool {
+    val l: i64 = sh >> 5;
+    val b: i64 = sh & 31;
+    var i: i64 = 0;
+    while i < l && i < n {
+        if nb_get(p, i) != 0 {
+            return true;
+        }
+        i = i + 1;
+    }
+    if l < n && b > 0 {
+        if ((nb_get(p, l) as u64) & (((1 as u64) << b) - 1)) != 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+// N times 2^shift as a double, rounded once. `below`: something lies below
+// N (a remainder, digits not taken): the value is a little more than N.
+@unsafe
+fn nb_round(p: i64, n: i64, shift: i64, below: bool) -> i64 {
+    val bits: i64 = nb_bits(p, n);
+    if bits == 0 {
+        return 0;
+    }
+    var e: i64 = bits - 1 + shift;
+    if e > 1023 {
+        return NUM_INF;
+    }
+    var prec: i64 = 53;
+    if e < -1022 {
+        // a subnormal double: fewer bits of precision, the least being 2^-1074
+        prec = 53 + e + 1022;
+        if prec < 0 {
+            return 0;
+        }
+    }
+    // the highest 64 bits, and whether anything lies below them
+    var k: u64 = 0;
+    var kept: i64 = 0;
+    if bits > 64 {
+        k = nb_top(p, bits - 64);
+        below = below || nb_low_any(p, n, bits - 64);
+        kept = 64;
+    } else {
+        k = nb_top(p, 0);
+        kept = bits;
+    }
+    val drop: i64 = kept - prec;
+    if drop > 0 {
+        // round-to-odd: the lowest bit kept is made one when more lies
+        // below, so that what is not exactly a tie never looks like one
+        if below {
+            k = k | 1;
+        }
+        if prec == 0 {
+            // the leading bit is that of half the least subnormal (2^-1075):
+            // above the middle of the window rounds to the least one
+            if k > ((1 as u64) << (kept - 1)) {
+                return 1;
+            }
+            return 0;
+        }
+        val low: u64 = k & (((1 as u64) << drop) - 1);
+        val half: u64 = (1 as u64) << (drop - 1);
+        var q: u64 = k >> drop;
+        if low > half || (low == half && (q & 1) == 1) {
+            q = q + 1;
+        }
+        if q == ((1 as u64) << prec) {
+            if e < -1022 {
+                // the next power of two is a subnormal too: still units of 2^-1074
+                return q as i64;
+            }
+            q = q >> 1;
+            e = e + 1;
+        }
+        k = q;
+    } else {
+        // every bit of N is kept: what lies below is far under half a unit
+        if drop < 0 {
+            k = k << (-drop);
+        }
+    }
+    if e < -1022 {
+        // subnormal: k units of 2^-1074
+        return k as i64;
+    }
+    return ((e + 1023) << 52) | ((k as i64) & 0xFFFFFFFFFFFFF);
+}
+
+// ---- literals ----
+
+// The double of the decimal literal written from `from` to `to`: digits, a
+// point, an exponent, separators. The text is known to be well formed.
+pub fn num_parse_decimal(src: i64, from: i64, to: i64) -> i64 {
+    unsafe {
+        val p: i64 = mem_alloc(NB_LIMBS * 8 + NB_DIGITS + 8);
+        if p == 0 {
+            return 0;
+        }
+        val digits: i64 = p + NB_LIMBS * 8;
+        var exp_w: i64 = 0;         // the exponent as written
+        var extra: i64 = 0;         // digits of the whole part beyond the last taken
+        var lead: i64 = 0;          // zeros right after the point, before the first digit taken
+        var neg_exp: bool = false;
+        var exp_too_big: bool = false;
+        var in_exp: bool = false;
+        var seen_point: bool = false;
+        var started: bool = false;
+        var nd: i64 = 0;
+        var aft: i64 = 0;
+        var below: bool = false;
+        var any: bool = false;
+        var q: i64 = from;
+        while q < to {
+            val c: i64 = mem::rd8(src + q);
+            q = q + 1;
+            if c == 95 {
+                continue;
+            }
+            if c == 46 {
+                seen_point = true;
+                continue;
+            }
+            if c == 101 || c == 69 {
+                in_exp = true;
+                val s: i64 = mem::rd8(src + q);
+                if s == 43 || s == 45 {
+                    if s == 45 {
+                        neg_exp = true;
+                    }
+                    q = q + 1;
+                }
+                continue;
+            }
+            val d: i64 = c - 48;
+            if in_exp {
+                if exp_w < 100000 {
+                    exp_w = exp_w * 10 + d;
+                } else {
+                    exp_too_big = true;
+                }
+                continue;
+            }
+            if d != 0 {
+                any = true;
+            }
+            if !started && d == 0 {
+                // a zero before the first significant digit
+                if seen_point {
+                    lead = lead + 1;
+                }
+                continue;
+            }
+            started = true;
+            if nd < NB_DIGITS {
+                mem::wr8(digits + nd, d);
+                nd = nd + 1;
+                if seen_point {
+                    aft = aft + 1;
+                }
+            } else {
+                // beyond the digits taken: only the place and whether
+                // anything is lost matter
+                if !seen_point {
+                    extra = extra + 1;
+                }
+                if d != 0 {
+                    below = true;
+                }
+            }
+        }
+        if !any {
+            mem_free(p);
+            return 0;
+        }
+        // D * 10^k: the written exponent, the digits dropped, the place of
+        // the first digit kept (the first version kept the dropped digits in
+        // the exponent's word, and 0.01e2 came out wrong: December 17, 2026)
+        var k: i64 = extra - lead - aft;
+        if neg_exp {
+            k = k - exp_w;
+        } else {
+            k = k + exp_w;
+        }
+        if exp_too_big {
+            if neg_exp {
+                k = -10000;
+            } else {
+                k = 10000;
+            }
+        }
+        // D is at least 1 and below 10^780: past these bounds of k no
+        // double is left to round to (10^-324 is below half the least one)
+        if k >= 309 {
+            mem_free(p);
+            return NUM_INF;
+        }
+        if k <= -1104 {
+            mem_free(p);
+            return 0;
+        }
+        // N = D, digit by digit
+        var n: i64 = 0;
+        var i: i64 = 0;
+        while i < nd {
+            n = nb_mul_add(p, n, 10, (mem::rd8(digits + i)) as u64);
+            i = i + 1;
+        }
+        var r: i64 = 0;
+        if k > 0 {
+            // D * 5^k, times 2^k
+            i = 0;
+            while i < k {
+                n = nb_mul_add(p, n, 5, 0);
+                i = i + 1;
+            }
+            if n < 0 {
+                mem_free(p);
+                return NUM_INF;
+            }
+            r = nb_round(p, n, k, below);
+        } else if k == 0 {
+            r = nb_round(p, n, 0, below);
+        } else {
+            // D * 2^m / 5^|k|, times 2^(k - m): m makes the quotient from
+            // 2^62 up to below 2^64, so that all of it is in the window
+            val ak: i64 = -k;
+            val p2: i64 = p + NB_LIMBS * 4;
+            var n2: i64 = 1;
+            nb_set(p2, 0, 1);
+            i = 0;
+            while i < ak {
+                n2 = nb_mul_add(p2, n2, 5, 0);
+                i = i + 1;
+            }
+            var m: i64 = 63 - nb_bits(p, n) + nb_bits(p2, n2);
+            if m < 0 {
+                m = 0;
+            }
+            n = nb_shl(p, n, m);
+            i = 0;
+            while i < ak {
+                if nb_div_small(p, n, 5) != 0 {
+                    below = true;
+                }
+                i = i + 1;
+            }
+            r = nb_round(p, n, k - m, below);
+        }
+        mem_free(p);
+        return r;
+    }
+}
+
+// The double of the integer written from `from` to `to` in the radix (16,
+// 8 or 2: digits and separators). The text is known to be well formed.
+pub fn num_parse_radix(src: i64, from: i64, to: i64, radix: i64) -> i64 {
+    unsafe {
+        val p: i64 = mem_alloc(NB_LIMBS * 4);
+        if p == 0 {
+            return 0;
+        }
+        var n: i64 = 0;
+        var q: i64 = from;
+        var overflow: bool = false;
+        while q < to {
+            val c: i64 = mem::rd8(src + q);
+            q = q + 1;
+            val d: i64 = nb_hex(c);
+            if d < 0 || d >= radix {
+                continue;
+            }
+            n = nb_mul_add(p, n, radix as u64, d as u64);
+            if n < 0 {
+                // past the limbs: an integer of 3456 bits or more. The top
+                // 64 bits and "more below" still round it right: keep them.
+                overflow = true;
+                break;
+            }
+        }
+        var r: i64 = 0;
+        if overflow {
+            mem_free(p);
+            return NUM_INF;
+        }
+        r = nb_round(p, n, 0, false);
+        mem_free(p);
+        return r;
+    }
+}
+
+fn nb_hex(c: i64) -> i64 {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55;
+    }
+    return -1;
+}

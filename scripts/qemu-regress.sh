@@ -55,6 +55,8 @@ build_kernel() {
     [ -z "$FID" ] && FID="$(command -v fid || true)"
   fi
   [ -n "$FID" ] || { echo "error: no fid (set FID)"; exit 2; }
+  # (scripts/fid-env.sh: what the compiler is told for the kernel)
+  . scripts/fid-env.sh
   "$FID" emit kernel/shell.fd --boot --load 0x1000000 -o "$WORK/kernel.bin" > "$WORK/shell.build.log" 2>&1 \
     || { grep -v '^\[' "$WORK/shell.build.log" | head -20; exit 1; }
   # The image fits where it goes: between its load address and the screen's
@@ -73,8 +75,11 @@ stick_prep() {
   disk_prep || return 1
   # The kernel on this path is the one inside the stick: the stick is made
   # again whenever the kernel is newer than it (else a stale one is booted)
-  [ -f "$WORK/usb/fides-os-usb.img" ] && [ ! "$WORK/kernel.bin" -nt "$WORK/usb/fides-os-usb.img" ] && return 0
+  # (nor is the signed stick devload_prep leaves there an unsigned one: in a
+  # whole run `install` was given it, and failed)
+  [ -f "$WORK/usb/fides-os-usb.img" ] && [ ! -f "$WORK/usb-signed" ] && [ ! "$WORK/kernel.bin" -nt "$WORK/usb/fides-os-usb.img" ] && return 0
   KERNEL="$WORK/kernel.bin" OUT="$WORK/usb" bash scripts/mkusb.sh > "$WORK/mkusb.log" 2>&1 || { tail -5 "$WORK/mkusb.log"; return 1; }
+  rm -f "$WORK/usb-signed"
 }
 
 # ─── the cases ────────────────────────────────────────────────────────────
@@ -693,14 +698,22 @@ uefi_cmds() { cat <<'EOF'
 boot
 disks
 ls
+tls roots
 dhcp
 spawn 1
 jobs
 EOF
 }
+# The stick carries what it works on its own with since December 22, 2026:
+# ROOTS.PEM and FONT.TTF (assets/), and the kernel reads the whole of the
+# first (the number is what assets/roots/ROOTS.PEM holds: scripts/mkroots.py
+# check says it; change the two lines when the store is made again)
 uefi_want() { cat <<'EOF'
 has:usb0, 65 MB
 has:KERNEL.BIN
+has:ROOTS.PEM
+has:FONT.TTF
+has:roots in ROOTS.PEM: 146 trusted
 has:DHCP ACK 10.0.2.15
 has:hello (1) exited with 0
 has:pages of the pool free:
@@ -726,9 +739,21 @@ devload_prep() {
   # CHANGED.FDV: one byte of the signed image, changed after it was signed
   cp "$d/RTL8139.FDV" "$d/CHANGED.FDV" || return 1
   "$PY" -I -c "import sys; p=sys.argv[1]; f=open(p,'r+b'); f.seek(0x2000); b=f.read(1); f.seek(0x2000); f.write(bytes([b[0]^1])); f.close()" "$d/CHANGED.FDV" || return 1
-  # The stick, signed with the first key (as the driver file is)
+  # Firmware (kernel/fwload.fd): three files of random bytes under Linux's
+  # long names, their list made and signed with the same key by
+  # scripts/mkfw.py; the third changed after the list was made
+  local fs="$WORK/fwsrc" fo="$WORK/fwout"
+  rm -rf "$fs" "$fo"; mkdir -p "$fs/rtl_nic"
+  "$PY" -I -c "import os,sys; d=sys.argv[1]; [open(os.path.join(d,n),'wb').write(os.urandom(s)) for n,s in (('rtl_nic/rtl8125b-2.fw',5000),('iwlwifi-cc-a0-77.ucode',70000),('rtl_nic/rtl8168h-2.fw',3000))]" "$fs" || return 1
+  "$PY" -I scripts/mkfw.py build "$fs" "$fo" --key "$k/a.key" --cert "$k/a.pem" > "$WORK/mkfw.log" 2>&1 || { tail -3 "$WORK/mkfw.log"; return 1; }
+  "$PY" -I -c "import sys; p=sys.argv[1]; f=open(p,'r+b'); f.seek(100); b=f.read(1); f.seek(100); f.write(bytes([b[0]^1])); f.close()" "$fo/RTL8168H.FW" || return 1
+  # The stick, signed with the first key (as the driver file is); the mark
+  # tells stick_prep that it is not the unsigned one
+  : > "$WORK/usb-signed"
   EFISIGN="$k/a.key $k/a.pem" KERNEL="$WORK/kernel.bin" OUT="$WORK/usb" bash scripts/mkusb.sh \
       "$d/RTL8139.FDV=RTL8139.FDV" "$d/WRONG.FDV=WRONG.FDV" "$d/UNSIGNED.FDV=UNSIGNED.FDV" "$d/CHANGED.FDV=CHANGED.FDV" \
+      "$fo/FIRMWARE.LST=FIRMWARE/FIRMWARE.LST" "$fo/IWLWIFIC.UCO=FIRMWARE/IWLWIFIC.UCO" \
+      "$fo/RTL8125B.FW=FIRMWARE/RTL8125B.FW" "$fo/RTL8168H.FW=FIRMWARE/RTL8168H.FW" \
       > "$WORK/mkusb-drv.log" 2>&1 || { tail -5 "$WORK/mkusb-drv.log"; return 1; }
 }
 devload_args() { echo "-drive file=usb/fides-os-usb.img,format=raw,if=none,id=stick -device usb-storage,drive=stick -netdev user,id=n0 -device rtl8139,netdev=n0"; }
@@ -747,6 +772,7 @@ dhcp
 resolve example.com
 ping
 devload RTL8139.FDV
+fw check
 EOF
 }
 devload_want() { cat <<'EOF'
@@ -769,6 +795,113 @@ has:RTL8139C+: up at
 has:DHCP ACK 10.0.2.15
 has:Reply from 10.0.2.2
 has:a driver file is loaded already
+has:Firmware (FIRMWARE/FIRMWARE.LST): signed with this kernel's key, 3 file(s)
+has:IWLWIFIC.UCO: 70000 bytes, given
+has:RTL8125B.FW: 5000 bytes, given
+has:RTL8168H.FW: 3000 bytes, its SHA-256 is not the list's: refused
+EOF
+}
+
+# ─── the installer ────────────────────────────────────────────────────────
+# `install` puts the system on one of the machine's disks: the stick (made
+# by stick_prep, unsigned, this kernel in it) through OVMF, and beside it a
+# second, blank disk of 256 MB (IDE; the kernel's AHCI driver has it, as
+# sata0, disk 1). Without YES nothing is written: the first line is tried
+# without it, and only the warning must come. With YES the six steps are
+# said, the two files of an unsigned stick are copied and read back the
+# same (and, since December 22, 2026, ROOTS.PEM and FONT.TTF, which every
+# stick has), the files of a signed stick are said left out, and the last lines
+# say how the machine is started from the disk. The image goes back as the
+# guest left it, and scripts/tests/install.py reads it (the protective
+# MBR, the GPT and its CRC32s, the two partitions, a FAT32 boot sector on
+# each volume). The second case, `installed`, boots that disk alone: the
+# firmware starts the loader on it, the loader the kernel, the shell
+# answers from the disk's own volume, and a file written on the data
+# partition and read back proves the volume usable.
+install_prep() {
+  stick_prep || return 1
+  [ -f "$WORK/blank.img" ] && return 0
+  "$PY" -I -B -c "import sys; f=open(sys.argv[1],'wb'); [f.write(bytes(1048576)) for i in range(256)]; f.close()" "$WORK/blank.img" || return 1
+}
+install_args() { echo "-drive file=usb/fides-os-usb.img,format=raw,if=none,id=stick -device usb-storage,drive=stick -drive file=blank.img,format=raw,if=ide"; }
+install_keep() { :; }
+install_cmds() { cat <<'EOF'
+disks
+install 1
+install 1 YES
+disks
+@sleep 5
+EOF
+}
+install_want() { cat <<'EOF'
+has:  0 usb0, 65 MB
+has:  1 sata0, 256 MB
+has:install: everything on disk 1 (sata0, 256.00 MB) will be erased: type the line again with YES at its end
+has:install: 1. A GPT on the disk
+has:install: 2. The partitions are in: an EFI system partition of 64 MB (slot 1), the rest of the disk one data partition (slot 2)
+has:install: 3. The EFI system partition made a FAT32 volume
+has:install: 4. The files copied from usb0, the volume the system was started from
+has:install: EFI/BOOT/BOOTX64.EFI copied, 
+has:install: KERNEL.BIN copied,
+has:install: EFI/BOOT/FIDES.CER is not on the stick (a signed one has it): left out
+has:install: ROOTS.PEM copied,
+has:install: FONT.TTF copied,
+has:install: 5. Every file read back from the disk and compared with its source
+has:install: EFI/BOOT/BOOTX64.EFI read back, the same in every byte
+has:install: KERNEL.BIN read back, the same in every byte
+has:install: ROOTS.PEM read back, the same in every byte
+has:install: FONT.TTF read back, the same in every byte
+has:install: 6. The data partition made a FAT32 volume
+has:install: done. Fides OS is on disk 1
+has:the firmware's one-time boot menu
+has:The stick may be taken out
+has:  1: 64 MB, from block 2048, may hold a volume
+has:  2: 190 MB, from block 133120
+nore:THE COPY DIFFERS
+nore:panic
+EOF
+}
+install_after() {
+  # (A hook says nothing when all is well: its output would be the case's
+  # failing line. scripts/tests/install.py says what it looked at only when
+  # one of its checks does not hold.)
+  local found
+  found=$("$PY" -I -B scripts/tests/install.py "$WORK/install/blank.img" 2048 131072) || { printf '%s\n' "$found"; return 1; }
+}
+
+installed_prep() {
+  # The disk as `install` left it in this WORK (it follows install)
+  if [ ! -s "$WORK/install/blank.img" ] || [ "$WORK/install/blank.img" -ot "$WORK/kernel.bin" ]; then
+    echo "installed: no disk an install made in this WORK (it follows install)"; return 1
+  fi
+  cp "$WORK/install/blank.img" "$WORK/blank.img"
+}
+installed_args() { echo "-drive file=blank.img,format=raw,if=ide"; }
+installed_cmds() { cat <<'EOF'
+disks
+mount 0 1
+ls
+tls roots
+mount 0 2 rw
+echo written on the installed system > NOTE.TXT
+cat NOTE.TXT
+@sleep 3
+EOF
+}
+installed_want() { cat <<'EOF'
+has:  0 sata0, 256 MB
+has:Mounted: partition 1 of sata0, FAT32, read-only
+has:KERNEL.BIN
+has:ROOTS.PEM
+has:FONT.TTF
+has:roots in ROOTS.PEM: 146 trusted
+has:EFI             0 B
+has:Mounted: partition 2 of sata0, FAT32, writable
+has:bytes to NOTE.TXT
+has:written on the installed system
+nore:usb0
+nore:README.TXT
+nore:panic
 EOF
 }
 
@@ -952,7 +1085,7 @@ startup_prep() {
 }
 startup_args() { echo "-drive file=startup.img,format=raw,if=ide"; }
 startup_cmds() { cat <<'EOF'
-startup 2
+~startup 2
 @sendkey esc
 @sendkey esc
 @sendkey esc
@@ -981,6 +1114,49 @@ has:watchdog: it has run for 5 s: it was ended, and starts again
 has:COUNT.ELF (2) was ended (end, or Esc)
 nore:kernel fault] at ip
 has:STARTUP.TXT
+EOF
+}
+
+# ─── a program of 3 MB (user/test/elfbig.asm): an ELF executable whose segment
+# of data is 3 MB, every byte of it in the file, loaded in the foreground and
+# beside the shell. Its line says the sum of every byte of its data, so a
+# page left out or read twice is seen. (Until December 22, 2026 a program of
+# more than 64 KB was not loaded: the whole file had to be in a buffer.)
+# The load takes seconds in the emulator (6144 clusters of one sector).
+bigelf_prep() {
+  [ -f "$WORK/bigelf.img" ] && return 0
+  local nasm="${NASM:-}" d="$WORK/bigelf-user"
+  if [ -z "$nasm" ]; then
+    nasm="$(command -v nasm || true)"
+    if [ -z "$nasm" ] && command -v gcc > /dev/null 2>&1; then
+      [ -x "$(dirname "$(command -v gcc)")/nasm.exe" ] && nasm="$(dirname "$(command -v gcc)")/nasm.exe"
+    fi
+  fi
+  [ -n "$nasm" ] || { echo "error: no NASM (set NASM=<path>)"; return 1; }
+  mkdir -p "$d"
+  # its 3 MB of bytes take NASM about twenty seconds
+  "$nasm" -f bin -o "$d/elfbig.bin" user/test/elfbig.asm > "$WORK/bigelf.nasm.log" 2>&1 || return 1
+  "$PY" scripts/mkdisk.py "$WORK/bigelf.img" "$d/elfbig.bin=BIG.ELF" > "$WORK/bigelf.mk.log" 2>&1
+}
+bigelf_args() { echo "-drive file=bigelf.img,format=raw,if=ide"; }
+bigelf_cmds() { cat <<'EOF'
+ls
+elf BIG.ELF
+spawn BIG.ELF
+@sleep 8
+jobs
+EOF
+}
+bigelf_want() { cat <<'EOF'
+has:BIG.ELF
+has:elfbig: 3145728 bytes, sum 401080320, last 255
+has:exited with 5
+has:BIG.ELF started as
+has:  BIG.ELF  exited with 5
+nore:not an ELF program this kernel loads
+nore:No such file
+nore:kernel fault
+nore:page fault
 EOF
 }
 
@@ -1177,12 +1353,17 @@ EOF
 
 # ─── TLS: the client's parts against their vectors (kernel/tlsvec.fd), then
 # pages over TLS 1.3 from the test servers of scripts/netlab.sh: the chains
-# scripts/mktlspki.py makes, the two trusted ones named in ROOTS.PEM on the
-# disk (scripts/mkdisk.py), the other two refused
+# scripts/mktlspki.py makes, the trusted ones named in ROOTS.PEM on the disk
+# (scripts/mkdisk.py), the others refused; and since December 17, 2026 the
+# second Hello (secp256r1 asked for), TLS 1.2 (the first chain with
+# ChaCha20-Poly1305 and with AES-128-GCM, the ECDSA chain of
+# scripts/mkecpki.py, a chain nobody trusts), and a hello cut down on the way
+# (scripts/tests/tls_mitm.py)
 tls_prep() {
   [ -f scripts/tests/tlspki/a.chain.crt ] || "$PY" scripts/mktlspki.py scripts/tests/tlspki > "$WORK/tlspki.mk.log" 2>&1
+  [ -f scripts/tests/tlspki/e.chain.crt ] || "$PY" -I -B scripts/mkecpki.py scripts/tests/tlspki >> "$WORK/tlspki.mk.log" 2>&1
   if [ ! -f "$WORK/tlsdisk.img" ]; then
-    cat scripts/tests/tlspki/a.pem scripts/tests/tlspki/b.pem > "$WORK/roots.pem"
+    cat scripts/tests/tlspki/a.pem scripts/tests/tlspki/b.pem scripts/tests/tlspki/e.pem > "$WORK/roots.pem"
     "$PY" scripts/mkdisk.py "$WORK/tlsdisk.img" "$WORK/roots.pem=ROOTS.PEM" > "$WORK/tlsdisk.mk.log" 2>&1
   fi
 }
@@ -1199,10 +1380,25 @@ fetch https://10.0.2.2:8443/redirect/300
 mount 0 0 rw
 fetch https://10.0.2.2:8443/size/70000 SAVED.TXT
 sha256 SAVED.TXT
+fetch https://10.0.2.2:8448/hello
+fetch https://10.0.2.2:8449/hello
+fetch https://10.0.2.2:8449/chunked/3001
+fetch https://10.0.2.2:8449/redirect/301
+fetch https://10.0.2.2:8449/size/70000 SAVED12.TXT
+sha256 SAVED12.TXT
+fetch https://10.0.2.2:8450/hello
+fetch https://10.0.2.2:8452/hello
+fetch https://10.0.2.2:8451/hello
+fetch https://10.0.2.2:8454/hello
+fetch https://10.0.2.2:8443/biglen
+fetch https://10.0.2.2:8443/bigchunk
+fetch https://10.0.2.2:99999999999999999999/hello
+fetch https://10.0.2.2:8443/hello
 EOF
 }
 tls_want() { cat <<'EOF'
-line:TLS test: 26 of 26 right
+line:TLS test: 66 of 66 right
+line:fetch: TLS 1.3, x25519, AES-128-GCM-SHA256
 line:HTTP 200 OK
 line:Fides OS over TLS 1.3: hello from the test server.
 line:(fetch: 85 bytes)
@@ -1213,9 +1409,39 @@ line:HTTP 302 Found
 line:(fetch: 300 bytes)
 line:fetch: 70000 bytes into SAVED.TXT
 has:42046f187652d1b789991e1cdcd30f5e64df5b8dab6c489e983afdf22f483c1b
-nore:[kernel fault]
+has:fetch: TLS 1.3, secp256r1 after a second Hello
+line:Fides OS over TLS 1.2: hello from the test server.
+line:fetch: TLS 1.2, x25519, ECDHE-RSA-CHACHA20-POLY1305-SHA256, the extended master secret
+line:(fetch: 3001 bytes)
+line:(fetch: 301 bytes)
+line:fetch: 70000 bytes into SAVED12.TXT
+line:fetch: TLS 1.2, x25519, ECDHE-ECDSA-CHACHA20-POLY1305-SHA256, the extended master secret
+line:fetch: the server's answer to our TLS 1.3 is a TLS 1.2 carrying the mark of a hello cut down on the way (a downgrade)
+line:fetch: TLS 1.2, x25519, ECDHE-RSA-AES128-GCM-SHA256, the extended master secret
+line:BIGLEN-end
+line:(fetch: 10 bytes)
+line:BIGCHUNK-end
+line:fetch: the stream ended before the body's end
+line:fetch: the port is not one
+has:mitm: took supported_versions out of the hello
+nore:[kernel fault
+nore:panic
 nore:WRONG
 EOF
+}
+# The hash of the 70000 bytes must be printed twice (the same page over the
+# two versions), and the chain nobody trusts refused twice (over TLS 1.3 on
+# 8446, over TLS 1.2 on 8452)
+tls_after() {
+  local log="$1" n
+  n=$(grep -c "42046f187652d1b789991e1cdcd30f5e64df5b8dab6c489e983afdf22f483c1b" "$log")
+  [ "$n" = 2 ] || echo "the hash of the 70000 bytes is printed $n times, not 2 (over TLS 1.3 and over TLS 1.2)"
+  n=$(grep -c "^fetch: the chain ends at nobody in ROOTS.PEM" "$log")
+  [ "$n" = 2 ] || echo "the chain nobody trusts is refused $n times, not 2 (over TLS 1.3 and over TLS 1.2)"
+  # A length, a chunk line and a port of twenty figures (until December 17,
+  # 2026 each stopped the machine): the fetch after them is answered
+  awk '/^> fetch https:\/\/10.0.2.2:99999999999999999999\/hello/{on=1} on && /^Fides OS over TLS 1.3: hello from the test server\.$/{found=1} END{exit found?0:1}' "$log" || echo "nothing was fetched after the port of twenty figures: the machine stopped there"
+  return 0
 }
 
 # ─── The browser ──────────────────────────────────────────────────────────
@@ -1248,6 +1474,17 @@ EOF
 #              and what the engine does not read, said and not run (an arrow
 #              function, a template string, three dots, a class), where the
 #              same signs inside strings are run
+#   p-num      scripts whose numbers grow beyond what the engine keeps (a
+#              product of a variable, a number read out of a string, a
+#              doubling sixty-four times): each script is stopped and its
+#              console says so, nothing after that point in it runs, and
+#              the machine goes on. Until December 17, 2026 any of them
+#              halted the kernel: its arithmetic is checked, and what does
+#              not fit is a panic
+#   p-bignum   twenty figures where a page has numbers: in its style, in an
+#              entity, in a port a script fetches and one a socket is opened
+#              to; x/biglen and x/bigchunk: a length and a chunk line of
+#              twenty figures from a server. The same day, the same cure
 #   p-dead     twelve scripts of a place nothing answers: asked for once
 #   x/drip     a page that never ends, and Esc: the shell answers after it,
 #              and the server is told at once: while the page cut is still
@@ -1283,6 +1520,10 @@ browse -l http://10.0.2.2:18641/p-xcookie.html
 browse -l http://10.0.2.2:18641/p-forty.html
 browse -l http://10.0.2.2:18641/p-src.html
 browse -l http://10.0.2.2:18641/p-unread.html
+browse -l http://10.0.2.2:18641/p-num.html
+browse -l http://10.0.2.2:18641/p-bignum.html
+browse -l http://10.0.2.2:18641/x/biglen
+browse -l http://10.0.2.2:18641/x/bigchunk
 browse -l http://10.0.2.2:18641/p-dead.html
 resolve localhost
 ~browse http://10.0.2.2:18641/x/drip
@@ -1293,6 +1534,9 @@ resolve localhost
 @sleep 2
 jobs
 ls
+js 3037000500 * 3037000500
+js 12345678901234567890
+js Math.pow(5, 30)
 EOF
 }
 browser_want() { cat <<'WEOF'
@@ -1307,7 +1551,7 @@ line:S5 end
 has:F1 the disk: status 0 ok false body
 line:F2 sent on: 200
 has:F3 relative to the page: status 404 body not here: /SECRET.TXT
-has:GET /x/leak?from-file= User-Agent: FidesOS/1.0 | Accept-Encoding: identity | Host: 10.0.2.2:18641
+has:GET /x/leak?from-file= User-Agent: FidesOS/1.0 | Accept-Encoding: gzip | Host: 10.0.2.2:18641
 has:X1 the other origin: status 200 ok false body
 line:X2 sent on: 200
 line:X3 its own origin: status 200 body TOP-SECRET-OF-ANOTHER-ORIGIN-12345
@@ -1316,9 +1560,9 @@ line:X5 the other origin, which allows any page: status 200 ok true body TOP-SEC
 has:X6 a POST answered: status 200 body AFTER-100 body was a=1
 has:fetch: not sent: a page's script sends nothing to another origin
 has:fetch: another origin answered, but not for this page (no Access-Control-Allow-Origin for it)
-has:GET /x/leak?stolen= User-Agent: FidesOS/1.0 | Accept-Encoding: identity | Host: 10.0.2.2:18641
-has:GET /x/secret User-Agent: FidesOS/1.0 | Accept-Encoding: identity | Host: 10.0.2.2:18642
-has:GET /x/cors User-Agent: FidesOS/1.0 | Accept-Encoding: identity | Host: 10.0.2.2:18642
+has:GET /x/leak?stolen= User-Agent: FidesOS/1.0 | Accept-Encoding: gzip | Host: 10.0.2.2:18641
+has:GET /x/secret User-Agent: FidesOS/1.0 | Accept-Encoding: gzip | Host: 10.0.2.2:18642
+has:GET /x/cors User-Agent: FidesOS/1.0 | Accept-Encoding: gzip | Host: 10.0.2.2:18642
 line:W1 the socket: null
 has:WebSocket: not opened: another origin
 has:WebSocket: not opened: this page asks nothing of a network
@@ -1357,6 +1601,22 @@ line:js: not run: written with a class, which this engine does not read
 line:U8 a string with the signs: 60
 line:U9 a key named class: a word
 line:U10 end
+has:status 200, bytes 765, entries 17, links 0, height 260, sheets 0, rules 0
+line:T 112 64 1 0 - - -1 | one
+line:T 112 96 1 0 - - -1 | two
+line:T 112 128 1 0 - - -1 | three
+line:T 16 160 1 0 - - -1 | 2305843009213693953
+has:status 200, bytes 1020, entries 13, links 0, height 184, sheets 1, rules 1
+line:  R p.huge b0 u0 cff0000 g- f0 i400
+has:| &#99999999999999999999;
+line:B1 a port of twenty figures: status 0 ok false
+line:B2 the socket: null
+line:B3 a length of twenty figures: status 200 ok false body BIGLEN-end
+has:B4 a chunk line of twenty-four figures: status 200 ok false body BIGCHUNK-end
+line:T 16 84 1 0 - - -1 | B5
+has:status 0, bytes 262, entries 27, links 0, height 196, sheets 0, rules 0
+has:status 0, bytes 264, entries 27, links 0, height 196, sheets 0, rules 0
+line:not fetched: the server's answer was cut off before its end
 line:not used, a sheet http://10.0.2.2:18641/x/status/404: the server answered 404
 line:not run, a script http://10.0.2.2:18641/x/status/404: the server answered 404
 has:not fetched, a script http://10.0.2.99:18641/d/1.js: no answer (
@@ -1397,12 +1657,12 @@ browser_after() {
   n=$(grep -c "^status 200, bytes 424, entries 32, links 2, height 244, sheets 0, rules 0$" "$log")
   [ "$n" = 3 ] || echo "p-ok came $n times, not 3 (itself, at the end of /x/redir2, of /x/redir3)"
   n=$(grep -c "^not fetched: " "$log")
-  [ "$n" = 3 ] || echo "loads that failed: $n, not 3 (a short body, a redirect to the disk, a loop of redirects)"
+  [ "$n" = 5 ] || echo "loads that failed: $n, not 5 (a short body, a redirect to the disk, a loop of redirects, a length of twenty figures, a chunk line of twenty-four)"
   n=$(grep -c "GET /p-ok.html User-Agent" "$log")
   [ "$n" = 3 ] || echo "the server was asked for p-ok.html $n times, not 3"
   n=$(grep -c "GET /x/redir-loop[0-9]* User-Agent" "$log")
   [ "$n" = 6 ] || echo "the server was asked for the loop of redirects $n times, not 6 (five are followed)"
-  n=$(grep -c "GET /x/secret User-Agent: FidesOS/1.0 | Accept-Encoding: identity | Host: 10.0.2.2:18641" "$log")
+  n=$(grep -c "GET /x/secret User-Agent: FidesOS/1.0 | Accept-Encoding: gzip | Host: 10.0.2.2:18641" "$log")
   [ "$n" = 1 ] || echo "the page's own server was asked for its secret $n times, not 1 (a page of the disk asks nothing)"
   # No cookie goes with what a page's script asks of another origin; the page's own
   # origin is asked with them
@@ -1420,6 +1680,564 @@ browser_after() {
   [ "$n" = 11 ] || echo "scripts of the place not reached, not asked for again: $n, not 11"
   n=$(grep -c -F "d/1.js: no answer (" "$log")
   [ "$n" = 1 ] || echo "the place nothing answers was asked for $n times, not 1"
+  # Numbers too large (p-num): three scripts stopped, each said once, and the
+  # three typed at the prompt after the browser was left; until December 17,
+  # 2026 each of them halted the kernel
+  n=$(grep -c -F -x "js: stopped: a number went beyond what this engine keeps (whole numbers of 64 bits at most)" "$log")
+  [ "$n" = 6 ] || echo "scripts stopped for a number too large: $n, not 6 (three of the page p-num, three typed at the prompt)"
+  return 0
+}
+
+# ─── Answers in gzip, and long form values ───────────────────────────────
+# Since December 16, 2026 the browser asks every server for gzip, and an
+# answer that comes so (Content-Encoding: gzip) is made plain with zip.fd's
+# inflater before anything reads it (webget.fd): never more than wg_cap, and
+# the check of its trailer must be right. The probes are brsrv.py's. Here the
+# emulator has 256 MB, so a page is kept to 2 MB (the case `room` is a machine
+# with more).
+#   gz-ok, plain-ok   one page with and without gzip: the two listings must be
+#              the same, line for line (gzip_after)
+#   gz-chunked  the same in chunks;  gz-big: 1,500,057 bytes once plain
+#   gz-bomb     100 MB of one letter once plain: refused by what its trailer
+#              tells, before anything is undone
+#   gz-bad      the check of its trailer changed;  gz-trail: a trailer that
+#              says 10 bytes;  gz-notgzip: the head says gzip, the body is
+#              not. Nothing of any of them is shown
+#   gz-cut      five bytes shorter than its head says: cut off
+#   br          sent in a way that was not asked for: refused unread
+#   gz-huge     3,000,057 bytes once plain: more than this machine keeps
+#   p-gz.html   a page whose sheet and picture come in gzip too
+#   p-val.html  form values of 900 bytes (140 until December 16, 2026), and
+#              an area of many lines showing its last lines
+# The server's log must say that every page was asked for in gzip.
+gzip_args() { echo "-netdev user,id=n0 -device e1000,netdev=n0"; }
+gzip_cmds() { cat <<'EOF'
+browse -l http://10.0.2.2:18641/x/gz-ok
+browse -l http://10.0.2.2:18641/x/plain-ok
+browse -l http://10.0.2.2:18641/x/gz-chunked
+browse -l http://10.0.2.2:18641/x/gz-big
+browse -l http://10.0.2.2:18641/p-gz.html
+browse -l http://10.0.2.2:18641/x/gz-bomb
+browse -l http://10.0.2.2:18641/x/gz-bad
+browse -l http://10.0.2.2:18641/x/gz-trail
+browse -l http://10.0.2.2:18641/x/gz-notgzip
+browse -l http://10.0.2.2:18641/x/gz-cut
+browse -l http://10.0.2.2:18641/x/br
+browse -l http://10.0.2.2:18641/x/gz-huge
+browse -l http://10.0.2.2:18641/p-val.html
+browse -l view-source:http://10.0.2.2:18641/x/plain-ok
+browse -l http://10.0.2.2:18641/x/dup
+EOF
+}
+gzip_want() { cat <<'WEOF'
+has:GET /x/gz-ok User-Agent: FidesOS/1.0 | Accept-Encoding: gzip | Host: 10.0.2.2:18641
+has:| GZIP-OK
+has:GET /gz.css User-Agent: FidesOS/1.0 | Accept-Encoding: gzip
+has:GET /photo.jpg User-Agent: FidesOS/1.0 | Accept-Encoding: gzip
+has:| BIG-BEGIN
+has:| BIG-END
+has:not fetched: the page came in gzip and, once made plain, is larger than what fits in memory (2 MB on this machine)
+has:not fetched: the server sent the page compressed, and it could not be made plain here
+has:not fetched: the server's answer was cut off before its end
+has:V1 the area of many lines: 899
+has:V2 the hidden: 900
+has:V3 the text: 900
+has:T 16 16 1 64 - - -1 | <html><head><title>In
+nore:?????
+nore:BIG-never
+nore:no such probe
+WEOF
+}
+# (The last two probes: the page as it came is text, not question marks; and
+# /x/dup, which sends more than its length says, is cut at the length: 4,289
+# bytes, said in gzip_after. It is not the first page again: the head comes
+# again behind its first 1,300 bytes.)
+gzip_after() {
+  # The page in gzip and the same not in gzip: the same status line
+  local log="$1" a b n
+  a=$(grep -c "^not fetched: " "$log")
+  [ "$a" = 7 ] || echo "loads that failed: $a, not 7 (the bomb, three broken, one cut, one not asked for, one too large)"
+  a=$(grep "^status " "$log" | sed -n 1p)
+  b=$(grep "^status " "$log" | sed -n 2p)
+  [ -n "$a" ] && [ "$a" = "$b" ] || echo "the page in gzip and not in gzip did not lay out the same: '$a' against '$b'"
+  a=$(grep "^status " "$log" | sed -n 3p)
+  [ "$a" = "$b" ] || echo "the page in gzip and in chunks did not lay out like the others: '$a' against '$b'"
+  a=$(grep "^status " "$log" | sed -n 15p)
+  # (/x/dup is not the page of the first listing: what follows its first 1,300
+  # bytes is the head again, so many entries; its length must be the one said)
+  case "$a" in
+    "status 200, bytes 4289, "*) ;;
+    *) echo "the page sent with more than its length says was not cut at the length: '$a'" ;;
+  esac
+  # The same layout line for line: what the first listing said of the page,
+  # the second and the third say too
+  a=$(awk '/^status /{s++} s==1' "$log" | grep "^T " | head -n 6 | md5sum)
+  b=$(awk '/^status /{s++} s==2' "$log" | grep "^T " | head -n 6 | md5sum)
+  [ "$a" = "$b" ] || echo "the first lines of the page in gzip are not those of the page not in gzip"
+  n=$(grep -c "Accept-Encoding: identity" "$log")
+  [ "$n" = 0 ] || echo "a page was asked for with nothing compressed: $n times"
+  n=$(grep -c "Accept-Encoding: gzip" "$log")
+  [ "$n" -ge 12 ] || echo "pages asked for in gzip: $n, under 12"
+  return 0
+}
+
+# ─── Room: what a machine with more memory keeps ──────────────────────────
+# The limits of the browser follow the machine (kernel/room.fd). The pool of
+# pages is 32 MB (8,192 pages) on every machine, and has a second extent in
+# the RAM above 2 GB (vm.fd): with 3 GB here the pool is 270,336 pages, above
+# 512 MB, and a page is kept to 16 MB, the display list to 262,144 entries,
+# the text to 4 MB, the addresses to 512 KB, and 48 pictures of 4 MB may be
+# loaded (the least, on a machine with little memory: 2 MB, 65,536, 1 MB,
+# 128 KB, 12 pictures of 1 MB). (With 2 GB there is no second extent: the
+# first run of this case, on December 16, 2026, had 8,192 pages and showed
+# the least of everything.) The same probes as in `gzip` that a small machine
+# refuses, and pages made to be more than the least: brsrv.py's /x/many
+# (70,000 paragraphs), /x/bigtext (1.54 MB of text), /x/imgN (a photograph of
+# (a photograph of
+# 1.08 MB, twenty of them on p-manyimg.html). How many of the twenty load is
+# the emulator's doing (room_after): a load ends at five minutes of the
+# kernel's clock, the emulator raises the timer about twice as fast as it
+# should (1,700-2,050 times a second for 1,000; measured on December 12,
+# 2026), and a photograph takes from seven and a half to nine and a half
+# seconds of the host's clock: seventeen loaded in one run of December 17,
+# 2026 (three cut by the five minutes) and twenty in another the same day.
+# So the page's own status line is not asked to the number of its entries:
+# thirteen photographs at the least must be laid out, and whatever did not
+# load must have been cut by the five minutes and nothing else.
+room_args() { echo "-m 3G -netdev user,id=n0 -device e1000,netdev=n0"; }
+room_cmds() { cat <<'EOF'
+browse -l http://10.0.2.2:18641/x/gz-huge
+browse -l http://10.0.2.2:18641/x/many
+browse -l http://10.0.2.2:18641/x/bigtext
+browse -l http://10.0.2.2:18641/p-manyimg.html
+@sleep 200
+fs
+EOF
+}
+room_want() { cat <<'WEOF'
+has:status 200, bytes 3000058, entries 2, links 0, height 116
+has:| HUGE-BEGIN
+has:| HUGE-END
+has:status 200, bytes 560026, entries 70000, links 0, height 2240052
+has:status 200, bytes 1547036, entries 7200, links 0, height 151262
+has:status 200, bytes 849, entries
+has:K 2 16 64 800 600
+nore:not fetched:
+nore:The page is longer than what fits in memory
+WEOF
+}
+room_after() {
+  # The page of twenty photographs, each more than the least room for one
+  # (1.08 MB for 1 MB): on this machine they load and are laid out as images
+  # of 800 by 600 — thirteen at the least, more than the least machine's
+  # twelve, where none of them loads. What did not load is cut by the five
+  # minutes and said so; anything else is a fault. The page's status line
+  # says how many entries it has, and that depends on how many loaded: its
+  # form is asked here, not its numbers
+  local log="$1" n other
+  n=$(grep -c "^K 2 16 [0-9]* 800 600$" "$log")
+  [ "$n" -ge 13 ] || echo "photographs of 1.08 MB loaded and laid out: $n, fewer than 13"
+  n=$(grep -c "^status 200, bytes 849, entries [0-9]*, links 0, height [0-9]*, sheets 0, rules 0\$" "$log")
+  [ "$n" -ge 1 ] || echo "the page of the photographs has no status line of the expected form: $(grep "^status 200, bytes 849" "$log" | head -n 1)"
+  other=$(grep "^not fetched" "$log" | grep -v -c "the page took more than five minutes")
+  [ "$other" = 0 ] || echo "not fetched for another reason than the five minutes ($other lines): $(grep "^not fetched" "$log" | grep -v "five minutes" | head -n 2 | tr '\n' ';' | cut -c1-200)"
+  return 0
+}
+
+# ─── The everyday keys, as the listing and the screen show them ───────────
+# browser.fd since December 16, 2026: `/` looks for a word on the page (N:
+# the next place, Shift+N: the one before, Esc: done), `=` and `-` the size
+# of the text (0: the usual), Ctrl+U the page as it came (its source), M the
+# page's address as a bookmark (BOOKMARKS.TXT, which the browser's own page
+# lists). What find, zoom, view-source and bookmark do is asked of
+# `browse -l` first (its options -f, -z, -b come before the address), so that
+# the console says it; and the keys themselves are then sent to the browser
+# on the screen, and what it draws is looked at (scripts/ppm_check.py, on
+# QEMU's screendumps of 1024 by 768). The first "fox" of the page is at
+# x = 208 (the listing says so); a place found is brought 40 pixels below
+# the top of the page, so the one chosen is looked for at 208,40 (fde68a: the
+# colour of a link chosen), the next one 32 under it (fbf0c9: the other
+# places), and after N the one before 32 above it. The bar's message is
+# yellow (fcd34d): none of it may be left once a page is there. On the
+# browser's disk, mounted rw.
+bkeys_prep() {
+  "$PY" -I -B scripts/mkdisk.py "$WORK/brdisk.img" scripts/tests/br/disk/SECRET.TXT=SECRET.TXT scripts/tests/br/disk/LOCAL.HTM=LOCAL.HTM > "$WORK/brdisk.mk.log" 2>&1
+}
+bkeys_args() { echo "-drive file=brdisk.img,format=raw,if=ide -netdev user,id=n0 -device e1000,netdev=n0"; }
+bkeys_cmds() { cat <<EOF
+mount ata0 0 rw
+browse -l view-source:http://10.0.2.2:18641/p-ok.html
+browse -l http://10.0.2.2:18641/x/plain-ok
+browse -l -z 150 http://10.0.2.2:18641/x/plain-ok
+browse -l -z 100 http://10.0.2.2:18641/x/plain-ok
+browse -l -z http://10.0.2.2:18641/x/plain-ok
+browse -l -f fox http://10.0.2.2:18641/x/plain-ok
+browse -l -f FOX http://10.0.2.2:18641/p-ok.html
+browse -l -f nothere http://10.0.2.2:18641/p-ok.html
+browse -l -b http://10.0.2.2:18641/p-ok.html
+browse -l -b http://10.0.2.2:18641/p-ok.html
+cat BOOKMARKS.TXT
+~browse http://10.0.2.2:18641/x/plain-ok
+@sleep 8
+@screendump @BUILD/keys-1.ppm
+@sendkey slash
+!fox
+@sleep 3
+@screendump @BUILD/keys-2.ppm
+@sendkey n
+@sleep 3
+@screendump @BUILD/keys-3.ppm
+@sendkey esc
+@sleep 2
+@screendump @BUILD/keys-3b.ppm
+@sendkey equal
+@sendkey equal
+@sendkey equal
+@sleep 6
+@screendump @BUILD/keys-4.ppm
+@sendkey m
+@sleep 3
+@screendump @BUILD/keys-6.ppm
+@sendkey ctrl-u
+@sleep 6
+@screendump @BUILD/keys-5.ppm
+@sendkey esc
+@sleep 3
+cat BOOKMARKS.TXT
+@run echo "k1 size: \$(python3 -I -B ../../../scripts/ppm_check.py keys-1.ppm size)"
+@run echo "k1 fox: \$(python3 -I -B ../../../scripts/ppm_check.py keys-1.ppm px 208 96)"
+@run echo "k1 next: \$(python3 -I -B ../../../scripts/ppm_check.py keys-1.ppm px 208 128)"
+@run echo "k1 yellow: \$(python3 -I -B ../../../scripts/ppm_check.py keys-1.ppm count 92400e)"
+@run echo "k1 dark: \$(python3 -I -B ../../../scripts/ppm_check.py keys-1.ppm count 111111)"
+@run echo "k1 box: \$(python3 -I -B ../../../scripts/ppm_check.py keys-1.ppm bbox 111111)"
+@run echo "k2 fox: \$(python3 -I -B ../../../scripts/ppm_check.py keys-2.ppm px 208 72)"
+@run echo "k2 next: \$(python3 -I -B ../../../scripts/ppm_check.py keys-2.ppm px 208 104)"
+@run echo "k2 yellow: \$(python3 -I -B ../../../scripts/ppm_check.py keys-2.ppm count 92400e)"
+@run echo "k3 fox: \$(python3 -I -B ../../../scripts/ppm_check.py keys-3.ppm px 208 72)"
+@run echo "k3 prev: \$(python3 -I -B ../../../scripts/ppm_check.py keys-3.ppm px 208 40)"
+@run echo "k3b fox: \$(python3 -I -B ../../../scripts/ppm_check.py keys-3b.ppm px 208 72)"
+@run echo "k3b prev: \$(python3 -I -B ../../../scripts/ppm_check.py keys-3b.ppm px 208 40)"
+@run echo "k3b yellow: \$(python3 -I -B ../../../scripts/ppm_check.py keys-3b.ppm count 92400e)"
+@run echo "k4 dark: \$(python3 -I -B ../../../scripts/ppm_check.py keys-4.ppm count 111111)"
+@run echo "k4 box: \$(python3 -I -B ../../../scripts/ppm_check.py keys-4.ppm bbox 111111)"
+@run echo "k5 source: \$(python3 -I -B ../../../scripts/ppm_check.py keys-5.ppm count 006000)"
+@run echo "k5 sbox: \$(python3 -I -B ../../../scripts/ppm_check.py keys-5.ppm bbox 006000)"
+@run echo "k6 yellow: \$(python3 -I -B ../../../scripts/ppm_check.py keys-6.ppm count 92400e)"
+EOF
+}
+bkeys_want() { cat <<'WEOF'
+has:T 16 16 1 64 - - -1 | <html><head><title>Probe
+has:status 200, bytes 4289, entries 721, links 0, height 3940, sheets 0, rules 0
+has:browse -l: the address of a page
+has:find: fox is in 120 places of the page; the first in entry 6, at byte 0 of its text; the last in entry 720
+has:find: FOX is in 0 places of the page
+has:find: nothere is in 0 places of the page
+has:k1 size: 1024 768
+has:k1 fox: ffffff
+has:k1 next: ffffff
+has:k1 yellow: 0
+has:k2 fox: fde68a
+has:k2 next: fbf0c9
+has:k3 fox: fde68a
+has:k3 prev: fbf0c9
+has:k3b fox: ffffff
+has:k3b prev: ffffff
+has:k3b yellow: 0
+has:http://10.0.2.2:18641/p-ok.html
+has:http://10.0.2.2:18641/x/plain-ok
+has:GET /x/plain-ok User-Agent: FidesOS/1.0 | Accept-Encoding: gzip
+nore:[kernel fault
+nore:panic
+nore:not fetched
+WEOF
+}
+bkeys_after() {
+  # What the numbers of the screendumps say (each "kN name: value" line is
+  # one look at one of them)
+  local log="$1" k1 k4 k5 k6 x1 n
+  val() { grep -m1 "^$1: " "$log" | cut -d' ' -f3- ; }
+  k1=$(val "k1 dark"); k4=$(val "k4 dark"); k5=$(val "k5 source"); k6=$(val "k6 yellow")
+  case "$k1$k4$k5$k6" in ''|*[!0-9]*) echo "the screendumps were not all read: k1 dark '$k1', k4 dark '$k4', k5 source '$k5', k6 yellow '$k6'"; return 0 ;; esac
+  # Three times `=`: the text at 150 percent, twice as large: more than twice as many dark pixels on the screen
+  [ "$k4" -gt $((k1 * 2)) ] || echo "the text did not grow as it should from 100 to 150 percent: $k1 dark pixels, then $k4"
+  # The source (the key Ctrl+U, at 150 percent; drawn in green, 006000): lines
+  # as long as the screen is wide (the page's words end before x = 400)
+  x1=$(val "k5 sbox" | awk '{print $3}')
+  case "$x1" in ''|*[!0-9]*) echo "the source's box of green pixels was not read: '$(val "k5 sbox")'" ;; *) [ "$x1" -gt 1000 ] || echo "the source does not reach the right of the screen: its green pixels end at x = $x1" ;; esac
+  [ "$k5" -gt "$k1" ] || echo "the source has fewer green pixels than the page has dark ($k5 against $k1)"
+  # The bookmark: said in the bar, in yellow
+  [ "$k6" -gt 0 ] || echo "the bookmark's message is not in the bar after M"
+  # Each address once in the file. It is written out twice: after the two
+  # asks for the first (which wrote it once), and after the key M
+  local first second n1 n2
+  first=$(awk '/^> cat BOOKMARKS.TXT/{on=!on; next} on' "$log" | awk 'BEGIN{c=0} /^> /{exit} {print}')
+  second=$(awk '/^> cat BOOKMARKS.TXT/{buf=""; on=1; next} on && /^> /{on=0} on{buf=buf $0 "\n"} END{printf "%s", buf}' "$log")
+  n1=$(printf '%s\n' "$first" | grep -c "^http://10.0.2.2:18641/p-ok.html$")
+  n2=$(printf '%s\n' "$first" | grep -c "^http://10.0.2.2:18641/x/plain-ok$")
+  [ "$n1" = 1 ] && [ "$n2" = 0 ] || echo "after the two asks, BOOKMARKS.TXT has the first address $n1 times and the second $n2 (1 and 0 looked for)"
+  n1=$(printf '%s\n' "$second" | grep -c "^http://10.0.2.2:18641/p-ok.html$")
+  n2=$(printf '%s\n' "$second" | grep -c "^http://10.0.2.2:18641/x/plain-ok$")
+  [ "$n1" = 1 ] && [ "$n2" = 1 ] || echo "after the key M, BOOKMARKS.TXT has the first address $n1 times and the second $n2 (1 and 1 looked for)"
+  return 0
+}
+
+# ─── The font of the volume ──────────────────────────────────────────────
+# kernel/pagefont.fd since December 16, 2026: a TrueType file FONT.TTF of the
+# volume mounted (whoever builds the volume puts it there, as ROOTS.PEM) is
+# the font the pages are shown in: every character the font has, of every
+# script, laid out by its own widths (16 pixels to the em at 100 percent, to
+# the nearest whole pixel) and drawn from masks that the rasterizer of
+# kernel/truetype.fd makes, each once. Not done there, and said so: no
+# kerning, no shaping, no hinting, no right-to-left order. Here the font is
+# one made for the test (scripts/mkfont.py), on the test disk; the page
+# p-font.html has words of Latin, Greek, Cyrillic and Chinese, and an emoji,
+# which without the font are written as ASCII or "?".
+font_prep() {
+  "$PY" -I -B scripts/mkfont.py "$WORK/font.ttf" > "$WORK/font.mk.log" 2>&1
+  "$PY" -I -B scripts/mkdisk.py "$WORK/fontdisk.img" "$WORK/font.ttf=FONT.TTF" > "$WORK/fontdisk.mk.log" 2>&1
+}
+font_args() { echo "-drive file=fontdisk.img,format=raw,if=ide -netdev user,id=n0 -device e1000,netdev=n0"; }
+font_cmds() { cat <<EOF
+mount ata0 0 rw
+browse -l http://10.0.2.2:18641/p-font.html
+~browse http://10.0.2.2:18641/p-font.html
+@sleep 10
+@screendump @BUILD/font-1.ppm
+@sendkey equal
+@sendkey equal
+@sendkey equal
+@sleep 8
+@screendump @BUILD/font-2.ppm
+@sendkey esc
+@sleep 3
+@run echo "f1 size: \$(python3 -I -B ../../../scripts/ppm_check.py font-1.ppm size)"
+@run echo "f1 dark: \$(python3 -I -B ../../../scripts/ppm_check.py font-1.ppm count 111111)"
+@run echo "f1 box: \$(python3 -I -B ../../../scripts/ppm_check.py font-1.ppm bbox 111111)"
+@run echo "f2 dark: \$(python3 -I -B ../../../scripts/ppm_check.py font-2.ppm count 111111)"
+@run echo "f2 box: \$(python3 -I -B ../../../scripts/ppm_check.py font-2.ppm bbox 111111)"
+EOF
+}
+font_want() { cat <<'WEOF'
+has:browser: the pages are shown in the font of FONT.TTF
+has:status 200, bytes 360, entries 23, links 0, height 302, sheets 0, rules 0
+has:T 16 16 2 81 - - -1 | P-FONT
+has:| üé
+has:| αβγδ
+has:| ΑΒΓΔ
+has:| Ω
+has:| привет
+has:| 中文
+has:| 😀
+has:| After
+has:f1 size: 1024 768
+nore:not fetched
+nore:[kernel fault
+nore:panic
+WEOF
+}
+font_after() {
+  # Both screendumps read, the second's text the larger; and the words placed
+  # by the font's own widths ("uber " and "cafe, " are not as wide as each
+  # other: in the kernel's font every character is 8 pixels)
+  local log="$1" d1 d2 x1 xu xc xw
+  val() { grep -m1 "^$1: " "$log" | cut -d' ' -f3- ; }
+  d1=$(val "f1 dark"); d2=$(val "f2 dark")
+  case "$d1$d2" in ''|*[!0-9]*) echo "the screendumps were not both read: f1 dark '$d1', f2 dark '$d2'"; return 0 ;; esac
+  # (the test font is thin at 16 pixels: the page has about 2,000 dark pixels,
+  # a blank one none; the kernel's own font is told apart by the widths below)
+  [ "$d1" -gt 1500 ] || echo "the page in the font has $d1 dark pixels: too few for a page of text"
+  [ "$d2" -gt "$d1" ] || echo "at 150 percent the page has fewer dark pixels than at 100 ($d2 against $d1)"
+  x1=$(val "f1 box" | awk '{print $3}')
+  [ -n "$x1" ] || echo "the box of the page's dark pixels was not read: '$(val "f1 box")'"
+  xu=$(grep -m1 " | uber" "$log" | awk '{print $2}')
+  xc=$(grep -m1 " | cafe," "$log" | awk '{print $2}')
+  xw=$(grep -m1 " | with" "$log" | awk '{print $2}')
+  case "$xu$xc$xw" in ''|*[!0-9]*) echo "the places of the words on the first line were not read: $xu $xc $xw" ;;
+    *) [ $((xc - xu)) -ne $((xw - xc)) ] || echo "the words are as wide as in the kernel's font ($((xc - xu)) and $((xw - xc)) pixels): not the font's own widths" ;;
+  esac
+  return 0
+}
+
+# The desktop (kernel/desktop.fd): its colours are the one table's
+# (kernel/theme.fd) since December 22, 2026, light by default, and its
+# writing is drawn in the font of the volume (pagefont.fd) when there is one
+# — here the test font of the `font` case, on the same disk. Two pictures are
+# taken, the second after `theme dark`; they are read on the host by
+# ppm_check.py, and desk_after says what they must show.
+desk_prep() { font_prep; }
+desk_args() { echo "-drive file=fontdisk.img,format=raw,if=ide"; }
+desk_cmds() { cat <<EOF
+mount ata0 0 rw
+~desktop
+@sleep 6
+@screendump @BUILD/desk-1.ppm
+@sendkey esc
+@sleep 2
+theme dark
+@sleep 2
+~desktop
+@sleep 6
+@screendump @BUILD/desk-2.ppm
+@sendkey esc
+@sleep 2
+@run echo "d1 size: \$(python3 -I -B ../../../scripts/ppm_check.py desk-1.ppm size)"
+@run echo "d1 light: \$(python3 -I -B ../../../scripts/ppm_check.py desk-1.ppm count e2e8f0)"
+@run echo "d1 dark: \$(python3 -I -B ../../../scripts/ppm_check.py desk-1.ppm count 182230)"
+@run echo "d1 mixed: \$(python3 -I -B ../../../scripts/ppm_check.py desk-1.ppm mixed 334 34 420 54 2563eb 0f172a)"
+@run echo "d2 light: \$(python3 -I -B ../../../scripts/ppm_check.py desk-2.ppm count e2e8f0)"
+@run echo "d2 dark: \$(python3 -I -B ../../../scripts/ppm_check.py desk-2.ppm count 182230)"
+EOF
+}
+desk_want() { cat <<'WEOF'
+has:Mounted: partition 0 of ata0
+has:browser: the pages are shown in the font of FONT.TTF
+has:Theme applied: dark
+has:d1 size: 1024 768
+nore:not fetched
+nore:[kernel fault
+nore:panic
+WEOF
+}
+desk_after() {
+  # Light by default: the wall of the first picture is the table's light one
+  # (e2e8f0) and has next to none of the dark one (182230); after `theme
+  # dark` it is the dark one, and the light one is gone from the picture.
+  # And the writing is the font's, not the kernel's: in the bar of the
+  # window shown (2563eb, the one colour of the interface, with the writing
+  # on it 0f172a) there are pixels of other colours, the edges of the
+  # letters blended with the ground; the kernel's bitmap font would leave
+  # the bar with the two colours alone
+  local log="$1" a1 b1 a2 b2 m1
+  val() { grep -m1 "^$1: " "$log" | cut -d' ' -f3- ; }
+  a1=$(val "d1 light"); b1=$(val "d1 dark"); a2=$(val "d2 light"); b2=$(val "d2 dark"); m1=$(val "d1 mixed")
+  case "$a1$b1$a2$b2$m1" in ''|*[!0-9]*) echo "the pictures were not all read: the first light '$a1', dark '$b1'; the second light '$a2', dark '$b2'; blended '$m1'"; return 0 ;; esac
+  [ "$a1" -gt 300000 ] || echo "by default the wall has $a1 pixels of the light colour: the desktop is not light by default"
+  [ "$b1" -lt 5000 ] || echo "by default the picture has $b1 pixels of the dark colour of the wall"
+  [ "$b2" -gt 300000 ] || echo "after theme dark the wall has $b2 pixels of the dark colour"
+  [ "$a2" -lt 5000 ] || echo "after theme dark the picture still has $a2 pixels of the light colour of the wall"
+  [ "$m1" -gt 60 ] || echo "the writing in the bar of the window shown has $m1 pixels blended: the kernel's font, not the font of the volume"
+  return 0
+}
+
+# ─── The torrent: a download, and what a torrent or a tracker must not hold ──
+# kernel/torrent.fd. btserver.py's payload (150000 bytes in five pieces of
+# 32 KB) is fetched whole from the tracker and the seeder of
+# scripts/tests/btbad.py (which ends by itself once all was asked for) and
+# written to OUT.BIN: every piece is hashed against the .torrent before it
+# is written, so "verified and written" says the file is the payload. Then
+# the .torrent files btbad.py makes, each with a number of twenty figures
+# where a length, a port or a string's length is; a dictionary nested
+# 200,000 deep; and two trackers that answer with such a number. A number is
+# read by multiplying what was read by ten, and the language checks every
+# multiplication: until December 17, 2026 each of the four numbers stopped
+# the machine. Now each is refused and said. The disk, mounted rw.
+torrent_args() { echo "-drive file=btdisk.img,format=raw,if=ide -netdev user,id=n0 -device e1000,netdev=n0"; }
+torrent_prep() {
+  "$PY" -I -B scripts/tests/btbad.py mk "$WORK/bt" > "$WORK/bt.mk.log" 2>&1 || return 1
+  "$PY" -I -B scripts/mkdisk.py "$WORK/btdisk.img" "$WORK/bt/GOOD.TOR=GOOD.TOR" "$WORK/bt/BIGLEN.TOR=BIGLEN.TOR" \
+    "$WORK/bt/BIGSTR.TOR=BIGSTR.TOR" "$WORK/bt/BIGPORT.TOR=BIGPORT.TOR" "$WORK/bt/DEEP.TOR=DEEP.TOR" \
+    "$WORK/bt/BIGPEERS.TOR=BIGPEERS.TOR" "$WORK/bt/BIGFAIL.TOR=BIGFAIL.TOR" > "$WORK/btdisk.mk.log" 2>&1
+}
+torrent_cmds() { cat <<EOF
+@run sh -c "python3 $(clients)/btbad.py serve 16969 16881 16970 &"
+mount ata0 0 rw
+torrent GOOD.TOR OUT.BIN
+ls
+torrent BIGLEN.TOR
+torrent BIGSTR.TOR
+torrent BIGPORT.TOR
+torrent DEEP.TOR
+torrent BIGPEERS.TOR
+torrent BIGFAIL.TOR
+@sleep 3
+EOF
+}
+torrent_want() { cat <<'WEOF'
+has:torrent: 150000 bytes in 5 pieces; tracker 10.0.2.2
+has:torrent: peer 10.0.2.2:16881
+has:torrent: 5 of 5 pieces
+has:torrent: 150000 bytes in 5 pieces verified and written to OUT.BIN
+has:torrent: unsupported metadata (one file, pieces of 64 bytes to 2 MB)
+has:torrent: bad announce URL
+has:torrent: malformed info dictionary
+has:torrent: the tracker named no peer
+has:torrent: the tracker refuses:
+has:peer: handshake ok
+has:refusing tracker: /bigpeers
+has:refusing tracker: /bigfail
+has:btbad: ending after
+has:150000 B
+nore:panic
+nore:[kernel fault
+WEOF
+}
+torrent_after() {
+  # The refusals once each as they should be (the port and the string's
+  # length are both "a bad announce URL": twice), and OUT.BIN whole: read
+  # from the volume as the guest left it (torrent_keep), its SHA-256 is the
+  # payload's
+  local log="$1" n want got
+  n=$(grep -c "torrent: bad announce URL" "$log"); [ "$n" = 2 ] || echo "a bad announce URL said $n times, not 2"
+  n=$(grep -c "torrent: unsupported metadata" "$log"); [ "$n" = 1 ] || echo "unsupported metadata said $n times, not 1"
+  n=$(grep -c "torrent: malformed info dictionary" "$log"); [ "$n" = 1 ] || echo "a malformed info dictionary said $n times, not 1"
+  n=$(grep -c "torrent: the tracker named no peer" "$log"); [ "$n" = 1 ] || echo "the tracker named no peer $n times, not 1"
+  grep -q "^OUT\.BIN  *150000 B" "$log" || echo "OUT.BIN is not on the volume with 150000 bytes: $(grep "^OUT" "$log" | head -n 1)"
+  grep -q "the whole payload asked: True" "$log" || echo "the seeder was not asked for the whole payload (or the server did not end): $(grep "btbad: ending" "$log" | head -n 1)"
+  want=$(sed -n 's/^btbad: payload sha256=//p' "$WORK/bt.mk.log" | head -n 1)
+  got=$("$PY" -I -B scripts/tests/fatfile.py "$WORK/torrent/btdisk.img" OUT.BIN 2>&1)
+  case "$got" in *"sha256 $want") ;; *) echo "OUT.BIN on the volume is not the payload: $got (wanted sha256 $want)" ;; esac
+  return 0
+}
+torrent_keep() { :; }
+
+# ─── The drop: what a machine that is not a drop may send ───────────────────
+# kernel/drop.fd. The receiver is asked through QEMU's forward of its port
+# (18471 here is 8471 there) by scripts/tests/dropbad.py, which waits for the
+# receiver's own line in the guest's log before it connects. The command is
+# typed with "~": it does not come back to the prompt until it has waited,
+# and a plain line has the typer wait for the prompt before its next line —
+# so the first runs of this case asked the receiver only after it had given
+# up, and were answered with a reset, as a connection to a port nobody
+# waits on should be. A head whose size begins with a byte of 128: nothing
+# of a head is verified (the key comes with it), and until December 17, 2026
+# the size was read by multiplying by 256 for each of its eight bytes, which
+# the language checks: the machine stopped for anyone who sent such a head
+# to a machine that waited. Now the head is refused and said. Then a head as
+# a drop sends one: the receiver shows its four words and asks, and a key
+# other than y refuses. The disk, mounted rw (what comes is written on it).
+drop_args() { echo "-drive file=dropdisk.img,format=raw,if=ide -netdev user,id=n0,hostfwd=tcp:127.0.0.1:18471-:8471 -device e1000,netdev=n0"; }
+drop_prep() { "$PY" -I -B scripts/mkdisk.py "$WORK/dropdisk.img" > "$WORK/dropdisk.mk.log" 2>&1; }
+drop_cmds() { cat <<EOF
+mount ata0 0 rw
+~drop receive 60
+@run python3 $(clients)/dropbad.py 18471 bighead 1
+~drop receive 60
+@run python3 $(clients)/dropbad.py 18471 goodhead 2
+!n
+@sleep 3
+EOF
+}
+drop_want() { cat <<'WEOF'
+has:drop: waiting for a machine to send a file (at most 60
+has:the head sent (bighead
+has:drop: a machine is connected
+has:drop: what came was not a drop; nothing was taken
+has:the head sent (goodhead
+has:dropbad: answered 40 bytes: its magic is a drop's
+has:drop: a file named A.TXT (1000 bytes)
+has:drop: the four words:
+has:drop: refused; nothing was taken
+has:drop: are they the same on the other machine?
+nore:panic
+nore:[kernel fault
+WEOF
+}
+drop_after() {
+  # Twice asked, twice connected, twice nothing taken, and never a word of a third
+  local log="$1" n
+  n=$(grep -c "drop: waiting for a machine" "$log"); [ "$n" = 2 ] || echo "the receiver waited $n times, not 2"
+  n=$(grep -c "drop: a machine is connected" "$log"); [ "$n" = 2 ] || echo "a machine connected $n times, not 2"
+  n=$(grep -c "nothing was taken" "$log"); [ "$n" = 2 ] || echo "nothing was taken $n times, not 2"
   return 0
 }
 
@@ -1585,8 +2403,12 @@ EOF
 # stillness after a command that never returns, would wait until the
 # writing is over and the reading back begun — the copy whole, nothing
 # half-written to look at. So the case gives the typer half a second of
-# stillness for its waits (SETTLE), and the cut comes 8 seconds after the
-# copy began: in its fourth stage of eight. The image goes
+# stillness for its waits (SETTLE), and the cut comes when the copy has
+# printed its fourth dot (`@until`), not after a set time: the dots are
+# 2.4 seconds apart on December 12, 2026, 2 on December 17 in one run and
+# 1 in another, and a cut 8 seconds after the copy began found the copy
+# whole in the faster of the two. (Four dots in a row are nowhere else in
+# the log of a boot.) The image goes
 # back as the guest left it, and scripts/tests/fatcut.py looks at it: the
 # copy must have been under way (COPY.BIN not there yet, or shorter than
 # BIG.BIN). The second boot mounts what was left, reads it and writes to it,
@@ -1616,7 +2438,7 @@ cutwrite_cmds() { cat <<'EOF'
 mount ata0 0 rw
 ls
 ~copy BIG.BIN COPY.BIN
-@sleep 8
+@until .... 40
 @stop
 @info status
 EOF
@@ -1732,6 +2554,241 @@ fatfull_after() {
   found=$("$PY" -I -B scripts/tests/fatfull.py "$WORK/fatfull/fulldisk.img" "$WORK/fulldisk.img.sha") || { printf '%s\n' "$found"; return 1; }
 }
 
+# ─── The drivers of December 20, 2026 (docs/drivers.md, part 5) ──────────
+# One disk image for all of them: a FAT32 volume with DRV8.TXT
+drv8_prep() {
+  [ -f "$WORK/drv8.img" ] && return 0
+  printf 'from the drv8 disk\r\n' > "$WORK/drv8.txt"
+  "$PY" scripts/mkdisk.py "$WORK/drv8.img" "$WORK/drv8.txt=DRV8.TXT" > "$WORK/drv8.mk.log" 2>&1
+}
+
+# `virtio`: a virtual machine's devices (QEMU's pc machine gives their
+# transitional ids): the disk (mounted, written, read back), the network
+# card (DHCP, ping), the keyboard (QEMU types the commands through it), the
+# tablet (a place given through QEMU's VNC server), random numbers; and the
+# PIIX4's SMBus of the same machine (its eight empty EEPROMs, one written)
+virtio_prep() { drv8_prep; }
+virtio_args() { echo "-nic none -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -drive file=drv8.img,format=raw,if=none,id=vd0 -device virtio-blk-pci,drive=vd0 -device virtio-keyboard-pci -device virtio-tablet-pci -device virtio-rng-pci -vnc 127.0.0.1:7"; }
+virtio_cmds() { cat <<EOF
+mount vd0 0 rw
+cat drv8.txt
+echo written to vd0 > w.txt
+cat w.txt
+dhcp
+ping
+nic
+@run python3 $(clients)/vncpoint.py 5907 256,192,0
+mouse
+virtio
+smbus
+smbus write 0x50 0x10 0x5a
+smbus read 0x50 0x10
+EOF
+}
+virtio_want() { cat <<'EOF'
+has:Mounted: partition 0 of vd0, FAT32, writable
+line:from the drv8 disk
+line: written to vd0
+has:DHCP ACK 10.0.2.15
+has:Reply from 10.0.2.2
+has:virtio-net <- carries the network
+has:pointer 159,119
+has:virtio devices: 5
+has:network card: up, MAC
+has:disk: vd0, 64 MB
+has:input: "QEMU Virtio Keyboard"
+has:input: "QEMU Virtio Tablet"
+has:64 bytes mixed into the generator
+has:SMBus: Intel PIIX4 (0x8086:0x7113)
+has:devices that answer: 0x50 0x51 0x52 0x53 0x54 0x55 0x56 0x57
+has:smbus: 0x50 register 0x10 = 0x5a
+nore:[kernel fault]
+EOF
+}
+
+# `hid`: the report-descriptor parser against its four descriptors; QEMU's
+# usb-tablet (no boot layout: xhci.fd leaves it free, usbhid.fd takes it),
+# given places and a click through VNC; a second tablet plugged in after
+# the start (QEMU's device_add)
+hid_args() { echo "-device qemu-xhci -device usb-tablet -vnc 127.0.0.1:7"; }
+hid_cmds() { cat <<EOF
+hid test
+@run python3 $(clients)/vncpoint.py 5907 512,384,0 256,192,1 256,192,0
+hid
+mouse
+buses
+@device_add usb-tablet,id=t2
+@sleep 2
+hid
+EOF
+}
+hid_want() { cat <<'EOF'
+has:hid test: 17 of 17 as they should be
+nore:BAD
+has:slot 1 interface 0: pointer; 6 fields;
+has:the last report: 6 bytes: 00 ff 1f ff 1f 00
+has:pointer 159,119
+has:USB  0627:0001  slot 1  class 03:00:00  HID -> HID (report descriptor: usbhid)
+has:USB HID (from report descriptors): 2 interface(s)
+nore:[kernel fault]
+EOF
+}
+
+# `uas`: a disk of USB Attached SCSI on a SuperSpeed port (four pipes, the
+# three of data by stream 1), mounted, written, read back; `uashs` the same
+# on a controller with no USB 3 ports (high speed: no streams, the
+# READ READY and WRITE READY of the device said before each data stage)
+uas_prep() { drv8_prep; }
+uas_args() { echo "-device qemu-xhci,id=xhci -drive file=drv8.img,format=raw,if=none,id=u0 -device usb-uas,id=uas,bus=xhci.0 -device scsi-hd,drive=u0,bus=uas.0"; }
+uas_cmds() { cat <<'EOF'
+usb
+mount usb0 0 rw
+cat drv8.txt
+echo written over UAS > w.txt
+cat w.txt
+buses
+EOF
+}
+uas_want() { cat <<'EOF'
+has:of the disks, 1 spoken to by UAS (USB Attached SCSI): 1 on SuperSpeed with streams, 0 at high speed without
+has:Mounted: partition 0 of usb0, FAT32, writable
+line:from the drv8 disk
+line: written over UAS
+has:USB  46f4:0003  slot 1  class 08:06:62  mass storage -> disk
+nore:[kernel fault]
+EOF
+}
+uashs_prep() { drv8_prep; }
+uashs_args() { echo "-device qemu-xhci,id=xhci,p3=0 -drive file=drv8.img,format=raw,if=none,id=u0 -device usb-uas,id=uas,bus=xhci.0 -device scsi-hd,drive=u0,bus=uas.0"; }
+uashs_cmds() { uas_cmds; }
+uashs_want() { cat <<'EOF'
+has:of the disks, 1 spoken to by UAS (USB Attached SCSI): 0 on SuperSpeed with streams, 1 at high speed without
+has:Mounted: partition 0 of usb0, FAT32, writable
+line:from the drv8 disk
+line: written over UAS
+nore:[kernel fault]
+EOF
+}
+
+# `sdhci`: an SD card of 64 MB in QEMU's sdhci-pci (an SDSC card of version
+# 2 to QEMU at that size), brought up, mounted, written, read back
+sdhci_prep() { drv8_prep; }
+sdhci_args() { echo "-device sdhci-pci -drive file=drv8.img,format=raw,if=none,id=card0 -device sd-card,drive=card0"; }
+sdhci_cmds() { cat <<'EOF'
+mount sd0 0 rw
+cat drv8.txt
+echo written to the card > w.txt
+cat w.txt
+sdhci
+EOF
+}
+sdhci_want() { cat <<'EOF'
+has:Mounted: partition 0 of sd0, FAT32, writable
+line:from the drv8 disk
+line: written to the card
+has:SD host controller at 0:4.0, interface version 2.00, base clock 52 MHz
+has:card: SDSC (version 2), "QEMU!"
+has:size: 131072 blocks (64 MB), sd0 to the block layer
+has:bus: 4 data lines at 13000 kHz
+has:, errors 0
+nore:[kernel fault]
+EOF
+}
+
+# `ehci`: a USB stick on QEMU's usb-ehci (a USB 2.0 controller): the
+# controller taken from the firmware, the port reset, the stick addressed
+# and spoken to by bulk-only SCSI; mounted, written, read back
+ehci_prep() { drv8_prep; }
+ehci_args() { echo "-device usb-ehci,id=ehci -drive file=drv8.img,format=raw,if=none,id=e0 -device usb-storage,bus=ehci.0,drive=e0"; }
+ehci_cmds() { cat <<'EOF'
+mount ehci0 0 rw
+cat drv8.txt
+echo written over EHCI > w.txt
+cat w.txt
+ehci
+EOF
+}
+ehci_want() { cat <<'EOF'
+has:Mounted: partition 0 of ehci0, FAT32, writable
+line:from the drv8 disk
+line: written over EHCI
+has:EHCI controller at 0:4.0: 6 ports, taken from the firmware
+has:port 1: a high-speed device, ours
+has:disk ehci0: port 1, address 1, 131072 blocks (64 MB), bulk-only
+has:, failed 0
+nore:[kernel fault]
+EOF
+}
+
+# `smbus`: the ICH9's SMBus of the q35 machine: the addresses that answer,
+# the SPD of QEMU's empty EEPROMs, a byte written and read back (a virtual
+# machine: quirks.fd says so; on a real one the write is refused)
+smbus_args() { echo "-machine q35"; }
+smbus_cmds() { cat <<'EOF'
+smbus
+spd
+smbus write 0x50 0x10 0xab
+smbus read 0x50 0x10
+EOF
+}
+smbus_want() { cat <<'EOF'
+has:SMBus: Intel i801 family (0x8086:0x2930)
+has:devices that answer: 0x50 0x51 0x52 0x53 0x54 0x55 0x56 0x57
+has:0x50: an EEPROM that answers, no SPD data in it
+has:smbus: written
+has:smbus: 0x50 register 0x10 = 0xab
+nore:[kernel fault]
+EOF
+}
+
+# `userial`: QEMU's usb-serial (an FTDI FT232) whose other end is a TCP
+# socket; scripts/tests/serpeer.py connects to it (QEMU then plugs the
+# adapter in: userial finds it when asked), sends "abc" 8 s later and prints
+# what came from the guest
+userial_args() { echo "-device qemu-xhci -chardev socket,id=us0,host=127.0.0.1,port=4565,server=on,wait=off -device usb-serial,chardev=us0"; }
+userial_cmds() { cat <<EOF
+@run sh -c 'python3 $(clients)/serpeer.py 4565 abc 25 answer &'
+@sleep 3
+userial
+userial send hello there
+@sleep 8
+userial read
+@sleep 14
+userial
+EOF
+}
+userial_want() { cat <<'EOF'
+has:USB serial: FTDI (0x403:0x6001)
+has:userial: 13 bytes sent
+has:userial: received "abc\r\n" (5 bytes)
+has:bytes: received 5, sent 13
+has:serpeer: received 'hello there\r\n'
+nore:[kernel fault]
+EOF
+}
+
+# `uaudio`: a WAV file played on QEMU's usb-audio (USB Audio Class 1) where
+# there is no HD Audio controller, recorded by QEMU's wav backend and its
+# pitch and length checked
+uaudio_prep() { wav_prep; }
+uaudio_args() { echo "-drive file=wav.img,format=raw,if=ide -device qemu-xhci -device usb-audio,audiodev=wav0 -audiodev wav,id=wav0,path=/tmp/fides-ua.wav"; }
+uaudio_cmds() { cat <<EOF
+play t300.wav
+@run python3 $(clients)/wav_check.py /tmp/fides-ua.wav expected=300:1
+uaudio
+EOF
+}
+uaudio_want() { cat <<'EOF'
+has:t300.wav: 48000 Hz, 2 channels, 16 bits, 1 s
+has:(expected 300 Hz for 1 s) ok
+nore:BAD
+has:USB audio: 0x46f4:0x2, slot 1, USB Audio Class 1
+has:192 bytes a packet (of 192)
+has:play goes here
+nore:[kernel fault]
+EOF
+}
+
 # ─── A soak: the same things many times, and the memory as it was ─────────
 # Eight rounds of a folder and a file made and removed on a disk mounted for
 # writing and on the memory filesystem, four programs started at a time and
@@ -1796,7 +2853,416 @@ soak_after() {
   return 0
 }
 
-CASES=(core fuzz files smap netclients netservers rtl8139 ipv6 keys socks bigheap bigheapram bigheap5g usb hub ext4 sata slowdisk power reset sleep uefi devload tools ntfs exfat rescue startup vault jpeg wav users tls apps cutwrite cutboot fatfull browser soak)
+# ─── the hardware of 2015 on, as far as the emulator has it ───────────────
+# `platform`: a q35 machine without its PIT (the tick is the local APIC's
+# timer, measured by the ACPI PM timer: tick.fd), PCI Express's
+# configuration space through MCFG (pcie.fd), SMBIOS's strings and the
+# quirks (quirks.fd: no-msi given by hand to the e1000e's ids, so that its
+# interrupt is the line; no-s3, so that sleep refuses), the 82574L (e1000e.fd)
+# carrying DHCP, ping and a TCP connection to the test servers, the list of
+# what has no driver (bus.fd: hcl) and the screen of a halt (panicscr.fd).
+platform_args() { echo "-machine q35,pit=off -smbios type=1,manufacturer=Fides,product=Lab-Book-14 -nic none -netdev user,id=n0 -device e1000e,netdev=n0"; }
+platform_cmds() { cat <<'EOF'
+tick
+pcie
+quirks add no-msi 8086:10d3
+quirks add no-s3
+sleep
+dhcp
+ping
+tcp
+e1000e
+nic
+buses
+hcl
+fault screen
+EOF
+}
+platform_want() { cat <<'EOF'
+has:The tick (1 ms): the local APIC's timer (the PIT gave nothing in 30 ms: it took the PIT's place)
+has:measured by: the ACPI PM timer
+has:segment 0, buses 0 to 255 at 0xb0000000
+has:0:2.0: [advanced error reporting] [serial number]
+has:Machine: Fides Lab-Book-14 (firmware SeaBIOS
+has:SMBIOS 3.0 at
+has:device 8086:10d3: no-msi
+has:quirks given by hand: no-s3
+has:sleep: refused on this machine (quirks: no-s3, it would not wake)
+has:DHCP ACK 10.0.2.15
+has:Reply from 10.0.2.2
+has:Recv:
+has:Intel e1000e: up at 0:2.0, device 8086:0x10d3
+has:link up, 1000 Mb/s, full duplex
+has:interrupt: its line
+has:e1000e <- carries the network
+has:PCI  00:02.0  8086:10d3  class 02:00:00  Intel 82574L (e1000e) -> e1000e
+has:ACPI PNP0A08  (PNP0A03) \_SB_.PCI0  PCI root bridge -> pci, intr
+has:PCI  00:1f.3  8086:2930  class 0c:05:00  Intel ICH9 SMBus -> smbus
+has:nothing: every device found has a driver here
+has:fault screen: the screen of a halt drawn at the top
+nore:[kernel fault]
+EOF
+}
+
+# `igb`: the 82576 (igc.fd, the igb half: advanced descriptors, its PHY's
+# autonegotiation restarted, MSI) carrying DHCP, ping and TCP
+igb_args() { echo "-machine q35 -nic none -netdev user,id=n0 -device igb,netdev=n0"; }
+igb_cmds() { cat <<'EOF'
+dhcp
+ping
+tcp
+igc
+EOF
+}
+igb_want() { cat <<'EOF'
+has:DHCP ACK 10.0.2.15
+has:Reply from 10.0.2.2
+has:Recv:
+has:Intel igb/igc: up at 0:2.0, device 8086:0x10c9 (igb)
+has:link up, 1000 Mb/s, full duplex
+has:interrupt: MSI
+nore:[kernel fault]
+EOF
+}
+
+# `usbnet`: QEMU's usb-net behind the xHCI controller: RNDIS chosen before
+# the network starts (usbnet.fd's messages: INITIALIZE, a QUERY of the
+# address, SET of the filter, the 44-byte header of each packet), then DHCP,
+# ping, TCP; and what `buses` says of it
+usbnet_args() { echo "-nic none -device qemu-xhci -netdev user,id=n0 -device usb-net,netdev=n0"; }
+usbnet_cmds() { cat <<'EOF'
+usbnet rndis
+dhcp
+ping
+tcp
+usbnet
+buses
+EOF
+}
+usbnet_want() { cat <<'EOF'
+has:it offers: RNDIS (configuration 2) <- used CDC-ECM (configuration 1)
+has:up, RNDIS
+has:DHCP ACK 10.0.2.15
+has:Reply from 10.0.2.2
+has:Recv:
+has:USB  0525:a4a2  slot 1  class 02  communications -> network (usbnet)
+nore:[kernel fault]
+EOF
+}
+
+# `wifi`: the 802.11 station (wlan.fd) and WPA2 (wpa.fd) against the two
+# access points scripts/tests/wifisim.py plays on the guest's COM2 (netlab.sh
+# starts it): the vectors of `wpa test`, a scan, a passphrase refused (the
+# access point finds message 2's MIC wrong and sends the station away, or
+# the station's wait for message 3 ends first: either is said), the right one (the 4-way
+# handshake, the GTK unwrapped), then DHCP, ARP, ping and DNS over CCMP
+wifi_args() { echo "-nic none -chardev socket,id=wl,host=127.0.0.1,port=19500,server=on,wait=off -serial chardev:wl"; }
+wifi_cmds() { cat <<'EOF'
+wpa test
+wifi scan
+wifi connect FidesLab not-the-passphrase
+wifi connect FidesLab fides-lab-pass
+dhcp
+ping 192.168.77.1
+resolve example.com
+wifi
+EOF
+}
+wifi_want() { cat <<'EOF'
+has:10 of 10
+has:wifi: 2 network(s) heard
+has:FidesOpen  02:fd:00:00:00:02  channel 6  open
+has:FidesLab  02:fd:00:00:00:01  channel 6  WPA2
+has:wifi: not joined: 
+has:wifi: joined FidesLab (WPA2: the 4-way handshake done, the keys in)
+has:DHCP ACK 192.168.77.50
+has:Reply from 192.168.77.1
+has:example.com is 192.168.77.1
+has:state: joined FidesLab (02:fd:00:00:00:01), WPA2-PSK, CCMP, AID 
+has:wifisim: 4way msg2 mic FAILED
+has:wifisim: 4way done 02:fd:57:4c:41:4e
+nore:[kernel fault]
+EOF
+}
+
+# `brpriv`: what the browser does for a person's privacy without being asked
+# (December 22, 2026), and what its toolbar does. The disk has the first root
+# of the test (ROOTS.PEM): the secure connection to the server of port 443
+# (netlab.sh) is checked against it. The tracker is the address of this
+# machine on its own network, by which the emulator's guest reaches it (so
+# that it is another site, and its server is the one of port 18642, which
+# writes to the same log). One page is asked for twice: with the trackers
+# blocked (its tracker's files are then /x/t1.*) and with them allowed
+# (/x/t2.*): the log says which were asked for. In screen mode: the toolbar,
+# the lock, an address typed in the field whole, one completed from the
+# bookmarks, a link followed and one completed from the history, then Fire
+# (which forgets the history and what was typed, and keeps the bookmarks).
+# The address of this machine on its own network, as the emulator's guest
+# reaches it (the suite runs on Windows with QEMU in WSL: the address is
+# asked of the side QEMU runs on, `HOST` below)
+wslip() {
+  if [ -z "${WSLIP:-}" ]; then
+    if [ "${HOST:-}" = windows ]; then WSLIP=$(wsl ${WSL_DISTRO:+-d "$WSL_DISTRO"} -e hostname -I 2>/dev/null | cut -d' ' -f1 | tr -d '\r '); else WSLIP=$(hostname -I | cut -d' ' -f1); fi
+  fi
+  echo "$WSLIP"
+}
+brpriv_prep() {
+  "$PY" -I -B scripts/mkdisk.py "$WORK/brpdisk.img" scripts/tests/tlspki/a.pem=ROOTS.PEM > "$WORK/brpdisk.mk.log" 2>&1
+}
+brpriv_args() { echo "-drive file=brpdisk.img,format=raw,if=ide -netdev user,id=n0 -device e1000,netdev=n0"; }
+brpriv_cmds() { cat <<EOF
+mount ata0 0 rw
+theme
+@screendump @BUILD/priv-c1.ppm
+theme dark
+clear
+@screendump @BUILD/priv-c2.ppm
+theme
+theme light
+theme hc
+theme
+theme light
+search
+search no-mark
+search http://10.0.2.2:18641/x/search?q=%s
+browse -l -b http://10.0.2.2:18641/s/z1
+browse -l -b http://10.0.2.2:18641/p-ok.html
+browse -l http://10.0.2.2:18641/x/cookie
+cookies
+adblock
+adblock add $(wslip)
+browse -l http://10.0.2.2:18641/x/tpage?h=$(wslip)&n=1
+adblock
+adblock off
+browse -l http://10.0.2.2:18641/x/tpage?h=$(wslip)&n=2
+cookies
+browse -l http://10.0.2.2:18641/x/tone?h=$(wslip)&n=3
+adblock on
+browse -l http://10.0.2.2:18641/x/tpage?h=10.0.2.2&n=4
+browse -l http://10.0.2.2/hello
+browse -l http://$(wslip)/p-plain-80.html
+browse -l fides:keys
+browse -l ducks in ponds
+theme dark
+~browse http://10.0.2.2:18641/p-ok.html
+@sleep 10
+@screendump @BUILD/priv-4.ppm
+@sendkey esc
+@sleep 3
+theme light
+~browse http://10.0.2.2:18641/p-ok.html
+@sleep 10
+@screendump @BUILD/priv-1.ppm
+@sendkey u
+@type https://10.0.2.2/hello
+@sendkey ret
+@sleep 12
+@screendump @BUILD/priv-2.ppm
+@sendkey u
+@type http://10.0.2.2:18641/s/z
+@sendkey tab
+@sendkey ret
+@sleep 8
+@sendkey u
+@type http://10.0.2.2:18641/s/z2
+@sendkey ret
+@sleep 8
+@sendkey u
+@type http://10.0.2.2:18641/s/link
+@sendkey ret
+@sleep 8
+@sendkey tab
+@sendkey ret
+@sleep 8
+@sendkey u
+@type http://10.0.2.2:18641/s/h
+@sendkey tab
+@sendkey ret
+@sleep 8
+@sendkey esc
+@sleep 3
+cat HISTORY.TXT
+browse -l fides:home
+~browse http://10.0.2.2:18641/p-ok.html
+@sleep 10
+@sendkey u
+@type http://10.0.2.2:18641/s/z
+@sendkey tab
+@sendkey ret
+@sleep 8
+@sendkey x
+@sleep 6
+@screendump @BUILD/priv-3.ppm
+@sendkey esc
+@sleep 3
+ls
+cat HISTORY.TXT
+cookies
+browse -l fides:home
+~browse http://10.0.2.2:18641/p-ok.html
+@sleep 10
+@sendkey u
+@type http://10.0.2.2:18641/s/h
+@sendkey tab
+@sendkey ret
+@sleep 6
+@sendkey u
+@type http://10.0.2.2:18641/s/z
+@sendkey tab
+@sendkey ret
+@sleep 8
+@sendkey esc
+@sleep 3
+@run echo "p1 face: \$(python3 -I -B ../../../scripts/ppm_check.py priv-1.ppm px 600 2)"
+@run echo "p1 field: \$(python3 -I -B ../../../scripts/ppm_check.py priv-1.ppm px 600 16)"
+@run echo "p1 lock: \$(python3 -I -B ../../../scripts/ppm_check.py priv-1.ppm px 126 16)"
+@run echo "p1 fire: \$(python3 -I -B ../../../scripts/ppm_check.py priv-1.ppm px 1004 16)"
+@run echo "p1 edge: \$(python3 -I -B ../../../scripts/ppm_check.py priv-1.ppm px 600 31)"
+@run echo "p2 lock: \$(python3 -I -B ../../../scripts/ppm_check.py priv-2.ppm px 126 16)"
+@run echo "p3 face: \$(python3 -I -B ../../../scripts/ppm_check.py priv-3.ppm px 600 2)"
+@run echo "p3 fire: \$(python3 -I -B ../../../scripts/ppm_check.py priv-3.ppm px 1004 16)"
+@run echo "p4 face: \$(python3 -I -B ../../../scripts/ppm_check.py priv-4.ppm px 600 2)"
+@run echo "p4 lock: \$(python3 -I -B ../../../scripts/ppm_check.py priv-4.ppm px 126 16)"
+@run echo "p4 bar: \$(python3 -I -B ../../../scripts/ppm_check.py priv-4.ppm px 600 760)"
+@run echo "c1 console: \$(python3 -I -B ../../../scripts/ppm_check.py priv-c1.ppm px 1000 700)"
+@run echo "c2 console: \$(python3 -I -B ../../../scripts/ppm_check.py priv-c2.ppm px 1000 700)"
+EOF
+}
+brpriv_want() { cat <<EOF
+has:Theme: light (
+has:Theme applied: dark
+has:Theme: dark (
+has:Theme applied: high contrast
+has:Search: words that are not an address go to https://lite.duckduckgo.com/lite/?q=%s
+has:search ADDRESS: an address of at most 199 signs, with %s once, where the words go
+has:Search: words that are not an address go to http://10.0.2.2:18641/x/search?q=%s
+has:=== Browser Session Cookies ===
+has:Ad/tracker blocker: ON (
+has:From now on nothing is asked of $(wslip) while a page of another site is shown.
+has:/x/t1.css: not asked for: $(wslip) is on the list of trackers
+has:/x/t1.js: not asked for: $(wslip) is on the list of trackers
+has:/x/t1.png: not asked for: $(wslip) is on the list of trackers
+has:not asked for: 3 of this page's requests (the last: $(wslip))
+has:names on the list; 3 not asked for since the browser was started
+has:Ad/tracker blocker: OFF
+has:END-TPAGE
+has:END-TONE
+has:TRACKER-JS RAN
+has:| 1.3:
+has:| server.
+has:https first: asked for in plain http, fetched the secure way: https://10.0.2.2/hello
+has:| PLAIN80
+has:https first: the host takes no secure connection; fetched the plain way
+has:GET /hello -> 200
+has:GET /p-plain-80.html HTTP/1.1" 200
+has:T 272 16 2 81 - - -1 | browser
+has:| types
+has:| top;
+has:| WORDS:
+has:| ducks
+has:| ponds
+has:GET /x/search?q=ducks+in+ponds
+has:GET /s/z1
+has:GET /s/z2
+has:GET /s/link
+has:GET /s/h3
+has:| http://10.0.2.2:18641/s/h3
+has:| Favourites
+has:| referrer
+has:| ever
+has:| sent:
+has:cookies: jar is empty
+has:p1 face: f9fafb
+has:p1 field: ffffff
+has:p1 lock: b45309
+has:p1 fire: ea580c
+has:p1 edge: d1d5db
+has:p2 lock: 2563eb
+has:p3 face: f9fafb
+has:p3 fire: ea580c
+has:p4 face: 1f2937
+has:p4 lock: fcd34d
+has:p4 bar: 374151
+has:c1 console: ffffff
+has:c2 console: 000000
+nore:[kernel fault
+nore:panic
+EOF
+}
+brpriv_after() {
+  # What the servers of the browser saw (their logs are at the end of this
+  # one), what the start page listed before Fire and after, and the numbers
+  # of the screendumps
+  local log="$1" seen ser home1 home2 n1 n2 n3 ck all gpc ref z1 z2 h3
+  seen=$(awk '/--- the browser.s servers/{p=1} p' "$log")
+  n1=$(printf '%s\n' "$seen" | grep -c "GET /x/t1\.")
+  n2=$(printf '%s\n' "$seen" | grep -c "GET /x/t2\.")
+  [ "$n1" = 0 ] || echo "with the blocker on, $n1 of the tracker's files were asked for"
+  [ "$n2" = 3 ] || echo "with the blocker off, $n2 of the tracker's 3 files were asked for"
+  # A page's script that comes after a picture, of the page's own site (so
+  # not blocked): asked for and run. Until December 22, 2026 the scripts were
+  # named at the first layout of a page and read after the last, between
+  # which the addresses of the page were made anew: the script was asked for
+  # at the place of the picture's address, and never ran
+  n4=$(printf '%s\n' "$seen" | grep -c "GET /x/t4\.js")
+  [ "$n4" = 1 ] || echo "the script after a picture, of the page's own site, was asked for $n4 times: once"
+  # The page with one picture of the tracker, asked for with the blocker off
+  n3=$(printf '%s\n' "$seen" | grep -c "GET /x/t3\.")
+  [ "$n3" = 1 ] || echo "with the blocker off, the page with one picture asked for it $n3 times"
+  # A cookie set by the tracker (a sheet, a script or a picture of another site) going back to it
+  ck=$(printf '%s\n' "$seen" | grep "GET /x/t[23]\." | grep -c "Cookie:")
+  [ "$ck" = 0 ] || echo "a cookie of another site went back to it: $ck requests"
+  # Every request says Sec-GPC: 1, and none says where it came from
+  all=$(printf '%s\n' "$seen" | grep -c "GET \|POST ")
+  gpc=$(printf '%s\n' "$seen" | grep "GET \|POST " | grep -c "Sec-GPC: 1")
+  [ "$all" = "$gpc" ] || echo "Sec-GPC: 1 went with $gpc of $all requests"
+  ref=$(printf '%s\n' "$seen" | grep -c "Referer:")
+  [ "$ref" = 0 ] || echo "a referrer was sent: $ref requests"
+  # The addresses completed, in the order the field offers them: what was
+  # typed in the session first, then the bookmarks, then the history. So
+  # "…/s/z" + Tab takes z1 from the bookmarks while z2 is not typed yet, z2
+  # once it is (once typed whole, once completed from what was typed), and z1
+  # again after Fire, which forgets what was typed and keeps the bookmarks
+  # (z1: asked for at the start as a bookmark, completed twice); h3 from the
+  # history (a link once, completed once; never again after Fire). (A listing
+  # says a word on a line of its own: a text of several words is looked for
+  # by one)
+  z1=$(printf '%s\n' "$seen" | grep -c "GET /s/z1 ")
+  z2=$(printf '%s\n' "$seen" | grep -c "GET /s/z2 ")
+  h3=$(printf '%s\n' "$seen" | grep -c "GET /s/h3 ")
+  [ "$z1" -ge 3 ] || echo "/s/z1 was asked for $z1 times: kept as a bookmark, completed from it before z2 is typed and after Fire"
+  [ "$z2" = 2 ] || echo "/s/z2 was asked for $z2 times: typed once, completed from what was typed once"
+  [ "$h3" = 2 ] || echo "/s/h3 was asked for $h3 times: a link once, the history's completion once, and never after Fire"
+  # The start page before Fire lists where the person has been; after, it does not
+  ser=$(awk '/===== netlab: what the servers saw/{exit} {print}' "$log")
+  home1=$(printf '%s\n' "$ser" | awk '/browse -l fides:home/{n++} n==1')
+  home2=$(printf '%s\n' "$ser" | awk '/browse -l fides:home/{n++} n==2')
+  printf '%s\n' "$home1" | grep -q "| been" || echo "before Fire, the start page did not list where the person had been"
+  if printf '%s\n' "$home2" | grep -q "| been"; then echo "after Fire, the start page still lists where the person had been"; fi
+  if printf '%s\n' "$home2" | grep -q "/s/h3"; then echo "after Fire, the start page still has the address of a page been to"; fi
+}
+
+# `kvm` (not in the default list: it needs /dev/kvm where QEMU runs): the
+# host's processor, whose x2APIC the LAPIC layer takes (apic.fd), and the
+# switch to long mode's EFER written in one piece (vm.fd); the network on
+# the e1000e. `bash scripts/qemu-regress.sh kvm`
+kvm_args() { echo "-machine q35 -accel kvm -cpu host -nic none -netdev user,id=n0 -device e1000e,netdev=n0"; }
+kvm_cmds() { cat <<'EOF'
+apic
+tick
+dhcp
+ping
+EOF
+}
+kvm_want() { cat <<'EOF'
+has:Local APIC: x2APIC
+has:DHCP ACK 10.0.2.15
+has:Reply from 10.0.2.2
+nore:[kernel fault]
+EOF
+}
+
+CASES=(core fuzz files smap netclients netservers rtl8139 ipv6 keys socks bigheap bigheapram bigheap5g usb hub ext4 sata slowdisk power reset sleep uefi devload install installed tools ntfs exfat rescue startup bigelf vault jpeg wav users tls apps cutwrite cutboot fatfull browser gzip room bkeys brpriv font desk torrent drop platform igb usbnet wifi virtio hid uas uashs sdhci ehci smbus userial uaudio soak)
 [ "${1:-}" = "-l" ] && { printf '%s\n' "${CASES[@]}"; exit 0; }
 if [ $# -gt 0 ]; then CASES=("$@"); fi
 
@@ -1847,9 +3313,9 @@ for c in "${CASES[@]}"; do
   fi
   want=$("${c}"_want)
   uefi=0
-  case "$c" in uefi|devload) uefi=1 ;; esac
+  case "$c" in uefi|devload|install|installed) uefi=1 ;; esac
   lab=0
-  case "$c" in netclients|smap|rtl8139|tls|browser) lab=1 ;; esac
+  case "$c" in netclients|smap|rtl8139|tls|browser|gzip|room|bkeys|brpriv|font|platform|igb|usbnet|wifi) lab=1 ;; esac
   # One directory per case, holding what the boot names: the kernel, the
   # images, and the logs of this run
   log="$WORK/$c.serial.log"
@@ -1860,7 +3326,7 @@ for c in "${CASES[@]}"; do
   [ -f "$WORK/ext4disk.img" ] && cp "$WORK/ext4disk.img" "$WORK/$c/"
   [ -f "$WORK/ext4inline.img" ] && cp "$WORK/ext4inline.img" "$WORK/$c/"
   # (the images of the other cases, each made by its own case's prep)
-  for img in ntfs exfat rescue startup vault jpeg wav users usrdst tlsdisk featdisk cutdisk fulldisk brdisk; do
+  for img in ntfs exfat rescue startup vault jpeg wav users usrdst tlsdisk featdisk cutdisk fulldisk brdisk brpdisk fontdisk btdisk dropdisk blank drv8; do
     [ -f "$WORK/$img.img" ] && cp "$WORK/$img.img" "$WORK/$c/"
   done
   if [ -d "$WORK/usb" ]; then mkdir -p "$WORK/$c/usb"; cp "$WORK/usb/fides-os-usb.img" "$WORK/$c/usb/"; fi
@@ -1873,8 +3339,8 @@ for c in "${CASES[@]}"; do
     core) total=150 ;; fuzz) total=200 ;; files) total=220 ;; smap) total=220 ;;
     netclients) total=170 ;; netservers) total=180 ;; rtl8139) total=170 ;; ipv6) total=220 ;; keys) total=100 ;; socks) total=170 ;; bigheap) total=90 ;; bigheapram) total=200 ;; bigheap5g) total=290 ;; usb|hub) total=140 ;; ext4) total=330 ;; sata) total=100 ;;
     slowdisk) total=200 ;;
-    tools) total=200 ;; ntfs) total=220 ;; exfat) total=160 ;; rescue) total=260 ;; startup) total=170 ;; vault) total=340 ;; jpeg) total=260 ;; wav) total=200 ;; users) total=240 ;; tls) total=220 ;; apps) total=360 ;;
-    power|reset) total=70 ;; uefi|devload) total=240 ;; cutwrite|cutboot) total=150 ;; fatfull) total=200 ;; browser) total=420 ;; soak) total=200 ;; *) total=180 ;;
+    tools) total=200 ;; ntfs) total=220 ;; exfat) total=160 ;; rescue) total=260 ;; startup) total=170 ;; vault) total=340 ;; jpeg) total=260 ;; wav) total=200 ;; users) total=240 ;; tls) total=330 ;; apps) total=360 ;;
+    power|reset) total=70 ;; uefi|devload) total=240 ;; install) total=420 ;; installed) total=200 ;; cutwrite|cutboot) total=150 ;; fatfull) total=200 ;; browser) total=420 ;; gzip) total=330 ;; room) total=420 ;; bkeys) total=330 ;; brpriv) total=540 ;; font) total=330 ;; desk) total=200 ;; torrent) total=260 ;; drop) total=220 ;; soak) total=200 ;; platform) total=200 ;; wifi) total=200 ;; *) total=180 ;;
   esac
   # shellcheck disable=SC2086
   # How still the log must be for the typer (scripts/qemu-try.sh's SETTLE):

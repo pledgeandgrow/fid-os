@@ -1296,6 +1296,8 @@ static void write_mbi(void)
 /* ─── What the kernel is told of the firmware ─────────────────────────── */
 
 static uint64_t rsdp_address;      /* the root of the ACPI tables, or 0 */
+static uint64_t smbios_address;    /* SMBIOS 2.x's entry point ("_SM_"), or 0 */
+static uint64_t smbios3_address;   /* SMBIOS 3's ("_SM3_"), or 0 */
 
 /* Whether two GUIDs are the same */
 static int guid_is(const efi_guid_t *a, const efi_guid_t *b)
@@ -1317,6 +1319,10 @@ static void find_rsdp(void)
 {
     efi_guid_t acpi20 = { 0x8868e871, 0xe4f1, 0x11d3, { 0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81 } };
     efi_guid_t acpi10 = { 0xeb9d2d30, 0x2e88, 0x11d3, { 0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d } };
+    /* And SMBIOS's entry points: the kernel's quirks are chosen by the
+     * machine's maker and model, which SMBIOS says (kernel/quirks.fd) */
+    efi_guid_t smbios2 = { 0xeb9d2d31, 0x2d88, 0x11d3, { 0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d } };
+    efi_guid_t smbios3 = { 0xf2fd1544, 0x9794, 0x4a2c, { 0x99, 0x2e, 0xe5, 0xbb, 0xcf, 0x20, 0xe3, 0x94 } };
     efi_configuration_table_t *table = (efi_configuration_table_t *)st->configuration_table;
     size_t i;
 
@@ -1328,6 +1334,10 @@ static void find_rsdp(void)
             rsdp_address = (uint64_t)(uintptr_t)table[i].vendor_table;
         } else if (guid_is(&table[i].vendor_guid, &acpi10) && rsdp_address == 0) {
             rsdp_address = (uint64_t)(uintptr_t)table[i].vendor_table;
+        } else if (guid_is(&table[i].vendor_guid, &smbios2)) {
+            smbios_address = (uint64_t)(uintptr_t)table[i].vendor_table;
+        } else if (guid_is(&table[i].vendor_guid, &smbios3)) {
+            smbios3_address = (uint64_t)(uintptr_t)table[i].vendor_table;
         }
     }
 }
@@ -1362,7 +1372,7 @@ static uint64_t place_for_map(void)
 static void write_boot_info(uint64_t map_at)
 {
     unsigned char *b = (unsigned char *)(uintptr_t)BOOT_INFO_ADDRESS;
-    memset(b, 0, 64);
+    memset(b, 0, 128);
     *(uint64_t *)(b + 0) = BOOT_INFO_MAGIC;
     *(uint64_t *)(b + 8) = map_at;
     *(uint64_t *)(b + 16) = memory_map_size;
@@ -1371,6 +1381,9 @@ static void write_boot_info(uint64_t map_at)
     *(uint64_t *)(b + 40) = options;
     *(uint64_t *)(b + 48) = LOADER_TEXT_ADDRESS;
     *(uint64_t *)(b + 56) = (uint64_t)(uintptr_t)loader_text;
+    /* The second 64 bytes (since December 20, 2026): SMBIOS's entry points */
+    *(uint64_t *)(b + 64) = smbios_address;
+    *(uint64_t *)(b + 72) = smbios3_address;
 }
 
 /* ─── Main ─────────────────────────────────────────────────────────────── */

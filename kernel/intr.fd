@@ -24,66 +24,130 @@ use console;
 use acpi;
 use pci;
 use vm;
+use apic;
+use quirks;
 
-// Local APIC registers (the processor's; smp.fd says more of it)
-const INTR_LAPIC_ID: i64 = 0xFEE00020;
-const INTR_LAPIC_EOI: i64 = 0xFEE000B0;
-const INTR_LAPIC_TPR: i64 = 0xFEE00080;
-const INTR_LAPIC_LINT0: i64 = 0xFEE00350;
-const INTR_LAPIC_LINT1: i64 = 0xFEE00360;
-const INTR_LAPIC_SIVR: i64 = 0xFEE000F0;
+// The local APIC is reached through apic.fd, in whichever of its two modes
+// the processor is in (the page at 0xFEE00000, or x2APIC's registers).
 
 // The I/O APIC: two registers, the index and the data window
 const IOAPIC_WINDOW: i64 = 0x10;
 
-// Where the I/O APIC is, or 0 (then the 8259 stays the way in)
+// Where the first I/O APIC is, or 0 (then the 8259 stays the way in)
 pub var ioapic: i64 = 0;
 
-fn ioapic_read(reg: i64) -> i64 {
-    p_mem_write32(ioapic, reg);
-    return p_mem_read32(ioapic + IOAPIC_WINDOW);
+// Every I/O APIC the MADT names (a desktop or a server has more than one;
+// each takes the global interrupts from its base on): its address, its first
+// global interrupt, how many lines it has
+const IOAPIC_MAX: i64 = 8;
+pub var ioapic_count: i64 = 0;
+// The table: 8 × 24 bytes at LM_PLATFORM, [address][first GSI][lines]
+fn ioa_addr(i: i64) -> i64 { return p_mem_read64(LM_PLATFORM + i * 24); }
+fn ioa_base(i: i64) -> i64 { return p_mem_read64(LM_PLATFORM + i * 24 + 8); }
+fn ioa_lines(i: i64) -> i64 { return p_mem_read64(LM_PLATFORM + i * 24 + 16); }
+
+fn ioapic_rd(at: i64, reg: i64) -> i64 {
+    p_mem_write32(at, reg);
+    return p_mem_read32(at + IOAPIC_WINDOW);
 }
 
-fn ioapic_write(reg: i64, value: i64) -> void {
-    p_mem_write32(ioapic, reg);
-    p_mem_write32(ioapic + IOAPIC_WINDOW, value);
+fn ioapic_wr(at: i64, reg: i64, value: i64) -> void {
+    p_mem_write32(at, reg);
+    p_mem_write32(at + IOAPIC_WINDOW, value);
 }
 
-// The global interrupt an ISA line is on: the MADT may move it (an
-// "interrupt source override", entry of type 2: bus 0, the line, where)
-fn isa_gsi(irq: i64) -> i64 {
-    var madt: i64 = acpi_madt();
-    if madt != 0 {
-        var at: i64 = madt + 44;
-        var end: i64 = madt + p_mem_read32(madt + 4);
-        while at + 8 <= end {
-            var kind: i64 = p_mem_read8(at);
-            var len: i64 = p_mem_read8(at + 1);
-            if len == 0 {
-                at = end;
-            } else {
-                if kind == 2 && p_mem_read8(at + 2) == 0 && p_mem_read8(at + 3) == irq {
-                    return p_mem_read32(at + 4);
-                }
-                at = at + len;
-            }
-        }
+// The I/O APIC a global interrupt is on: its index, or -1
+fn ioapic_of(gsi: i64) -> i64 {
+    var i: i64 = 0;
+    while i < ioapic_count {
+        if gsi >= ioa_base(i) && gsi < ioa_base(i) + ioa_lines(i) { return i; }
+        i = i + 1;
     }
+    return -1;
+}
+
+// One line's redirection entry: the vector with its flags, and where to
+fn ioapic_set(gsi: i64, low: i64, high: i64) -> i64 {
+    var k: i64 = ioapic_of(gsi);
+    if k < 0 { return -1; }
+    var pin: i64 = gsi - ioa_base(k);
+    // Masked while it changes, so that half an entry is never taken
+    ioapic_wr(ioa_addr(k), 0x10 + 2 * pin, 0x10000);
+    ioapic_wr(ioa_addr(k), 0x11 + 2 * pin, high);
+    ioapic_wr(ioa_addr(k), 0x10 + 2 * pin, low);
+    return 0;
+}
+
+// Mask one global interrupt (the PIT's, when the local APIC's timer takes
+// its place: tick.fd)
+pub fn intr_mask_gsi(gsi: i64) -> void {
+    var k: i64 = ioapic_of(gsi);
+    if k < 0 { return; }
+    var pin: i64 = gsi - ioa_base(k);
+    ioapic_wr(ioa_addr(k), 0x10 + 2 * pin, ioapic_rd(ioa_addr(k), 0x10 + 2 * pin) | 0x10000);
+}
+
+// An ISA line's override in the MADT (type 2: bus 0, the line, its global
+// interrupt, its flags): the entry's address, or 0
+fn isa_override(irq: i64) -> i64 {
+    var madt: i64 = acpi_madt();
+    if madt == 0 { return 0; }
+    var at: i64 = madt + 44;
+    var end: i64 = madt + p_mem_read32(madt + 4);
+    while at + 8 <= end {
+        var kind: i64 = p_mem_read8(at);
+        var len: i64 = p_mem_read8(at + 1);
+        if len == 0 { return 0; }
+        if kind == 2 && len >= 10 && p_mem_read8(at + 2) == 0 && p_mem_read8(at + 3) == irq { return at; }
+        at = at + len;
+    }
+    return 0;
+}
+
+// The global interrupt an ISA line is on: the MADT may move it
+pub fn isa_gsi(irq: i64) -> i64 {
+    var o: i64 = isa_override(irq);
+    if o != 0 { return p_mem_read32(o + 4); }
     return irq;
+}
+
+// The redirection entry's polarity and trigger bits for an ISA line: an
+// edge, active high, unless its override says otherwise (MPS INTI flags:
+// bits 0-1 polarity, 1 high, 3 low; bits 2-3 trigger, 1 edge, 3 level)
+fn isa_flags(irq: i64) -> i64 {
+    var o: i64 = isa_override(irq);
+    if o == 0 { return 0; }
+    var fl: i64 = p_mem_read16(o + 8);
+    var bits: i64 = 0;
+    if (fl & 3) == 3 { bits = bits | (1 << 13); }
+    if ((fl >> 2) & 3) == 3 { bits = bits | (1 << 15); }
+    return bits;
 }
 
 // Have global interrupt `gsi` arrive as `vector`, on this processor only
 pub fn intr_route(gsi: i64, vector: i64) -> void {
     if ioapic == 0 { return; }
-    var dest: i64 = (p_mem_read32(INTR_LAPIC_ID) >> 24) & 0xFF;
-    // Fixed delivery, an edge, active high, not masked
-    ioapic_write(0x10 + 2 * gsi, vector);
-    ioapic_write(0x11 + 2 * gsi, dest << 24);
+    ioapic_set(gsi, vector, (lapic_id() & 0xFF) << 24);
 }
+
+// An ISA line, with the polarity and trigger its override gives
+fn intr_route_isa(irq: i64, vector: i64) -> void {
+    if ioapic == 0 { return; }
+    ioapic_set(isa_gsi(irq), vector | isa_flags(irq), (lapic_id() & 0xFF) << 24);
+}
+
+// Whether the timer's line is to be routed (tick.fd: not when the local
+// APIC's timer has taken the PIT's place)
+pub var intr_route_timer: i64 = 1;
 
 // Take the interrupts over from the 8259, where there is an I/O APIC
 pub fn intr_init() -> void {
+    // The local APIC's mode (once), and on a wake from sleep the same mode
+    // again: the firmware put the processor back in xAPIC
+    lapic_setup();
+    lapic_setup_ap();
     ioapic = 0;
+    ioapic_count = 0;
     var madt: i64 = acpi_madt();
     if madt != 0 {
         var at: i64 = madt + 44;
@@ -94,9 +158,17 @@ pub fn intr_init() -> void {
             if len == 0 {
                 at = end;
             } else {
-                // An I/O APIC (type 1): its address is the second word
-                if kind == 1 && at + 12 <= end && ioapic == 0 {
-                    ioapic = p_mem_read32(at + 4);
+                // An I/O APIC (type 1): its address, then its first global
+                // interrupt; how many lines it has is in its version register
+                if kind == 1 && at + 12 <= end && ioapic_count < IOAPIC_MAX {
+                    var a: i64 = p_mem_read32(at + 4);
+                    var e: i64 = LM_PLATFORM + ioapic_count * 24;
+                    vm_map(a - (a & 0x1FFFFF), a - (a & 0x1FFFFF), PTE_PCD);
+                    p_mem_write64(e, a);
+                    p_mem_write64(e + 8, p_mem_read32(at + 8));
+                    p_mem_write64(e + 16, ((ioapic_rd(a, 1) >> 16) & 0xFF) + 1);
+                    if ioapic == 0 { ioapic = a; }
+                    ioapic_count = ioapic_count + 1;
                 }
                 at = at + len;
             }
@@ -105,8 +177,8 @@ pub fn intr_init() -> void {
 
     // This processor's local APIC: on, taking every priority, and its
     // spurious interrupts (which it raises now and then) harmless
-    p_mem_write32(INTR_LAPIC_SIVR, (p_mem_read32(INTR_LAPIC_SIVR) & 0xFFFFFF00) | 0x100 | 0xFF);
-    p_mem_write32(INTR_LAPIC_TPR, 0);
+    lapic_enable(0xFF);
+    lapic_write(LAPIC_REG_TPR, 0);
     if ioapic == 0 {
         // The 8259 stays the way in: the primary ATA disk's line is let
         // through (IRQ14 is the slave's, which comes through the master's
@@ -116,14 +188,14 @@ pub fn intr_init() -> void {
         return;
     }
 
-    intr_route(isa_gsi(0), 0x20);            // the timer
-    intr_route(isa_gsi(1), 0x21);            // the keyboard
-    intr_route(isa_gsi(12), 0x2C);           // the mouse
-    intr_route(isa_gsi(14), 0x2E);           // the primary ATA disk (ata.fd)
+    if intr_route_timer == 1 { intr_route_isa(0, 0x20); }   // the timer
+    intr_route_isa(1, 0x21);                // the keyboard
+    intr_route_isa(12, 0x2C);               // the mouse
+    intr_route_isa(14, 0x2E);               // the primary ATA disk (ata.fd)
     // The PIC's way into the processor is closed (LINT0 carried it), and
     // its lines are masked: nothing arrives twice
-    p_mem_write32(INTR_LAPIC_LINT0, 0x10000);
-    p_mem_write32(INTR_LAPIC_LINT1, 0x10000);
+    lapic_write(LAPIC_REG_LINT0, 0x10000);
+    lapic_write(LAPIC_REG_LINT1, 0x10000);
     p_outb(0xA1, 0xFF);
     p_outb(0x21, 0xFF);
 }
@@ -132,7 +204,23 @@ pub fn intr_init() -> void {
 // did not raise it
 pub fn intr_eoi() -> void {
     p_outb(0x20, 0x20);
-    p_mem_write32(INTR_LAPIC_EOI, 0);
+    lapic_eoi();
+}
+
+// What `apic` adds: the I/O APICs
+pub fn intr_say_ioapics() -> void {
+    var i: i64 = 0;
+    while i < ioapic_count {
+        con_puts("  I/O APIC at ");
+        print_hex(ioa_addr(i));
+        con_puts(": global interrupts ");
+        print_dec(ioa_base(i));
+        con_puts(" to ");
+        print_dec(ioa_base(i) + ioa_lines(i) - 1);
+        con_putc(10);
+        i = i + 1;
+    }
+    if ioapic_count == 0 { con_puts("  no I/O APIC: the 8259 takes the lines\n"); }
 }
 
 // ─── Messages from a device (MSI) ────────────────────────────────────────
@@ -143,7 +231,7 @@ pub fn intr_eoi() -> void {
 
 // The address a device writes to
 pub fn intr_msi_address() -> i64 {
-    var dest: i64 = (p_mem_read32(INTR_LAPIC_ID) >> 24) & 0xFF;
+    var dest: i64 = lapic_id() & 0xFF;
     return 0xFEE00000 | (dest << 12);
 }
 
@@ -218,10 +306,13 @@ pub fn intr_line_enable(b: i64, d: i64, f: i64, vector: i64) -> i64 {
     var gsi: i64 = line;
     if line < 16 { gsi = isa_gsi(line); }
     if gsi < 0 || gsi > 239 { msi_why = 7; return -1; }
-    var dest: i64 = (p_mem_read32(INTR_LAPIC_ID) >> 24) & 0xFF;
-    // Fixed delivery, level, active high, not masked
-    ioapic_write(0x10 + 2 * gsi, vector);
-    ioapic_write(0x11 + 2 * gsi, (dest << 24) | (1 << 13));
+    // Fixed delivery. A line of the I/O APIC's own (16 and up) is a PCI
+    // line: level, active low. An ISA line the firmware gave the device
+    // keeps what the MADT's override says of it (QEMU's say level, active
+    // high), else an edge
+    var bits: i64 = (1 << 15) | (1 << 13);
+    if line < 16 { bits = isa_flags(line); }
+    if ioapic_set(gsi, vector | bits, (lapic_id() & 0xFF) << 24) != 0 { msi_why = 7; return -1; }
     return gsi;
 }
 
@@ -233,8 +324,12 @@ pub fn intr_line_enable(b: i64, d: i64, f: i64, vector: i64) -> i64 {
 // line), or -1 (msi_why says why the last try gave up).
 pub fn intr_device_enable(b: i64, d: i64, f: i64, vector: i64) -> i64 {
     if ioapic == 0 { msi_why = 1; return -1; }
-    if intr_msi_enable(b, d, f, vector) >= 0 { return 1; }
-    if intr_msix_enable(b, d, f, vector) >= 0 { return 2; }
+    // A machine or a device whose messages are known not to arrive
+    // (quirks.fd: no-msi): the line
+    if quirk_dev(b, d, f, QK_NO_MSI) == 0 {
+        if intr_msi_enable(b, d, f, vector) >= 0 { return 1; }
+        if intr_msix_enable(b, d, f, vector) >= 0 { return 2; }
+    }
     if intr_line_enable(b, d, f, vector) >= 0 { return 3; }
     return -1;
 }

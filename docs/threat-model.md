@@ -100,7 +100,7 @@ confined after.
 - DNS goes in the clear by default, except in two verified modes:
   - **DNS over HTTPS (`doh`)**: since December 8, 2026, `doh on <ip> <host> [path] [port]` (and `doh` in `STARTUP.TXT`) sends RFC 8484 `POST` queries over TLS 1.3 and sets `np_doh_only` fail-closed so plaintext UDP/53 queries are refused (verified in QEMU against a local OpenSSL DoH server with a packet capture confirming 0 UDP/53 packets).
   - **SOCKS5 / Tor gateway (`proxy <gateway> <port> only`)**: `fetch` and `browse` give the proxy the site's name (nothing here looks it up), and the firewall refuses every other packet including IPv6 (verified in QEMU by wire capture on December 7, 2026).
-- **TLS 1.3**: since December 8, 2026, supports X25519, `TLS_CHACHA20_POLY1305_SHA256`, `TLS_AES_128_GCM_SHA256`, and `TLS_AES_256_GCM_SHA384`, with certificate chain verification for RSA (SHA-256 / SHA-384, PKCS#1 v1.5 and PSS) and ECDSA (P-256 and P-384) against `ROOTS.PEM` (verified against live OpenSSL servers in QEMU).
+- **TLS 1.3**: since December 8, 2026, supports X25519, `TLS_CHACHA20_POLY1305_SHA256`, `TLS_AES_128_GCM_SHA256`, and `TLS_AES_256_GCM_SHA384`, with certificate chain verification for RSA (SHA-256 / SHA-384, PKCS#1 v1.5 and PSS) and ECDSA (P-256 and P-384) against `ROOTS.PEM` (verified against live OpenSSL servers in QEMU). Since December 22, 2026 every stick ships with the root program of Mozilla (146 roots, `assets/roots/ROOTS.PEM`, taken from the list Node carries; `scripts/mkroots.py check` holds a file against what the kernel reads): what is trusted is that program's decision, and a file of one's own takes its place (`bash scripts/mkusb.sh <file>=ROOTS.PEM`). Not checked of a root: its own end day and the day from which Mozilla distrusts it (a PEM file carries neither); not checked of a certificate: key usage and `basicConstraints`.
 - No built-in Tor client (only an external SOCKS5/Tor gateway via `proxy`), no DNS over TLS (853).
 - The **browser's readers and JavaScript engine run in kernel space**: the page
   (`webdoc.fd`), its CSS layout (Flexbox/Grid/boxes), HTTP/cookie/redirect handling,
@@ -141,15 +141,16 @@ use); read back from the emulator's monitor that day.
 (`compiler-patch/`): a module cannot use a port, physical memory, paging or
 interrupt instructions it was not granted at the entry module's `use` line.
 
-**What does not stand:** anything between modules that still share one address space and call each other directly. Measured on December 8, 2026 (`python -I -B scripts/capability-audit.py`):
+**What does not stand:** anything between modules that still share one address space and call each other directly. Measured on December 18, 2026 (`python -I -B scripts/capability-audit.py`):
 
 | | |
 |---|---|
-| Modules with zero hardware capabilities (`nothing`) | 20 (including 13 pure/utility modules stripped of `PhysMem` on December 8, 2026 and `bigstack.fd`) |
-| Modules holding a hardware grant | 144 of the kernel's modules |
+| Modules with zero hardware capabilities (`nothing`) | 20 (including 13 pure/utility modules stripped of `PhysMem` on December 8, 2026, `bigstack.fd`, and `dma` and `wait`, given an interface on December 18, 2026) |
+| Modules holding a hardware grant | 151 of the kernel's modules |
+| Of these, modules that take memory by a raw address (`PhysMem`) | 150 (152 on December 17) |
 | Modules granted what they never call | 0 |
 
-Most remaining kernel subsystems still require `PhysMem` because shared buffers and drivers operate on physical addresses in one ring-0 address space; moving drivers into isolated domains reached by messages remains future work (`docs/fractal-vision.md`).
+Most remaining kernel subsystems still require `PhysMem` because shared buffers and drivers operate on physical addresses in one ring-0 address space. The count falls when a module is given an interface by the module that owns the memory (`dma` asks `pci.fd` for the table of PCI devices, `wait` asks `isr.fd` for the uptime): the compiler refuses a raw access in a module that holds no grant, so the count cannot go down by a line removed. It is a rule kept when the kernel is built, not a wall while the kernel runs. Moving drivers into isolated domains reached by messages remains future work (`docs/fractal-vision.md`).
 
 **Kernel stack headroom** (measured December 8, 2026 via timer-tick RSP sampling): the boot stub places the kernel stack at `0x85000..0x90000` (44 KB), with shell buffers (`LM_REDIR_NAME_BUF` at `0x84000`, `LM_CHAIN_BUF` at `0x83000`, `LM_VAR_EXPAND_BUF` at `0x81000`, `LM_INPUT_BUF` at `0x80000`) immediately below `0x85000`. Because Fid compiler frames can be large (up to ~4.6 KB per function), a shell command enters with only ~4.4 KB free above `0x85000`. `browse`, `browse -l`, `ws`, and `js` now switch onto a shared 512 KB pool stack (`kernel/bigstack.fd`, verified with 0 dips below `0x85000`); however, other deep shell commands (such as `fetch` / TLS paths) still run on the 44 KB kernel stack and can dip below `0x85000` into shell buffers until the whole shell is moved to a larger stack.
 
@@ -210,10 +211,10 @@ frozen. What runs on a machine still cannot be tied to what was reviewed.
 ## Weaknesses, in the order of what they expose
 
 1. The network stack, browser readers, and bounded JS interpreter run in kernel space: under changed bytes since December 7, 2026 (`http`, `wav`, `tlsrec` added December 8), three faults found and repaired; JS/WebSocket/MP3/AVI parsers and full TLS handshakes are not yet deeply fuzzed, and other deep shell commands outside `bigstack.fd` still share the 44 KB kernel stack (B, D).
-2. Most kernel modules still share one ring-0 address space with `PhysMem` (20 modules isolated to `nothing` so far) (D).
+2. Most kernel modules still share one ring-0 address space with `PhysMem` (20 modules hold no grant; 150 of the 151 with one take memory by a raw address) (D).
 3. Boot security and TPM measurement have been verified in QEMU only, never on real hardware; `STARTUP.TXT` is not signed or measured (E).
 4. The RAM wipe is partial; LUKS1 and `toram crypt` exist, but there is no LUKS2/BitLocker decryption or automated encrypted system-disk installer (C).
-5. Remaining stubs and limits: the desktop's lock is the desktop's (a restart is not stopped); `usbnet` is a stub; `wifi` finds its device and no more; USB Bluetooth and USB printer drivers have not been tested on real hardware; the browser has no same-origin policy (a page's script reads what any site answers, and reaches the local network) and a unique handmade fingerprint; nothing has had an outside security audit. Each is in `docs/command-reference.md`.
+5. Remaining stubs and limits: the desktop's lock is the desktop's (a restart is not stopped); `usbnet` is a stub; `wifi` finds its device and no more; USB Bluetooth and USB printer drivers have not been tested on real hardware; the browser's same-origin rule is young (since December 12, 2026, run in QEMU by the case `browser`: a page's script asks of the network its own origin only; until then it read what any site answered, and reached the local network) and it has a unique handmade fingerprint; nothing has had an outside security audit. Each is in `docs/command-reference.md`.
 6. No review from outside; reproducible builds shown on one machine only, and
    the compiler that builds the kernel has changes that are not committed.
 

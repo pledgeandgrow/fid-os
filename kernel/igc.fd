@@ -1,0 +1,546 @@
+// kernel/igc.fd — Intel's cards of "advanced" descriptors: the 82575,
+// 82576, 82580, I350, I210 and I211 (Linux's igb), and the 2.5 Gb/s I225
+// and I226 (Linux's igc) of the desktops and mini-PCs of 2019 on
+//
+// They share the queue registers (receive queue 0 at 0xC000, send queue 0
+// at 0xE000), the receive address registers and the descriptors of the
+// "advanced" kind, 16 bytes:
+//   receive, as given:     [the frame's buffer: 8][a header buffer: 8 (0)]
+//   receive, written back: [packet type, RSS: 8][status and errors: 4]
+//                          [length: 2][VLAN: 2]; status bit 0 DD, 1 EOP
+//   send:                  [the buffer: 8][command, type, length: 4]
+//                          [the payload's length << 14, status: 4]; the
+//                          card writes DD into bit 0 of the last word
+// A queue is on once its control register (RXDCTL, TXDCTL) has bit 25 and
+// reads it back; the receive buffer's size and the descriptor's kind are in
+// SRRCTL.
+//
+// QEMU's `igb` (an 82576) is the one of them it has a model of: the driver
+// is run on it. What the I225/I226 does otherwise is marked "igc" below
+// (written from Intel's datasheet and the facts Linux's driver keeps; not
+// run on one): its reset is the device's (CTRL bit 29), its address only in
+// the receive address registers (filled by the NVM's load), its speed of
+// 2.5 Gb/s in STATUS bit 22.
+//
+// Like e1000e.fd it reaches the kernel through kv.fd only.
+
+module igc;
+
+use kv;
+
+const ig_CTRL: i64 = 0x0000;
+const ig_STATUS: i64 = 0x0008;
+const ig_EERD: i64 = 0x0014;
+const ig_CTRL_EXT: i64 = 0x0018;
+const ig_MDIC: i64 = 0x0020;
+const ig_ICR: i64 = 0x00C0;
+const ig_IMS: i64 = 0x00D0;
+const ig_IMC: i64 = 0x00D8;
+const ig_RCTL: i64 = 0x0100;
+const ig_TCTL: i64 = 0x0400;
+const ig_EIMC: i64 = 0x1528;
+const ig_GPRC: i64 = 0x4074;
+const ig_GPTC: i64 = 0x4080;
+const ig_MPC: i64 = 0x4010;
+const ig_CRCERRS: i64 = 0x4000;
+const ig_MTA: i64 = 0x5200;
+const ig_RAL0: i64 = 0x5400;
+const ig_RAH0: i64 = 0x5404;
+const ig_RDBAL: i64 = 0xC000;
+const ig_RDBAH: i64 = 0xC004;
+const ig_RDLEN: i64 = 0xC008;
+const ig_SRRCTL: i64 = 0xC00C;
+const ig_RDH: i64 = 0xC010;
+const ig_RDT: i64 = 0xC018;
+const ig_RXDCTL: i64 = 0xC028;
+const ig_TDBAL: i64 = 0xE000;
+const ig_TDBAH: i64 = 0xE004;
+const ig_TDLEN: i64 = 0xE008;
+const ig_TDH: i64 = 0xE010;
+const ig_TDT: i64 = 0xE018;
+const ig_TXDCTL: i64 = 0xE028;
+
+const ig_CTRL_SLU: i64 = 0x40;
+const ig_CTRL_RST: i64 = 0x4000000;
+const ig_CTRL_DEV_RST: i64 = 0x20000000;       // igc
+const ig_EXT_DRV_LOAD: i64 = 0x10000000;
+const ig_STATUS_LU: i64 = 0x2;
+const ig_STATUS_FD: i64 = 0x1;
+const ig_STATUS_2500: i64 = 0x400000;          // igc
+const ig_Q_ENABLE: i64 = 0x2000000;
+const ig_RCTL_EN: i64 = 0x2;
+const ig_RCTL_MPE: i64 = 0x10;
+const ig_RCTL_BAM: i64 = 0x8000;
+const ig_RCTL_SECRC: i64 = 0x4000000;
+const ig_TCTL_EN: i64 = 0x2;
+const ig_TCTL_PSP: i64 = 0x8;
+
+const ig_RX_DESCS: i64 = 32;
+const ig_TX_DESCS: i64 = 16;
+const ig_BUF: i64 = 2048;
+const ig_DMA_BYTES: i64 = 0x14000;
+const ig_VEC: i64 = 0x34;
+const ig_TX_MS: i64 = 1000;
+const ig_RESET_MS: i64 = 200;
+const ig_LINK_MS: i64 = 4000;
+
+var ig_ready: i64 = 0;
+var ig_why: i64 = 0;
+var ig_last: i64 = 0;
+var ig_bdf: i64 = -1;
+var ig_dev: i64 = 0;
+var ig_kind: i64 = 0;                  // 1 igb, 2 igc (I225/I226)
+var ig_mmio: i64 = 0;
+var ig_dma: i64 = 0;
+var ig_rx_ring: i64 = 0;
+var ig_tx_ring: i64 = 0;
+var ig_rx_bufs: i64 = 0;
+var ig_tx_bufs: i64 = 0;
+var ig_mac: i64 = 0;
+var ig_mac_from: i64 = 0;
+var ig_rx_cur: i64 = 0;
+var ig_tx_cur: i64 = 0;
+var ig_rx_holding: i64 = 0;
+var ig_rx_held: i64 = 0;
+var ig_rx_len: i64 = 0;
+var ig_rx_buf: i64 = 0;
+var ig_tx_ok: i64 = 0;
+var ig_tx_late: i64 = 0;
+var ig_rx_ok: i64 = 0;
+var ig_rx_bad: i64 = 0;
+var ig_irq_how: i64 = -1;
+
+fn ig_r(reg: i64) -> i64 { return p_mem_read32(ig_mmio + reg) & 0xFFFFFFFF; }
+fn ig_w(reg: i64, v: i64) -> void { p_mem_write32(ig_mmio + reg, v & 0xFFFFFFFF); }
+fn ig_flush() -> void { ig_r(ig_STATUS); }
+
+fn ig_copy(dst: i64, src: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(dst + i, p_mem_read8(src + i));
+        i = i + 1;
+    }
+}
+
+// The I225 and I226 (igc); the rest of this driver's ids are igb's
+fn ig_is_igc(d: i64) -> i64 {
+    if d == 0x15F2 || d == 0x15F3 || d == 0x15F7 || d == 0x15F8 || d == 0x15FD || d == 0x0D9F { return 1; }
+    if d == 0x3100 || d == 0x3101 || d == 0x125B || d == 0x125C || d == 0x125D || d == 0x125F { return 1; }
+    if d == 0x5502 || d == 0x5503 { return 1; }
+    return 0;
+}
+
+// The address: the receive address register when valid (bit 31 of RAH0),
+// else (igb) the EEPROM's first three words, else one made up
+fn ig_read_mac() -> void {
+    var lo: i64 = ig_r(ig_RAL0);
+    var hi: i64 = ig_r(ig_RAH0);
+    if (hi & 0x80000000) != 0 && (lo != 0 || (hi & 0xFFFF) != 0) {
+        p_mem_write32(ig_mac, lo);
+        p_mem_write16(ig_mac + 4, hi & 0xFFFF);
+        ig_mac_from = 1;
+        return;
+    }
+    if ig_kind == 1 {
+        var w: i64 = 0;
+        var ok: i64 = 1;
+        while w < 3 && ok == 1 {
+            ig_w(ig_EERD, (w << 2) | 1);
+            var t: i64 = 0;
+            var v: i64 = 0;
+            while t < 100000 && (v & 2) == 0 {
+                v = ig_r(ig_EERD);
+                t = t + 1;
+            }
+            if (v & 2) == 0 { ok = 0; }
+            p_mem_write16(ig_mac + w * 2, (v >> 16) & 0xFFFF);
+            w = w + 1;
+        }
+        if ok == 1 && (p_mem_read32(ig_mac) | p_mem_read16(ig_mac + 4)) != 0 {
+            ig_mac_from = 2;
+            return;
+        }
+    }
+    p_mem_write8(ig_mac, 0x02);
+    p_mem_write8(ig_mac + 1, 0xFD);
+    p_mem_write8(ig_mac + 2, 0x16);
+    p_mem_write8(ig_mac + 3, (ig_bdf >> 16) & 0xFF);
+    p_mem_write8(ig_mac + 4, (ig_bdf >> 8) & 0xFF);
+    p_mem_write8(ig_mac + 5, ig_dev & 0xFF);
+    ig_mac_from = 3;
+}
+
+// A register of the PHY (at address 1) through MDIC, as e1000e.fd does it:
+// its value, or -1
+fn ig_phy_read(reg: i64) -> i64 {
+    ig_w(ig_MDIC, ((reg & 0x1F) << 16) | (1 << 21) | (2 << 26));
+    var t: i64 = 0;
+    while t < 2000 {
+        var m: i64 = ig_r(ig_MDIC);
+        if (m & 0x10000000) != 0 {
+            if (m & 0x40000000) != 0 { return -1; }
+            return m & 0xFFFF;
+        }
+        t = t + 1;
+    }
+    return -1;
+}
+
+fn ig_phy_write(reg: i64, v: i64) -> i64 {
+    ig_w(ig_MDIC, (v & 0xFFFF) | ((reg & 0x1F) << 16) | (1 << 21) | (1 << 26));
+    var t: i64 = 0;
+    while t < 2000 {
+        var m: i64 = ig_r(ig_MDIC);
+        if (m & 0x10000000) != 0 {
+            if (m & 0x40000000) != 0 { return -1; }
+            return 0;
+        }
+        t = t + 1;
+    }
+    return -1;
+}
+
+fn ig_write_ral() -> void {
+    ig_w(ig_RAL0, p_mem_read32(ig_mac));
+    ig_w(ig_RAH0, (p_mem_read16(ig_mac + 4) & 0xFFFF) | 0x80000000);
+}
+
+// Receive descriptor `idx` given (back) to the card: its buffer, no header
+// buffer (which clears DD), and the tail moved onto it
+fn ig_rx_give(idx: i64, tail: i64) -> void {
+    var d: i64 = ig_rx_ring + idx * 16;
+    p_mem_write64(d, ig_rx_bufs + idx * ig_BUF);
+    p_mem_write64(d + 8, 0);
+    if tail == 1 { ig_w(ig_RDT, idx); }
+}
+
+// A queue's control register given bit 25, and waited for until it says so
+fn ig_q_on(reg: i64, v: i64) -> i64 {
+    ig_w(reg, v | ig_Q_ENABLE);
+    var n: i64 = 0;
+    while n < 100 {
+        if (ig_r(reg) & ig_Q_ENABLE) != 0 { return 0; }
+        kv_wait_ms(1);
+        n = n + 1;
+    }
+    return -1;
+}
+
+// Start: 0, or -1 with ig_why: 1 no card bound, 2 BAR 0 not mapped, 3 no
+// memory, 4 the reset did not end, 5 a queue would not come on
+fn ig_init() -> i64 {
+    if ig_ready == 1 { return 0; }
+    ig_why = 0;
+    ig_bdf = kv_dev_find(KV_DRV_IGC);
+    if ig_bdf < 0 { ig_why = 1; return -1; }
+    ig_dev = (kv_cfg_read(ig_bdf, 0) >> 16) & 0xFFFF;
+    ig_kind = 1;
+    if ig_is_igc(ig_dev) == 1 { ig_kind = 2; }
+    kv_cmd_set(ig_bdf, 0x06);
+    ig_mmio = kv_bar_map(ig_bdf, 0);
+    if ig_mmio == 0 { ig_last = kv_cfg_read(ig_bdf, 0x10); ig_why = 2; return -1; }
+    if ig_dma == 0 {
+        ig_dma = kv_dma_alloc(ig_DMA_BYTES);
+        if ig_dma == 0 { ig_why = 3; return -1; }
+        ig_rx_ring = ig_dma;
+        ig_tx_ring = ig_dma + 0x200;
+        ig_mac = ig_dma + 0x300;
+        ig_rx_bufs = ig_dma + 0x1000;
+        ig_tx_bufs = ig_rx_bufs + ig_RX_DESCS * ig_BUF;
+    }
+    // Quiet, then reset: the MAC's (igb) or the whole device's (igc)
+    ig_w(ig_IMC, 0xFFFFFFFF);
+    ig_w(ig_EIMC, 0xFFFFFFFF);
+    ig_w(ig_RCTL, 0);
+    ig_w(ig_TCTL, ig_TCTL_PSP);
+    ig_flush();
+    kv_wait_ms(10);
+    var rst: i64 = ig_CTRL_RST;
+    if ig_kind == 2 { rst = ig_CTRL_DEV_RST; }
+    ig_w(ig_CTRL, ig_r(ig_CTRL) | rst);
+    kv_wait_ms(20);
+    var deadline: i64 = kv_wait_begin(ig_RESET_MS);
+    ig_last = ig_r(ig_CTRL);
+    while (ig_last & rst) != 0 {
+        if kv_wait_step(deadline) != 0 { ig_why = 4; return -1; }
+        ig_last = ig_r(ig_CTRL);
+    }
+    ig_w(ig_IMC, 0xFFFFFFFF);
+    ig_w(ig_EIMC, 0xFFFFFFFF);
+    ig_r(ig_ICR);
+    ig_w(ig_CTRL_EXT, ig_r(ig_CTRL_EXT) | ig_EXT_DRV_LOAD);
+    ig_read_mac();
+    ig_write_ral();
+    var i: i64 = 1;
+    while i < 16 {
+        ig_w(ig_RAL0 + i * 8, 0);
+        ig_w(ig_RAH0 + i * 8, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 128 {
+        ig_w(ig_MTA + i * 4, 0);
+        i = i + 1;
+    }
+    ig_w(ig_CTRL, ig_r(ig_CTRL) | ig_CTRL_SLU);
+    // The PHY's negotiation started again (its register 0: enable, restart;
+    // power down cleared): the link comes once it is over
+    var bmcr: i64 = ig_phy_read(0);
+    if bmcr >= 0 { ig_phy_write(0, (bmcr | 0x1200) & 0xF7FF); }
+    // The receive queue: its ring, buffers of 2 KB, descriptors of the
+    // advanced kind of one buffer (SRRCTL: size in KB in bits 0-6, the
+    // kind in 25-27), frames dropped when no descriptor is free (bit 31)
+    ig_w(ig_RXDCTL, 0);
+    ig_w(ig_RDBAL, ig_rx_ring & 0xFFFFFFFF);
+    ig_w(ig_RDBAH, (ig_rx_ring >> 32) & 0xFFFFFFFF);
+    ig_w(ig_RDLEN, ig_RX_DESCS * 16);
+    ig_w(ig_SRRCTL, 2 | (1 << 25) | 0x80000000);
+    ig_w(ig_RDH, 0);
+    ig_w(ig_RDT, 0);
+    i = 0;
+    while i < ig_RX_DESCS {
+        ig_rx_give(i, 0);
+        i = i + 1;
+    }
+    // Prefetch, host and write-back thresholds as Linux's igb sets them
+    if ig_q_on(ig_RXDCTL, 8 | (8 << 8) | (4 << 16)) != 0 { ig_why = 5; ig_last = ig_r(ig_RXDCTL); return -1; }
+    ig_w(ig_RDT, ig_RX_DESCS - 1);
+    // The send queue: each descriptor marked done (free) before the card
+    // is given any
+    i = 0;
+    while i < ig_TX_DESCS {
+        var t: i64 = ig_tx_ring + i * 16;
+        p_mem_write64(t, 0);
+        p_mem_write64(t + 8, 1 << 32);
+        i = i + 1;
+    }
+    ig_w(ig_TXDCTL, 0);
+    ig_w(ig_TDBAL, ig_tx_ring & 0xFFFFFFFF);
+    ig_w(ig_TDBAH, (ig_tx_ring >> 32) & 0xFFFFFFFF);
+    ig_w(ig_TDLEN, ig_TX_DESCS * 16);
+    ig_w(ig_TDH, 0);
+    ig_w(ig_TDT, 0);
+    if ig_q_on(ig_TXDCTL, 8 | (1 << 8) | (16 << 16)) != 0 { ig_why = 5; ig_last = ig_r(ig_TXDCTL); return -1; }
+    ig_rx_cur = 0;
+    ig_tx_cur = 0;
+    ig_rx_holding = 0;
+    ig_w(ig_RCTL, ig_RCTL_EN | ig_RCTL_BAM | ig_RCTL_MPE | ig_RCTL_SECRC);
+    ig_w(ig_TCTL, ig_TCTL_EN | ig_TCTL_PSP | (15 << 4) | (63 << 12) | 0x1000000);
+    ig_flush();
+    var dl: i64 = kv_wait_begin(ig_LINK_MS);
+    var waiting: i64 = 1;
+    while waiting == 1 && (ig_r(ig_STATUS) & ig_STATUS_LU) == 0 {
+        if kv_wait_step(dl) != 0 { waiting = 0; }
+    }
+    ig_ready = 1;
+    return 0;
+}
+
+fn ig_start() -> i64 {
+    if ig_init() != 0 { return -1; }
+    kv_mac_give(ig_mac);
+    return 0;
+}
+
+fn ig_irq_start() -> i64 {
+    if ig_ready == 0 { return -1; }
+    ig_irq_how = kv_intr_enable(ig_bdf, ig_VEC);
+    if ig_irq_how >= 0 {
+        // Frames in (RXDW), the ring running low, frames lost, the link
+        ig_w(ig_IMS, 0x80 | 0x10 | 0x40 | 0x4);
+    }
+    return ig_irq_how;
+}
+
+fn ig_ack() -> i64 {
+    if ig_mmio != 0 { ig_r(ig_ICR); }
+    return 0;
+}
+
+fn ig_send(dst_mac: i64, ethertype: i64, data: i64, data_len: i64) -> i64 {
+    if ig_ready == 0 { return -1; }
+    if data_len < 0 || data_len > 1500 { return -1; }
+    var idx: i64 = ig_tx_cur;
+    var d: i64 = ig_tx_ring + idx * 16;
+    var deadline: i64 = kv_wait_begin(ig_TX_MS);
+    while (p_mem_read32(d + 12) & 1) == 0 {
+        if kv_wait_step(deadline) != 0 { ig_tx_late = ig_tx_late + 1; return -1; }
+    }
+    var buf: i64 = ig_tx_bufs + idx * ig_BUF;
+    ig_copy(buf, dst_mac, 6);
+    ig_copy(buf + 6, ig_mac, 6);
+    p_mem_write8(buf + 12, (ethertype >> 8) & 0xFF);
+    p_mem_write8(buf + 13, ethertype & 0xFF);
+    ig_copy(buf + 14, data, data_len);
+    var total: i64 = 14 + data_len;
+    while total < 60 {
+        p_mem_write8(buf + total, 0);
+        total = total + 1;
+    }
+    p_mem_write64(d, buf);
+    // A data descriptor (type 3, DEXT) of one frame: EOP, IFCS, RS
+    var cmd: i64 = total | (3 << 20) | 0x01000000 | 0x02000000 | 0x08000000 | 0x20000000;
+    p_mem_write32(d + 8, cmd);
+    p_mem_write32(d + 12, total << 14);
+    ig_tx_cur = idx + 1;
+    if ig_tx_cur >= ig_TX_DESCS { ig_tx_cur = 0; }
+    ig_w(ig_TDT, ig_tx_cur);
+    var dl2: i64 = kv_wait_begin(ig_TX_MS);
+    while (p_mem_read32(d + 12) & 1) == 0 {
+        if kv_wait_step(dl2) != 0 { ig_tx_late = ig_tx_late + 1; return -1; }
+    }
+    ig_tx_ok = ig_tx_ok + 1;
+    return total;
+}
+
+fn ig_rx_length() -> i64 { return ig_rx_len; }
+fn ig_rx_buffer() -> i64 { return ig_rx_buf; }
+
+fn ig_poll() -> i64 {
+    if ig_ready == 0 { return -1; }
+    if ig_rx_holding == 1 {
+        ig_rx_give(ig_rx_held, 1);
+        ig_rx_holding = 0;
+    }
+    var n: i64 = 0;
+    while n < ig_RX_DESCS {
+        var d: i64 = ig_rx_ring + ig_rx_cur * 16;
+        var st: i64 = p_mem_read32(d + 8) & 0xFFFFFFFF;
+        if (st & 1) == 0 { return -1; }
+        var idx: i64 = ig_rx_cur;
+        ig_rx_cur = idx + 1;
+        if ig_rx_cur >= ig_RX_DESCS { ig_rx_cur = 0; }
+        var len: i64 = p_mem_read16(d + 12) & 0xFFFF;
+        // Errors of the frame itself: CE, SE, SEQ, CXE, RXE (the checksum
+        // offloads are not asked for)
+        if (st & 2) == 0 || (st & 0x97000000) != 0 || len < 14 || len > 1522 {
+            ig_rx_bad = ig_rx_bad + 1;
+            ig_rx_give(idx, 1);
+        } else {
+            ig_rx_buf = ig_rx_bufs + idx * ig_BUF;
+            ig_rx_len = len;
+            ig_rx_held = idx;
+            ig_rx_holding = 1;
+            ig_rx_ok = ig_rx_ok + 1;
+            return 0;
+        }
+        n = n + 1;
+    }
+    return -1;
+}
+
+fn ig_set_mac(mac: i64) -> i64 {
+    if ig_ready == 0 { return -1; }
+    ig_copy(ig_mac, mac, 6);
+    ig_write_ral();
+    return 0;
+}
+
+fn ig_stop() -> i64 {
+    if ig_ready == 0 { return 0; }
+    ig_w(ig_RCTL, ig_r(ig_RCTL) & (0xFFFFFFFF - ig_RCTL_EN));
+    ig_w(ig_TCTL, ig_r(ig_TCTL) & (0xFFFFFFFF - ig_TCTL_EN));
+    return 0;
+}
+
+fn ig_resume() -> i64 {
+    if ig_ready == 0 { return 0; }
+    ig_w(ig_RCTL, ig_r(ig_RCTL) | ig_RCTL_EN);
+    ig_w(ig_TCTL, ig_r(ig_TCTL) | ig_TCTL_EN);
+    return 0;
+}
+
+fn ig_status() -> i64 {
+    if ig_ready == 0 {
+        kv_puts("not started");
+        if ig_why == 1 { kv_puts(": no Intel igb/igc card bound to this driver (devices)\n"); }
+        else if ig_why == 2 { kv_puts(": its registers (BAR 0) could not be mapped: BAR 0 reads "); kv_hex(ig_last); kv_putc(10); }
+        else if ig_why == 3 { kv_puts(": no memory for its rings\n"); }
+        else if ig_why == 4 { kv_puts(": its reset did not end, CTRL "); kv_hex(ig_last); kv_putc(10); }
+        else if ig_why == 5 { kv_puts(": a queue would not come on: "); kv_hex(ig_last); kv_putc(10); }
+        else { kv_puts(" (the network starts it when it is first needed)\n"); }
+        return 0;
+    }
+    kv_puts("up at ");
+    kv_dec((ig_bdf >> 16) & 0xFF); kv_putc(58); kv_dec((ig_bdf >> 8) & 0xFF); kv_putc(46); kv_dec(ig_bdf & 0xFF);
+    kv_puts(", device 8086:");
+    kv_hex(ig_dev);
+    if ig_kind == 2 { kv_puts(" (igc: I225/I226)"); } else { kv_puts(" (igb)"); }
+    kv_puts("\n  MAC ");
+    var i: i64 = 0;
+    while i < 6 {
+        if i > 0 { kv_putc(58); }
+        kv_hex8(p_mem_read8(ig_mac + i));
+        i = i + 1;
+    }
+    if ig_mac_from == 1 { kv_puts(" (from the receive address register)"); }
+    if ig_mac_from == 2 { kv_puts(" (from the EEPROM)"); }
+    if ig_mac_from == 3 { kv_puts(" (made up: the card had none)"); }
+    var st: i64 = ig_r(ig_STATUS);
+    if (st & ig_STATUS_LU) != 0 {
+        kv_puts("\n  link up, ");
+        if ig_kind == 2 && (st & ig_STATUS_2500) != 0 {
+            kv_puts("2500");
+        } else {
+            var sp: i64 = (st >> 6) & 3;
+            if sp == 0 { kv_puts("10"); } else if sp == 1 { kv_puts("100"); } else { kv_puts("1000"); }
+        }
+        kv_puts(" Mb/s");
+        if (st & ig_STATUS_FD) != 0 { kv_puts(", full duplex"); } else { kv_puts(", half duplex"); }
+    } else {
+        kv_puts("\n  no link (STATUS ");
+        kv_hex(st);
+        kv_puts(")");
+    }
+    kv_puts("\n  PHY status ");
+    kv_hex(ig_phy_read(1));
+    kv_puts(", RXDCTL ");
+    kv_hex(ig_r(ig_RXDCTL));
+    kv_puts(", TXDCTL ");
+    kv_hex(ig_r(ig_TXDCTL));
+    kv_puts(", SRRCTL ");
+    kv_hex(ig_r(ig_SRRCTL));
+    kv_puts("\n  interrupt: ");
+    if ig_irq_how == 1 { kv_puts("MSI"); } else if ig_irq_how == 2 { kv_puts("MSI-X"); } else if ig_irq_how == 3 { kv_puts("its line"); } else { kv_puts("none (polled)"); }
+    kv_puts("\n  frames: sent ");
+    kv_dec(ig_tx_ok);
+    kv_puts(" (");
+    kv_dec(ig_tx_late);
+    kv_puts(" not done in time), received ");
+    kv_dec(ig_rx_ok);
+    kv_puts(" (");
+    kv_dec(ig_rx_bad);
+    kv_puts(" bad); the card counts ");
+    kv_dec(ig_r(ig_GPTC));
+    kv_puts(" sent, ");
+    kv_dec(ig_r(ig_GPRC));
+    kv_puts(" received, ");
+    kv_dec(ig_r(ig_MPC));
+    kv_puts(" missed, ");
+    kv_dec(ig_r(ig_CRCERRS));
+    kv_puts(" with a bad checksum\n");
+    return 0;
+}
+
+pub fn igc_register() -> i64 {
+    var r: i64 = kv_nic_begin(KV_DRV_IGC, "igc" as i64, 0);
+    if r != 0 { return r; }
+    kv_nic_op(KV_OP_START, p_mem_read64(ig_start as i64));
+    kv_nic_op(KV_OP_SEND, p_mem_read64(ig_send as i64));
+    kv_nic_op(KV_OP_POLL, p_mem_read64(ig_poll as i64));
+    kv_nic_op(KV_OP_RX_BUF, p_mem_read64(ig_rx_buffer as i64));
+    kv_nic_op(KV_OP_RX_LEN, p_mem_read64(ig_rx_length as i64));
+    kv_nic_op(KV_OP_IRQ, p_mem_read64(ig_irq_start as i64));
+    kv_nic_op(KV_OP_ACK, p_mem_read64(ig_ack as i64));
+    kv_nic_op(KV_OP_SET_MAC, p_mem_read64(ig_set_mac as i64));
+    kv_nic_op(KV_OP_STOP, p_mem_read64(ig_stop as i64));
+    kv_nic_op(KV_OP_RESUME, p_mem_read64(ig_resume as i64));
+    kv_nic_op(KV_OP_STATUS, p_mem_read64(ig_status as i64));
+    return kv_nic_end();
+}
+
+pub fn cmd_igc() -> void {
+    kv_putc(10);
+    kv_puts("Intel igb/igc: ");
+    ig_status();
+}

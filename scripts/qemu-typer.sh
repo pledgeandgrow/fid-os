@@ -7,7 +7,8 @@
 # Boots the kernel with the serial port written to the log. QEMU's monitor,
 # on a FIFO, types each command line at the PS/2 keyboard once the shell's
 # prompt "> " is at the end of the log, and waits for the prompt to come
-# back before the next one.
+# back before the next one — as long as the command still says something,
+# and for the boot's time after it has said nothing.
 #
 # A line of the command file is typed as a shell command, unless it starts
 # with "~" (a command that never returns to the prompt, a server or a game:
@@ -19,9 +20,15 @@
 # and waits for it to end; what it prints joins the log at the end; "@menu
 # WORD KEY", before any prompt, waits until WORD is in the serial log (for a
 # minute at most) and then sends KEY to the machine, as the monitor names a
-# key: a key for the loader's menu, which comes before the shell) or
+# key: a key for the loader's menu, which comes before the shell; "@until
+# WORD SECONDS" waits until WORD is in the serial log, for the seconds said
+# at most: what prints as it goes is met at a stage, not by the clock, whose
+# pace is the emulator's; "@type TEXT" types TEXT's keys at what is running
+# and no Enter after them: the rest of an address is left to a key that
+# follows) or
 # with "!" (it is typed at what is running, a user program that reads the
-# keyboard: there is no prompt then, only the log to be still).
+# keyboard: there is no prompt then, only the log to be still; an Enter is
+# typed after it).
 bin=$1; hostlog=$2; bq=$3; sq=$4; cmds=$5; tq=$6
 shift 6
 # QEMU arguments that name files (a disk image: "file=disk.img") are relative
@@ -162,20 +169,37 @@ prompt() {
 }
 # After a command was typed ($before: the log's size before its first key):
 # until the kernel has taken it, then until the prompt is back — the command
-# has ended. A busy kernel that has said nothing for a while is not an idle
-# one: keys typed into it overflow its keyboard buffer and are lost (a long
-# listing on a slow host once lost a whole command line that way)
+# has ended. The wait goes on while the command still says something (a
+# listing of 700 lines takes half a minute on a slow host) and is given up
+# when nothing has come for the whole of the boot time ($1: quarter-seconds).
+# A busy kernel that has said nothing for a while is not an idle one: keys
+# typed into it overflow its keyboard buffer and are lost (a long listing on
+# a slow host once lost a whole command line that way). Until December 17,
+# 2026 the wait was given up that long after the command was typed, whatever
+# the command did: in one whole run three cases (gzip, room, bkeys) typed
+# their next line into a listing still going — the kernel's ring of sixteen
+# scancodes kept the first word of it and dropped the rest — and the line
+# after that began with that word: `browse browse -l …`.
+# A command that prints for ever (a program in a loop) never brings the
+# prompt back and never goes quiet: the wait has a bound all the same, the
+# run's whole time (tq). Without it the `startup` case of December 20, 2026
+# waited more than an hour, its Esc keys never sent.
 back() {
   i=0
   while [ $i -lt 40 ] && [ "$(size)" = "$before" ]; do
     alive || return 1
     sleep 0.25; i=$((i + 1))
   done
-  i=0
-  while [ $i -lt $1 ]; do
-    alive || return 1
+  i=0; last=-1; quiet=0; all=0
+  while alive; do
     at_prompt_still && return 0
-    sleep 0.25; i=$((i + 1))
+    n=$(size)
+    if [ "$n" = "$last" ]; then quiet=$((quiet + 1)); else quiet=0; fi
+    [ $quiet -ge $1 ] && return 1
+    all=$((all + 1))
+    [ $all -ge $tq ] && return 1
+    last=$n
+    sleep 0.25
   done
   return 1
 }
@@ -237,7 +261,22 @@ type_line() {
       esac
       case "$line" in
         '@sleep '*) sleep "${line#@sleep }" ;;
+        '@type '*)
+          # Keys typed into the program, and no Enter after them (the rest
+          # of an address is left to Tab, or to a suggestion: "@type TEXT")
+          line="${cmd#type }"; type_line; sleep 1 ;;
         '@menu '*) ;;
+        '@until '*)
+          # Until a word is in the serial log, for the seconds said at most
+          # ("@until WORD SECONDS"): something that prints as it goes is met
+          # at the stage the word says, not by the clock
+          uword=$(printf '%s\n' "$cmd" | cut -d' ' -f2)
+          umax=$(printf '%s\n' "$cmd" | cut -d' ' -f3)
+          i=0
+          while alive && [ $i -lt $(( ${umax:-30} * 4 )) ] && ! grep -q -F -- "$uword" "$log" 2>/dev/null; do
+            sleep 0.25
+            i=$((i + 1))
+          done ;;
         '@run '*)
           # A client of the kernel's servers, on this side of QEMU. The
           # line after it waits until the program has ended (the kernel's

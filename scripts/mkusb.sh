@@ -15,6 +15,14 @@
 #                                         # made by scripts/sign-efi.py keygen;
 #                                         # it is secret, and stays out of the
 #                                         # tree and of the stick
+#   NOASSETS=1 bash scripts/mkusb.sh     # without ROOTS.PEM and FONT.TTF
+#   bash scripts/mkusb.sh src=ROOTS.PEM  # another file in the place of one
+#
+# With the stick go the two files it works on its own with (assets/):
+# ROOTS.PEM, the certificates trusted for https (the stores every browser
+# trusts by default), and FONT.TTF, the font pages are shown in (Roboto).
+# Without them every https page is refused and the kernel's own font is
+# shown; `install` copies both onto the disk it makes.
 #
 # Without a signature the stick starts only with Secure Boot switched off in
 # the firmware's setup. With one, it starts where the firmware knows the key
@@ -39,6 +47,7 @@ if [ -z "$KERNEL" ]; then
   [ -n "$FID" ] || { echo "error: no fid (set FID)"; exit 2; }
   mkdir -p "$OUT"
   KERNEL="$OUT/kernel.bin"
+  . scripts/fid-env.sh
   "$FID" emit kernel/shell.fd --boot --load 0x1000000 -o "$KERNEL" > "$OUT/shell.build.log" 2>&1 \
     || { grep -v '^\[' "$OUT/shell.build.log" | head -20; exit 1; }
   echo "[usb] kernel.bin: $(wc -c < "$KERNEL") bytes"

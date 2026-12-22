@@ -1,0 +1,2148 @@
+// engine/htmlmodes.fd — the rules of each insertion mode of HTML's tree
+// construction (WHATWG, 13.2.6.4 ... 13.2.6.24), over the core of
+// engine/htmltree.fd, and the entry of the page layer's HTML reader.
+//
+//   html_parse(&mut document_tree, bytes, how_many) -> the document
+//
+// The bytes are UTF-8 (no other encoding is looked for). What comes out is
+// the tree Chrome makes of the same bytes without its scripts running:
+// engine/tools/htmldiff.py compares the two (engine/tools/chromedom.py asks
+// Chrome; engine/tools/htmldump.fd asks this).
+//
+// A rule that says "switch the insertion mode and reprocess the token" sets
+// h.again: the main loop gives the token to the rules again (the token
+// itself never changes: it is the tokenizer's, and nothing reads further
+// while it is handled).
+//
+// A statement holds one borrow of the tree builder and one of the document:
+// the compiler refuses two of the same value in one statement.
+
+module htmlmodes;
+
+use mem;
+use dom;
+use htmlbase;
+use htmltok;
+use htmltree;
+use kwords;
+
+// ---- the entry ----
+
+// The document a page makes: the tree is built under a new document node,
+// which is returned (its DN_A says what the document's type makes of it:
+// QM_NONE, QM_LIMITED, QM_QUIRKS).
+pub fn html_parse(d: &mut Dom, src: i64, n: i64) -> i64 {
+    val doc: i64 = d_new_document(d);
+    var h: Ht = ht_new(src, n);
+    if h.oom == 0 {
+        ht_init(&mut h, d);
+    }
+    h.doc = doc;
+    if h.oom == 0 {
+        ht_run(&mut h, d);
+    }
+    ht_free(&mut h);
+    return doc;
+}
+
+// The main loop: a token, then its rules until they ask for it no more
+fn ht_run(h: &mut Ht, d: &mut Dom) {
+    loop {
+        val foreign: i64 = ht_foreign(h, d);
+        h.tk.foreign = foreign;
+        val kind: i64 = tk_next(&mut h.tk, d);
+        h.t_off = h.tk.t_off;
+        h.t_len = h.tk.t_len;
+        h.tk.t_len = 0;
+        if kind == TT_EOF {
+            ht_eof(h, d);
+            return;
+        }
+        if kind != TT_TEXT {
+            h.skip_lf = 0;
+        }
+        var guard: i64 = 0;
+        loop {
+            h.again = 0;
+            ht_dispatch(h, d, kind);
+            if h.again == 0 {
+                break;
+            }
+            guard = guard + 1;
+            if guard > 200 {
+                break;
+            }
+        }
+    }
+}
+
+// The end of the file: a template left open is closed as its end tag would
+fn ht_eof(h: &mut Ht, d: &mut Dom) {
+    val tpl: i64 = ht_last_is(h, d, TN_TEMPLATE);
+    if tpl != 0 {
+        ht_template_end(h, d);
+    }
+}
+
+// A token: foreign content first, then the insertion mode
+fn ht_dispatch(h: &mut Ht, d: &mut Dom, kind: i64) {
+    val name: i64 = h.tk.name;
+    val foreign: i64 = ht_foreign(h, d);
+    if foreign != 0 {
+        val cur: i64 = ht_cur(h);
+        if kind == TT_TEXT {
+            val mt: bool = ht_math_text(h, d, cur);
+            if mt {
+                ht_char_body(h, d);
+            } else {
+                ht_chars(h, d, h.t_off, h.t_len);
+            }
+            return;
+        }
+        if kind == TT_COMMENT {
+            ht_comment_here(h, d);
+            return;
+        }
+        if kind == TT_DOCTYPE {
+            return;
+        }
+        if kind == TT_START {
+            val tn: i64 = ht_tn_of(h, name);
+            val mt: bool = ht_math_text(h, d, cur);
+            val hp: bool = ht_html_point(h, d, cur);
+            // at an integration point an HTML element goes by the rules of HTML
+            // content (at a MathML text one, but for mglyph and malignmark)
+            val html: bool = (mt && tn != TN_MGLYPH && tn != TN_MALIGNMARK) || hp;
+            if !html {
+                val brk: bool = ht_breakout(h, d, tn);
+                if brk {
+                    ht_break_out(h, d);
+                    h.again = 1;
+                    return;
+                }
+                ht_foreign_start(h, d, name);
+                return;
+            }
+        }
+        if kind == TT_END {
+            val tn: i64 = ht_tn_of(h, name);
+            if tn == TN_BR || tn == TN_P {
+                ht_break_out(h, d);
+                h.again = 1;
+                return;
+            }
+            ht_foreign_end(h, d, name);
+            return;
+        }
+    }
+    if kind == TT_TEXT {
+        ht_text(h, d);
+    } else if kind == TT_COMMENT {
+        ht_comment(h, d);
+    } else if kind == TT_DOCTYPE {
+        ht_doctype(h, d);
+    } else if kind == TT_START {
+        ht_start(h, d, name);
+    } else {
+        ht_end(h, d, name);
+    }
+}
+
+// ---- what several modes share ----
+
+// A character token by the rules of "in body": the LF that follows pre,
+// listing or textarea is dropped, white space alone leaves the frameset
+// possible, the formatting elements are made again, the characters go where
+// a node goes (foster parenting when it is on).
+fn ht_char_body(h: &mut Ht, d: &mut Dom) {
+    var off: i64 = h.t_off;
+    var n: i64 = h.t_len;
+    if h.skip_lf != 0 {
+        h.skip_lf = 0;
+        if n > 0 {
+            val u: i64 = d_text_at(d, off);
+            if u == 10 {
+                off = off + 1;
+                n = n - 1;
+            }
+        }
+    }
+    h.t_off = off;
+    h.t_len = n;
+    if n == 0 {
+        return;
+    }
+    val ws: bool = ht_all_ws(d, off, n);
+    if !ws {
+        h.frameset_ok = 0;
+    }
+    ht_reconstruct(h, d);
+    ht_chars(h, d, off, n);
+}
+
+// How far from `off` the characters are all white space, or all other (the
+// kind of the first)
+fn ht_run_len(d: &mut Dom, off: i64, n: i64) -> i64 {
+    val u0: i64 = d_text_at(d, off);
+    val ws: bool = u0 == 9 || u0 == 10 || u0 == 12 || u0 == 32;
+    var k: i64 = 1;
+    while k < n {
+        val u: i64 = d_text_at(d, off + k);
+        val w: bool = u == 9 || u == 10 || u == 12 || u == 32;
+        if w != ws {
+            break;
+        }
+        k = k + 1;
+    }
+    return k;
+}
+
+// A character token in a table, a tbody, a tfoot, a thead or a tr: white
+// space stays there; the rest is foster-parented by the rules of "in body".
+fn ht_table_text(h: &mut Ht, d: &mut Dom) {
+    var off: i64 = h.t_off;
+    var n: i64 = h.t_len;
+    val ws: bool = ht_all_ws(d, off, n);
+    if !ws {
+        h.frameset_ok = 0;
+    }
+    while n > 0 {
+        val k: i64 = ht_run_len(d, off, n);
+        val u: i64 = d_text_at(d, off);
+        if u == 9 || u == 10 || u == 12 || u == 32 {
+            ht_chars(h, d, off, k);
+        } else {
+            val foster: i64 = h.foster;
+            h.foster = 1;
+            ht_reconstruct(h, d);
+            ht_chars(h, d, off, k);
+            h.foster = foster;
+        }
+        off = off + k;
+        n = n - k;
+    }
+}
+
+// A character token by the rules of "in body", foster parenting on while they run
+fn ht_char_fostered(h: &mut Ht, d: &mut Dom) {
+    val foster: i64 = h.foster;
+    h.foster = 1;
+    ht_char_body(h, d);
+    h.foster = foster;
+}
+
+// A start tag by the rules of "in body", foster parenting on while they run
+fn ht_start_fostered(h: &mut Ht, d: &mut Dom, name: i64, tn: i64) {
+    val foster: i64 = h.foster;
+    h.foster = 1;
+    ht_body_start(h, d, name, tn);
+    h.foster = foster;
+}
+
+// An end tag by the rules of "in body", foster parenting on while they run
+fn ht_end_fostered(h: &mut Ht, d: &mut Dom, name: i64, tn: i64) {
+    val foster: i64 = h.foster;
+    h.foster = 1;
+    ht_body_end(h, d, name, tn);
+    h.foster = foster;
+}
+
+// A comment at the insertion location
+fn ht_comment_here(h: &mut Ht, d: &mut Dom) {
+    val off: i64 = h.tk.c_off;
+    val n: i64 = h.tk.c_len;
+    val c: i64 = d_new_comment(d, off, n);
+    if c == 0 {
+        return;
+    }
+    ht_place(h, d, c);
+}
+
+// A comment as the last child of `parent`
+fn ht_comment_in(h: &mut Ht, d: &mut Dom, parent: i64) {
+    val off: i64 = h.tk.c_off;
+    val n: i64 = h.tk.c_len;
+    val c: i64 = d_new_comment(d, off, n);
+    if c == 0 || parent == 0 {
+        return;
+    }
+    d_append(d, parent, c);
+    h.last_text = 0;
+}
+
+// The html element a rule makes (no attributes), under the document
+fn ht_open_html(h: &mut Ht, d: &mut Dom) {
+    val name: i64 = ht_kname(h, TN_HTML);
+    val el: i64 = ht_make(h, d, name, DNF_HTML, 0, 0);
+    if el == 0 {
+        return;
+    }
+    d_append(d, h.doc, el);
+    h.last_text = 0;
+    ht_push(h, el);
+}
+
+// The body a rule makes (no attributes), and the mode "in body"
+fn ht_open_body(h: &mut Ht, d: &mut Dom) {
+    val name: i64 = ht_kname(h, TN_BODY);
+    ht_insert_plain(h, d, name);
+    h.mode = IM_IN_BODY;
+}
+
+// Is a template open?
+fn ht_has_template(h: &mut Ht, d: &mut Dom) -> bool {
+    val t: i64 = ht_last_is(h, d, TN_TEMPLATE);
+    return t != 0;
+}
+
+// Has the stack a td or a th in the scope `sc`?
+fn ht_cell_in_scope(h: &mut Ht, d: &mut Dom, sc: i64) -> bool {
+    val td: bool = ht_named_in_scope(h, d, TN_TD, sc);
+    if td {
+        return true;
+    }
+    return ht_named_in_scope(h, d, TN_TH, sc);
+}
+
+// Has the stack one of tbody, tfoot, thead in the table scope?
+fn ht_section_in_scope(h: &mut Ht, d: &mut Dom) -> bool {
+    val a: bool = ht_named_in_scope(h, d, TN_TBODY, SC_TABLE);
+    if a {
+        return true;
+    }
+    val b: bool = ht_named_in_scope(h, d, TN_TFOOT, SC_TABLE);
+    if b {
+        return true;
+    }
+    return ht_named_in_scope(h, d, TN_THEAD, SC_TABLE);
+}
+
+// The attributes of the token an element does not have yet are added to it
+fn ht_merge(h: &mut Ht, d: &mut Dom, el: i64) {
+    if el == 0 {
+        return;
+    }
+    var i: i64 = 0;
+    while i < h.tk.nattr {
+        val an: i64 = tk_attr(&h.tk, i, Tk_ATTR_NAME);
+        val ao: i64 = tk_attr(&h.tk, i, Tk_ATTR_OFF);
+        val al: i64 = tk_attr(&h.tk, i, Tk_ATTR_LEN);
+        val have: i64 = d_attr(d, el, an);
+        if have == 0 {
+            val a: i64 = d_attr_new(d, an, ao, al);
+            if a != 0 {
+                d_attr_add(d, el, a);
+            }
+        }
+        i = i + 1;
+    }
+}
+
+// The formatting elements made again, the element put and pushed, and put
+// in the list of active formatting elements
+fn ht_format(h: &mut Ht, d: &mut Dom, name: i64) {
+    ht_reconstruct(h, d);
+    val el: i64 = ht_insert(h, d, name);
+    if el == 0 {
+        return;
+    }
+    ht_afe_push(h, d, el, name);
+}
+
+// An element of raw text (RAWTEXT), RCDATA or script data: the tokenizer is
+// put in that state and the mode is "text" until the element's end tag
+fn ht_text_element(h: &mut Ht, d: &mut Dom, name: i64, state: i64) {
+    ht_insert(h, d, name);
+    h.tk.state = state;
+    h.orig = h.mode;
+    h.mode = IM_TEXT;
+}
+
+// The end tag of a template (and what the end of the file does for one open)
+fn ht_template_end(h: &mut Ht, d: &mut Dom) {
+    val t: i64 = ht_last_is(h, d, TN_TEMPLATE);
+    if t == 0 {
+        return;
+    }
+    ht_implied(h, d, -1, true);
+    ht_pop_until(h, t);
+    ht_afe_clear(h);
+    ht_tmode_pop(h);
+    ht_reset_mode(h, d);
+}
+
+// Out of foreign content: the stack is popped until the current node is a
+// MathML text integration point, an HTML integration point, or an HTML element
+fn ht_break_out(h: &mut Ht, d: &mut Dom) {
+    loop {
+        val cur: i64 = ht_cur(h);
+        if cur == 0 {
+            return;
+        }
+        val html: bool = (d_flags(d, cur) & DNF_NS_MASK) == DNF_HTML;
+        if html {
+            return;
+        }
+        val mt: bool = ht_math_text(h, d, cur);
+        if mt {
+            return;
+        }
+        val hp: bool = ht_html_point(h, d, cur);
+        if hp {
+            return;
+        }
+        ht_pop(h);
+    }
+}
+
+// Does the start tag break out of foreign content?
+fn ht_breakout(h: &mut Ht, d: &mut Dom, tn: i64) -> bool {
+    val name: i64 = h.tk.name;
+    val props: i64 = ht_props(h, name);
+    if (props & KP_BREAKOUT) != 0 {
+        return true;
+    }
+    if tn != TN_FONT {
+        return false;
+    }
+    val color: bool = ht_token_has_word(h, d, "color" as i64, 5);
+    if color {
+        return true;
+    }
+    val face: bool = ht_token_has_word(h, d, "face" as i64, 4);
+    if face {
+        return true;
+    }
+    return ht_token_has_word(h, d, "size" as i64, 4);
+}
+
+// Has the token an attribute of the name `w`?
+fn ht_token_has_word(h: &mut Ht, d: &mut Dom, w: i64, wn: i64) -> bool {
+    val i: i64 = ht_token_attr_word(h, d, w, wn);
+    return i >= 0;
+}
+
+// The names of the token's attributes as the SVG namespace writes them
+fn ht_svg_attrs(h: &mut Ht, d: &mut Dom) {
+    var i: i64 = 0;
+    while i < h.tk.nattr {
+        val an: i64 = tk_attr(&h.tk, i, Tk_ATTR_NAME);
+        val fixed: i64 = ht_svg_attr(h, an);
+        if fixed != an {
+            unsafe {
+                wr64(h.tk.attrs + i * Tk_ATTR_SIZE + Tk_ATTR_NAME, fixed);
+            }
+        }
+        i = i + 1;
+    }
+}
+
+// `definitionurl` of MathML is written definitionURL
+fn ht_mathml_attrs(h: &mut Ht, d: &mut Dom) {
+    val i: i64 = ht_token_attr_word(h, d, "definitionurl" as i64, 13);
+    if i < 0 {
+        return;
+    }
+    val fixed: i64 = d_name_word(d, "definitionURL" as i64, 14);
+    unsafe {
+        wr64(h.tk.attrs + i * Tk_ATTR_SIZE + Tk_ATTR_NAME, fixed);
+    }
+}
+
+// A start tag in foreign content: the element takes the namespace of the
+// current node, with the names the namespace writes
+fn ht_foreign_start(h: &mut Ht, d: &mut Dom, name: i64) {
+    val cur: i64 = ht_cur(h);
+    val ns: i64 = d_flags(d, cur) & DNF_NS_MASK;
+    if ns == DNF_HTML {
+        // nowhere foreign to put it: as in HTML content
+        ht_body_start(h, d, name, ht_tn_of(h, name));
+        return;
+    }
+    var nname: i64 = name;
+    if ns == DNF_MATHML {
+        ht_mathml_attrs(h, d);
+    } else if ns == DNF_SVG {
+        nname = ht_svg_tag(h, name);
+        ht_svg_attrs(h, d);
+    }
+    val attrs: i64 = h.tk.attrs;
+    val nattr: i64 = h.tk.nattr;
+    val el: i64 = ht_make(h, d, nname, ns, attrs, nattr);
+    if el == 0 {
+        return;
+    }
+    ht_place(h, d, el);
+    ht_push(h, el);
+    if h.tk.self_closing != 0 {
+        ht_pop(h);
+    }
+}
+
+// An end tag in foreign content: the stack is searched from the top for an
+// element of that name (whatever the case), and popped to it
+fn ht_foreign_end(h: &mut Ht, d: &mut Dom, name: i64) {
+    var node: i64 = ht_cur(h);
+    loop {
+        if node == 0 {
+            return;
+        }
+        val i: i64 = ht_index(h, node);
+        if i <= 0 {
+            return;
+        }
+        val nn: i64 = d_tag(d, node);
+        val same: bool = ht_name_ieq(d, nn, name);
+        if same {
+            ht_pop_until(h, node);
+            return;
+        }
+        node = ht_at(h, i - 1);
+    }
+}
+
+// ---- character tokens ----
+
+fn ht_text(h: &mut Ht, d: &mut Dom) {
+    val m: i64 = h.mode;
+    val off: i64 = h.t_off;
+    val n: i64 = h.t_len;
+    if m == IM_INITIAL || m == IM_BEFORE_HTML || m == IM_BEFORE_HEAD {
+        val ws: bool = ht_all_ws(d, off, n);
+        if ws {
+            return;
+        }
+        if m == IM_INITIAL {
+            h.mode = IM_BEFORE_HTML;
+        } else if m == IM_BEFORE_HTML {
+            ht_open_html(h, d);
+            h.mode = IM_BEFORE_HEAD;
+        } else {
+            h.mode = IM_IN_HEAD;
+        }
+        h.again = 1;
+        return;
+    }
+    if m == IM_IN_HEAD || m == IM_AFTER_HEAD || m == IM_IN_COLUMN_GROUP {
+        val ws: bool = ht_all_ws(d, off, n);
+        if ws {
+            ht_chars(h, d, off, n);
+            return;
+        }
+        if m == IM_IN_HEAD {
+            h.mode = IM_AFTER_HEAD;
+            h.again = 1;
+            return;
+        }
+        if m == IM_AFTER_HEAD {
+            ht_open_body(h, d);
+            h.again = 1;
+            return;
+        }
+        val cur: i64 = ht_cur(h);
+        val cg: bool = ht_is(h, d, cur, TN_COLGROUP);
+        if cg {
+            ht_pop(h);
+        }
+        h.mode = IM_IN_TABLE;
+        h.again = 1;
+        return;
+    }
+    if m == IM_IN_BODY || m == IM_IN_CAPTION || m == IM_IN_CELL || m == IM_IN_TEMPLATE || m == IM_TEXT {
+        ht_char_body(h, d);
+        return;
+    }
+    if m == IM_IN_TABLE || m == IM_IN_TABLE_BODY || m == IM_IN_ROW {
+        val cur: i64 = ht_cur(h);
+        val tish: bool = ht_table_ish(h, d, cur);
+        if tish {
+            ht_table_text(h, d);
+        } else {
+            ht_char_fostered(h, d);
+        }
+        return;
+    }
+    if m == IM_IN_SELECT || m == IM_IN_SELECT_IN_TABLE {
+        ht_chars(h, d, off, n);
+        return;
+    }
+    if m == IM_IN_FRAMESET || m == IM_AFTER_FRAMESET {
+        val ws: bool = ht_all_ws(d, off, n);
+        if ws {
+            ht_chars(h, d, off, n);
+        }
+        return;
+    }
+    // after body, after after body, after after frameset
+    val ws: bool = ht_all_ws(d, off, n);
+    if ws {
+        ht_chars(h, d, off, n);
+        return;
+    }
+    h.mode = IM_IN_BODY;
+    h.again = 1;
+}
+
+// ---- comment tokens ----
+
+fn ht_comment(h: &mut Ht, d: &mut Dom) {
+    val m: i64 = h.mode;
+    if m == IM_INITIAL {
+        ht_comment_in(h, d, h.doc);
+        return;
+    }
+    if m == IM_AFTER_BODY || m == IM_AFTER_AFTER_BODY || m == IM_AFTER_AFTER_FRAMESET {
+        val html: i64 = ht_at(h, 0);
+        ht_comment_in(h, d, html);
+        return;
+    }
+    if m == IM_IN_COLUMN_GROUP {
+        val cur: i64 = ht_cur(h);
+        val cg: bool = ht_is(h, d, cur, TN_COLGROUP);
+        if cg {
+            ht_pop(h);
+        }
+        h.mode = IM_IN_TABLE;
+        h.again = 1;
+        return;
+    }
+    ht_comment_here(h, d);
+}
+
+// ---- document type tokens ----
+
+// What the document's type makes of the document
+fn ht_doctype_mode(h: &mut Ht, d: &mut Dom) -> i64 {
+    val no: i64 = h.tk.d_name_off;
+    val nn: i64 = h.tk.d_name_len;
+    val po: i64 = h.tk.d_pub_off;
+    val pn: i64 = h.tk.d_pub_len;
+    val so: i64 = h.tk.d_sys_off;
+    val sn: i64 = h.tk.d_sys_len;
+    val has_pub: bool = h.tk.d_pub_st != 0;
+    val has_sys: bool = h.tk.d_sys_st != 0;
+    var mode: i64 = QM_NONE;
+    val is_html: bool = ht_value_is(d, no, nn, "html" as i64, 4, false);
+    if !is_html {
+        mode = QM_QUIRKS;
+    }
+    if has_pub && mode != QM_QUIRKS {
+        val legacy: bool = ht_public_in(d, po, pn, LEGACY_PUBLIC as i64, LEGACY_PUBLIC_LEN);
+        if legacy {
+            mode = QM_QUIRKS;
+        }
+    }
+    var compat: bool = false;
+    if has_sys {
+        compat = ht_value_is(d, so, sn, "about:legacy-compat" as i64, 20, false);
+        if !compat && mode != QM_QUIRKS {
+            mode = QM_QUIRKS;
+        }
+    }
+    if has_pub && mode == QM_NONE {
+        // the four of HTML 4.01 and XHTML 1.0: quirky unless the system
+        // identifier is about:legacy-compat, and limited even then
+        val tr: bool = ht_public_in(d, po, pn, TRANSITIONAL_PUBLIC as i64, TRANSITIONAL_PUBLIC_LEN);
+        if tr {
+            if compat {
+                mode = QM_LIMITED;
+            } else {
+                mode = QM_QUIRKS;
+            }
+        }
+    }
+    if h.tk.d_quirks != 0 {
+        mode = QM_QUIRKS;
+    }
+    return mode;
+}
+
+// Does the public identifier begin with one of the identifiers of a table
+// (each ending with "|", whatever the case)?
+fn ht_public_in(d: &mut Dom, off: i64, n: i64, table: i64, len: i64) -> bool {
+    var i: i64 = 0;
+    while i < len {
+        val start: i64 = i;
+        var c: i64 = 0;
+        unsafe {
+            while i < len {
+                c = rd8(table + i);
+                if c == 124 {
+                    break;
+                }
+                i = i + 1;
+            }
+        }
+        val hit: bool = ht_value_begins(d, off, n, table + start, i - start, true);
+        if hit {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ht_doctype(h: &mut Ht, d: &mut Dom) {
+    if h.mode != IM_INITIAL {
+        return;
+    }
+    val mode: i64 = ht_doctype_mode(h, d);
+    val no: i64 = h.tk.d_name_off;
+    val nn: i64 = h.tk.d_name_len;
+    val po: i64 = h.tk.d_pub_off;
+    val pn: i64 = h.tk.d_pub_len;
+    val so: i64 = h.tk.d_sys_off;
+    val sn: i64 = h.tk.d_sys_len;
+    dn_set(d, h.doc, DN_A, mode);
+    val dt: i64 = d_new_doctype(d, no, nn, po, pn, so, sn);
+    if dt != 0 {
+        d_append(d, h.doc, dt);
+    }
+    h.mode = IM_BEFORE_HTML;
+}
+
+// ---- start tags: which mode ----
+
+fn ht_start(h: &mut Ht, d: &mut Dom, name: i64) {
+    val m: i64 = h.mode;
+    val tn: i64 = ht_tn_of(h, name);
+    if m == IM_INITIAL {
+        h.mode = IM_BEFORE_HTML;
+        h.again = 1;
+        return;
+    }
+    if m == IM_BEFORE_HTML {
+        if tn == TN_HTML {
+            val attrs: i64 = h.tk.attrs;
+            val nattr: i64 = h.tk.nattr;
+            val el: i64 = ht_make(h, d, name, DNF_HTML, attrs, nattr);
+            if el == 0 {
+                return;
+            }
+            d_append(d, h.doc, el);
+            h.last_text = 0;
+            ht_push(h, el);
+            h.mode = IM_BEFORE_HEAD;
+            return;
+        }
+        ht_open_html(h, d);
+        h.mode = IM_BEFORE_HEAD;
+        h.again = 1;
+        return;
+    }
+    if m == IM_BEFORE_HEAD {
+        if tn == TN_HTML {
+            ht_body_start(h, d, name, tn);
+            return;
+        }
+        if tn == TN_HEAD {
+            val el: i64 = ht_insert(h, d, name);
+            h.head = el;
+            h.mode = IM_IN_HEAD;
+            return;
+        }
+        h.mode = IM_IN_HEAD;
+        h.again = 1;
+        return;
+    }
+    if m == IM_IN_HEAD {
+        if tn == TN_HTML {
+            ht_body_start(h, d, name, tn);
+            return;
+        }
+        ht_head_start(h, d, name, tn, true);
+        return;
+    }
+    if m == IM_AFTER_HEAD {
+        if tn == TN_HTML {
+            ht_body_start(h, d, name, tn);
+            return;
+        }
+        if tn == TN_BODY {
+            ht_insert(h, d, name);
+            h.frameset_ok = 0;
+            h.mode = IM_IN_BODY;
+            return;
+        }
+        if tn == TN_FRAMESET {
+            ht_insert(h, d, name);
+            h.mode = IM_IN_FRAMESET;
+            return;
+        }
+        if tn == TN_BASE || tn == TN_BASEFONT || tn == TN_BGSOUND || tn == TN_LINK || tn == TN_META
+                || tn == TN_NOFRAMES || tn == TN_SCRIPT || tn == TN_STYLE || tn == TN_TEMPLATE
+                || tn == TN_TITLE {
+            if h.head != 0 {
+                ht_push(h, h.head);
+            }
+            h.mode = IM_IN_HEAD;
+            h.again = 1;
+            return;
+        }
+        ht_open_body(h, d);
+        h.again = 1;
+        return;
+    }
+    if m == IM_IN_BODY {
+        ht_body_start(h, d, name, tn);
+        return;
+    }
+    if m == IM_TEXT {
+        return;
+    }
+    if m == IM_IN_TABLE {
+        ht_table_start(h, d, name, tn);
+        return;
+    }
+    if m == IM_IN_CAPTION {
+        ht_caption_start(h, d, name, tn);
+        return;
+    }
+    if m == IM_IN_COLUMN_GROUP {
+        ht_colgroup_start(h, d, name, tn);
+        return;
+    }
+    if m == IM_IN_TABLE_BODY {
+        ht_tbody_start(h, d, name, tn);
+        return;
+    }
+    if m == IM_IN_ROW {
+        ht_row_start(h, d, name, tn);
+        return;
+    }
+    if m == IM_IN_CELL {
+        ht_cell_start(h, d, name, tn);
+        return;
+    }
+    if m == IM_IN_SELECT || m == IM_IN_SELECT_IN_TABLE {
+        ht_select_start(h, d, name, tn);
+        return;
+    }
+    if m == IM_IN_TEMPLATE {
+        ht_template_start(h, d, name, tn);
+        return;
+    }
+    if m == IM_AFTER_BODY || m == IM_AFTER_AFTER_BODY || m == IM_AFTER_AFTER_FRAMESET {
+        if tn == TN_HTML {
+            ht_body_start(h, d, name, tn);
+            return;
+        }
+        h.mode = IM_IN_BODY;
+        h.again = 1;
+        return;
+    }
+    if m == IM_IN_FRAMESET {
+        if tn == TN_HTML {
+            ht_body_start(h, d, name, tn);
+            return;
+        }
+        if tn == TN_FRAMESET {
+            ht_insert(h, d, name);
+            return;
+        }
+        if tn == TN_FRAME {
+            ht_insert_void(h, d, name);
+            return;
+        }
+        if tn == TN_NOFRAMES {
+            ht_head_start(h, d, name, tn, false);
+            return;
+        }
+        return;
+    }
+    if m == IM_AFTER_FRAMESET {
+        if tn == TN_HTML {
+            ht_body_start(h, d, name, tn);
+            return;
+        }
+        if tn == TN_NOFRAMES {
+            ht_head_start(h, d, name, tn, false);
+            return;
+        }
+    }
+}
+
+// ---- start tags: "in head" ----
+
+// The rules of "in head" for a start tag. `here`: the mode is "in head", so a
+// tag the rules do not name goes on in "after head".
+fn ht_head_start(h: &mut Ht, d: &mut Dom, name: i64, tn: i64, here: bool) {
+    if tn == TN_BASE || tn == TN_BASEFONT || tn == TN_BGSOUND || tn == TN_LINK || tn == TN_META {
+        ht_insert_void(h, d, name);
+        return;
+    }
+    if tn == TN_TITLE {
+        ht_text_element(h, d, name, TS_RCDATA);
+        return;
+    }
+    if tn == TN_NOSCRIPT || tn == TN_NOFRAMES || tn == TN_STYLE {
+        ht_text_element(h, d, name, TS_RAWTEXT);
+        return;
+    }
+    if tn == TN_SCRIPT {
+        ht_text_element(h, d, name, TS_SCRIPT);
+        return;
+    }
+    if tn == TN_TEMPLATE {
+        ht_insert(h, d, name);
+        ht_afe_mark(h);
+        ht_tmode_push(h, IM_IN_TEMPLATE);
+        h.mode = IM_IN_TEMPLATE;
+        return;
+    }
+    if here {
+        h.mode = IM_AFTER_HEAD;
+        h.again = 1;
+    }
+}
+
+// ---- start tags: "in body" ----
+
+// A paragraph is closed before the element, which is put and pushed
+fn ht_block(h: &mut Ht, d: &mut Dom, name: i64) {
+    ht_close_p(h, d);
+    ht_insert(h, d, name);
+}
+
+// Before a list item, a definition term or a description: the open one is
+// closed, and so are the elements it holds that are neither special nor
+// address, div or p.
+fn ht_list_open(h: &mut Ht, d: &mut Dom, tn: i64) {
+    var node: i64 = ht_cur(h);
+    loop {
+        if node == 0 {
+            break;
+        }
+        // the open item: of the token's name (of either name for dd and dt)
+        val mine: bool = ht_list_same(h, d, node, tn);
+        if mine {
+            ht_implied(h, d, tn, false);
+            ht_pop_until(h, node);
+            break;
+        }
+        val special: bool = ht_special(h, d, node);
+        val ntn: i64 = ht_el_tn(h, d, node);
+        if special && ntn != TN_ADDRESS && ntn != TN_DIV && ntn != TN_P {
+            break;
+        }
+        val i: i64 = ht_index(h, node);
+        if i <= 0 {
+            break;
+        }
+        node = ht_at(h, i - 1);
+    }
+    ht_close_p(h, d);
+}
+
+// Is the element the one a rule of a list item closes for a token `tn`? (dd
+// and dt close either.)
+fn ht_list_same(h: &mut Ht, d: &mut Dom, node: i64, tn: i64) -> bool {
+    if tn == TN_DD || tn == TN_DT {
+        val dd: bool = ht_is(h, d, node, TN_DD);
+        if dd {
+            return true;
+        }
+        return ht_is(h, d, node, TN_DT);
+    }
+    return ht_is(h, d, node, tn);
+}
+
+// The rules of "in body" for a start tag
+fn ht_body_start(h: &mut Ht, d: &mut Dom, name: i64, tn: i64) {
+    val props: i64 = ht_props(h, name);
+    if tn == TN_HTML {
+        val tpl: bool = ht_has_template(h, d);
+        if !tpl {
+            val html: i64 = ht_at(h, 0);
+            ht_merge(h, d, html);
+        }
+        return;
+    }
+    if tn == TN_BASE || tn == TN_BASEFONT || tn == TN_BGSOUND || tn == TN_LINK || tn == TN_META
+            || tn == TN_NOFRAMES || tn == TN_SCRIPT || tn == TN_STYLE || tn == TN_TEMPLATE
+            || tn == TN_TITLE {
+        ht_head_start(h, d, name, tn, false);
+        return;
+    }
+    if tn == TN_BODY {
+        val tpl: bool = ht_has_template(h, d);
+        if tpl {
+            return;
+        }
+        h.frameset_ok = 0;
+        val body: i64 = ht_last_is(h, d, TN_BODY);
+        ht_merge(h, d, body);
+        return;
+    }
+    if tn == TN_FRAMESET {
+        if h.frameset_ok == 0 {
+            return;
+        }
+        if h.sn > 1 {
+            h.sn = 1;
+        }
+        ht_insert(h, d, name);
+        h.mode = IM_IN_FRAMESET;
+        return;
+    }
+    if (props & KP_CLOSES_P) != 0 {
+        ht_block(h, d, name);
+        return;
+    }
+    if tn == TN_PRE || tn == TN_LISTING {
+        ht_block(h, d, name);
+        h.skip_lf = 1;
+        h.frameset_ok = 0;
+        return;
+    }
+    if tn >= TN_H1 && tn <= TN_H6 {
+        ht_close_p(h, d);
+        val cur: i64 = ht_cur(h);
+        val ctn: i64 = ht_el_tn(h, d, cur);
+        if ctn >= TN_H1 && ctn <= TN_H6 {
+            ht_pop(h);
+        }
+        ht_insert(h, d, name);
+        return;
+    }
+    if tn == TN_FORM {
+        val tpl: bool = ht_has_template(h, d);
+        if h.form != 0 && !tpl {
+            return;
+        }
+        val el: i64 = ht_block_ret(h, d, name);
+        if !tpl {
+            h.form = el;
+        }
+        return;
+    }
+    if tn == TN_LI || tn == TN_DD || tn == TN_DT {
+        h.frameset_ok = 0;
+        ht_list_open(h, d, tn);
+        ht_insert(h, d, name);
+        return;
+    }
+    if tn == TN_PLAINTEXT {
+        ht_block(h, d, name);
+        h.tk.state = TS_PLAINTEXT;
+        return;
+    }
+    if tn == TN_BUTTON {
+        val open: bool = ht_named_in_scope(h, d, TN_BUTTON, SC_BUTTON);
+        if open {
+            ht_implied(h, d, -1, false);
+            val b: i64 = ht_last_is(h, d, TN_BUTTON);
+            ht_pop_until(h, b);
+            h.again = 1;
+            return;
+        }
+        ht_reconstruct(h, d);
+        ht_insert(h, d, name);
+        h.frameset_ok = 0;
+        return;
+    }
+    if tn == TN_A {
+        val an: i64 = ht_kname(h, TN_A);
+        val has: bool = ht_afe_has(h, an);
+        if has {
+            ht_adopt(h, d, TN_A);
+            ht_afe_remove_named(h, an);
+        }
+        ht_format(h, d, name);
+        return;
+    }
+    if tn == TN_NOBR {
+        ht_reconstruct(h, d);
+        val open: bool = ht_named_in_scope(h, d, TN_NOBR, SC_BUTTON);
+        if open {
+            ht_adopt(h, d, TN_NOBR);
+            ht_reconstruct(h, d);
+        }
+        ht_format(h, d, name);
+        return;
+    }
+    if tn == TN_APPLET || tn == TN_MARQUEE || tn == TN_OBJECT {
+        ht_reconstruct(h, d);
+        ht_insert(h, d, name);
+        ht_afe_mark(h);
+        h.frameset_ok = 0;
+        return;
+    }
+    if tn == TN_TABLE {
+        val quirks: i64 = dn_get(d, h.doc, DN_A);
+        if quirks != QM_QUIRKS {
+            ht_close_p(h, d);
+        }
+        ht_insert(h, d, name);
+        h.frameset_ok = 0;
+        h.mode = IM_IN_TABLE;
+        return;
+    }
+    if tn == TN_AREA || tn == TN_BR || tn == TN_EMBED || tn == TN_IMG || tn == TN_KEYGEN || tn == TN_WBR {
+        ht_reconstruct(h, d);
+        ht_insert_void(h, d, name);
+        return;
+    }
+    if tn == TN_INPUT {
+        ht_reconstruct(h, d);
+        ht_insert_void(h, d, name);
+        val hidden: bool = ht_token_attr_value(h, d, "type" as i64, 4, "hidden" as i64, 6);
+        if hidden {
+            h.frameset_ok = 0;
+        }
+        return;
+    }
+    if tn == TN_PARAM || tn == TN_SOURCE || tn == TN_TRACK {
+        ht_insert_void(h, d, name);
+        return;
+    }
+    if tn == TN_HR {
+        ht_close_p(h, d);
+        ht_insert_void(h, d, name);
+        h.frameset_ok = 0;
+        return;
+    }
+    if tn == TN_IMAGE {
+        // a name of the first days: img
+        h.tk.name = ht_kname(h, TN_IMG);
+        h.again = 1;
+        return;
+    }
+    if tn == TN_TEXTAREA {
+        ht_insert(h, d, name);
+        h.skip_lf = 1;
+        h.tk.state = TS_RCDATA;
+        h.orig = h.mode;
+        h.mode = IM_TEXT;
+        return;
+    }
+    if tn == TN_XMP {
+        ht_close_p(h, d);
+        ht_reconstruct(h, d);
+        h.frameset_ok = 0;
+        ht_text_element(h, d, name, TS_RAWTEXT);
+        return;
+    }
+    if tn == TN_IFRAME {
+        h.frameset_ok = 0;
+        ht_text_element(h, d, name, TS_RAWTEXT);
+        return;
+    }
+    if tn == TN_NOEMBED {
+        ht_text_element(h, d, name, TS_RAWTEXT);
+        return;
+    }
+    if tn == TN_SELECT {
+        // it stays on the stack: the options go into it
+        ht_reconstruct(h, d);
+        ht_insert(h, d, name);
+        h.frameset_ok = 0;
+        h.mode = IM_IN_SELECT;
+        return;
+    }
+    if tn == TN_OPTGROUP || tn == TN_OPTION {
+        val cur: i64 = ht_cur(h);
+        val opt: bool = ht_is(h, d, cur, TN_OPTION);
+        if opt {
+            ht_pop(h);
+        }
+        if tn == TN_OPTGROUP {
+            val cur2: i64 = ht_cur(h);
+            val grp: bool = ht_is(h, d, cur2, TN_OPTGROUP);
+            if grp {
+                ht_pop(h);
+            }
+        }
+        ht_reconstruct(h, d);
+        ht_insert(h, d, name);
+        return;
+    }
+    if tn == TN_RB || tn == TN_RTC || tn == TN_RP || tn == TN_RT {
+        ht_implied(h, d, -1, false);
+        ht_insert(h, d, name);
+        return;
+    }
+    if tn == TN_MATH || tn == TN_SVG {
+        var ns: i64 = DNF_MATHML;
+        var nname: i64 = name;
+        if tn == TN_SVG {
+            ns = DNF_SVG;
+            nname = ht_svg_tag(h, name);
+            ht_svg_attrs(h, d);
+        } else {
+            ht_mathml_attrs(h, d);
+        }
+        val attrs: i64 = h.tk.attrs;
+        val nattr: i64 = h.tk.nattr;
+        val el: i64 = ht_make(h, d, nname, ns, attrs, nattr);
+        if el == 0 {
+            return;
+        }
+        ht_place(h, d, el);
+        ht_push(h, el);
+        if h.tk.self_closing != 0 {
+            ht_pop(h);
+        }
+        return;
+    }
+    if tn == TN_CAPTION || tn == TN_COL || tn == TN_COLGROUP || tn == TN_TBODY || tn == TN_TD
+            || tn == TN_TFOOT || tn == TN_TH || tn == TN_THEAD || tn == TN_TR || tn == TN_FRAME
+            || tn == TN_HEAD {
+        return;
+    }
+    if (props & KP_FORMATTING) != 0 {
+        // the rest of the formatting elements (b, i, em, font, ...)
+        ht_format(h, d, name);
+        return;
+    }
+    // any other start tag
+    ht_reconstruct(h, d);
+    ht_insert(h, d, name);
+}
+
+// As ht_block, and the element
+fn ht_block_ret(h: &mut Ht, d: &mut Dom, name: i64) -> i64 {
+    ht_close_p(h, d);
+    return ht_insert(h, d, name);
+}
+
+// The entries of a name leave the list of active formatting elements
+fn ht_afe_remove_named(h: &mut Ht, name: i64) {
+    var i: i64 = h.an - 1;
+    while i >= 0 {
+        val en: i64 = ht_afe_get(h, i, AF_NAME);
+        if en == name {
+            ht_afe_remove_at(h, i);
+        }
+        i = i - 1;
+    }
+}
+
+// ---- end tags: which mode ----
+
+fn ht_end(h: &mut Ht, d: &mut Dom, name: i64) {
+    val m: i64 = h.mode;
+    val tn: i64 = ht_tn_of(h, name);
+    if m == IM_INITIAL {
+        h.mode = IM_BEFORE_HTML;
+        h.again = 1;
+        return;
+    }
+    if m == IM_BEFORE_HTML {
+        if tn == TN_HEAD {
+            return;
+        }
+        ht_open_html(h, d);
+        h.mode = IM_BEFORE_HEAD;
+        h.again = 1;
+        return;
+    }
+    if m == IM_BEFORE_HEAD {
+        // head, body, html and br end the head that is to be made, and are
+        // handled again in it; any other end tag is ignored
+        if tn == TN_HEAD || tn == TN_BODY || tn == TN_HTML || tn == TN_BR {
+            val head: i64 = ht_kname(h, TN_HEAD);
+            ht_insert_plain(h, d, head);
+            h.head = head;
+            h.mode = IM_IN_HEAD;
+            h.again = 1;
+        }
+        return;
+    }
+    if m == IM_IN_HEAD {
+        if tn == TN_TEMPLATE {
+            ht_template_end(h, d);
+            return;
+        }
+        if tn == TN_HEAD {
+            ht_pop(h);
+            h.mode = IM_AFTER_HEAD;
+            return;
+        }
+        // the end tags of the elements the head holds are ignored; any other
+        // token ends the head and is handled again
+        if tn == TN_BASE || tn == TN_BASEFONT || tn == TN_BGSOUND || tn == TN_LINK || tn == TN_META
+                || tn == TN_NOFRAMES || tn == TN_SCRIPT || tn == TN_STYLE || tn == TN_TITLE
+                || tn == TN_NOSCRIPT {
+            return;
+        }
+        val cur: i64 = ht_cur(h);
+        val is_head: bool = ht_is(h, d, cur, TN_HEAD);
+        if is_head {
+            ht_pop(h);
+        }
+        h.mode = IM_AFTER_HEAD;
+        h.again = 1;
+        return;
+    }
+    if m == IM_AFTER_HEAD {
+        if tn == TN_TEMPLATE {
+            ht_template_end(h, d);
+            return;
+        }
+        return;
+    }
+    if m == IM_IN_BODY {
+        ht_body_end(h, d, name, tn);
+        return;
+    }
+    if m == IM_TEXT {
+        val cur: i64 = ht_cur(h);
+        val cn: i64 = d_tag(d, cur);
+        val ctn: i64 = ht_tn_of(h, cn);
+        if tn == TN_SCRIPT && ctn == TN_SCRIPT {
+            ht_pop(h);
+            h.mode = h.orig;
+            return;
+        }
+        if cn == name {
+            ht_pop(h);
+            h.mode = h.orig;
+        }
+        return;
+    }
+    if m == IM_IN_TABLE {
+        ht_table_end(h, d, name, tn);
+        return;
+    }
+    if m == IM_IN_CAPTION {
+        ht_caption_end(h, d, name, tn);
+        return;
+    }
+    if m == IM_IN_COLUMN_GROUP {
+        ht_colgroup_end(h, d, tn);
+        return;
+    }
+    if m == IM_IN_TABLE_BODY {
+        ht_tbody_end(h, d, name, tn);
+        return;
+    }
+    if m == IM_IN_ROW {
+        ht_row_end(h, d, name, tn);
+        return;
+    }
+    if m == IM_IN_CELL {
+        ht_cell_end(h, d, name, tn);
+        return;
+    }
+    if m == IM_IN_SELECT || m == IM_IN_SELECT_IN_TABLE {
+        ht_select_end(h, d, tn);
+        return;
+    }
+    if m == IM_IN_TEMPLATE {
+        if tn == TN_CAPTION || tn == TN_COL || tn == TN_COLGROUP || tn == TN_TBODY || tn == TN_TD
+                || tn == TN_TFOOT || tn == TN_TH || tn == TN_THEAD || tn == TN_TR {
+            ht_template_end(h, d);
+            return;
+        }
+        ht_body_end(h, d, name, tn);
+        return;
+    }
+    if m == IM_AFTER_BODY {
+        if tn == TN_HTML {
+            val tpl: bool = ht_has_template(h, d);
+            if tpl {
+                ht_template_end(h, d);
+                return;
+            }
+            h.mode = IM_AFTER_AFTER_BODY;
+            return;
+        }
+        h.mode = IM_IN_BODY;
+        h.again = 1;
+        return;
+    }
+    if m == IM_IN_FRAMESET {
+        if tn == TN_FRAMESET {
+            if h.sn > 1 {
+                ht_pop(h);
+                val cur: i64 = ht_cur(h);
+                val fs: bool = ht_is(h, d, cur, TN_FRAMESET);
+                if !fs {
+                    h.mode = IM_AFTER_FRAMESET;
+                }
+            }
+        }
+        return;
+    }
+    if m == IM_AFTER_FRAMESET {
+        if tn == TN_HTML {
+            h.mode = IM_AFTER_AFTER_FRAMESET;
+        }
+        return;
+    }
+    // after after body, after after frameset: as in "in body"
+    h.mode = IM_IN_BODY;
+    h.again = 1;
+}
+
+// ---- end tags: "in body" ----
+
+// The rules of "in body" for an end tag
+fn ht_body_end(h: &mut Ht, d: &mut Dom, name: i64, tn: i64) {
+    val props: i64 = ht_props(h, name);
+    if tn == TN_BODY {
+        val in: bool = ht_named_in_scope(h, d, TN_BODY, SC_BASE);
+        if !in {
+            return;
+        }
+        val tpl: bool = ht_has_template(h, d);
+        if tpl {
+            ht_template_end(h, d);
+            return;
+        }
+        h.mode = IM_AFTER_BODY;
+        h.again = 1;
+        return;
+    }
+    if tn == TN_HTML {
+        val tpl: bool = ht_has_template(h, d);
+        if tpl {
+            ht_template_end(h, d);
+            return;
+        }
+        h.mode = IM_AFTER_BODY;
+        h.again = 1;
+        return;
+    }
+    if tn == TN_P {
+        // before the block elements' rule: p is of both lists, and its rule is its own
+        val in: bool = ht_named_in_scope(h, d, TN_P, SC_BUTTON);
+        if !in {
+            val p: i64 = ht_kname(h, TN_P);
+            ht_insert_plain(h, d, p);
+        }
+        ht_close_p(h, d);
+        return;
+    }
+    if (props & KP_CLOSES_P) != 0 {
+        val in: bool = ht_named_in_scope(h, d, tn, SC_BASE);
+        if !in {
+            return;
+        }
+        ht_implied(h, d, -1, false);
+        val node: i64 = ht_last_is(h, d, tn);
+        ht_pop_until(h, node);
+        return;
+    }
+    if tn == TN_FORM {
+        ht_form_end(h, d);
+        return;
+    }
+    if tn == TN_LI || tn == TN_DD || tn == TN_DT {
+        val in: bool = ht_named_in_scope(h, d, tn, SC_BASE);
+        if !in {
+            return;
+        }
+        ht_implied(h, d, tn, false);
+        val node: i64 = ht_last_is(h, d, tn);
+        ht_pop_until(h, node);
+        return;
+    }
+    if tn >= TN_H1 && tn <= TN_H6 {
+        val in: bool = ht_heading_in_scope(h, d);
+        if !in {
+            return;
+        }
+        ht_implied(h, d, -1, false);
+        val node: i64 = ht_last_heading(h, d);
+        ht_pop_until(h, node);
+        return;
+    }
+    if tn == TN_APPLET || tn == TN_MARQUEE || tn == TN_OBJECT {
+        val in: bool = ht_named_in_scope(h, d, tn, SC_BASE);
+        if !in {
+            return;
+        }
+        ht_implied(h, d, -1, false);
+        val node: i64 = ht_last_is(h, d, tn);
+        ht_pop_until(h, node);
+        ht_afe_clear(h);
+        return;
+    }
+    if tn == TN_BR {
+        // an end tag of br is a start tag of br
+        ht_reconstruct(h, d);
+        val br: i64 = ht_kname(h, TN_BR);
+        val el: i64 = ht_make(h, d, br, DNF_HTML, 0, 0);
+        if el != 0 {
+            ht_place(h, d, el);
+        }
+        return;
+    }
+    if (props & KP_FORMATTING) != 0 {
+        ht_adopt(h, d, tn);
+        return;
+    }
+    ht_any_other_end(h, d);
+}
+
+// The heading nearest the top of the stack
+fn ht_last_heading(h: &mut Ht, d: &mut Dom) -> i64 {
+    var i: i64 = h.sn - 1;
+    while i >= 0 {
+        val node: i64 = ht_at(h, i);
+        val ntn: i64 = ht_el_tn(h, d, node);
+        if ntn >= TN_H1 && ntn <= TN_H6 {
+            return node;
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
+// The end tag of a form
+fn ht_form_end(h: &mut Ht, d: &mut Dom) {
+    val tpl: bool = ht_has_template(h, d);
+    if !tpl {
+        val node: i64 = h.form;
+        h.form = 0;
+        if node == 0 {
+            return;
+        }
+        val in: bool = ht_in_scope(h, d, node, SC_BASE);
+        if !in {
+            return;
+        }
+        ht_implied(h, d, -1, false);
+        val i: i64 = ht_index(h, node);
+        if i >= 0 {
+            ht_remove_at(h, i);
+        }
+        return;
+    }
+    val in: bool = ht_named_in_scope(h, d, TN_FORM, SC_BASE);
+    if !in {
+        return;
+    }
+    ht_implied(h, d, -1, false);
+    val node: i64 = ht_last_is(h, d, TN_FORM);
+    ht_pop_until(h, node);
+}
+
+// ---- tables ----
+
+// A start tag in a table (and, for what "in table body" and "in row" do not
+// name, there)
+fn ht_table_start(h: &mut Ht, d: &mut Dom, name: i64, tn: i64) {
+    if tn == TN_CAPTION {
+        ht_clear_to_table(h, d);
+        ht_insert(h, d, name);
+        h.mode = IM_IN_CAPTION;
+        return;
+    }
+    if tn == TN_COLGROUP {
+        ht_clear_to_table(h, d);
+        ht_insert(h, d, name);
+        h.mode = IM_IN_COLUMN_GROUP;
+        return;
+    }
+    if tn == TN_COL {
+        ht_clear_to_table(h, d);
+        val cg: i64 = ht_kname(h, TN_COLGROUP);
+        ht_insert_plain(h, d, cg);
+        h.mode = IM_IN_COLUMN_GROUP;
+        h.again = 1;
+        return;
+    }
+    if tn == TN_TBODY || tn == TN_TFOOT || tn == TN_THEAD {
+        ht_clear_to_table(h, d);
+        ht_insert(h, d, name);
+        h.mode = IM_IN_TABLE_BODY;
+        return;
+    }
+    if tn == TN_TD || tn == TN_TH || tn == TN_TR {
+        ht_clear_to_table(h, d);
+        val tb: i64 = ht_kname(h, TN_TBODY);
+        ht_insert_plain(h, d, tb);
+        h.mode = IM_IN_TABLE_BODY;
+        h.again = 1;
+        return;
+    }
+    if tn == TN_TABLE {
+        val in: bool = ht_named_in_scope(h, d, TN_TABLE, SC_TABLE);
+        if !in {
+            return;
+        }
+        val t: i64 = ht_last_is(h, d, TN_TABLE);
+        ht_pop_until(h, t);
+        ht_reset_mode(h, d);
+        return;
+    }
+    if tn == TN_STYLE || tn == TN_SCRIPT || tn == TN_TEMPLATE {
+        ht_head_start(h, d, name, tn, false);
+        return;
+    }
+    if tn == TN_INPUT {
+        val hidden: bool = ht_token_attr_value(h, d, "type" as i64, 4, "hidden" as i64, 6);
+        if hidden {
+            ht_insert_void(h, d, name);
+            return;
+        }
+    } else if tn == TN_FORM {
+        val tpl: bool = ht_has_template(h, d);
+        if tpl || h.form != 0 {
+            return;
+        }
+        val el: i64 = ht_insert_void(h, d, name);
+        h.form = el;
+        return;
+    }
+    // anything else: foster parenting, and the rules of "in body"
+    ht_start_fostered(h, d, name, tn);
+}
+
+// An end tag in a table
+fn ht_table_end(h: &mut Ht, d: &mut Dom, name: i64, tn: i64) {
+    if tn == TN_TABLE {
+        val in: bool = ht_named_in_scope(h, d, TN_TABLE, SC_TABLE);
+        if !in {
+            return;
+        }
+        val t: i64 = ht_last_is(h, d, TN_TABLE);
+        ht_pop_until(h, t);
+        ht_reset_mode(h, d);
+        return;
+    }
+    if tn == TN_BODY || tn == TN_CAPTION || tn == TN_COL || tn == TN_COLGROUP || tn == TN_TBODY
+            || tn == TN_TD || tn == TN_TFOOT || tn == TN_TH || tn == TN_THEAD || tn == TN_TR {
+        return;
+    }
+    if tn == TN_TEMPLATE {
+        ht_template_end(h, d);
+        return;
+    }
+    ht_end_fostered(h, d, name, tn);
+}
+
+// ---- captions ----
+
+fn ht_caption_start(h: &mut Ht, d: &mut Dom, name: i64, tn: i64) {
+    if tn == TN_CAPTION || tn == TN_COL || tn == TN_COLGROUP || tn == TN_TBODY || tn == TN_TD
+            || tn == TN_TFOOT || tn == TN_TH || tn == TN_THEAD || tn == TN_TR {
+        val in: bool = ht_named_in_scope(h, d, TN_CAPTION, SC_TABLE);
+        if !in {
+            return;
+        }
+        ht_implied(h, d, -1, false);
+        val c: i64 = ht_last_is(h, d, TN_CAPTION);
+        ht_pop_until(h, c);
+        ht_reset_mode(h, d);
+        h.again = 1;
+        return;
+    }
+    ht_body_start(h, d, name, tn);
+}
+
+fn ht_caption_end(h: &mut Ht, d: &mut Dom, name: i64, tn: i64) {
+    if tn == TN_CAPTION {
+        val in: bool = ht_named_in_scope(h, d, TN_CAPTION, SC_TABLE);
+        if !in {
+            return;
+        }
+        ht_implied(h, d, -1, false);
+        val c: i64 = ht_last_is(h, d, TN_CAPTION);
+        ht_pop_until(h, c);
+        ht_reset_mode(h, d);
+        return;
+    }
+    if tn == TN_TABLE {
+        val in: bool = ht_named_in_scope(h, d, TN_CAPTION, SC_TABLE);
+        if !in {
+            return;
+        }
+        ht_implied(h, d, -1, false);
+        val c: i64 = ht_last_is(h, d, TN_CAPTION);
+        ht_pop_until(h, c);
+        ht_reset_mode(h, d);
+        h.again = 1;
+        return;
+    }
+    ht_body_end(h, d, name, tn);
+}
+
+// ---- column groups ----
+
+fn ht_colgroup_start(h: &mut Ht, d: &mut Dom, name: i64, tn: i64) {
+    if tn == TN_HTML {
+        ht_body_start(h, d, name, tn);
+        return;
+    }
+    if tn == TN_COL {
+        ht_insert_void(h, d, name);
+        return;
+    }
+    if tn == TN_TEMPLATE {
+        ht_head_start(h, d, name, tn, false);
+        return;
+    }
+    val cur: i64 = ht_cur(h);
+    val cg: bool = ht_is(h, d, cur, TN_COLGROUP);
+    if cg {
+        ht_pop(h);
+    }
+    h.mode = IM_IN_TABLE;
+    h.again = 1;
+}
+
+fn ht_colgroup_end(h: &mut Ht, d: &mut Dom, tn: i64) {
+    if tn == TN_COL {
+        return;
+    }
+    if tn == TN_TEMPLATE {
+        ht_template_end(h, d);
+        return;
+    }
+    val cur: i64 = ht_cur(h);
+    val cg: bool = ht_is(h, d, cur, TN_COLGROUP);
+    if tn == TN_COLGROUP {
+        if cg {
+            ht_pop(h);
+            h.mode = IM_IN_TABLE;
+        }
+        return;
+    }
+    if cg {
+        ht_pop(h);
+    }
+    h.mode = IM_IN_TABLE;
+    h.again = 1;
+}
+
+// ---- table bodies ----
+
+fn ht_tbody_start(h: &mut Ht, d: &mut Dom, name: i64, tn: i64) {
+    if tn == TN_TR {
+        ht_clear_to_body(h, d);
+        ht_insert(h, d, name);
+        h.mode = IM_IN_ROW;
+        return;
+    }
+    if tn == TN_TD || tn == TN_TH {
+        ht_clear_to_body(h, d);
+        val tr: i64 = ht_kname(h, TN_TR);
+        ht_insert_plain(h, d, tr);
+        h.mode = IM_IN_ROW;
+        h.again = 1;
+        return;
+    }
+    ht_table_start(h, d, name, tn);
+}
+
+fn ht_tbody_end(h: &mut Ht, d: &mut Dom, name: i64, tn: i64) {
+    if tn == TN_TBODY || tn == TN_TFOOT || tn == TN_THEAD {
+        val in: bool = ht_named_in_scope(h, d, tn, SC_TABLE);
+        if !in {
+            return;
+        }
+        ht_clear_to_body(h, d);
+        ht_pop(h);
+        h.mode = IM_IN_TABLE;
+        return;
+    }
+    if tn == TN_TABLE {
+        val in: bool = ht_section_in_scope(h, d);
+        if !in {
+            return;
+        }
+        ht_clear_to_body(h, d);
+        ht_pop(h);
+        h.mode = IM_IN_TABLE;
+        h.again = 1;
+        return;
+    }
+    if tn == TN_TEMPLATE {
+        ht_template_end(h, d);
+        return;
+    }
+    ht_table_end(h, d, name, tn);
+}
+
+// ---- rows ----
+
+fn ht_row_start(h: &mut Ht, d: &mut Dom, name: i64, tn: i64) {
+    if tn == TN_TR {
+        ht_clear_to_row(h, d);
+        ht_insert(h, d, name);
+        return;
+    }
+    if tn == TN_TD || tn == TN_TH {
+        ht_clear_to_row(h, d);
+        ht_insert(h, d, name);
+        ht_afe_mark(h);
+        h.mode = IM_IN_CELL;
+        return;
+    }
+    ht_table_start(h, d, name, tn);
+}
+
+fn ht_row_end(h: &mut Ht, d: &mut Dom, name: i64, tn: i64) {
+    if tn == TN_TR {
+        val in: bool = ht_named_in_scope(h, d, TN_TR, SC_TABLE);
+        if !in {
+            return;
+        }
+        ht_clear_to_row(h, d);
+        ht_pop(h);
+        h.mode = IM_IN_TABLE_BODY;
+        return;
+    }
+    if tn == TN_TABLE {
+        val in: bool = ht_named_in_scope(h, d, TN_TR, SC_TABLE);
+        if !in {
+            return;
+        }
+        ht_clear_to_row(h, d);
+        ht_pop(h);
+        h.mode = IM_IN_TABLE_BODY;
+        h.again = 1;
+        return;
+    }
+    if tn == TN_TBODY || tn == TN_TFOOT || tn == TN_THEAD {
+        val in: bool = ht_section_in_scope(h, d);
+        if !in {
+            return;
+        }
+        ht_clear_to_row(h, d);
+        ht_pop(h);
+        h.mode = IM_IN_TABLE_BODY;
+        h.again = 1;
+        return;
+    }
+    if tn == TN_TEMPLATE {
+        ht_template_end(h, d);
+        return;
+    }
+    ht_table_end(h, d, name, tn);
+}
+
+// ---- cells ----
+
+// A cell is closed: the stack to its td or th, and the formatting elements
+// down to the marker put there when it was opened
+fn ht_close_cell(h: &mut Ht, d: &mut Dom) {
+    ht_implied(h, d, -1, false);
+    val cell: i64 = ht_last_cell(h, d);
+    ht_pop_until(h, cell);
+    ht_afe_clear(h);
+    h.mode = IM_IN_ROW;
+}
+
+// The td or th nearest the top of the stack
+fn ht_last_cell(h: &mut Ht, d: &mut Dom) -> i64 {
+    var i: i64 = h.sn - 1;
+    while i >= 0 {
+        val node: i64 = ht_at(h, i);
+        val tn: i64 = ht_el_tn(h, d, node);
+        if tn == TN_TD || tn == TN_TH {
+            return node;
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn ht_cell_start(h: &mut Ht, d: &mut Dom, name: i64, tn: i64) {
+    if tn == TN_TD || tn == TN_TH || tn == TN_CAPTION || tn == TN_COL || tn == TN_COLGROUP
+            || tn == TN_TBODY || tn == TN_TFOOT || tn == TN_THEAD || tn == TN_TR {
+        val in: bool = ht_cell_in_scope(h, d, SC_TABLE);
+        if !in {
+            return;
+        }
+        ht_close_cell(h, d);
+        h.again = 1;
+        return;
+    }
+    ht_body_start(h, d, name, tn);
+}
+
+fn ht_cell_end(h: &mut Ht, d: &mut Dom, name: i64, tn: i64) {
+    if tn == TN_TD || tn == TN_TH {
+        val cur: i64 = ht_cur(h);
+        val td: bool = ht_is(h, d, cur, TN_TD);
+        val th: bool = ht_is(h, d, cur, TN_TH);
+        if !td && !th {
+            return;
+        }
+        ht_implied(h, d, -1, false);
+        ht_pop_until(h, cur);
+        ht_afe_clear(h);
+        h.mode = IM_IN_ROW;
+        return;
+    }
+    if tn == TN_TABLE || tn == TN_TBODY || tn == TN_TFOOT || tn == TN_THEAD || tn == TN_TR {
+        val in: bool = ht_cell_in_scope(h, d, SC_TABLE);
+        if !in {
+            return;
+        }
+        ht_close_cell(h, d);
+        h.again = 1;
+        return;
+    }
+    if tn == TN_TEMPLATE {
+        ht_template_end(h, d);
+        return;
+    }
+    ht_body_end(h, d, name, tn);
+}
+
+// ---- select lists ----
+
+fn ht_select_start(h: &mut Ht, d: &mut Dom, name: i64, tn: i64) {
+    if h.mode == IM_IN_SELECT_IN_TABLE {
+        if tn == TN_CAPTION || tn == TN_TABLE || tn == TN_TBODY || tn == TN_TFOOT || tn == TN_THEAD
+                || tn == TN_TR || tn == TN_TD || tn == TN_TH {
+            val in: bool = ht_named_in_scope(h, d, TN_TABLE, SC_TABLE);
+            if !in {
+                return;
+            }
+            ht_pop_select(h, d);
+            h.again = 1;
+            return;
+        }
+    }
+    if tn == TN_HTML {
+        ht_body_start(h, d, name, tn);
+        return;
+    }
+    if tn == TN_OPTION {
+        val cur: i64 = ht_cur(h);
+        val opt: bool = ht_is(h, d, cur, TN_OPTION);
+        if opt {
+            ht_pop(h);
+        }
+        ht_reconstruct(h, d);
+        ht_insert(h, d, name);
+        return;
+    }
+    if tn == TN_OPTGROUP {
+        val cur: i64 = ht_cur(h);
+        val opt: bool = ht_is(h, d, cur, TN_OPTION);
+        if opt {
+            ht_pop(h);
+        }
+        val cur2: i64 = ht_cur(h);
+        val grp: bool = ht_is(h, d, cur2, TN_OPTGROUP);
+        if grp {
+            ht_pop(h);
+        }
+        ht_reconstruct(h, d);
+        ht_insert(h, d, name);
+        return;
+    }
+    if tn == TN_SELECT {
+        val in: bool = ht_named_in_scope(h, d, TN_SELECT, SC_SELECT);
+        if !in {
+            return;
+        }
+        ht_pop_select(h, d);
+        return;
+    }
+    if tn == TN_INPUT || tn == TN_KEYGEN || tn == TN_TEXTAREA {
+        val in: bool = ht_named_in_scope(h, d, TN_SELECT, SC_SELECT);
+        if !in {
+            return;
+        }
+        ht_pop_select(h, d);
+        h.again = 1;
+        return;
+    }
+    if tn == TN_SCRIPT || tn == TN_TEMPLATE {
+        ht_head_start(h, d, name, tn, false);
+        return;
+    }
+}
+
+// The select is closed and the mode is found again from the stack
+fn ht_pop_select(h: &mut Ht, d: &mut Dom) {
+    val s: i64 = ht_last_is(h, d, TN_SELECT);
+    ht_pop_until(h, s);
+    ht_reset_mode(h, d);
+}
+
+fn ht_select_end(h: &mut Ht, d: &mut Dom, tn: i64) {
+    if h.mode == IM_IN_SELECT_IN_TABLE {
+        if tn == TN_CAPTION || tn == TN_TABLE || tn == TN_TBODY || tn == TN_TFOOT || tn == TN_THEAD
+                || tn == TN_TR || tn == TN_TD || tn == TN_TH {
+            val in: bool = ht_named_in_scope(h, d, TN_TABLE, SC_TABLE);
+            if !in {
+                return;
+            }
+            ht_pop_select(h, d);
+            h.again = 1;
+            return;
+        }
+    }
+    if tn == TN_OPTGROUP || tn == TN_OPTION {
+        val cur: i64 = ht_cur(h);
+        val same: bool = ht_is(h, d, cur, tn);
+        if same {
+            ht_pop(h);
+        }
+        return;
+    }
+    if tn == TN_SELECT {
+        val in: bool = ht_named_in_scope(h, d, TN_SELECT, SC_SELECT);
+        if !in {
+            return;
+        }
+        ht_pop_select(h, d);
+        return;
+    }
+    if tn == TN_TEMPLATE {
+        ht_template_end(h, d);
+        return;
+    }
+}
+
+// ---- templates ----
+
+fn ht_template_start(h: &mut Ht, d: &mut Dom, name: i64, tn: i64) {
+    if tn == TN_BASE || tn == TN_BASEFONT || tn == TN_BGSOUND || tn == TN_LINK || tn == TN_META
+            || tn == TN_NOFRAMES || tn == TN_SCRIPT || tn == TN_STYLE || tn == TN_TEMPLATE
+            || tn == TN_TITLE {
+        ht_head_start(h, d, name, tn, false);
+        return;
+    }
+    if tn == TN_CAPTION || tn == TN_COLGROUP || tn == TN_TBODY || tn == TN_TFOOT || tn == TN_THEAD {
+        ht_tmode_push(h, IM_IN_TABLE);
+        h.mode = IM_IN_TABLE;
+        h.again = 1;
+        return;
+    }
+    if tn == TN_COL {
+        ht_tmode_push(h, IM_IN_COLUMN_GROUP);
+        h.mode = IM_IN_COLUMN_GROUP;
+        h.again = 1;
+        return;
+    }
+    if tn == TN_TR {
+        ht_tmode_push(h, IM_IN_TABLE_BODY);
+        h.mode = IM_IN_TABLE_BODY;
+        h.again = 1;
+        return;
+    }
+    if tn == TN_TD || tn == TN_TH {
+        ht_tmode_push(h, IM_IN_ROW);
+        h.mode = IM_IN_ROW;
+        h.again = 1;
+        return;
+    }
+    ht_tmode_push(h, IM_IN_BODY);
+    h.mode = IM_IN_BODY;
+    h.again = 1;
+}
+
+// ---- the mode found again from the stack ----
+
+// Reset the insertion mode appropriately: from the top of the stack down,
+// the first element that says
+pub fn ht_reset_mode(h: &mut Ht, d: &mut Dom) {
+    var i: i64 = h.sn - 1;
+    while i >= 0 {
+        val node: i64 = ht_at(h, i);
+        val bottom: bool = i == 0;
+        var hit: bool = ht_is(h, d, node, TN_SELECT);
+        if hit {
+            h.mode = ht_select_mode(h, d, i);
+            return;
+        }
+        if !bottom {
+            hit = ht_is(h, d, node, TN_TD);
+            if !hit {
+                hit = ht_is(h, d, node, TN_TH);
+            }
+            if hit {
+                h.mode = IM_IN_CELL;
+                return;
+            }
+        }
+        hit = ht_is(h, d, node, TN_TR);
+        if hit {
+            h.mode = IM_IN_ROW;
+            return;
+        }
+        hit = ht_is(h, d, node, TN_TBODY);
+        if !hit {
+            hit = ht_is(h, d, node, TN_TFOOT);
+        }
+        if !hit {
+            hit = ht_is(h, d, node, TN_THEAD);
+        }
+        if hit {
+            h.mode = IM_IN_TABLE_BODY;
+            return;
+        }
+        hit = ht_is(h, d, node, TN_CAPTION);
+        if hit {
+            h.mode = IM_IN_CAPTION;
+            return;
+        }
+        hit = ht_is(h, d, node, TN_COLGROUP);
+        if hit {
+            h.mode = IM_IN_COLUMN_GROUP;
+            return;
+        }
+        hit = ht_is(h, d, node, TN_TABLE);
+        if hit {
+            h.mode = IM_IN_TABLE;
+            return;
+        }
+        hit = ht_is(h, d, node, TN_TEMPLATE);
+        if hit {
+            h.mode = IM_IN_TEMPLATE;
+            return;
+        }
+        if !bottom {
+            hit = ht_is(h, d, node, TN_HEAD);
+            if hit {
+                h.mode = IM_IN_HEAD;
+                return;
+            }
+        }
+        hit = ht_is(h, d, node, TN_BODY);
+        if hit {
+            h.mode = IM_IN_BODY;
+            return;
+        }
+        hit = ht_is(h, d, node, TN_FRAMESET);
+        if hit {
+            h.mode = IM_IN_FRAMESET;
+            return;
+        }
+        hit = ht_is(h, d, node, TN_HTML);
+        if hit {
+            if bottom {
+                h.mode = IM_IN_BODY;
+            } else {
+                h.mode = IM_BEFORE_HEAD;
+            }
+            return;
+        }
+        if bottom {
+            h.mode = IM_IN_BODY;
+            return;
+        }
+        i = i - 1;
+    }
+    h.mode = IM_IN_BODY;
+}
+
+// The mode for a select at `i` in the stack: under it a template makes "in
+// template", a table "in select in table", neither "in select"
+fn ht_select_mode(h: &mut Ht, d: &mut Dom, i: i64) -> i64 {
+    var j: i64 = i - 1;
+    while j >= 0 {
+        val node: i64 = ht_at(h, j);
+        val tpl: bool = ht_is(h, d, node, TN_TEMPLATE);
+        if tpl {
+            return IM_IN_TEMPLATE;
+        }
+        val table: bool = ht_is(h, d, node, TN_TABLE);
+        if table {
+            return IM_IN_SELECT_IN_TABLE;
+        }
+        j = j - 1;
+    }
+    return IM_IN_SELECT;
+}

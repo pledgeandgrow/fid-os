@@ -1,0 +1,1640 @@
+// engine/htmltree.fd — the core of HTML's tree construction (WHATWG, 13.2.6):
+// the builder's state, the stack of open elements, the list of active
+// formatting elements with the adoption agency, where a node goes (foster
+// parenting, a template's content), the scopes and the end tags a rule
+// generates. The rules of each insertion mode are engine/htmlmodes.fd, the
+// entry of the reader is there (html_parse).
+//
+// The tokens come from engine/htmltok.fd and the tree is engine/dom.fd. The
+// words a rule names are known by their numbers (TN_* of engine/htmlbase.fd;
+// engine/kwords.fd says what each is).
+//
+// Scripting is enabled (as in a browser): noscript is raw text. No script
+// runs here, so nothing of a page's own doing changes the tree. Templates
+// keep their content in a fragment that is their only child (DK_FRAGMENT):
+// the rules never look into it as into the template's children.
+//
+// Text comes as runs of the text store (the tokenizer's). Two runs become
+// one text node when the second continues the first in the store and
+// nothing was put in the tree between: as in Chrome, a text node is not
+// made longer by what follows an element.
+//
+// A statement holds one borrow of the tree builder and one of the document:
+// the compiler refuses two of the same value in one statement.
+//
+// Nothing of the core is used (no str, no Vec, no Option): the file builds
+// in a bare image as it does on the host.
+
+module htmltree;
+
+use mem;
+use dom;
+use htmlbase;
+use htmltok;
+use kwords;
+
+// An entry of the list of active formatting elements: the element, its
+// name, and where the attributes of its start tag were kept (index, count).
+// A marker has no element.
+pub const AF_SIZE: i64 = 32;
+pub const AF_EL: i64 = 0;
+pub const AF_NAME: i64 = 8;
+pub const AF_ATTRS: i64 = 16;
+pub const AF_COUNT: i64 = 24;
+
+// Scopes
+pub const SC_BASE: i64 = 0;
+pub const SC_LIST: i64 = 1;
+pub const SC_BUTTON: i64 = 2;
+pub const SC_TABLE: i64 = 3;
+pub const SC_SELECT: i64 = 4;
+
+// What the document's type makes of the document (kept in the document's DN_A)
+pub const QM_NONE: i64 = 0;
+pub const QM_LIMITED: i64 = 1;
+pub const QM_QUIRKS: i64 = 2;
+
+pub const HT_MAX_TN: i64 = 256;
+
+pub struct Ht {
+    pub tk: Tk,               // the tokenizer (its token is the one being handled)
+    pub mode: i64,            // the insertion mode
+    pub orig: i64,            // the mode "text" goes back to
+    pub again: i64,           // 1: the token is to be handled again in the new mode
+    pub t_off: i64,           // the run of text of the token being handled
+    pub t_len: i64,
+    pub doc: i64,             // the document
+    pub head: i64,            // the head element
+    pub form: i64,            // the form element
+    pub frameset_ok: i64,
+    pub foster: i64,          // foster parenting
+    pub skip_lf: i64,         // a LF that follows pre, listing or textarea is dropped
+    pub stack: i64,           // the stack of open elements
+    pub sn: i64,
+    pub scap: i64,
+    pub afe: i64,             // the list of active formatting elements
+    pub an: i64,
+    pub acap: i64,
+    pub sattr: i64,           // the attributes kept for that list (24 bytes each)
+    pub san: i64,
+    pub sacap: i64,
+    pub tmodes: i64,          // the stack of template insertion modes
+    pub tmn: i64,
+    pub tmcap: i64,
+    pub kinfo: i64,           // by name number: <TN number> * 4096 + properties (KP_*)
+    pub kcap: i64,
+    pub kname: i64,           // by TN number: the name's number
+    pub svglo: i64,           // the SVG tag names, lower and true: name numbers
+    pub svghi: i64,
+    pub alo: i64,             // the SVG attribute names so
+    pub ahi: i64,
+    pub last_text: i64,       // the text node put last, for merging
+    pub sp: i64,              // where a node goes: its parent and the child it goes before
+    pub sb: i64,
+    pub oom: i64,
+}
+
+// ---- making and freeing ----
+
+fn ht_arena(h: &mut Ht, bytes: i64) -> i64 {
+    var p: i64 = 0;
+    unsafe {
+        p = mem_alloc(bytes);
+    }
+    if p == 0 {
+        h.oom = 1;
+    }
+    return p;
+}
+
+pub fn ht_new(src: i64, len: i64) -> Ht {
+    var h: Ht = Ht { tk: tk_new(src, len), mode: IM_INITIAL, orig: IM_INITIAL, again: 0,
+                     t_off: 0, t_len: 0, doc: 0, head: 0, form: 0, frameset_ok: 1, foster: 0, skip_lf: 0,
+                     stack: 0, sn: 0, scap: 64,
+                     afe: 0, an: 0, acap: 32,
+                     sattr: 0, san: 0, sacap: 128,
+                     tmodes: 0, tmn: 0, tmcap: 16,
+                     kinfo: 0, kcap: 1024, kname: 0,
+                     svglo: 0, svghi: 0, alo: 0, ahi: 0,
+                     last_text: 0, sp: 0, sb: 0, oom: 0 };
+    h.stack = ht_arena(&mut h, h.scap * 8);
+    h.afe = ht_arena(&mut h, h.acap * AF_SIZE);
+    h.sattr = ht_arena(&mut h, h.sacap * Tk_ATTR_SIZE);
+    h.tmodes = ht_arena(&mut h, h.tmcap * 8);
+    h.kinfo = ht_arena(&mut h, h.kcap * 8);
+    h.kname = ht_arena(&mut h, HT_MAX_TN * 8);
+    h.svglo = ht_arena(&mut h, 64 * 8);
+    h.svghi = ht_arena(&mut h, 64 * 8);
+    h.alo = ht_arena(&mut h, 96 * 8);
+    h.ahi = ht_arena(&mut h, 96 * 8);
+    if h.oom == 0 {
+        // what is looked up in them must be empty to begin with
+        unsafe {
+            var i: i64 = 0;
+            while i < h.kcap {
+                wr64(h.kinfo + i * 8, 0);
+                i = i + 1;
+            }
+            i = 0;
+            while i < HT_MAX_TN {
+                wr64(h.kname + i * 8, 0);
+                i = i + 1;
+            }
+            i = 0;
+            while i < 64 {
+                wr64(h.svglo + i * 8, 0);
+                wr64(h.svghi + i * 8, 0);
+                i = i + 1;
+            }
+            i = 0;
+            while i < 96 {
+                wr64(h.alo + i * 8, 0);
+                wr64(h.ahi + i * 8, 0);
+                i = i + 1;
+            }
+        }
+    }
+    if !tk_ok(&h.tk) {
+        h.oom = 1;
+    }
+    return h;
+}
+
+pub fn ht_free(h: &mut Ht) {
+    unsafe {
+        mem_free(h.stack);
+        mem_free(h.afe);
+        mem_free(h.sattr);
+        mem_free(h.tmodes);
+        mem_free(h.kinfo);
+        mem_free(h.kname);
+        mem_free(h.svglo);
+        mem_free(h.svghi);
+        mem_free(h.alo);
+        mem_free(h.ahi);
+    }
+    h.stack = 0;
+    h.afe = 0;
+    h.sattr = 0;
+    h.tmodes = 0;
+    h.kinfo = 0;
+    h.kname = 0;
+    h.svglo = 0;
+    h.svghi = 0;
+    h.alo = 0;
+    h.ahi = 0;
+    tk_free(&mut h.tk);
+}
+
+// The arena of 8-byte entries `p` (`cap` entries) made twice as large
+fn ht_grow(h: &mut Ht, p: i64, cap: i64) -> i64 {
+    var q: i64 = 0;
+    unsafe {
+        q = mem_grow(p, cap * 8, cap * 16);
+    }
+    if q == 0 {
+        h.oom = 1;
+        return p;
+    }
+    return q;
+}
+
+// ---- the words ----
+
+// What is known of a name (0 of a word no rule knows)
+pub fn ht_info(h: &mut Ht, id: i64) -> i64 {
+    if id <= 0 || id >= h.kcap {
+        return 0;
+    }
+    unsafe {
+        return rd64(h.kinfo + id * 8);
+    }
+}
+
+pub fn ht_props(h: &mut Ht, id: i64) -> i64 {
+    return ht_info(h, id) & 0xFFF;
+}
+
+// The TN_ number of a name (0: none)
+pub fn ht_tn_of(h: &mut Ht, id: i64) -> i64 {
+    return ht_info(h, id) >> 12;
+}
+
+// The TN_ number of an element's name
+pub fn ht_el_tn(h: &mut Ht, d: &mut Dom, el: i64) -> i64 {
+    val name: i64 = d_tag(d, el);
+    return ht_tn_of(h, name);
+}
+
+// Is the element (of the HTML namespace) the one a rule names?
+pub fn ht_is(h: &mut Ht, d: &mut Dom, el: i64, tn: i64) -> bool {
+    if el == 0 {
+        return false;
+    }
+    val name: i64 = d_tag(d, el);
+    if ht_tn_of(h, name) != tn {
+        return false;
+    }
+    return (d_flags(d, el) & DNF_NS_MASK) == DNF_HTML;
+}
+
+// Is the element in the special category?
+pub fn ht_special(h: &mut Ht, d: &mut Dom, el: i64) -> bool {
+    val name: i64 = d_tag(d, el);
+    val tn: i64 = ht_tn_of(h, name);
+    val ns: i64 = d_flags(d, el) & DNF_NS_MASK;
+    if ns == DNF_HTML {
+        return (ht_props(h, name) & KP_SPECIAL) != 0;
+    }
+    if ns == DNF_MATHML {
+        return tn == TN_MI || tn == TN_MO || tn == TN_MN || tn == TN_MS || tn == TN_MTEXT
+            || tn == TN_ANNOTATION_XML;
+    }
+    return tn == TN_FOREIGNOBJECT || tn == TN_DESC || tn == TN_TITLE;
+}
+
+fn ht_kset(h: &mut Ht, id: i64, v: i64) {
+    if id <= 0 {
+        return;
+    }
+    if id >= h.kcap {
+        val cap: i64 = h.kcap * 2;
+        var q: i64 = 0;
+        unsafe {
+            q = mem_alloc(cap * 8);
+        }
+        if q == 0 {
+            h.oom = 1;
+            return;
+        }
+        var i: i64 = 0;
+        unsafe {
+            while i < h.kcap {
+                wr64(q + i * 8, rd64(h.kinfo + i * 8));
+                i = i + 1;
+            }
+            while i < cap {
+                wr64(q + i * 8, 0);
+                i = i + 1;
+            }
+            mem_free(h.kinfo);
+        }
+        h.kinfo = q;
+        h.kcap = cap;
+    }
+    unsafe {
+        wr64(h.kinfo + id * 8, v);
+    }
+}
+
+// The name's number of a TN_ number (0: none)
+pub fn ht_kname(h: &mut Ht, tn: i64) -> i64 {
+    if tn <= 0 || tn >= HT_MAX_TN {
+        return 0;
+    }
+    unsafe {
+        return rd64(h.kname + tn * 8);
+    }
+}
+
+// Where the k-th word of a string of words separated by one space begins
+// (the string's end `n` when there are fewer words)
+fn ht_word_at(p: i64, n: i64, k: i64) -> i64 {
+    var i: i64 = 0;
+    var w: i64 = 0;
+    var c: i64 = 0;
+    while i < n && w < k {
+        unsafe {
+            c = rd8(p + i);
+        }
+        if c == 32 {
+            w = w + 1;
+        }
+        i = i + 1;
+    }
+    return i;
+}
+
+// How long the word at p + i is (the string ends at n)
+fn ht_word_len(p: i64, n: i64, i: i64) -> i64 {
+    var k: i64 = 0;
+    var c: i64 = 0;
+    while i + k < n {
+        unsafe {
+            c = rd8(p + i + k);
+        }
+        if c == 32 {
+            break;
+        }
+        k = k + 1;
+    }
+    return k;
+}
+
+// What the words are: KW_TABLE (name=value), and the SVG names, lower and true
+pub fn ht_init(h: &mut Ht, d: &mut Dom) {
+    val p: i64 = KW_TABLE as i64;
+    val n: i64 = KW_TABLE_LEN;
+    var i: i64 = 0;
+    while i < n {
+        val start: i64 = i;
+        var c: i64 = 0;
+        var v: i64 = 0;
+        unsafe {
+            while i < n {
+                c = rd8(p + i);
+                if c == 61 {
+                    break;
+                }
+                i = i + 1;
+            }
+        }
+        val name: i64 = d_name_word(d, p + start, i - start);
+        unsafe {
+            i = i + 1;
+            while i < n {
+                c = rd8(p + i);
+                if c < 48 || c > 57 {
+                    break;
+                }
+                v = v * 10 + (c - 48);
+                i = i + 1;
+            }
+            // past the space
+            if i < n {
+                i = i + 1;
+            }
+        }
+        ht_kset(h, name, v);
+        if (v >> 12) < HT_MAX_TN {
+            unsafe {
+                wr64(h.kname + (v >> 12) * 8, name);
+            }
+        }
+    }
+    // The SVG names, place by place; the true tag names are what the lower ones are
+    ht_init_pairs(h, d, SVG_TAG_LOW as i64, SVG_TAG_LOW_LEN, SVG_TAG_TRUE as i64, SVG_TAG_TRUE_LEN, h.svglo, h.svghi, true);
+    ht_init_pairs(h, d, SVG_ATTR_LOW as i64, SVG_ATTR_LOW_LEN, SVG_ATTR_TRUE as i64, SVG_ATTR_TRUE_LEN, h.alo, h.ahi, false);
+}
+
+fn ht_init_pairs(h: &mut Ht, d: &mut Dom, low: i64, lown: i64, hi: i64, hin: i64, los: i64, his: i64, info: bool) {
+    var k: i64 = 0;
+    while k < 64 {
+        val a: i64 = ht_word_at(low, lown, k);
+        val b: i64 = ht_word_at(hi, hin, k);
+        if a >= lown || b >= hin {
+            break;
+        }
+        val alen: i64 = ht_word_len(low, lown, a);
+        val blen: i64 = ht_word_len(hi, hin, b);
+        val na: i64 = d_name_word(d, low + a, alen);
+        val nb: i64 = d_name_word(d, hi + b, blen);
+        unsafe {
+            wr64(los + k * 8, na);
+            wr64(his + k * 8, nb);
+        }
+        if info {
+            val v: i64 = ht_info(h, na);
+            ht_kset(h, nb, v);
+        }
+        k = k + 1;
+    }
+}
+
+// The name of an SVG tag as the SVG namespace writes it (the same when it has no other form)
+pub fn ht_svg_tag(h: &mut Ht, name: i64) -> i64 {
+    var k: i64 = 0;
+    while k < 64 {
+        var a: i64 = 0;
+        var b: i64 = 0;
+        unsafe {
+            a = rd64(h.svglo + k * 8);
+            b = rd64(h.svghi + k * 8);
+        }
+        if a == 0 {
+            break;
+        }
+        if a == name {
+            return b;
+        }
+        k = k + 1;
+    }
+    return name;
+}
+
+// The name of an SVG attribute as the SVG namespace writes it
+pub fn ht_svg_attr(h: &mut Ht, name: i64) -> i64 {
+    var k: i64 = 0;
+    while k < 96 {
+        var a: i64 = 0;
+        var b: i64 = 0;
+        unsafe {
+            a = rd64(h.alo + k * 8);
+            b = rd64(h.ahi + k * 8);
+        }
+        if a == 0 {
+            break;
+        }
+        if a == name {
+            return b;
+        }
+        k = k + 1;
+    }
+    return name;
+}
+
+// ---- text ----
+
+// Is the run of the store (n code units from off) all white space of HTML?
+pub fn ht_all_ws(d: &mut Dom, off: i64, n: i64) -> bool {
+    var i: i64 = 0;
+    while i < n {
+        val u: i64 = d_text_at(d, off + i);
+        if u != 9 && u != 10 && u != 12 && u != 32 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Is the run the word `w` (wn bytes of ASCII), whatever the case when `fold`?
+pub fn ht_value_is(d: &mut Dom, off: i64, n: i64, w: i64, wn: i64, fold: bool) -> bool {
+    if n != wn {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < n {
+        var u: i64 = d_text_at(d, off + i);
+        var k: i64 = 0;
+        unsafe {
+            k = rd8(w + i);
+        }
+        if fold {
+            if u >= 65 && u <= 90 {
+                u = u + 32;
+            }
+            if k >= 65 && k <= 90 {
+                k = k + 32;
+            }
+        }
+        if u != k {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Does the run begin with the word `w` (wn bytes), whatever the case when `fold`?
+pub fn ht_value_begins(d: &mut Dom, off: i64, n: i64, w: i64, wn: i64, fold: bool) -> bool {
+    if n < wn {
+        return false;
+    }
+    return ht_value_is(d, off, wn, w, wn, fold);
+}
+
+// Do two runs say the same?
+pub fn ht_value_eq(d: &mut Dom, o1: i64, n1: i64, o2: i64, n2: i64) -> bool {
+    if n1 != n2 {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < n1 {
+        val a: i64 = d_text_at(d, o1 + i);
+        val b: i64 = d_text_at(d, o2 + i);
+        if a != b {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Do two names say the same, whatever the case of ASCII?
+pub fn ht_name_ieq(d: &mut Dom, a: i64, b: i64) -> bool {
+    val ao: i64 = dn_name_off(d, a);
+    val an: i64 = dn_name_len(d, a);
+    val bo: i64 = dn_name_off(d, b);
+    val bn: i64 = dn_name_len(d, b);
+    if an != bn {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < an {
+        var u: i64 = d_text_at(d, ao + i);
+        var v: i64 = d_text_at(d, bo + i);
+        if u >= 65 && u <= 90 {
+            u = u + 32;
+        }
+        if v >= 65 && v <= 90 {
+            v = v + 32;
+        }
+        if u != v {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---- the stack of open elements ----
+
+pub fn ht_at(h: &mut Ht, i: i64) -> i64 {
+    if i < 0 || i >= h.sn {
+        return 0;
+    }
+    unsafe {
+        return rd64(h.stack + i * 8);
+    }
+}
+
+pub fn ht_set_at(h: &mut Ht, i: i64, el: i64) {
+    if i >= 0 && i < h.sn {
+        unsafe {
+            wr64(h.stack + i * 8, el);
+        }
+    }
+}
+
+pub fn ht_cur(h: &mut Ht) -> i64 {
+    return ht_at(h, h.sn - 1);
+}
+
+pub fn ht_push(h: &mut Ht, el: i64) {
+    if el == 0 {
+        return;
+    }
+    if h.sn >= h.scap {
+        val old: i64 = h.stack;
+        val p: i64 = ht_grow(h, h.stack, h.scap);
+        if p == old && h.oom != 0 {
+            return;
+        }
+        h.stack = p;
+        h.scap = h.scap * 2;
+    }
+    unsafe {
+        wr64(h.stack + h.sn * 8, el);
+    }
+    h.sn = h.sn + 1;
+}
+
+pub fn ht_pop(h: &mut Ht) {
+    if h.sn > 0 {
+        h.sn = h.sn - 1;
+    }
+}
+
+// Where the element is in the stack (-1: not there), from the top
+pub fn ht_index(h: &mut Ht, el: i64) -> i64 {
+    var i: i64 = h.sn - 1;
+    while i >= 0 {
+        if ht_at(h, i) == el {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+pub fn ht_has(h: &mut Ht, el: i64) -> bool {
+    return ht_index(h, el) >= 0;
+}
+
+// The element taken out of the stack where it stands
+pub fn ht_remove_at(h: &mut Ht, i: i64) {
+    if i < 0 || i >= h.sn {
+        return;
+    }
+    var j: i64 = i;
+    while j < h.sn - 1 {
+        ht_set_at(h, j, ht_at(h, j + 1));
+        j = j + 1;
+    }
+    h.sn = h.sn - 1;
+}
+
+// The element put into the stack at `i`
+pub fn ht_insert_at(h: &mut Ht, i: i64, el: i64) {
+    ht_push(h, el);
+    if i < 0 || i >= h.sn {
+        return;
+    }
+    var j: i64 = h.sn - 1;
+    while j > i {
+        ht_set_at(h, j, ht_at(h, j - 1));
+        j = j - 1;
+    }
+    ht_set_at(h, i, el);
+}
+
+// The last (nearest the top) element of the stack a rule names
+pub fn ht_last_is(h: &mut Ht, d: &mut Dom, tn: i64) -> i64 {
+    var i: i64 = h.sn - 1;
+    while i >= 0 {
+        val node: i64 = ht_at(h, i);
+        if ht_is(h, d, node, tn) {
+            return node;
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
+// The last element of the stack a rule names, only below the last template
+pub fn ht_last_table(h: &mut Ht, d: &mut Dom) -> i64 {
+    var i: i64 = h.sn - 1;
+    while i >= 0 {
+        val node: i64 = ht_at(h, i);
+        if ht_is(h, d, node, TN_TABLE) {
+            return node;
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
+// Is the current node in no namespace of HTML? (Foreign content.)
+pub fn ht_foreign(h: &mut Ht, d: &mut Dom) -> i64 {
+    val cur: i64 = ht_cur(h);
+    if cur == 0 {
+        return 0;
+    }
+    val k: i64 = dn_kind(d, cur);
+    if k != DK_ELEMENT {
+        return 0;
+    }
+    val ns: i64 = d_flags(d, cur) & DNF_NS_MASK;
+    if ns == DNF_HTML {
+        return 0;
+    }
+    return 1;
+}
+
+// Is the element a MathML text integration point?
+pub fn ht_math_text(h: &mut Ht, d: &mut Dom, el: i64) -> bool {
+    if el == 0 {
+        return false;
+    }
+    if (d_flags(d, el) & DNF_NS_MASK) != DNF_MATHML {
+        return false;
+    }
+    val tn: i64 = ht_el_tn(h, d, el);
+    return tn == TN_MI || tn == TN_MO || tn == TN_MN || tn == TN_MS || tn == TN_MTEXT;
+}
+
+// Is the element an HTML integration point?
+pub fn ht_html_point(h: &mut Ht, d: &mut Dom, el: i64) -> bool {
+    if el == 0 {
+        return false;
+    }
+    val ns: i64 = d_flags(d, el) & DNF_NS_MASK;
+    val tn: i64 = ht_el_tn(h, d, el);
+    if ns == DNF_SVG {
+        return tn == TN_FOREIGNOBJECT || tn == TN_DESC || tn == TN_TITLE;
+    }
+    if ns != DNF_MATHML || tn != TN_ANNOTATION_XML {
+        return false;
+    }
+    val a: i64 = ht_attr_word(d, el, "encoding" as i64, 8);
+    if a == 0 {
+        return false;
+    }
+    val off: i64 = an_off(d, a);
+    val n: i64 = an_len(d, a);
+    val text_html: bool = ht_value_is(d, off, n, "text/html" as i64, 9, true);
+    if text_html {
+        return true;
+    }
+    return ht_value_is(d, off, n, "application/xhtml+xml" as i64, 21, true);
+}
+
+// The attribute of an element whose name is the word `w`
+pub fn ht_attr_word(d: &mut Dom, el: i64, w: i64, wn: i64) -> i64 {
+    var a: i64 = dn_get(d, el, DN_B);
+    while a != 0 {
+        val name: i64 = an_name(d, a);
+        if d_name_is(d, name, w, wn) {
+            return a;
+        }
+        a = an_next(d, a);
+    }
+    return 0;
+}
+
+// ---- the template insertion modes ----
+
+pub fn ht_tmode_push(h: &mut Ht, m: i64) {
+    if h.tmn >= h.tmcap {
+        val old: i64 = h.tmodes;
+        val p: i64 = ht_grow(h, h.tmodes, h.tmcap);
+        if p == old && h.oom != 0 {
+            return;
+        }
+        h.tmodes = p;
+        h.tmcap = h.tmcap * 2;
+    }
+    unsafe {
+        wr64(h.tmodes + h.tmn * 8, m);
+    }
+    h.tmn = h.tmn + 1;
+}
+
+pub fn ht_tmode_pop(h: &mut Ht) {
+    if h.tmn > 0 {
+        h.tmn = h.tmn - 1;
+    }
+}
+
+// The template's content: the fragment that is its child (made when there is none)
+pub fn ht_content(h: &mut Ht, d: &mut Dom, t: i64) -> i64 {
+    var c: i64 = dn_get(d, t, DN_SRC);
+    if c == 0 {
+        c = d_new_fragment(d);
+        if c == 0 {
+            return 0;
+        }
+        dn_set(d, t, DN_SRC, c);
+        d_append(d, t, c);
+    }
+    return c;
+}
+
+// Is the element a table, a tbody, a tfoot, a thead or a tr?
+pub fn ht_table_ish(h: &mut Ht, d: &mut Dom, el: i64) -> bool {
+    if el == 0 {
+        return false;
+    }
+    val tn: i64 = ht_el_tn(h, d, el);
+    val ok: bool = tn == TN_TABLE || tn == TN_TBODY || tn == TN_TFOOT || tn == TN_THEAD || tn == TN_TR;
+    if !ok {
+        return false;
+    }
+    return (d_flags(d, el) & DNF_NS_MASK) == DNF_HTML;
+}
+
+// Where a node goes: `h.sp` its parent and `h.sb` the child it goes before (0:
+// at the end). `over` is a parent the rule names (0: the current node).
+pub fn ht_site(h: &mut Ht, d: &mut Dom, over: i64) {
+    var target: i64 = over;
+    if target == 0 {
+        target = ht_cur(h);
+    }
+    var p: i64 = target;
+    var b: i64 = 0;
+    val foster: bool = h.foster != 0;
+    val tableish: bool = ht_table_ish(h, d, target);
+    if foster && tableish {
+        val last_template: i64 = ht_last_is(h, d, TN_TEMPLATE);
+        val last_table: i64 = ht_last_is(h, d, TN_TABLE);
+        if last_template != 0 && (last_table == 0 || ht_index(h, last_template) > ht_index(h, last_table)) {
+            p = ht_content(h, d, last_template);
+            b = 0;
+        } else if last_table == 0 {
+            p = ht_at(h, 0);
+            b = 0;
+        } else {
+            val par: i64 = dn_parent(d, last_table);
+            if par != 0 {
+                p = par;
+                b = last_table;
+            } else {
+                val ti: i64 = ht_index(h, last_table);
+                p = ht_at(h, ti - 1);
+                b = 0;
+            }
+        }
+    }
+    if p != 0 && ht_is(h, d, p, TN_TEMPLATE) {
+        p = ht_content(h, d, p);
+    }
+    h.sp = p;
+    h.sb = b;
+}
+
+// The node put where a node goes
+pub fn ht_place(h: &mut Ht, d: &mut Dom, node: i64) {
+    ht_site(h, d, 0);
+    val p: i64 = h.sp;
+    val b: i64 = h.sb;
+    h.last_text = 0;
+    if p == 0 || node == 0 {
+        return;
+    }
+    if b == 0 {
+        d_append(d, p, node);
+    } else {
+        d_insert_before(d, p, node, b);
+    }
+}
+
+// A new element with the attributes `attrs` (Tk_ATTR_SIZE bytes each, `nattr`
+// of them; 0 and 0 for none): its attribute records are its own
+pub fn ht_make(h: &mut Ht, d: &mut Dom, name: i64, ns: i64, attrs: i64, nattr: i64) -> i64 {
+    val el: i64 = d_new_element(d, name, ns);
+    if el == 0 {
+        return 0;
+    }
+    var i: i64 = 0;
+    while i < nattr {
+        var an: i64 = 0;
+        var ao: i64 = 0;
+        var al: i64 = 0;
+        unsafe {
+            an = rd64(attrs + i * Tk_ATTR_SIZE + Tk_ATTR_NAME);
+            ao = rd64(attrs + i * Tk_ATTR_SIZE + Tk_ATTR_OFF);
+            al = rd64(attrs + i * Tk_ATTR_SIZE + Tk_ATTR_LEN);
+        }
+        // an attribute of a name the element has already is dropped
+        val have: i64 = d_attr(d, el, an);
+        if have == 0 {
+            val a: i64 = d_attr_new(d, an, ao, al);
+            if a != 0 {
+                d_attr_add(d, el, a);
+            }
+        }
+        i = i + 1;
+    }
+    return el;
+}
+
+// An HTML element for the token being handled: made, put where a node goes, and pushed
+pub fn ht_insert(h: &mut Ht, d: &mut Dom, name: i64) -> i64 {
+    val attrs: i64 = h.tk.attrs;
+    val nattr: i64 = h.tk.nattr;
+    val el: i64 = ht_make(h, d, name, DNF_HTML, attrs, nattr);
+    if el == 0 {
+        return 0;
+    }
+    ht_place(h, d, el);
+    ht_push(h, el);
+    return el;
+}
+
+// As ht_insert, but the element is not pushed (the void elements)
+pub fn ht_insert_void(h: &mut Ht, d: &mut Dom, name: i64) -> i64 {
+    val attrs: i64 = h.tk.attrs;
+    val nattr: i64 = h.tk.nattr;
+    val el: i64 = ht_make(h, d, name, DNF_HTML, attrs, nattr);
+    if el == 0 {
+        return 0;
+    }
+    ht_place(h, d, el);
+    return el;
+}
+
+// An HTML element with no attributes (the body a rule makes, an implied p)
+pub fn ht_insert_plain(h: &mut Ht, d: &mut Dom, name: i64) -> i64 {
+    val el: i64 = ht_make(h, d, name, DNF_HTML, 0, 0);
+    if el == 0 {
+        return 0;
+    }
+    ht_place(h, d, el);
+    ht_push(h, el);
+    return el;
+}
+
+// Characters (n code units from off) where a node goes. They join the text
+// node put last when that one is just before the place and its units run on.
+pub fn ht_chars(h: &mut Ht, d: &mut Dom, off: i64, n: i64) {
+    if n <= 0 {
+        return;
+    }
+    ht_site(h, d, 0);
+    val p: i64 = h.sp;
+    val b: i64 = h.sb;
+    if p == 0 {
+        return;
+    }
+    var prev: i64 = 0;
+    if b != 0 {
+        prev = dn_prev(d, b);
+    } else {
+        prev = dn_last(d, p);
+    }
+    if prev != 0 && prev == h.last_text {
+        val k: i64 = dn_kind(d, prev);
+        val po: i64 = dn_get(d, prev, DN_OFF);
+        val pl: i64 = dn_get(d, prev, DN_LEN);
+        if k == DK_TEXT && po + pl == off {
+            dn_set(d, prev, DN_LEN, pl + n);
+            return;
+        }
+    }
+    val t: i64 = d_new_text(d, off, n);
+    if t == 0 {
+        return;
+    }
+    if b == 0 {
+        d_append(d, p, t);
+    } else {
+        d_insert_before(d, p, t, b);
+    }
+    h.last_text = t;
+}
+
+// The attribute of the token being handled whose name is the word `w`: its
+// number in the token (less than 0: none)
+pub fn ht_token_attr_word(h: &mut Ht, d: &mut Dom, w: i64, wn: i64) -> i64 {
+    var i: i64 = 0;
+    while i < h.tk.nattr {
+        val an: i64 = tk_attr(&h.tk, i, Tk_ATTR_NAME);
+        if d_name_is(d, an, w, wn) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// Does the token being handled have an attribute whose value is `v` (whatever its case)?
+pub fn ht_token_attr_value(h: &mut Ht, d: &mut Dom, w: i64, wn: i64, v: i64, vn: i64) -> bool {
+    val i: i64 = ht_token_attr_word(h, d, w, wn);
+    if i < 0 {
+        return false;
+    }
+    val off: i64 = tk_attr(&h.tk, i, Tk_ATTR_OFF);
+    val n: i64 = tk_attr(&h.tk, i, Tk_ATTR_LEN);
+    return ht_value_is(d, off, n, v, vn, true);
+}
+
+// ---- the list of active formatting elements ----
+
+// The word `w` of an entry of the list (AF_EL, AF_NAME, AF_ATTRS, AF_COUNT)
+pub fn ht_afe_get(h: &mut Ht, i: i64, w: i64) -> i64 {
+    unsafe {
+        return rd64(h.afe + i * AF_SIZE + w);
+    }
+}
+
+fn ht_afe_set(h: &mut Ht, i: i64, w: i64, v: i64) {
+    unsafe {
+        wr64(h.afe + i * AF_SIZE + w, v);
+    }
+}
+
+// The entry `i` of the list put at the end: the list grows
+fn ht_afe_append(h: &mut Ht, el: i64, name: i64, si: i64, count: i64) {
+    if h.an >= h.acap {
+        var p: i64 = 0;
+        unsafe {
+            p = mem_grow(h.afe, h.acap * AF_SIZE, h.acap * 2 * AF_SIZE);
+        }
+        if p == 0 {
+            h.oom = 1;
+            return;
+        }
+        h.afe = p;
+        h.acap = h.acap * 2;
+    }
+    ht_afe_set(h, h.an, AF_EL, el);
+    ht_afe_set(h, h.an, AF_NAME, name);
+    ht_afe_set(h, h.an, AF_ATTRS, si);
+    ht_afe_set(h, h.an, AF_COUNT, count);
+    h.an = h.an + 1;
+}
+
+// The entry taken out of the list
+pub fn ht_afe_remove_at(h: &mut Ht, i: i64) {
+    if i < 0 || i >= h.an {
+        return;
+    }
+    var j: i64 = i;
+    while j < h.an - 1 {
+        ht_afe_set(h, j, AF_EL, ht_afe_get(h, j + 1, AF_EL));
+        ht_afe_set(h, j, AF_NAME, ht_afe_get(h, j + 1, AF_NAME));
+        ht_afe_set(h, j, AF_ATTRS, ht_afe_get(h, j + 1, AF_ATTRS));
+        ht_afe_set(h, j, AF_COUNT, ht_afe_get(h, j + 1, AF_COUNT));
+        j = j + 1;
+    }
+    h.an = h.an - 1;
+}
+
+// The entry put into the list at `i`
+pub fn ht_afe_insert_at(h: &mut Ht, i: i64, el: i64, name: i64, si: i64, count: i64) {
+    val an0: i64 = h.an;
+    ht_afe_append(h, el, name, si, count);
+    if h.an == an0 {
+        return;
+    }
+    if i >= h.an {
+        return;
+    }
+    var j: i64 = h.an - 1;
+    while j > i {
+        ht_afe_set(h, j, AF_EL, ht_afe_get(h, j - 1, AF_EL));
+        ht_afe_set(h, j, AF_NAME, ht_afe_get(h, j - 1, AF_NAME));
+        ht_afe_set(h, j, AF_ATTRS, ht_afe_get(h, j - 1, AF_ATTRS));
+        ht_afe_set(h, j, AF_COUNT, ht_afe_get(h, j - 1, AF_COUNT));
+        j = j - 1;
+    }
+    ht_afe_set(h, i, AF_EL, el);
+    ht_afe_set(h, i, AF_NAME, name);
+    ht_afe_set(h, i, AF_ATTRS, si);
+    ht_afe_set(h, i, AF_COUNT, count);
+}
+
+// A marker
+pub fn ht_afe_mark(h: &mut Ht) {
+    ht_afe_append(h, 0, 0, 0, 0);
+}
+
+// Is there an element of that name after the last marker?
+pub fn ht_afe_has(h: &mut Ht, name: i64) -> bool {
+    var i: i64 = h.an - 1;
+    while i >= 0 {
+        val el: i64 = ht_afe_get(h, i, AF_EL);
+        if el == 0 {
+            return false;
+        }
+        if ht_afe_get(h, i, AF_NAME) == name {
+            return true;
+        }
+        i = i - 1;
+    }
+    return false;
+}
+
+// The element taken out of the list (the last entry that holds it)
+pub fn ht_afe_remove_el(h: &mut Ht, el: i64) {
+    var i: i64 = h.an - 1;
+    while i >= 0 {
+        if ht_afe_get(h, i, AF_EL) == el {
+            ht_afe_remove_at(h, i);
+            return;
+        }
+        i = i - 1;
+    }
+}
+
+// The list down to its last marker (the marker with it)
+pub fn ht_afe_clear(h: &mut Ht) {
+    while h.an > 0 {
+        if ht_afe_get(h, h.an - 1, AF_EL) == 0 {
+            h.an = h.an - 1;
+            return;
+        }
+        h.an = h.an - 1;
+    }
+}
+
+// Where the element is in the list (-1: not there)
+pub fn ht_afe_index(h: &mut Ht, el: i64) -> i64 {
+    var i: i64 = h.an - 1;
+    while i >= 0 {
+        if ht_afe_get(h, i, AF_EL) == el {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+// The attributes of the token kept for the list: where they begin (-1: no room)
+fn ht_save_attrs(h: &mut Ht, attrs: i64, nattr: i64) -> i64 {
+    if h.san + nattr > h.sacap {
+        val want: i64 = (h.san + nattr) * 2;
+        var p: i64 = 0;
+        unsafe {
+            p = mem_grow(h.sattr, h.sacap * Tk_ATTR_SIZE, want * Tk_ATTR_SIZE);
+        }
+        if p == 0 {
+            h.oom = 1;
+            return -1;
+        }
+        h.sattr = p;
+        h.sacap = want;
+    }
+    val start: i64 = h.san;
+    var i: i64 = 0;
+    while i < nattr {
+        var an: i64 = 0;
+        var ao: i64 = 0;
+        var al: i64 = 0;
+        unsafe {
+            an = rd64(attrs + i * Tk_ATTR_SIZE + Tk_ATTR_NAME);
+            ao = rd64(attrs + i * Tk_ATTR_SIZE + Tk_ATTR_OFF);
+            al = rd64(attrs + i * Tk_ATTR_SIZE + Tk_ATTR_LEN);
+            wr64(h.sattr + (start + i) * Tk_ATTR_SIZE + Tk_ATTR_NAME, an);
+            wr64(h.sattr + (start + i) * Tk_ATTR_SIZE + Tk_ATTR_OFF, ao);
+            wr64(h.sattr + (start + i) * Tk_ATTR_SIZE + Tk_ATTR_LEN, al);
+        }
+        i = i + 1;
+    }
+    h.san = h.san + nattr;
+    return start;
+}
+
+// A formatting element put into the list with the attributes of the token.
+// Noah's Ark: when three of the same name and the same attributes are there
+// after the last marker, the first of them goes.
+pub fn ht_afe_push(h: &mut Ht, d: &mut Dom, el: i64, name: i64) {
+    val attrs: i64 = h.tk.attrs;
+    val nattr: i64 = h.tk.nattr;
+    val si: i64 = ht_save_attrs(h, attrs, nattr);
+    var count: i64 = nattr;
+    if si < 0 {
+        count = 0;
+    }
+    // how many say the same, and which was the first
+    var same: i64 = 0;
+    var first: i64 = -1;
+    var i: i64 = h.an - 1;
+    while i >= 0 {
+        if ht_afe_get(h, i, AF_EL) == 0 {
+            break;
+        }
+        val eq: bool = ht_afe_same2(h, d, i, name, si, count);
+        if eq {
+            same = same + 1;
+            first = i;
+        }
+        i = i - 1;
+    }
+    if same >= 3 {
+        ht_afe_remove_at(h, first);
+    }
+    ht_afe_append(h, el, name, si, count);
+}
+
+// Does the entry say what a formatting element of `name` with those attributes would?
+fn ht_afe_same2(h: &mut Ht, d: &mut Dom, i: i64, name: i64, si: i64, count: i64) -> bool {
+    if ht_afe_get(h, i, AF_NAME) != name {
+        return false;
+    }
+    val ci: i64 = ht_afe_get(h, i, AF_COUNT);
+    if ci != count {
+        return false;
+    }
+    if count == 0 {
+        return true;
+    }
+    val sj: i64 = ht_afe_get(h, i, AF_ATTRS);
+    if si < 0 || sj < 0 {
+        return false;
+    }
+    var a: i64 = 0;
+    while a < count {
+        var ni: i64 = 0;
+        var nj: i64 = 0;
+        unsafe {
+            ni = rd64(h.sattr + (si + a) * Tk_ATTR_SIZE + Tk_ATTR_NAME);
+            nj = rd64(h.sattr + (sj + a) * Tk_ATTR_SIZE + Tk_ATTR_NAME);
+        }
+        if ni != nj {
+            return false;
+        }
+        a = a + 1;
+    }
+    var b: i64 = 0;
+    while b < count {
+        var oi: i64 = 0;
+        var li: i64 = 0;
+        var oj: i64 = 0;
+        var lj: i64 = 0;
+        unsafe {
+            oi = rd64(h.sattr + (si + b) * Tk_ATTR_SIZE + Tk_ATTR_OFF);
+            li = rd64(h.sattr + (si + b) * Tk_ATTR_SIZE + Tk_ATTR_LEN);
+            oj = rd64(h.sattr + (sj + b) * Tk_ATTR_SIZE + Tk_ATTR_OFF);
+            lj = rd64(h.sattr + (sj + b) * Tk_ATTR_SIZE + Tk_ATTR_LEN);
+        }
+        val same: bool = ht_value_eq(d, oi, li, oj, lj);
+        if !same {
+            return false;
+        }
+        b = b + 1;
+    }
+    return true;
+}
+
+// An element made for an entry of the list (its name and its kept attributes)
+pub fn ht_make_afe(h: &mut Ht, d: &mut Dom, i: i64) -> i64 {
+    val name: i64 = ht_afe_get(h, i, AF_NAME);
+    val si: i64 = ht_afe_get(h, i, AF_ATTRS);
+    val count: i64 = ht_afe_get(h, i, AF_COUNT);
+    if si < 0 || count == 0 {
+        return ht_make(h, d, name, DNF_HTML, 0, 0);
+    }
+    return ht_make(h, d, name, DNF_HTML, h.sattr + si * Tk_ATTR_SIZE, count);
+}
+
+// Reconstruct the active formatting elements: every entry after the last
+// one still in the stack (or the last marker) is made again, in order, each
+// inside the one before it.
+pub fn ht_reconstruct(h: &mut Ht, d: &mut Dom) {
+    if h.an == 0 {
+        return;
+    }
+    // the last entry that is a marker or is in the stack: the ones after it are to be made
+    var from: i64 = 0;
+    var i: i64 = h.an - 1;
+    while i >= 0 {
+        val el: i64 = ht_afe_get(h, i, AF_EL);
+        if el == 0 {
+            from = i + 1;
+            break;
+        }
+        if ht_has(h, el) {
+            from = i + 1;
+            break;
+        }
+        i = i - 1;
+    }
+    var j: i64 = from;
+    while j < h.an {
+        val el: i64 = ht_afe_get(h, j, AF_EL);
+        if el != 0 {
+            val fresh: i64 = ht_make_afe(h, d, j);
+            if fresh == 0 {
+                return;
+            }
+            ht_place(h, d, fresh);
+            ht_push(h, fresh);
+            ht_afe_set(h, j, AF_EL, fresh);
+        }
+        j = j + 1;
+    }
+}
+
+// ---- scopes and end tags ----
+
+// Does the element end the search of the scope `sc`?
+pub fn ht_scope_stop(h: &mut Ht, d: &mut Dom, el: i64, sc: i64) -> bool {
+    val name: i64 = d_tag(d, el);
+    val tn: i64 = ht_tn_of(h, name);
+    val ns: i64 = d_flags(d, el) & DNF_NS_MASK;
+    if ns == DNF_HTML {
+        val props: i64 = ht_props(h, name);
+        if (props & KP_SCOPE) != 0 {
+            return true;
+        }
+        if sc == SC_LIST {
+            return (props & KP_LIST) != 0;
+        }
+        if sc == SC_BUTTON {
+            return (props & KP_BUTTON) != 0;
+        }
+        if sc == SC_TABLE {
+            return (props & KP_TABLE_SCOPE) != 0;
+        }
+        if sc == SC_SELECT {
+            return !(tn == TN_OPTGROUP || tn == TN_OPTION);
+        }
+        return false;
+    }
+    if ns == DNF_MATHML {
+        return tn == TN_MI || tn == TN_MO || tn == TN_MN || tn == TN_MS || tn == TN_MTEXT
+            || tn == TN_ANNOTATION_XML;
+    }
+    return tn == TN_FOREIGNOBJECT || tn == TN_DESC || tn == TN_TITLE;
+}
+
+// Has the stack the element in the scope `sc`?
+pub fn ht_in_scope(h: &mut Ht, d: &mut Dom, el: i64, sc: i64) -> bool {
+    var i: i64 = h.sn - 1;
+    while i >= 0 {
+        val node: i64 = ht_at(h, i);
+        if node == el {
+            return true;
+        }
+        if ht_scope_stop(h, d, node, sc) {
+            return false;
+        }
+        i = i - 1;
+    }
+    return false;
+}
+
+// Has the stack an HTML element of that name in the scope `sc`?
+pub fn ht_named_in_scope(h: &mut Ht, d: &mut Dom, tn: i64, sc: i64) -> bool {
+    var i: i64 = h.sn - 1;
+    while i >= 0 {
+        val node: i64 = ht_at(h, i);
+        if ht_is(h, d, node, tn) {
+            return true;
+        }
+        if ht_scope_stop(h, d, node, sc) {
+            return false;
+        }
+        i = i - 1;
+    }
+    return false;
+}
+
+// Has the stack one of the headings in the scope?
+pub fn ht_heading_in_scope(h: &mut Ht, d: &mut Dom) -> bool {
+    var i: i64 = h.sn - 1;
+    while i >= 0 {
+        val node: i64 = ht_at(h, i);
+        val name: i64 = d_tag(d, node);
+        val tn: i64 = ht_tn_of(h, name);
+        if tn >= TN_H1 && tn <= TN_H6 && (d_flags(d, node) & DNF_NS_MASK) == DNF_HTML {
+            return true;
+        }
+        if ht_scope_stop(h, d, node, SC_BUTTON) {
+            return false;
+        }
+        i = i - 1;
+    }
+    return false;
+}
+
+// Does a name end an element? (the end tags a rule generates: KP_IMPLIED, KP_THOROUGH)
+pub fn ht_implied_name(h: &mut Ht, id: i64, thorough: bool) -> bool {
+    val props: i64 = ht_props(h, id);
+    if (props & KP_IMPLIED) != 0 {
+        return true;
+    }
+    if thorough {
+        return (props & KP_THOROUGH) != 0;
+    }
+    return false;
+}
+
+// Generate implied end tags: the elements popped while the current one's name
+// is one a rule generates an end tag for (not `except`).
+pub fn ht_implied(h: &mut Ht, d: &mut Dom, except: i64, thorough: bool) {
+    loop {
+        val cur: i64 = ht_cur(h);
+        if cur == 0 {
+            return;
+        }
+        val name: i64 = d_tag(d, cur);
+        val tn: i64 = ht_tn_of(h, name);
+        if tn == except {
+            return;
+        }
+        if !ht_implied_name(h, name, thorough) {
+            return;
+        }
+        ht_pop(h);
+    }
+}
+
+// Close a paragraph: the implied end tags but p's, then the stack down to and
+// including the p (when there is one in the button scope)
+pub fn ht_close_p(h: &mut Ht, d: &mut Dom) {
+    ht_implied(h, d, TN_P, false);
+    val p: i64 = ht_last_is(h, d, TN_P);
+    if p == 0 {
+        return;
+    }
+    val in: bool = ht_in_scope(h, d, p, SC_BUTTON);
+    if !in {
+        return;
+    }
+    ht_pop_until(h, p);
+}
+
+// Pop the stack until the element has been popped
+pub fn ht_pop_until(h: &mut Ht, el: i64) {
+    loop {
+        val cur: i64 = ht_cur(h);
+        if cur == 0 {
+            return;
+        }
+        ht_pop(h);
+        if cur == el {
+            return;
+        }
+    }
+}
+
+// Clear the stack back to a table context: popped until the current node is
+// a table, a template, or the html element
+pub fn ht_clear_to_table(h: &mut Ht, d: &mut Dom) {
+    loop {
+        val cur: i64 = ht_cur(h);
+        if cur == 0 || ht_at(h, 0) == cur {
+            return;
+        }
+        if ht_is(h, d, cur, TN_TABLE) || ht_is(h, d, cur, TN_TEMPLATE) {
+            return;
+        }
+        ht_pop(h);
+    }
+}
+
+// ... a table body context (a tbody, a tfoot or a thead)
+pub fn ht_clear_to_body(h: &mut Ht, d: &mut Dom) {
+    loop {
+        val cur: i64 = ht_cur(h);
+        if cur == 0 || ht_at(h, 0) == cur {
+            return;
+        }
+        if ht_is(h, d, cur, TN_TBODY) || ht_is(h, d, cur, TN_TFOOT) || ht_is(h, d, cur, TN_THEAD)
+                || ht_is(h, d, cur, TN_TEMPLATE) {
+            return;
+        }
+        ht_pop(h);
+    }
+}
+
+// ... a table row context (a tr)
+pub fn ht_clear_to_row(h: &mut Ht, d: &mut Dom) {
+    loop {
+        val cur: i64 = ht_cur(h);
+        if cur == 0 || ht_at(h, 0) == cur {
+            return;
+        }
+        if ht_is(h, d, cur, TN_TR) || ht_is(h, d, cur, TN_TEMPLATE) {
+            return;
+        }
+        ht_pop(h);
+    }
+}
+
+// ---- the adoption agency ----
+
+// The adoption agency for an end tag of the name `tn` (a formatting element):
+// a formatting element that wrongly holds block elements is closed, its
+// content is adopted by a copy of it, and what it held through other
+// formatting elements is moved out. (The token stays the same through the
+// outer loop.)
+pub fn ht_adopt(h: &mut Ht, d: &mut Dom, tn: i64) {
+    var outer: i64 = 0;
+    while outer < 8 {
+        outer = outer + 1;
+        // the last entry of that name after the last marker that is in the stack
+        var fi: i64 = -1;
+        var i: i64 = h.an - 1;
+        while i >= 0 {
+            val el: i64 = ht_afe_get(h, i, AF_EL);
+            if el == 0 {
+                break;
+            }
+            val en: i64 = ht_afe_get(h, i, AF_NAME);
+            val et: i64 = ht_tn_of(h, en);
+            if et == tn {
+                if ht_has(h, el) {
+                    fi = i;
+                    break;
+                }
+            }
+            i = i - 1;
+        }
+        if fi < 0 {
+            // no such element: the token is as any other end tag
+            ht_any_other_end(h, d);
+            return;
+        }
+        val fmt: i64 = ht_afe_get(h, fi, AF_EL);
+        val fsi: i64 = ht_index(h, fmt);
+        val in: bool = ht_in_scope(h, d, fmt, SC_BUTTON);
+        if !in || fsi <= 0 {
+            return;
+        }
+        // the furthest block: the first element in the special category after it in the stack
+        var furthest: i64 = 0;
+        var j: i64 = fsi + 1;
+        while j < h.sn {
+            val node: i64 = ht_at(h, j);
+            if ht_special(h, d, node) {
+                furthest = node;
+                break;
+            }
+            j = j + 1;
+        }
+        if furthest == 0 {
+            // it holds no block element: the stack is popped to it and it is forgotten
+            h.sn = fsi;
+            ht_afe_remove_at(h, fi);
+            return;
+        }
+        val common: i64 = ht_at(h, fsi - 1);
+        var bookmark: i64 = fi;
+        var node: i64 = furthest;
+        var last: i64 = furthest;
+        var inner: i64 = 0;
+        h.last_text = 0;
+        // the formatting elements between it and the furthest block are made
+        // again, each inside the one before, the furthest block the first
+        loop {
+            inner = inner + 1;
+            if inner > 3 {
+                ht_afe_remove_at(h, fi);
+                return;
+            }
+            val ni: i64 = ht_index(h, node);
+            if ni <= fsi {
+                break;
+            }
+            val element: i64 = ht_at(h, ni - 1);
+            if element == fmt {
+                break;
+            }
+            val ai: i64 = ht_afe_index(h, element);
+            if ai < 0 {
+                ht_remove_at(h, ni - 1);
+            } else {
+                val fresh: i64 = ht_make_afe(h, d, ai);
+                if fresh == 0 {
+                    return;
+                }
+                ht_afe_set(h, ai, AF_EL, fresh);
+                ht_set_at(h, ni - 1, fresh);
+                // in the tree: where the old one stands, after it
+                val par: i64 = dn_parent(d, element);
+                if par != 0 {
+                    val nxt: i64 = dn_next(d, element);
+                    if nxt != 0 {
+                        d_insert_before(d, par, fresh, nxt);
+                    } else {
+                        d_append(d, par, fresh);
+                    }
+                }
+                if last == furthest {
+                    bookmark = ai + 1;
+                }
+                d_append(d, fresh, last);
+                last = fresh;
+                node = fresh;
+            }
+        }
+        // what was last made goes into the element above the formatting one
+        if ht_table_ish(h, d, common) {
+            val foster: i64 = h.foster;
+            h.foster = 1;
+            ht_site(h, d, common);
+            h.foster = foster;
+            val cp: i64 = h.sp;
+            val cb: i64 = h.sb;
+            if cp != 0 {
+                if cb == 0 {
+                    d_append(d, cp, last);
+                } else {
+                    d_insert_before(d, cp, last, cb);
+                }
+            }
+        } else {
+            d_append(d, common, last);
+        }
+        // a copy of the formatting element takes the content of the furthest block
+        val nm: i64 = ht_afe_get(h, fi, AF_NAME);
+        val si: i64 = ht_afe_get(h, fi, AF_ATTRS);
+        val ct: i64 = ht_afe_get(h, fi, AF_COUNT);
+        val newfmt: i64 = ht_make_afe(h, d, fi);
+        if newfmt == 0 {
+            return;
+        }
+        ht_take_children(h, d, furthest, newfmt);
+        d_append(d, furthest, newfmt);
+        // the list: the formatting element out, the copy at the bookmark
+        ht_afe_remove_at(h, fi);
+        var pos: i64 = bookmark;
+        if pos > fi {
+            pos = pos - 1;
+        }
+        ht_afe_insert_at(h, pos, newfmt, nm, si, ct);
+        // the stack: the formatting element out, the copy right after the furthest block
+        ht_remove_at(h, fsi);
+        val findex: i64 = ht_index(h, furthest);
+        ht_insert_at(h, findex + 1, newfmt);
+    }
+}
+
+// The children of `from` moved into `to` (a template's content is not its children)
+pub fn ht_take_children(h: &mut Ht, d: &mut Dom, from: i64, to: i64) {
+    var c: i64 = dn_first(d, from);
+    loop {
+        if c == 0 {
+            return;
+        }
+        val next: i64 = dn_next(d, c);
+        val k: i64 = dn_kind(d, c);
+        val is_tpl: bool = ht_is(h, d, from, TN_TEMPLATE);
+        if !(k == DK_FRAGMENT && is_tpl) {
+            d_append(d, to, c);
+        }
+        c = next;
+    }
+}
+
+// The end tag of an element that is no formatting element and no element a
+// rule names: the stack is searched for an element of that name; an element
+// in the special category that is not it ends the search, and the token is
+// ignored.
+pub fn ht_any_other_end(h: &mut Ht, d: &mut Dom) {
+    val name: i64 = h.tk.name;
+    var node: i64 = ht_cur(h);
+    loop {
+        if node == 0 {
+            return;
+        }
+        val nn: i64 = d_tag(d, node);
+        if nn == name {
+            ht_implied(h, d, -1, false);
+            ht_pop_until(h, node);
+            return;
+        }
+        if ht_special(h, d, node) {
+            return;
+        }
+        val i: i64 = ht_index(h, node);
+        if i <= 0 {
+            return;
+        }
+        node = ht_at(h, i - 1);
+    }
+}

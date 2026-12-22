@@ -1,0 +1,680 @@
+// kernel/e1000e.fd — Intel's PCI Express Gigabit cards: 82571 to 82583,
+// and the I217, I218 and I219 of the chipsets (Linux's e1000e)
+//
+// The card on nearly every Intel laptop and desktop since 2013 is an I217,
+// I218 or I219: a MAC inside the chipset (the PCH) and a PHY beside it. The
+// 82574L is the same family as a card of its own, and the one QEMU has a
+// model of (`-device e1000e`, and the q35 machine's own card): the driver is
+// run on it. What differs on the chipset's MAC is marked "PCH" below, and
+// is written from Intel's datasheets and the facts Linux's driver keeps; it
+// is not run on one.
+//
+// The registers are 128 KB of memory (BAR 0). Two rings of 16-byte
+// descriptors, the "legacy" ones every card of the family takes:
+//   receive: [the buffer's address: 8][length: 2][checksum: 2][status: 1]
+//            [errors: 1][special: 2]; status bit 0 DD (written back),
+//            bit 1 EOP (the end of a frame)
+//   send:    [the buffer's address: 8][length: 2][CSO: 1][command: 1]
+//            [status: 1][CSS: 1][special: 2]; command bit 0 EOP, 1 IFCS
+//            (the card adds the checksum), 3 RS (report status: DD is
+//            written back); status bit 0 DD
+// The card owns the descriptors from its head (RDH, TDH) to its tail (RDT,
+// TDT): the driver moves the tail to hand them over, the card the head as it
+// is done with them.
+//
+// It speaks to the kernel through the driver interface only (kv.fd), as the
+// RTL8139's driver does: the device table binds it (kv_dev_find), its BAR is
+// mapped by kv_bar_map, its rings come from kv_dma_alloc.
+//
+// `e1000e` says what the card answered at each step: on a real machine, the
+// first thing to read.
+
+module e1000e;
+
+use kv;
+
+// ─── Registers ───────────────────────────────────────────────────────────
+const ee_CTRL: i64 = 0x0000;
+const ee_STATUS: i64 = 0x0008;
+const ee_EECD: i64 = 0x0010;
+const ee_EERD: i64 = 0x0014;
+const ee_CTRL_EXT: i64 = 0x0018;
+const ee_MDIC: i64 = 0x0020;
+const ee_ICR: i64 = 0x00C0;
+const ee_ITR: i64 = 0x00C4;
+const ee_IMS: i64 = 0x00D0;
+const ee_IMC: i64 = 0x00D8;
+const ee_RCTL: i64 = 0x0100;
+const ee_TCTL: i64 = 0x0400;
+const ee_TIPG: i64 = 0x0410;
+const ee_EXTCNF_CTRL: i64 = 0x0F00;    // PCH: the software's flag for the PHY
+const ee_RDBAL: i64 = 0x2800;
+const ee_RDBAH: i64 = 0x2804;
+const ee_RDLEN: i64 = 0x2808;
+const ee_RDH: i64 = 0x2810;
+const ee_RDT: i64 = 0x2818;
+const ee_RXDCTL: i64 = 0x2828;
+const ee_TDBAL: i64 = 0x3800;
+const ee_TDBAH: i64 = 0x3804;
+const ee_TDLEN: i64 = 0x3808;
+const ee_TDH: i64 = 0x3810;
+const ee_TDT: i64 = 0x3818;
+const ee_TXDCTL: i64 = 0x3828;
+const ee_CRCERRS: i64 = 0x4000;
+const ee_MPC: i64 = 0x4010;            // frames missed (no descriptor)
+const ee_GPRC: i64 = 0x4074;           // good frames received
+const ee_GPTC: i64 = 0x4080;           // good frames sent
+const ee_MTA: i64 = 0x5200;            // the multicast table, 128 words
+const ee_RAL0: i64 = 0x5400;
+const ee_RAH0: i64 = 0x5404;
+const ee_H2ME: i64 = 0x5B50;           // PCH: the host's word to the management engine
+const ee_FWSM: i64 = 0x5B54;           // PCH: the firmware's (the ME's) state
+
+// CTRL
+const ee_CTRL_SLU: i64 = 0x40;                 // set link up
+const ee_CTRL_ASDE: i64 = 0x20;                // speed found by itself
+const ee_CTRL_LANPHYPC_OVR: i64 = 0x10000;     // PCH: the PHY's power, by software
+const ee_CTRL_LANPHYPC_VAL: i64 = 0x20000;
+const ee_CTRL_RST: i64 = 0x4000000;            // the MAC's reset
+const ee_CTRL_PHY_RST: i64 = 0x80000000;
+// CTRL_EXT
+const ee_EXT_LPCD: i64 = 0x4;                  // PCH: the PHY's power cycle done
+const ee_EXT_DRV_LOAD: i64 = 0x10000000;       // a driver is here (the ME leaves the card alone)
+// STATUS
+const ee_STATUS_LU: i64 = 0x2;
+const ee_STATUS_FD: i64 = 0x1;
+const ee_STATUS_LAN_INIT_DONE: i64 = 0x200;    // PCH
+// RCTL
+const ee_RCTL_EN: i64 = 0x2;
+const ee_RCTL_BAM: i64 = 0x8000;               // broadcasts accepted
+const ee_RCTL_MPE: i64 = 0x10;                 // every multicast accepted
+const ee_RCTL_SECRC: i64 = 0x4000000;          // the checksum stripped from frames
+// TCTL
+const ee_TCTL_EN: i64 = 0x2;
+const ee_TCTL_PSP: i64 = 0x8;                  // short frames padded
+// Interrupt causes
+const ee_INT_TXDW: i64 = 0x1;
+const ee_INT_LSC: i64 = 0x4;
+const ee_INT_RXDMT0: i64 = 0x10;
+const ee_INT_RXO: i64 = 0x40;
+const ee_INT_RXT0: i64 = 0x80;
+// FWSM
+const ee_FWSM_FW_VALID: i64 = 0x8000;
+// H2ME
+const ee_H2ME_ULP_DIS: i64 = 0x800;            // PCH: the ME is told: no ultra-low power
+
+// Descriptors
+const ee_RX_DESCS: i64 = 32;
+const ee_TX_DESCS: i64 = 16;
+const ee_BUF: i64 = 2048;
+const ee_DMA_BYTES: i64 = 0x14000;             // rings (1 KB), 32 + 16 buffers of 2 KB, the address
+const ee_DD: i64 = 0x1;
+const ee_EOP: i64 = 0x2;
+
+const ee_VEC: i64 = 0x34;                      // the network card's vector (net.fd's handler)
+const ee_TX_MS: i64 = 1000;
+const ee_RESET_MS: i64 = 100;
+const ee_LINK_MS: i64 = 4000;
+
+var ee_ready: i64 = 0;
+var ee_why: i64 = 0;
+var ee_last: i64 = 0;
+var ee_bdf: i64 = -1;
+var ee_dev: i64 = 0;                   // the PCI device id
+var ee_pch: i64 = 0;                   // 1: a MAC of the chipset (I217, I218, I219, 82577-82579)
+var ee_phy: i64 = 1;                   // the PHY's address on its bus (2 on a PCH)
+var ee_mmio: i64 = 0;
+var ee_dma: i64 = 0;
+var ee_rx_ring: i64 = 0;
+var ee_tx_ring: i64 = 0;
+var ee_rx_bufs: i64 = 0;
+var ee_tx_bufs: i64 = 0;
+var ee_mac: i64 = 0;
+var ee_rx_cur: i64 = 0;
+var ee_tx_cur: i64 = 0;
+var ee_rx_holding: i64 = 0;
+var ee_rx_held: i64 = 0;
+var ee_rx_len: i64 = 0;
+var ee_rx_buf: i64 = 0;
+var ee_tx_ok: i64 = 0;
+var ee_tx_late: i64 = 0;
+var ee_rx_ok: i64 = 0;
+var ee_rx_bad: i64 = 0;
+var ee_irq_how: i64 = -1;
+var ee_mac_from: i64 = 0;              // 1 the receive address register, 2 the EEPROM, 3 made up
+var ee_ulp: i64 = 0;                   // PCH: 1 the ME was told, 2 the PHY's power cycled, 0 neither
+
+fn ee_r(reg: i64) -> i64 { return p_mem_read32(ee_mmio + reg) & 0xFFFFFFFF; }
+fn ee_w(reg: i64, v: i64) -> void { p_mem_write32(ee_mmio + reg, v & 0xFFFFFFFF); }
+fn ee_flush() -> void { ee_r(ee_STATUS); }
+
+fn ee_copy(dst: i64, src: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(dst + i, p_mem_read8(src + i));
+        i = i + 1;
+    }
+}
+
+// ─── Which card ──────────────────────────────────────────────────────────
+
+// Whether the device id is a MAC of the chipset: ICH8-10 and 82577-82579
+// (PCH), I217/I218 (LPT), I219 (SPT and later)
+fn ee_is_pch(d: i64) -> i64 {
+    if d == 0x1049 || d == 0x104A || d == 0x104B || d == 0x104C || d == 0x104D { return 1; }
+    if d == 0x10BD || d == 0x294C || d == 0x10C2 || d == 0x10C3 || d == 0x10CB || d == 0x10CC || d == 0x10CD || d == 0x10CE { return 1; }
+    if d == 0x10DE || d == 0x10DF || d == 0x10E5 || d == 0x10F5 || d == 0x10BF || d == 0x10C4 || d == 0x10C5 { return 1; }
+    if d == 0x10EA || d == 0x10EB || d == 0x10EF || d == 0x10F0 || d == 0x1502 || d == 0x1503 { return 1; }
+    return ee_is_lpt(d);
+}
+
+// An I217 or later (LPT): the PHY's power can be cycled by LANPHYPC, and
+// the ME may have left it in ultra-low power
+fn ee_is_lpt(d: i64) -> i64 {
+    if d == 0x153A || d == 0x153B || d == 0x155A || d == 0x1559 || (d >= 0x15A0 && d <= 0x15A3) { return 1; }
+    if d == 0x156F || d == 0x1570 || (d >= 0x15B7 && d <= 0x15BE) || (d >= 0x15D6 && d <= 0x15E3) { return 1; }
+    if d == 0x15F4 || d == 0x15F5 || d == 0x15FA || d == 0x15FB { return 1; }
+    if (d >= 0x0D4C && d <= 0x0D55) || (d >= 0x0DC5 && d <= 0x0DC8) || (d >= 0x1A1C && d <= 0x1A1F) { return 1; }
+    if (d >= 0x550A && d <= 0x5511) || (d >= 0x57A0 && d <= 0x57BA) { return 1; }
+    return 0;
+}
+
+// ─── The PHY, through MDIC ───────────────────────────────────────────────
+
+// A register of the PHY: its value, or -1. MDIC: data in bits 0-15, the
+// register in 16-20, the PHY in 21-25, the operation in 26-27 (1 write,
+// 2 read), ready bit 28, error bit 30
+fn ee_phy_read(reg: i64) -> i64 {
+    ee_w(ee_MDIC, ((reg & 0x1F) << 16) | ((ee_phy & 0x1F) << 21) | (2 << 26));
+    var t: i64 = 0;
+    while t < 2000 {
+        var m: i64 = ee_r(ee_MDIC);
+        if (m & 0x10000000) != 0 {
+            if (m & 0x40000000) != 0 { return -1; }
+            return m & 0xFFFF;
+        }
+        t = t + 1;
+    }
+    return -1;
+}
+
+fn ee_phy_write(reg: i64, v: i64) -> i64 {
+    ee_w(ee_MDIC, (v & 0xFFFF) | ((reg & 0x1F) << 16) | ((ee_phy & 0x1F) << 21) | (1 << 26));
+    var t: i64 = 0;
+    while t < 2000 {
+        var m: i64 = ee_r(ee_MDIC);
+        if (m & 0x10000000) != 0 {
+            if (m & 0x40000000) != 0 { return -1; }
+            return 0;
+        }
+        t = t + 1;
+    }
+    return -1;
+}
+
+// ─── The chipset's MAC: the PHY out of ultra-low power ───────────────────
+
+// PCH (I217 on): the management engine, when it runs the card's firmware,
+// may have put the PHY in ultra-low power while no cable was in. It is told
+// not to (H2ME), and the PHY's power is cycled by LANPHYPC: the override
+// set with the value 0, then let go, and waited for (CTRL_EXT.LPCD).
+fn ee_pch_wake() -> void {
+    ee_ulp = 0;
+    if ee_is_lpt(ee_dev) == 0 { return; }
+    if (ee_r(ee_FWSM) & ee_FWSM_FW_VALID) != 0 {
+        ee_w(ee_H2ME, ee_r(ee_H2ME) | ee_H2ME_ULP_DIS);
+        ee_ulp = 1;
+        kv_wait_ms(10);
+    }
+    var c: i64 = ee_r(ee_CTRL);
+    ee_w(ee_CTRL, (c | ee_CTRL_LANPHYPC_OVR) & (0xFFFFFFFF - ee_CTRL_LANPHYPC_VAL));
+    ee_flush();
+    kv_wait_ms(1);
+    ee_w(ee_CTRL, ee_r(ee_CTRL) & (0xFFFFFFFF - ee_CTRL_LANPHYPC_OVR));
+    ee_flush();
+    var n: i64 = 0;
+    while n < 20 && (ee_r(ee_CTRL_EXT) & ee_EXT_LPCD) == 0 {
+        kv_wait_ms(5);
+        n = n + 1;
+    }
+    kv_wait_ms(30);
+    ee_ulp = ee_ulp | 2;
+}
+
+// ─── The address ─────────────────────────────────────────────────────────
+
+// One word of the EEPROM by EERD: start bit 0, the address from bit 2,
+// done bit 1, the word in bits 16-31. Its value, or -1
+fn ee_eeprom(word: i64) -> i64 {
+    ee_w(ee_EERD, (word << 2) | 1);
+    var t: i64 = 0;
+    while t < 100000 {
+        var v: i64 = ee_r(ee_EERD);
+        if (v & 2) != 0 { return (v >> 16) & 0xFFFF; }
+        t = t + 1;
+    }
+    return -1;
+}
+
+// The card's address: the receive address the firmware or the EEPROM's own
+// load left in RAL0/RAH0 (its "address valid" bit, 31 of RAH0); else the
+// first three words of the EEPROM; else one made up, local (02:...)
+fn ee_read_mac() -> void {
+    var lo: i64 = ee_r(ee_RAL0);
+    var hi: i64 = ee_r(ee_RAH0);
+    if (hi & 0x80000000) != 0 && (lo != 0 || (hi & 0xFFFF) != 0) {
+        p_mem_write32(ee_mac, lo);
+        p_mem_write16(ee_mac + 4, hi & 0xFFFF);
+        ee_mac_from = 1;
+        return;
+    }
+    var w0: i64 = ee_eeprom(0);
+    var w1: i64 = ee_eeprom(1);
+    var w2: i64 = ee_eeprom(2);
+    if w0 >= 0 && w1 >= 0 && w2 >= 0 && (w0 | w1 | w2) != 0 && (w0 & w1 & w2) != 0xFFFF {
+        p_mem_write16(ee_mac, w0);
+        p_mem_write16(ee_mac + 2, w1);
+        p_mem_write16(ee_mac + 4, w2);
+        ee_mac_from = 2;
+        return;
+    }
+    p_mem_write8(ee_mac, 0x02);
+    p_mem_write8(ee_mac + 1, 0xFD);
+    p_mem_write8(ee_mac + 2, 0xEE);
+    p_mem_write8(ee_mac + 3, (ee_bdf >> 16) & 0xFF);
+    p_mem_write8(ee_mac + 4, (ee_bdf >> 8) & 0xFF);
+    p_mem_write8(ee_mac + 5, ee_dev & 0xFF);
+    ee_mac_from = 3;
+}
+
+// The address written where the card filters by it
+fn ee_write_ral() -> void {
+    ee_w(ee_RAL0, p_mem_read32(ee_mac));
+    ee_w(ee_RAH0, (p_mem_read16(ee_mac + 4) & 0xFFFF) | 0x80000000);
+}
+
+// ─── Start ───────────────────────────────────────────────────────────────
+
+// The rings, each descriptor of the receive ring handed a buffer
+fn ee_rings() -> void {
+    var i: i64 = 0;
+    while i < ee_RX_DESCS {
+        var d: i64 = ee_rx_ring + i * 16;
+        p_mem_write64(d, ee_rx_bufs + i * ee_BUF);
+        p_mem_write64(d + 8, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < ee_TX_DESCS {
+        var t: i64 = ee_tx_ring + i * 16;
+        p_mem_write64(t, ee_tx_bufs + i * ee_BUF);
+        p_mem_write64(t + 8, 0);
+        // Marked done: free to take
+        p_mem_write8(t + 12, ee_DD);
+        i = i + 1;
+    }
+    ee_rx_cur = 0;
+    ee_tx_cur = 0;
+    ee_rx_holding = 0;
+}
+
+// Start the card: 0, or -1 with ee_why saying where it stopped:
+//   1 no such card bound to this driver  2 its registers could not be mapped
+//   3 no memory for the rings  4 its reset did not end  5 a ring's register
+//   did not keep what it was given
+fn ee_init() -> i64 {
+    if ee_ready == 1 { return 0; }
+    ee_why = 0;
+    ee_bdf = kv_dev_find(KV_DRV_E1000E);
+    if ee_bdf < 0 { ee_why = 1; return -1; }
+    ee_dev = (kv_cfg_read(ee_bdf, 0) >> 16) & 0xFFFF;
+    ee_pch = ee_is_pch(ee_dev);
+    ee_phy = 1;
+    if ee_pch == 1 { ee_phy = 2; }
+    // Memory decoding and bus mastering on
+    kv_cmd_set(ee_bdf, 0x06);
+    ee_mmio = kv_bar_map(ee_bdf, 0);
+    if ee_mmio == 0 {
+        ee_last = kv_cfg_read(ee_bdf, 0x10);
+        ee_why = 2;
+        return -1;
+    }
+    if ee_dma == 0 {
+        ee_dma = kv_dma_alloc(ee_DMA_BYTES);
+        if ee_dma == 0 { ee_why = 3; return -1; }
+        ee_rx_ring = ee_dma;
+        ee_tx_ring = ee_dma + 0x200;
+        ee_mac = ee_dma + 0x300;
+        ee_rx_bufs = ee_dma + 0x1000;
+        ee_tx_bufs = ee_rx_bufs + ee_RX_DESCS * ee_BUF;
+    }
+    // Nothing let through, nothing pending
+    ee_w(ee_IMC, 0xFFFFFFFF);
+    ee_r(ee_ICR);
+    // Receiving and sending off before the reset
+    ee_w(ee_RCTL, 0);
+    ee_w(ee_TCTL, ee_TCTL_PSP);
+    ee_flush();
+    kv_wait_ms(10);
+    // PCH: the PHY out of ultra-low power, before anything asks it
+    ee_pch_wake();
+    // The MAC's reset (bit 26), waited for; on a PCH the software's flag
+    // for the PHY is taken first, as the chipset asks
+    if ee_pch == 1 { ee_w(ee_EXTCNF_CTRL, ee_r(ee_EXTCNF_CTRL) | 0x20); }
+    ee_w(ee_CTRL, ee_r(ee_CTRL) | ee_CTRL_RST);
+    kv_wait_ms(20);
+    var deadline: i64 = kv_wait_begin(ee_RESET_MS);
+    ee_last = ee_r(ee_CTRL);
+    while (ee_last & ee_CTRL_RST) != 0 {
+        if kv_wait_step(deadline) != 0 { ee_why = 4; return -1; }
+        ee_last = ee_r(ee_CTRL);
+    }
+    if ee_pch == 1 {
+        // The chipset's own load of its configuration from the flash
+        var n: i64 = 0;
+        while n < 100 && (ee_r(ee_STATUS) & ee_STATUS_LAN_INIT_DONE) == 0 {
+            kv_wait_ms(1);
+            n = n + 1;
+        }
+        ee_w(ee_STATUS, ee_r(ee_STATUS) & (0xFFFFFFFF - ee_STATUS_LAN_INIT_DONE));
+        ee_w(ee_EXTCNF_CTRL, ee_r(ee_EXTCNF_CTRL) & (0xFFFFFFFF - 0x20));
+    }
+    ee_w(ee_IMC, 0xFFFFFFFF);
+    ee_r(ee_ICR);
+    // A driver is here: the management engine leaves the card to it
+    ee_w(ee_CTRL_EXT, ee_r(ee_CTRL_EXT) | ee_EXT_DRV_LOAD);
+    ee_read_mac();
+    ee_write_ral();
+    // The other receive addresses empty; every multicast group through the
+    // table cleared (MPE below takes them all)
+    var i: i64 = 1;
+    while i < 16 {
+        ee_w(ee_RAL0 + i * 8, 0);
+        ee_w(ee_RAH0 + i * 8, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 128 {
+        ee_w(ee_MTA + i * 4, 0);
+        i = i + 1;
+    }
+    // The link: up, at the speed the two ends agree on; the PHY's own
+    // negotiation started again (its register 0: enable, restart)
+    ee_w(ee_CTRL, (ee_r(ee_CTRL) | ee_CTRL_SLU | ee_CTRL_ASDE) & (0xFFFFFFFF - ee_CTRL_PHY_RST));
+    var bmcr: i64 = ee_phy_read(0);
+    if bmcr >= 0 { ee_phy_write(0, (bmcr | 0x1200) & 0xF7FF); }
+    // The rings
+    ee_rings();
+    ee_w(ee_RDBAL, ee_rx_ring & 0xFFFFFFFF);
+    ee_w(ee_RDBAH, (ee_rx_ring >> 32) & 0xFFFFFFFF);
+    ee_w(ee_RDLEN, ee_RX_DESCS * 16);
+    ee_w(ee_RDH, 0);
+    ee_w(ee_RDT, ee_RX_DESCS - 1);
+    ee_w(ee_TDBAL, ee_tx_ring & 0xFFFFFFFF);
+    ee_w(ee_TDBAH, (ee_tx_ring >> 32) & 0xFFFFFFFF);
+    ee_w(ee_TDLEN, ee_TX_DESCS * 16);
+    ee_w(ee_TDH, 0);
+    ee_w(ee_TDT, 0);
+    // Descriptors written back one at a time, in bursts as the family's
+    // driver asks (GRAN, WTHRESH 1, and bit 22 the 82571 on want set)
+    ee_w(ee_TXDCTL, 0x01410000);
+    ee_w(ee_RXDCTL, 0x01000000 | (4 << 16) | (4 << 8) | 0x20);
+    // Receiving: on, broadcasts, every multicast, buffers of 2 KB, the
+    // checksum stripped
+    ee_w(ee_RCTL, ee_RCTL_EN | ee_RCTL_BAM | ee_RCTL_MPE | ee_RCTL_SECRC);
+    // Sending: on, short frames padded, 15 retries, the collision distance
+    // of full duplex (63 byte times); the gaps between frames of copper
+    ee_w(ee_TIPG, 8 | (8 << 10) | (6 << 20));
+    ee_w(ee_TCTL, ee_TCTL_EN | ee_TCTL_PSP | (15 << 4) | (63 << 12) | 0x1000000);
+    ee_flush();
+    if ee_r(ee_RDBAL) != (ee_rx_ring & 0xFFFFFFFF) || ee_r(ee_TDBAL) != (ee_tx_ring & 0xFFFFFFFF) || ee_r(ee_RDLEN) != ee_RX_DESCS * 16 {
+        ee_why = 5;
+        ee_last = ee_r(ee_RDBAL);
+        return -1;
+    }
+    // The link, given a few seconds (a cable just put in negotiates first);
+    // the card is up whether it came or not: it will when the cable does
+    var dl: i64 = kv_wait_begin(ee_LINK_MS);
+    var waiting: i64 = 1;
+    while waiting == 1 && (ee_r(ee_STATUS) & ee_STATUS_LU) == 0 {
+        if kv_wait_step(dl) != 0 { waiting = 0; }
+    }
+    ee_last = ee_r(ee_STATUS);
+    ee_ready = 1;
+    return 0;
+}
+
+fn ee_start() -> i64 {
+    if ee_init() != 0 { return -1; }
+    kv_mac_give(ee_mac);
+    return 0;
+}
+
+// ─── Its interrupt ───────────────────────────────────────────────────────
+
+fn ee_irq_start() -> i64 {
+    if ee_ready == 0 { return -1; }
+    ee_irq_how = kv_intr_enable(ee_bdf, ee_VEC);
+    if ee_irq_how >= 0 {
+        // Frames in, a descriptor ring running low, frames lost, the link
+        ee_w(ee_IMS, ee_INT_RXT0 | ee_INT_RXDMT0 | ee_INT_RXO | ee_INT_LSC);
+    }
+    return ee_irq_how;
+}
+
+// Reading the cause clears it (the line falls, the next message can come)
+fn ee_ack() -> i64 {
+    if ee_mmio != 0 { ee_r(ee_ICR); }
+    return 0;
+}
+
+// ─── Frames ──────────────────────────────────────────────────────────────
+
+fn ee_send(dst_mac: i64, ethertype: i64, data: i64, data_len: i64) -> i64 {
+    if ee_ready == 0 { return -1; }
+    if data_len < 0 || data_len > 1500 { return -1; }
+    var idx: i64 = ee_tx_cur;
+    var d: i64 = ee_tx_ring + idx * 16;
+    // The descriptor must be done with (its DD written back)
+    var deadline: i64 = kv_wait_begin(ee_TX_MS);
+    while (p_mem_read8(d + 12) & ee_DD) == 0 {
+        if kv_wait_step(deadline) != 0 { ee_tx_late = ee_tx_late + 1; return -1; }
+    }
+    var buf: i64 = ee_tx_bufs + idx * ee_BUF;
+    ee_copy(buf, dst_mac, 6);
+    ee_copy(buf + 6, ee_mac, 6);
+    p_mem_write8(buf + 12, (ethertype >> 8) & 0xFF);
+    p_mem_write8(buf + 13, ethertype & 0xFF);
+    ee_copy(buf + 14, data, data_len);
+    var total: i64 = 14 + data_len;
+    while total < 60 {
+        p_mem_write8(buf + total, 0);
+        total = total + 1;
+    }
+    p_mem_write64(d, buf);
+    // length, CSO 0, command EOP | IFCS | RS, status cleared
+    p_mem_write64(d + 8, total | ((1 | 2 | 8) << 24));
+    ee_tx_cur = idx + 1;
+    if ee_tx_cur >= ee_TX_DESCS { ee_tx_cur = 0; }
+    ee_w(ee_TDT, ee_tx_cur);
+    // Until the card has sent it
+    var dl2: i64 = kv_wait_begin(ee_TX_MS);
+    while (p_mem_read8(d + 12) & ee_DD) == 0 {
+        if kv_wait_step(dl2) != 0 { ee_tx_late = ee_tx_late + 1; return -1; }
+    }
+    ee_tx_ok = ee_tx_ok + 1;
+    return total;
+}
+
+fn ee_rx_length() -> i64 { return ee_rx_len; }
+fn ee_rx_buffer() -> i64 { return ee_rx_buf; }
+
+// The descriptor at `idx` handed back to the card: its status cleared, the
+// tail moved onto it
+fn ee_rx_give(idx: i64) -> void {
+    var d: i64 = ee_rx_ring + idx * 16;
+    p_mem_write64(d, ee_rx_bufs + idx * ee_BUF);
+    p_mem_write64(d + 8, 0);
+    ee_w(ee_RDT, idx);
+}
+
+fn ee_poll() -> i64 {
+    if ee_ready == 0 { return -1; }
+    if ee_rx_holding == 1 {
+        ee_rx_give(ee_rx_held);
+        ee_rx_holding = 0;
+    }
+    var n: i64 = 0;
+    while n < ee_RX_DESCS {
+        var d: i64 = ee_rx_ring + ee_rx_cur * 16;
+        var st: i64 = p_mem_read8(d + 12);
+        if (st & ee_DD) == 0 { return -1; }
+        var idx: i64 = ee_rx_cur;
+        ee_rx_cur = idx + 1;
+        if ee_rx_cur >= ee_RX_DESCS { ee_rx_cur = 0; }
+        var len: i64 = p_mem_read16(d + 8) & 0xFFFF;
+        var err: i64 = p_mem_read8(d + 13);
+        if (st & ee_EOP) == 0 || err != 0 || len < 14 || len > 1522 {
+            ee_rx_bad = ee_rx_bad + 1;
+            ee_rx_give(idx);
+        } else {
+            ee_rx_buf = ee_rx_bufs + idx * ee_BUF;
+            ee_rx_len = len;
+            ee_rx_held = idx;
+            ee_rx_holding = 1;
+            ee_rx_ok = ee_rx_ok + 1;
+            return 0;
+        }
+        n = n + 1;
+    }
+    return -1;
+}
+
+// ─── The address changed, the kill-switch ───────────────────────────────
+
+fn ee_set_mac(mac: i64) -> i64 {
+    if ee_ready == 0 { return -1; }
+    ee_copy(ee_mac, mac, 6);
+    ee_write_ral();
+    return 0;
+}
+
+fn ee_stop() -> i64 {
+    if ee_ready == 0 { return 0; }
+    ee_w(ee_RCTL, ee_r(ee_RCTL) & (0xFFFFFFFF - ee_RCTL_EN));
+    ee_w(ee_TCTL, ee_r(ee_TCTL) & (0xFFFFFFFF - ee_TCTL_EN));
+    return 0;
+}
+
+fn ee_resume() -> i64 {
+    if ee_ready == 0 { return 0; }
+    ee_w(ee_RCTL, ee_r(ee_RCTL) | ee_RCTL_EN);
+    ee_w(ee_TCTL, ee_r(ee_TCTL) | ee_TCTL_EN);
+    return 0;
+}
+
+// ─── What the card says ──────────────────────────────────────────────────
+
+fn ee_mac_say() -> void {
+    var i: i64 = 0;
+    while i < 6 {
+        if i > 0 { kv_putc(58); }
+        kv_hex8(p_mem_read8(ee_mac + i));
+        i = i + 1;
+    }
+}
+
+fn ee_status() -> i64 {
+    if ee_ready == 0 {
+        kv_puts("not started");
+        if ee_why == 1 { kv_puts(": no Intel e1000e card bound to this driver (devices)\n"); }
+        else if ee_why == 2 { kv_puts(": its registers (BAR 0) could not be mapped: BAR 0 reads "); kv_hex(ee_last); kv_puts(", size "); kv_hex(kv_bar_size(ee_bdf, 0)); kv_putc(10); }
+        else if ee_why == 3 { kv_puts(": no memory for its rings\n"); }
+        else if ee_why == 4 { kv_puts(": its reset did not end, CTRL "); kv_hex(ee_last); kv_putc(10); }
+        else if ee_why == 5 { kv_puts(": a ring's register did not keep its address: "); kv_hex(ee_last); kv_putc(10); }
+        else { kv_puts(" (the network starts it when it is first needed)\n"); }
+        return 0;
+    }
+    kv_puts("up at ");
+    kv_dec((ee_bdf >> 16) & 0xFF); kv_putc(58); kv_dec((ee_bdf >> 8) & 0xFF); kv_putc(46); kv_dec(ee_bdf & 0xFF);
+    kv_puts(", device 8086:");
+    kv_hex(ee_dev);
+    if ee_pch == 1 { kv_puts(" (a MAC of the chipset, PHY at 2)"); }
+    kv_puts("\n  MAC ");
+    ee_mac_say();
+    if ee_mac_from == 1 { kv_puts(" (from the receive address register)"); }
+    if ee_mac_from == 2 { kv_puts(" (from the EEPROM)"); }
+    if ee_mac_from == 3 { kv_puts(" (made up: the card had none)"); }
+    var st: i64 = ee_r(ee_STATUS);
+    if (st & ee_STATUS_LU) != 0 {
+        kv_puts("\n  link up, ");
+        var sp: i64 = (st >> 6) & 3;
+        if sp == 0 { kv_puts("10"); } else if sp == 1 { kv_puts("100"); } else { kv_puts("1000"); }
+        kv_puts(" Mb/s");
+        if (st & ee_STATUS_FD) != 0 { kv_puts(", full duplex"); } else { kv_puts(", half duplex"); }
+    } else {
+        kv_puts("\n  no link (STATUS ");
+        kv_hex(st);
+        kv_puts(")");
+    }
+    if ee_ulp != 0 {
+        kv_puts("\n  PHY: ");
+        if (ee_ulp & 1) != 0 { kv_puts("the ME told not to sleep it; "); }
+        if (ee_ulp & 2) != 0 { kv_puts("its power cycled (LANPHYPC)"); }
+    }
+    var bmsr: i64 = ee_phy_read(1);
+    kv_puts("\n  PHY status ");
+    kv_hex(bmsr);
+    kv_puts(", CTRL ");
+    kv_hex(ee_r(ee_CTRL));
+    kv_puts(", RCTL ");
+    kv_hex(ee_r(ee_RCTL));
+    kv_puts(", TCTL ");
+    kv_hex(ee_r(ee_TCTL));
+    kv_puts("\n  interrupt: ");
+    if ee_irq_how == 1 { kv_puts("MSI"); } else if ee_irq_how == 2 { kv_puts("MSI-X"); } else if ee_irq_how == 3 { kv_puts("its line"); } else { kv_puts("none (polled)"); }
+    kv_puts("\n  frames: sent ");
+    kv_dec(ee_tx_ok);
+    kv_puts(" (");
+    kv_dec(ee_tx_late);
+    kv_puts(" not done in time), received ");
+    kv_dec(ee_rx_ok);
+    kv_puts(" (");
+    kv_dec(ee_rx_bad);
+    kv_puts(" bad); the card counts ");
+    kv_dec(ee_r(ee_GPTC));
+    kv_puts(" sent, ");
+    kv_dec(ee_r(ee_GPRC));
+    kv_puts(" received, ");
+    kv_dec(ee_r(ee_MPC));
+    kv_puts(" missed, ");
+    kv_dec(ee_r(ee_CRCERRS));
+    kv_puts(" with a bad checksum\n");
+    return 0;
+}
+
+// ─── Registered ──────────────────────────────────────────────────────────
+
+pub fn e1000e_register() -> i64 {
+    var r: i64 = kv_nic_begin(KV_DRV_E1000E, "e1000e" as i64, 0);
+    if r != 0 { return r; }
+    kv_nic_op(KV_OP_START, p_mem_read64(ee_start as i64));
+    kv_nic_op(KV_OP_SEND, p_mem_read64(ee_send as i64));
+    kv_nic_op(KV_OP_POLL, p_mem_read64(ee_poll as i64));
+    kv_nic_op(KV_OP_RX_BUF, p_mem_read64(ee_rx_buffer as i64));
+    kv_nic_op(KV_OP_RX_LEN, p_mem_read64(ee_rx_length as i64));
+    kv_nic_op(KV_OP_IRQ, p_mem_read64(ee_irq_start as i64));
+    kv_nic_op(KV_OP_ACK, p_mem_read64(ee_ack as i64));
+    kv_nic_op(KV_OP_SET_MAC, p_mem_read64(ee_set_mac as i64));
+    kv_nic_op(KV_OP_STOP, p_mem_read64(ee_stop as i64));
+    kv_nic_op(KV_OP_RESUME, p_mem_read64(ee_resume as i64));
+    kv_nic_op(KV_OP_STATUS, p_mem_read64(ee_status as i64));
+    return kv_nic_end();
+}
+
+// `e1000e`: the card, and whose driver it is
+pub fn cmd_e1000e() -> void {
+    kv_putc(10);
+    kv_puts("Intel e1000e: ");
+    ee_status();
+}

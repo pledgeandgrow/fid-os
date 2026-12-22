@@ -1,11 +1,53 @@
-// kernel/apic.fd — LAPIC timer and interrupt controller
-// LAPIC registers are MMIO at 0xFEE00000.
+// kernel/apic.fd — the local APIC, in either of its two modes
+//
+// Every processor has a local APIC: it takes the interrupts meant for that
+// processor, sends the ones between processors, and has a timer of its own.
+// It is reached one of two ways:
+//
+//   xAPIC   its registers are a page of memory at 0xFEE00000 (the MADT may
+//           say elsewhere); an APIC ID is 8 bits, the top byte of 0x20
+//   x2APIC  its registers are model-specific registers 0x800 and up (the
+//           register at offset `off` of the page is MSR 0x800 + off / 16);
+//           an APIC ID is 32 bits; the interrupt command is one 64-bit
+//           write, and there is no busy bit to wait on
+//
+// A firmware may hand the machine over with x2APIC already on (many machines
+// of 2019 and later do, the ones with more than 255 processors must): the
+// page at 0xFEE00000 then answers nothing, and a kernel that only knows the
+// page takes no interrupt at all. So the mode is found at the start
+// (lapic_setup) and every register of the local APIC in the kernel is read
+// and written here, by its offset: intr.fd, smp.fd, isr.fd and tick.fd ask.
+//
+// The policy: x2APIC where the firmware left it on; else x2APIC where the
+// processor has it and the ACPI tables do not ask to keep it off (the DMAR's
+// "x2APIC opt-out"); else xAPIC. The other processors come up in xAPIC mode
+// whatever the first one is in, and each is put in the same mode as the
+// first one before it touches its local APIC (lapic_setup_ap).
 
 module apic;
 
 use console;
 use vm;
+use acpi;
 
+// Offsets of the registers (from the page; x2APIC: MSR 0x800 + off >> 4)
+pub const LAPIC_REG_ID: i64 = 0x20;
+pub const LAPIC_REG_VER: i64 = 0x30;
+pub const LAPIC_REG_TPR: i64 = 0x80;
+pub const LAPIC_REG_EOI: i64 = 0xB0;
+pub const LAPIC_REG_SIVR: i64 = 0xF0;
+pub const LAPIC_REG_ESR: i64 = 0x280;
+pub const LAPIC_REG_ICR: i64 = 0x300;
+pub const LAPIC_REG_ICR_HI: i64 = 0x310;
+pub const LAPIC_REG_LVT_TIMER: i64 = 0x320;
+pub const LAPIC_REG_LINT0: i64 = 0x350;
+pub const LAPIC_REG_LINT1: i64 = 0x360;
+pub const LAPIC_REG_LVT_ERR: i64 = 0x370;
+pub const LAPIC_REG_TIMER_INIT: i64 = 0x380;
+pub const LAPIC_REG_TIMER_CUR: i64 = 0x390;
+pub const LAPIC_REG_TIMER_DIV: i64 = 0x3E0;
+
+// Kept for the callers of before (the page's addresses)
 pub const LAPIC_BASE: i64 = 0xFEE00000;
 pub const LAPIC_EOI:  i64 = 0xFEE000B0;
 pub const LAPIC_TPR:  i64 = 0xFEE00080;
@@ -14,83 +56,267 @@ pub const LAPIC_TIMER_INIT: i64 = 0xFEE00380;
 pub const LAPIC_TIMER_CURRENT: i64 = 0xFEE00390;
 pub const LAPIC_TIMER_DIV: i64 = 0xFEE003E0;
 
-// Map the LAPIC MMIO region (0xFEE00000, one 2 MB page) with caching
-// disabled (PCD). It is already identity-mapped by the boot code; this
-// only changes the entry's flags. Must be called before apic_read/apic_write.
-pub fn lapic_map_mmio() -> i64 {
-    return vm_map(LAPIC_BASE, LAPIC_BASE, PTE_PCD);
+// The model-specific register that holds the APIC's base and its mode
+const MSR_APIC_BASE: i64 = 0x1B;
+const APIC_BASE_ENABLE: i64 = 0x800;     // bit 11: the APIC is on
+const APIC_BASE_X2: i64 = 0x400;         // bit 10: x2APIC mode
+
+// The mode: 1 x2APIC, 0 xAPIC (the page)
+pub var lapic_x2: i64 = 0;
+// Where the page is (xAPIC)
+pub var lapic_base: i64 = 0xFEE00000;
+// Why the mode is what it is, said by `apic`:
+// 1 the firmware had x2APIC on; 2 put on here (the processor has it);
+// 3 kept off: the processor has no x2APIC; 4 kept off: the DMAR asks;
+// 5 kept off: asked (lapic_force_xapic)
+pub var lapic_why: i64 = 0;
+// Set before lapic_setup to keep the page even where x2APIC is there
+pub var lapic_force_xapic: i64 = 0;
+// Whether lapic_setup ran
+var lapic_ready: i64 = 0;
+
+// ─── The processor's own registers ──────────────────────────────────────
+
+pub fn cpu_rdmsr(m: i64) -> i64 {
+    var r: i64 = 0;
+    unsafe { r = asm!("push rdx; rdmsr; shl rdx, 32; shl rax, 32; shr rax, 32; or rax, rdx; pop rdx", in("rcx") m, out("rax") r); }
+    return r;
 }
 
-pub fn apic_write(reg: i64, val: i64) {
-    p_mem_write32(reg, val);
+pub fn cpu_wrmsr(m: i64, v: i64) -> void {
+    var lo: i64 = v & 0xFFFFFFFF;
+    var hi: i64 = (v >> 32) & 0xFFFFFFFF;
+    unsafe { asm!("wrmsr", in("rax") lo, in("rdx") hi, in("rcx") m); }
 }
 
-pub fn apic_read(reg: i64) -> i64 {
-    return p_mem_read32(reg);
+// CPUID: one register of a leaf (and sub-leaf 0) at a time — the inline
+// assembler gives one result a call; rbx and rdx are put back.
+pub fn cpuid_eax(leaf: i64) -> i64 {
+    var r: i64 = 0;
+    unsafe { r = asm!("push rbx; push rdx; push rcx; mov rax, rcx; mov ecx, 0; cpuid; pop rcx; pop rdx; pop rbx", in("rcx") leaf, out("rax") r); }
+    return r & 0xFFFFFFFF;
 }
 
-pub fn apic_init() -> i64 {
-    // Map LAPIC MMIO region first
-    if lapic_map_mmio() != 0 { return -1; }
-    // Enable LAPIC by setting bit 8 of the Spurious Interrupt Vector Register
-    // SIVR is at 0xFEE000F0
-    apic_write(0xFEE000F0, 0x100 | 0xFF);  // Enable + vector 0xFF
+pub fn cpuid_ebx(leaf: i64) -> i64 {
+    var r: i64 = 0;
+    unsafe { r = asm!("push rbx; push rdx; push rcx; mov rax, rcx; mov ecx, 0; cpuid; pop rcx; mov rax, rbx; pop rdx; pop rbx", in("rcx") leaf, out("rax") r); }
+    return r & 0xFFFFFFFF;
+}
 
-    // Mask LVT timer for now
-    apic_write(LAPIC_LVT_TIMER, 0x10000);  // masked
+pub fn cpuid_ecx(leaf: i64) -> i64 {
+    var r: i64 = 0;
+    unsafe { r = asm!("push rbx; push rdx; push rcx; mov rax, rcx; mov ecx, 0; cpuid; mov rax, rcx; pop rcx; pop rdx; pop rbx", in("rcx") leaf, out("rax") r); }
+    return r & 0xFFFFFFFF;
+}
 
-    // Set timer divide to 16 (0x3 = divide by 16)
-    apic_write(LAPIC_TIMER_DIV, 0x3);
+pub fn cpuid_edx(leaf: i64) -> i64 {
+    var r: i64 = 0;
+    unsafe { r = asm!("push rbx; push rdx; push rcx; mov rax, rcx; mov ecx, 0; cpuid; mov rax, rdx; pop rcx; pop rdx; pop rbx", in("rcx") leaf, out("rax") r); }
+    return r & 0xFFFFFFFF;
+}
 
-    // Set initial count
-    apic_write(LAPIC_TIMER_INIT, 0x100000);
+// The time-stamp counter
+pub fn cpu_rdtsc() -> i64 {
+    var r: i64 = 0;
+    unsafe { r = asm!("push rdx; rdtsc; shl rdx, 32; shl rax, 32; shr rax, 32; or rax, rdx; pop rdx", out("rax") r); }
+    return r;
+}
 
+// Interrupts off, and whether they were on (for lapic_irq_restore)
+fn irq_save() -> i64 {
+    var f: i64 = 0;
+    unsafe { f = asm!("pushfq; pop rax; cli", out("rax") f); }
+    return f & 0x200;
+}
+
+fn irq_restore(was: i64) -> void {
+    if was != 0 { unsafe { asm!("sti"); } }
+}
+
+// ─── The registers, by offset ───────────────────────────────────────────
+
+pub fn lapic_read(off: i64) -> i64 {
+    if lapic_x2 == 1 { return cpu_rdmsr(0x800 + (off >> 4)) & 0xFFFFFFFF; }
+    return p_mem_read32(lapic_base + off);
+}
+
+pub fn lapic_write(off: i64, val: i64) -> void {
+    if lapic_x2 == 1 {
+        cpu_wrmsr(0x800 + (off >> 4), val & 0xFFFFFFFF);
+        return;
+    }
+    p_mem_write32(lapic_base + off, val);
+}
+
+// This processor's APIC ID
+pub fn lapic_id() -> i64 {
+    if lapic_x2 == 1 { return cpu_rdmsr(0x802) & 0xFFFFFFFF; }
+    return (p_mem_read32(lapic_base + LAPIC_REG_ID) >> 24) & 0xFF;
+}
+
+// The end of an interrupt
+pub fn lapic_eoi() -> void {
+    if lapic_x2 == 1 {
+        cpu_wrmsr(0x80B, 0);
+        return;
+    }
+    p_mem_write32(lapic_base + LAPIC_REG_EOI, 0);
+}
+
+// An interrupt to another processor: `low` is the command word (vector,
+// delivery mode, level), `dest` its APIC ID. Returns 0, or -1 when the last
+// command never left (xAPIC only has a busy bit to say so).
+pub fn lapic_send_ipi(dest: i64, low: i64) -> i64 {
+    if lapic_x2 == 1 {
+        cpu_wrmsr(0x830, (dest << 32) | (low & 0xFFFFFFFF));
+        return 0;
+    }
+    var t: i64 = 0;
+    while (p_mem_read32(lapic_base + LAPIC_REG_ICR) & 0x1000) != 0 {
+        t = t + 1;
+        if t > 1000000 { return -1; }
+    }
+    p_mem_write32(lapic_base + LAPIC_REG_ICR_HI, (dest & 0xFF) << 24);
+    p_mem_write32(lapic_base + LAPIC_REG_ICR, low);
     return 0;
 }
 
-pub fn cmd_apic() -> void {
-    con_putc(10);
-    // "APIC: "
-    con_putc(65); con_putc(80); con_putc(73); con_putc(67); con_putc(58); con_putc(32);
-    var result: i64 = apic_init();
-    if result == 0 {
-        con_putc(105); con_putc(110); con_putc(105); con_putc(116); // "init"
-        con_putc(32);
-        con_putc(79); con_putc(75); // "OK"
-    } else {
-        con_putc(102); con_putc(97); con_putc(105); con_putc(108); // "fail"
+// The local APIC software-enabled, its spurious interrupts on `vector`
+pub fn lapic_enable(vector: i64) -> void {
+    lapic_write(LAPIC_REG_SIVR, (lapic_read(LAPIC_REG_SIVR) & 0xFFFFFF00) | 0x100 | (vector & 0xFF));
+}
+
+// ─── The mode ───────────────────────────────────────────────────────────
+
+// Whether the processor has x2APIC (CPUID 1, ecx bit 21)
+pub fn lapic_cpu_has_x2() -> i64 {
+    if (cpuid_ecx(1) & (1 << 21)) != 0 { return 1; }
+    return 0;
+}
+
+// Whether the DMAR (Intel's table of the IOMMU) asks to keep x2APIC off:
+// its flags (offset 37), bit 1
+fn lapic_dmar_opt_out() -> i64 {
+    var dmar: i64 = acpi_find("DMAR" as i64);
+    if dmar == 0 { return 0; }
+    if (p_mem_read8(dmar + 37) & 2) != 0 { return 1; }
+    return 0;
+}
+
+// Where the page is: the MADT's word at 36, or its entry of type 5 (a
+// 64-bit address that overrides it); 0xFEE00000 if neither says
+fn lapic_find_base() -> i64 {
+    var base: i64 = 0xFEE00000;
+    var madt: i64 = acpi_madt();
+    if madt == 0 { return base; }
+    var b32: i64 = p_mem_read32(madt + 36);
+    if b32 != 0 { base = b32; }
+    var at: i64 = madt + 44;
+    var end: i64 = madt + p_mem_read32(madt + 4);
+    while at + 2 <= end {
+        var kind: i64 = p_mem_read8(at);
+        var len: i64 = p_mem_read8(at + 1);
+        if len == 0 { return base; }
+        if kind == 5 && len >= 12 {
+            var b64: i64 = p_mem_read64(at + 4);
+            if b64 != 0 { base = b64; }
+        }
+        at = at + len;
     }
-    con_putc(10);
-    // Print timer current count
-    var current: i64 = apic_read(LAPIC_TIMER_CURRENT);
-    con_putc(99); con_putc(110); con_putc(116); con_putc(58); con_putc(32); // "cnt: "
-    print_hex(current);
-    con_putc(10);
+    return base;
 }
 
-// Enable LAPIC timer in periodic mode
-// vector: interrupt vector (e.g., 0x20)
-// count: initial count (determines frequency)
+// Choose the mode, on the first processor. Once; before anything reads a
+// register of the local APIC (the timer's check, intr_init, smp_init).
+pub fn lapic_setup() -> void {
+    if lapic_ready == 1 { return; }
+    lapic_ready = 1;
+    lapic_base = lapic_find_base();
+    var msr: i64 = cpu_rdmsr(MSR_APIC_BASE);
+    if (msr & APIC_BASE_X2) != 0 && (msr & APIC_BASE_ENABLE) != 0 {
+        // Left on by the firmware: the page answers nothing
+        lapic_x2 = 1;
+        lapic_why = 1;
+        return;
+    }
+    // The page, uncached: it was mapped with the rest of the first 4 GB
+    vm_map(lapic_base, lapic_base, PTE_PCD);
+    if lapic_force_xapic == 1 { lapic_why = 5; return; }
+    if lapic_cpu_has_x2() == 0 { lapic_why = 3; return; }
+    if lapic_dmar_opt_out() == 1 { lapic_why = 4; return; }
+    // From xAPIC to x2APIC: the mode bit set with the APIC on (the reverse
+    // would need it off first). The registers keep their values.
+    var was: i64 = irq_save();
+    cpu_wrmsr(MSR_APIC_BASE, msr | APIC_BASE_ENABLE | APIC_BASE_X2);
+    lapic_x2 = 1;
+    lapic_why = 2;
+    irq_restore(was);
+}
+
+// On another processor, before it touches its local APIC: the same mode as
+// the first one's. Its page is the same address.
+pub fn lapic_setup_ap() -> void {
+    if lapic_x2 == 0 { return; }
+    var msr: i64 = cpu_rdmsr(MSR_APIC_BASE);
+    if (msr & APIC_BASE_X2) != 0 { return; }
+    cpu_wrmsr(MSR_APIC_BASE, msr | APIC_BASE_ENABLE | APIC_BASE_X2);
+}
+
+// What `apic` and the system report say of the mode
+pub fn lapic_say_mode() -> void {
+    if lapic_x2 == 1 {
+        con_puts("x2APIC");
+    } else {
+        con_puts("xAPIC at ");
+        print_hex(lapic_base);
+    }
+    if lapic_why == 1 { con_puts(" (left on by the firmware)"); }
+    if lapic_why == 2 { con_puts(" (put on: the processor has it)"); }
+    if lapic_why == 3 { con_puts(" (the processor has no x2APIC)"); }
+    if lapic_why == 4 { con_puts(" (the DMAR table asks to keep x2APIC off)"); }
+    if lapic_why == 5 { con_puts(" (asked)"); }
+}
+
+// ─── The timer of the local APIC ────────────────────────────────────────
+
+// Enable the timer in periodic mode: `vector`, `count` at divide 16
 pub fn lapic_timer_enable(vector: i64, count: i64) -> void {
-    // Set divide to 16
-    apic_write(LAPIC_TIMER_DIV, 0x3);
-    // Set initial count
-    apic_write(LAPIC_TIMER_INIT, count);
-    // Set LVT timer: vector, periodic mode (bit 17), unmasked
-    apic_write(LAPIC_LVT_TIMER, 0x20000 | vector);
+    lapic_write(LAPIC_REG_TIMER_DIV, 0x3);
+    lapic_write(LAPIC_REG_LVT_TIMER, 0x20000 | vector);
+    lapic_write(LAPIC_REG_TIMER_INIT, count);
 }
 
-// Disable (mask) LAPIC timer
+// Disable (mask) the timer
 pub fn lapic_timer_disable() -> void {
-    apic_write(LAPIC_LVT_TIMER, 0x10000);  // masked
+    lapic_write(LAPIC_REG_LVT_TIMER, 0x10000);
+    lapic_write(LAPIC_REG_TIMER_INIT, 0);
 }
 
-// Get LAPIC timer current count
 pub fn lapic_timer_count() -> i64 {
-    return apic_read(LAPIC_TIMER_CURRENT);
+    return lapic_read(LAPIC_REG_TIMER_CUR);
 }
 
-// Get LAPIC ID
 pub fn lapic_get_id() -> i64 {
-    return apic_read(0xFEE00020) >> 24;
+    return lapic_id();
+}
+
+// `apic`: the mode, the ID, the version, and what the timer counts
+pub fn cmd_apic() -> void {
+    lapic_setup();
+    con_puts("\nLocal APIC: ");
+    lapic_say_mode();
+    con_puts("\n  ID ");
+    print_dec(lapic_id());
+    con_puts(", version ");
+    print_hex(lapic_read(LAPIC_REG_VER) & 0xFF);
+    con_puts(", max LVT ");
+    print_dec(((lapic_read(LAPIC_REG_VER) >> 16) & 0xFF) + 1);
+    con_puts("\n  spurious vector ");
+    print_hex(lapic_read(LAPIC_REG_SIVR) & 0xFF);
+    if (lapic_read(LAPIC_REG_SIVR) & 0x100) != 0 { con_puts(", on"); } else { con_puts(", off"); }
+    con_puts("\n  timer: LVT ");
+    print_hex(lapic_read(LAPIC_REG_LVT_TIMER));
+    con_puts(", count ");
+    print_hex(lapic_read(LAPIC_REG_TIMER_CUR));
+    con_putc(10);
 }

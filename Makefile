@@ -37,6 +37,10 @@
 # own tables live below 0x900000 (kernel/layout.fd is the memory map).
 FID   ?= $(shell for f in ../p-lang/release/fid ../p-lang/release/fid.exe; do if [ -x "$$f" ]; then echo "$$f"; exit; fi; done; command -v fid)
 FIDES  = $(FID)
+# What the compiler is told for the kernel: scripts/fid-env.sh says why
+# (the range-set analysis off, until the compiler of November 30 is rebuilt)
+FID_IROPT_OFF ?= rangeset
+export FID_IROPT_OFF
 LOAD  ?= 0x1000000
 QEMU      = qemu-system-x86_64
 GRUB_MKRESCUE = grub-mkrescue

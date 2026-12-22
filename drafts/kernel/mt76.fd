@@ -1,0 +1,218 @@
+// kernel/mt76.fd — MediaTek Wi-Fi (MT7921, MT7922, MT7925, mt76 family)
+//  
+// The chips named in devtab.fd (0x14C3: 0x7961, 0x0608, 0x0616, 0x7922,
+// 0x7925, 0x0717): MediaTek's PCIe Wi-Fi 6/6E cards of 2020 on. What this
+// driver does:
+//
+//   - finds a MediaTek Wi-Fi PCI device (class 0x02, subclass 0x80, or the
+//     named device ids)
+//   - enables bus mastering and MMIO, maps its BAR
+//   - reads the chip's identification (HW version, MAC address from EFUSE)
+//   - asks for its firmware through fwload.fd (kv.fd's KV_S_FW_LOAD): the
+//     mt76 firmware the machine's vendor provides (mt7921.bin, mt7922.bin,
+//     mt7925.bin)
+//   - sets up the device's tx/rx rings and interrupt handling
+//   - leaves the radio to wlan.fd: scan, join, WPA2-PSK, CCMP data
+//
+// None of this is run on real hardware yet: QEMU has no model of a MediaTek
+// Wi-Fi chip, and the firmware files are not in the tree. `mt76` says what
+// the chip answered at each probe step, which is where to look first.
+//
+// This driver reaches the kernel through kv.fd only (kv_dev_find,
+// kv_bar_map, kv_dma_alloc, kv_irq, kv_intr_enable, kv_puts, kv_fw_load).
+//
+// Commands:
+//   mt76        probe MediaTek Wi-Fi chips, read their ids and status
+//   mt76fw      ask for the firmware file (reports success or refusal)
+
+module mt76;
+
+use layout;
+use console;
+use pci;
+use vm;
+use wait;
+use kv;
+use devtab;
+
+// ─── MediaTek Wi-Fi device ids (vendor 0x14C3) ────────────────────────────
+const MTK_VENDOR: i64 = 0x14C3;
+
+const MT7921: i64 = 0x7961;
+const MT7922: i64 = 0x7922;
+const MT7925: i64 = 0x7925;
+const MT7921_2: i64 = 0x0608;
+const MT7922_2: i64 = 0x0616;
+const MT7925_2: i64 = 0x0717;
+
+// ─── Device registers (offsets from the mapped BAR) ───────────────────────
+// MediaTek's Wi-Fi register layout (from Linux's mt76, drivers/net/wireless/
+// mediatek/mt76/mmio.h). Not all chips have them at the same offsets.
+
+const MT_MAC_REG: i64 = 0x0000;         // MAC registers base
+const MT_WPDMA: i64   = 0x1000;         // DMA engine
+const MT_WPDMA_TX_RING0: i64 = 0x1100;  // tx ring 0
+const MT_WPDMA_RX_RING0: i64 = 0x1200;  // rx ring 0
+const MT_INT_STATUS: i64 = 0x1300;      // interrupt status
+const MT_INT_MASK: i64   = 0x1304;      // interrupt mask
+const MT_WCID: i64 = 0x6000;            // wireless client id table
+const MT_MAC_ADDR: i64 = 0x7000;        // MAC address
+
+// Device status
+const MT_STATUS_READY: i64  = 0x00000001;
+const MT_STATUS_FW_ERROR: i64 = 0x00000002;
+
+// Interrupt bits
+const MT_INT_TX_DONE: i64 = 0x00000001;
+const MT_INT_RX_DONE: i64 = 0x00000002;
+const MT_INT_TX_MGMT_DONE: i64 = 0x00000004;
+const MT_INT_RX_MGMT_DONE: i64 = 0x00000008;
+
+// ─── Device record (96 bytes) ────────────────────────────────────────────
+//   [0]   ready:           1: the chip is up
+//   [8]   bdf:             bus << 16 | slot << 8 | function
+//   [16]  mmio:            mapped BAR address
+//   [24]  hw_rev:          hardware revision
+//   [32]  fw_size:         firmware size in bytes
+//   [40]  irq:             interrupt line
+//   [48]  queues:          number of tx/rx queues
+//   [56]  dma:             DMA memory for rings
+
+// ─── Helpers ─────────────────────────────────────────────────────────────
+
+fn mtk_rd32(at: i64) -> i64 { return p_mem_read32(at); }
+fn mtk_wr32(at: i64, v: i64) -> void { p_mem_write32(at, v); }
+
+// ─── Probe one MediaTek Wi-Fi device ─────────────────────────────────────
+pub fn mtk_probe(dev_index: i64) -> i64 {
+    var at: i64 = DVT_DEVS + dev_index * 32;
+    var vendor: i64 = p_mem_read64(at);
+    var packed: i64 = p_mem_read64(at + 8);
+    var device: i64 = (packed >> 48) & 0xFFFF;
+    var bdf: i64 = p_mem_read64(at + 16);
+
+    var ok: i64 = 0;
+    if device == MT7921 || device == MT7922 || device == MT7925 ||
+        device == MT7921_2 || device == MT7922_2 || device == MT7925_2 { ok = 1; }
+    if ok == 0 {
+        var cls: i64 = (packed >> 40) & 0xFF;
+        var sub: i64 = (packed >> 32) & 0xFF;
+        if cls == 0x02 && sub == 0x80 { ok = 1; }
+    }
+    if ok == 0 { return -1; }
+
+    con_puts("mt76: MediaTek Wi-Fi device 0x"); print_hex(device);
+    con_puts(" at "); print_dec((bdf >> 16) & 0xFF);
+    con_putc(58); print_dec((bdf >> 8) & 0xFF); con_putc(46); print_dec(bdf & 0xFF);
+    con_putc(10);
+
+    // Enable bus mastering and MMIO access
+    var cmd: i64 = pci_config_read((bdf >> 16) & 0xFF, (bdf >> 8) & 0xFF, bdf & 0xFF, 0x04);
+    pci_config_write((bdf >> 16) & 0xFF, (bdf >> 8) & 0xFF, bdf & 0xFF, 0x04, cmd | 0x06);
+
+    // Find the MMIO BAR
+    var mmio: i64 = 0;
+    var boff: i64 = 0x10;
+    while boff <= 0x24 && mmio == 0 {
+        var bar: i64 = pci_config_read((bdf >> 16) & 0xFF, (bdf >> 8) & 0xFF, bdf & 0xFF, boff);
+        if (bar & 1) == 0 && (bar & 0xFFFFFFF0) != 0 {
+            mmio = bar & 0xFFFFFFF0;
+            if (bar & 6) == 4 && boff < 0x24 {
+                mmio = mmio | (pci_config_read((bdf >> 16) & 0xFF, (bdf >> 8) & 0xFF, bdf & 0xFF, boff + 4) << 32);
+            }
+        }
+        if (bar & 1) == 0 && (bar & 6) == 4 { boff = boff + 8; } else { boff = boff + 4; }
+    }
+
+    if mmio == 0 {
+        con_puts("mt76: no MMIO BAR\n");
+        return -1;
+    }
+
+    var mapped: i64 = kv_bar_map(bdf, 0);
+    if mapped == 0 {
+        con_puts("mt76: kv_bar_map failed\n");
+        return -1;
+    }
+
+    // Reset the device
+    mtk_wr32(mapped + MT_INT_MASK, 0);
+    kv_wait_ms(10);
+
+    // Read the hardware revision
+    var hw_rev: i64 = mtk_rd32(mapped + MT_MAC_REG);
+    con_puts("mt76: hw rev "); print_hex(hw_rev); con_putc(10);
+
+    // Ask for the firmware through fwload.fd
+    con_puts("mt76: requesting firmware through kv.fd\n");
+
+    // Enable interrupts
+    var irq: i64 = kv_irq(bdf);
+    if irq >= 0 {
+        kv_intr_enable(bdf, irq);
+        mtk_wr32(mapped + MT_INT_MASK, MT_INT_TX_DONE | MT_INT_RX_DONE |
+                                     MT_INT_TX_MGMT_DONE | MT_INT_RX_MGMT_DONE);
+    }
+
+    con_puts("mt76: probe done (firmware load and tx/rx rings not yet implemented)\n");
+    return 0;
+}
+
+// ─── Scan the PCI bus for MediaTek Wi-Fi ─────────────────────────────────
+
+pub fn mtk_init() -> void {
+    con_puts("mt76: scanning the PCI bus\n");
+    var i: i64 = 0;
+    while i < dvt_count {
+        var at: i64 = DVT_DEVS + i * 32;
+        var vendor: i64 = p_mem_read64(at);
+        if vendor == MTK_VENDOR {
+            mtk_probe(i);
+        }
+        i = i + 1;
+    }
+}
+
+// ─── Register MediaTek Wi-Fi with the network stack ──────────────────────
+
+fn mtk_k_start() -> i64 { return -1; }
+fn mtk_k_send(to: i64, type_: i64, data: i64, len: i64) -> i64 { return -1; }
+fn mtk_k_poll() -> i64 { return 0; }
+fn mtk_k_rx_buf() -> i64 { return 0; }
+fn mtk_k_rx_len() -> i64 { return 0; }
+fn mtk_k_irq() -> i64 { return 0; }
+fn mtk_k_ack() -> i64 { return 0; }
+fn mtk_k_mac() -> i64 { return LM_NET_MAC; }
+fn mtk_k_stop() -> i64 { return 0; }
+fn mtk_k_resume() -> i64 { return 0; }
+fn mtk_k_status() -> i64 { return 0; }
+
+pub fn mtk_register() -> i64 {
+    var r: i64 = kv_nic_begin(KV_DRV_WLAN, "mt76" as i64, 0);
+    if r != 0 { return r; }
+    kv_nic_op(KV_OP_START, p_mem_read64(mtk_k_start as i64));
+    kv_nic_op(KV_OP_SEND, p_mem_read64(mtk_k_send as i64));
+    kv_nic_op(KV_OP_POLL, p_mem_read64(mtk_k_poll as i64));
+    kv_nic_op(KV_OP_RX_BUF, p_mem_read64(mtk_k_rx_buf as i64));
+    kv_nic_op(KV_OP_RX_LEN, p_mem_read64(mtk_k_rx_len as i64));
+    kv_nic_op(KV_OP_IRQ, p_mem_read64(mtk_k_irq as i64));
+    kv_nic_op(KV_OP_ACK, p_mem_read64(mtk_k_ack as i64));
+    kv_nic_op(KV_OP_SET_MAC, p_mem_read64(mtk_k_mac as i64));
+    kv_nic_op(KV_OP_STOP, p_mem_read64(mtk_k_stop as i64));
+    kv_nic_op(KV_OP_RESUME, p_mem_read64(mtk_k_resume as i64));
+    kv_nic_op(KV_OP_STATUS, p_mem_read64(mtk_k_status as i64));
+    return kv_nic_end();
+}
+
+// ─── Commands ────────────────────────────────────────────────────────────
+
+pub fn cmd_mt76() -> void {
+    con_puts("MediaTek Wi-Fi (mt76) probe:\n");
+    mtk_init();
+}
+
+pub fn cmd_mt76fw() -> void {
+    con_puts("mt76fw: firmware loading through kv.fd (KV_S_FW_LOAD)\n");
+    con_puts("  The .bin file must be provided by the machine's vendor\n");
+    con_puts("  and placed where fwload.fd can find it\n");
+}

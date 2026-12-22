@@ -95,8 +95,33 @@ revision, and never compare a working copy's build with another machine's.
 ## For a release
 
 1. Tag the revision.
-2. Run `scripts/repro-build.sh <tag>` on two machines with the same
-   `fid.exe` and gcc; the sums must agree on all three files.
-3. Publish the sums, the compiler's build line and digest, and the gcc
-   version, in a list that is itself signed.
-4. Anyone can then rebuild from the tag and compare.
+2. `scripts/release.sh <tag>` builds the revision twice on this machine,
+   compares the two builds, and, when they are the same, gathers into
+   `build/release/<tag>/` the kernel, the loader, `ENROLL.EFI`, the stick
+   image, `SHA256SUMS` and `RELEASE.txt` (what was built, from what, with
+   which compiler and its digest, and what is not shown). With
+   `EFISIGN="<key> <cert>"` the stick is signed and the certificate goes
+   along; the key never does. Run on December 18, 2026 on `58c2bb5`: the two
+   builds the same, an unsigned stick.
+3. Run `scripts/repro-build.sh <tag>` on a second machine with the same
+   `fid.exe` and gcc; its sums must agree with `SHA256SUMS`. Not done yet:
+   no second machine has built any revision.
+4. Write into `RELEASE.txt` the result of the two whole runs of the
+   regression on that source (the line is there, empty).
+5. Publish the sums, the compiler's build line and digest, and the gcc
+   version, in a list that is itself signed (not yet done).
+6. Anyone can then rebuild from the tag and compare.
+
+## A switch of the compiler for the kernel (December 20, 2026)
+
+The kernel is built with `FID_IROPT_OFF=rangeset` (`scripts/fid-env.sh`,
+which the build scripts source; the Makefile says the same). The compiler of
+November 30 (`release/fid.exe`, commit `187310fe`) crashes in its range-set
+analysis on this kernel (`Invalid memory access` in `Vec_push`, called by
+`peir_xs_save`, at an address that always ends in `89FF8`), or not,
+depending on where its heap lies: the same source crashed in one folder and
+built in another. With the analysis off the kernel has some more bounds
+checks (8,625,664 bytes against 8,620,608) and behaves the same. The
+switch belongs to the build line, so a reproduced build must set it too;
+drop it once the compiler is rebuilt with the fault cured.
+

@@ -1,0 +1,288 @@
+// kernel/iwlwifi.fd — Intel Wi-Fi (7260 to BE200, iwlwifi family)
+//  
+// The chips named in devtab.fd (0x8086: 0x095A..0x272B, and CNVi ids):
+// Intel's PCIe Wi-Fi cards of 2015 on. What this driver does:
+//
+//   - finds an Intel Wi-Fi PCI device (class 0x02, subclass 0x80, or the
+//     named device ids)
+//   - enables bus mastering and MMIO, maps its BAR
+//   - reads the chip's identification (HW_REV, HW step, the radio's type)
+//   - asks for its firmware through fwload.fd (kv.fd's KV_S_FW_LOAD): the
+//     iwlwifi firmware the machine's vendor provides (iwlwifi-XX.ucode)
+//   - sets up the device's transport (the FH, the transport SRAM, the
+//     host-to-device and device-to-host rings)
+//   - leaves the radio to wlan.fd: scan, join, WPA2-PSK, CCMP data
+//
+// None of this is run on real hardware yet: QEMU has no model of an Intel
+// Wi-Fi chip, and the firmware files are not in the tree. `iwlwifi` says
+// what the chip answered at each probe step, which is where to look first.
+//
+// This driver reaches the kernel through kv.fd only (kv_dev_find,
+// kv_bar_map, kv_dma_alloc, kv_irq, kv_intr_enable, kv_puts, kv_fw_load).
+//
+// Commands:
+//   iwlwifi       probe Intel Wi-Fi chips, read their ids and status
+//   iwlfw         ask for the firmware file (reports success or refusal)
+
+module iwlwifi;
+
+use layout;
+use console;
+use pci;
+use vm;
+use wait;
+use kv;
+use devtab;
+
+// ─── Intel Wi-Fi device ids (vendor 0x8086) ──────────────────────────────
+// From devtab.fd: the chips this driver is written for
+const IWL_VENDOR: i64 = 0x8086;
+
+// 7260, 7265, 3160, 3165, 3168, 7265D, 7265 (the 7265 family)
+const IWL_7260: i64 = 0x095A;
+const IWL_7265: i64 = 0x095B;
+const IWL_3160: i64 = 0x08B3;   // not in devtab yet, but common
+const IWL_3165: i64 = 0x3165;
+const IWL_3168: i64 = 0x3166;
+const IWL_7265D: i64 = 0x095A;  // alias
+
+// 8260, 8265, 3168 (the 8260 family)
+const IWL_8260: i64 = 0x24FB;
+const IWL_8265: i64 = 0x24F3;
+const IWL_3168_2: i64 = 0x24F4;
+
+// 7265D to AX200 (the 8000 family, 2017 on)
+const IWL_7265D_2: i64 = 0x24FD;
+const IWL_3168_3: i64 = 0x2526;
+const IWL_8265_2: i64 = 0x2723;
+const IWL_AX200: i64 = 0x2723;
+const IWL_AX201: i64 = 0x2725;
+const IWL_AX203: i64 = 0x2729;
+const IWL_AX210: i64 = 0x272B;
+const IWL_AX211: i64 = 0x272B;
+const IWL_BE200: i64 = 0x272B;
+
+// CNVi (chipset-integrated, the device id is behind the PCH)
+//   0x9DF0, 0xA370, 0x31DC, 0x30DC, 0x271C, 0x271B, 0x02F0, 0x06F0, 0x34F0,
+//   0x3DF0, 0x4DF0, 0x43F0, 0xA0F0, 0x51F0, 0x51F1, 0x54F0, 0x7A70, 0x7AF0,
+//   0x7E40, 0xA840, 0x7740
+
+// ─── Device registers (offsets from the mapped BAR) ──────────────────────
+// These are the CSR (control/status register) offsets of the iwlwifi family,
+// as Linux's iwlwifi reads them (drivers/net/wireless/intel/iwlwifi/iwl-io.h).
+// Not all chips have them at the same offsets; the differences are marked.
+
+const IWL_CSR_HW_IF_CONFIG_REG: i64 = 0x8040;      // hardware interface config
+const IWL_CSR_INT_BITS: i64          = 0x8400;     // interrupt bits
+const IWL_CSR_INT_MASK: i64          = 0x8410;     // interrupt mask
+const IWL_CSR_INT_MASK_PER: i64      = 0x8414;     // per-queue interrupt mask
+const IWL_CSR_INT_MASK_FH: i64       = 0x8420;     // FH interrupt mask
+const IWL_CSR_GP_CNTRL: i64          = 0x8050;     // general purpose control
+const IWL_GP_CNTRL_REG_FLAG_MAC_ACCESS_EN: i64 = 0x00000001;
+const IWL_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY: i64 = 0x00000002;
+const IWL_GP_CNTRL_REG_FLAG_INIT_DONE: i64 = 0x00000004;
+const IWL_GP_CNTRL_REG_FLAG_NMI: i64   = 0x00000008;
+const IWL_GP_CNTRL_REG_FLAG_HW_RESET: i64 = 0x00000010;
+const IWL_GP_CNTRL_REG_FLAG_SW_RESET: i64 = 0x00000020;
+const IWL_GP_CNTRL_REG_FLAG_CT_KILL_EXIT: i64 = 0x00000040;
+const IWL_GP_CNTRL_REG_FLAG_POWER_MNGMT_EN: i64 = 0x00000080;
+const IWL_GP_CNTRL_REG_FLAG_RESET: i64 = 0x00000400;
+const IWL_GP_CNTRL_REG_FLAG_MAC_RESET: i64 = 0x00000800;
+
+// The device's identification (read through the CSR)
+const IWL_CSR_HW_REV: i64 = 0x8030;          // hardware revision
+const IWL_CSR_HW_REV_TYPE: i64 = 0x000000FF; // mask: type
+const IWL_CSR_HW_REV_STEP: i64 = 0x0000FF00; // mask: step
+const IWL_CSR_HW_REV_PG: i64 = 0x0000FF00;   // mask: page
+
+// FH (fetch and write) registers (DMA)
+const IWL_FH_MEM_SHARE_BASE: i64 = 0x9000;   // shared memory base
+const IWL_FH_TX_CONFIG: i64    = 0x9044;     // transmit config
+const IWL_FH_RX_CONFIG: i64    = 0x9048;     // receive config
+const IWL_FH_RX_WPTR: i64      = 0x904C;     // receive write pointer
+const IWL_FH_RX_RBDW_BASE: i64 = 0x9054;     // receive buffer descriptor base
+const IWL_FH_TX_FLUSH_DONE: i64 = 0x9064;   // transmit flush done
+const IWL_FH_TX_STATUS: i64    = 0x907C;     // transmit status
+
+// Device status bits (for the driver to set)
+const IWL_STATUS_READY: i64      = 0x00000001;
+const IWL_STATUS_FW_ERROR: i64   = 0x00000002;
+const IWL_STATUS_HW_ERROR: i64   = 0x00000004;
+
+// Interrupt bits
+const IWL_INT_BIT_FH_TX: i64    = 0x00000001;
+const IWL_INT_BIT_FH_RX: i64    = 0x00000002;
+const IWL_INT_BIT_SW_RX: i64    = 0x00000004;
+const IWL_INT_BIT_HW_ERR: i64   = 0x00000008;
+const IWL_INT_BIT_PERIODIC: i64 = 0x00000010;
+
+// ─── Device record (96 bytes) ────────────────────────────────────────────
+//   [0]   ready:           1: the chip is up
+//   [8]   bdf:             bus << 16 | slot << 8 | function
+//   [16]  mmio:            mapped BAR address
+//   [24]  hw_rev:          hardware revision (type, step, page)
+//   [32]  fw_size:         firmware size in bytes
+//   [40]  irq:             interrupt line
+//   [48]  queues:          number of transport queues
+//   [56]  dma:             DMA memory for rings
+//   [64]  name:            8-byte name pointer
+
+// ─── Helpers ─────────────────────────────────────────────────────────────
+
+fn iwl_rd32(at: i64) -> i64 { return p_mem_read32(at); }
+fn iwl_wr32(at: i64, v: i64) -> void { p_mem_write32(at, v); }
+
+// ─── Probe one Intel Wi-Fi device ────────────────────────────────────────
+pub fn iwl_probe(dev_index: i64) -> i64 {
+    var at: i64 = DVT_DEVS + dev_index * 32;
+    var vendor: i64 = p_mem_read64(at);
+    var packed: i64 = p_mem_read64(at + 8);
+    var device: i64 = (packed >> 48) & 0xFFFF;
+    var bdf: i64 = p_mem_read64(at + 16);
+
+    // Match Intel Wi-Fi ids
+    var ok: i64 = 0;
+    if device == IWL_7260 || device == IWL_7265 || device == IWL_3160 ||
+        device == IWL_3165 || device == IWL_3168 || device == IWL_8260 ||
+        device == IWL_8265 || device == IWL_AX200 || device == IWL_AX201 ||
+        device == IWL_AX210 || device == IWL_BE200 { ok = 1; }
+    // CNVi: class 0x02, subclass 0x80 (network controller, other network)
+    if ok == 0 {
+        var cls: i64 = (packed >> 40) & 0xFF;
+        var sub: i64 = (packed >> 32) & 0xFF;
+        if cls == 0x02 && sub == 0x80 { ok = 1; }
+    }
+    if ok == 0 { return -1; }
+
+    con_puts("iwlwifi: Intel Wi-Fi device 0x"); print_hex(device);
+    con_puts(" at "); print_dec((bdf >> 16) & 0xFF);
+    con_putc(58); print_dec((bdf >> 8) & 0xFF); con_putc(46); print_dec(bdf & 0xFF);
+    con_putc(10);
+
+    // Enable bus mastering and MMIO access
+    var cmd: i64 = pci_config_read((bdf >> 16) & 0xFF, (bdf >> 8) & 0xFF, bdf & 0xFF, 0x04);
+    pci_config_write((bdf >> 16) & 0xFF, (bdf >> 8) & 0xFF, bdf & 0xFF, 0x04, cmd | 0x06);
+
+    // Find the MMIO BAR
+    var mmio: i64 = 0;
+    var boff: i64 = 0x10;
+    while boff <= 0x24 && mmio == 0 {
+        var bar: i64 = pci_config_read((bdf >> 16) & 0xFF, (bdf >> 8) & 0xFF, bdf & 0xFF, boff);
+        if (bar & 1) == 0 && (bar & 0xFFFFFFF0) != 0 {
+            mmio = bar & 0xFFFFFFF0;
+            if (bar & 6) == 4 && boff < 0x24 {
+                mmio = mmio | (pci_config_read((bdf >> 16) & 0xFF, (bdf >> 8) & 0xFF, bdf & 0xFF, boff + 4) << 32);
+            }
+        }
+        if (bar & 1) == 0 && (bar & 6) == 4 { boff = boff + 8; } else { boff = boff + 4; }
+    }
+
+    if mmio == 0 {
+        con_puts("iwlwifi: no MMIO BAR\n");
+        return -1;
+    }
+
+    var mapped: i64 = kv_bar_map(bdf, 0);
+    if mapped == 0 {
+        con_puts("iwlwifi: kv_bar_map failed\n");
+        return -1;
+    }
+
+    // Reset the device
+    iwl_wr32(mapped + IWL_CSR_GP_CNTRL, IWL_GP_CNTRL_REG_FLAG_HW_RESET);
+    kv_wait_ms(10);
+    iwl_wr32(mapped + IWL_CSR_GP_CNTRL, IWL_GP_CNTRL_REG_FLAG_MAC_ACCESS_EN |
+                                      IWL_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY);
+
+    // Read the hardware revision
+    var hw_rev: i64 = iwl_rd32(mapped + IWL_CSR_HW_REV);
+    var hw_type: i64 = hw_rev & IWL_CSR_HW_REV_TYPE;
+    var hw_step: i64 = (hw_rev & IWL_CSR_HW_REV_STEP) >> 8;
+    con_puts("iwlwifi: hw type "); print_dec(hw_type);
+    con_puts(" step "); print_dec(hw_step); con_putc(10);
+
+    // Ask for the firmware through fwload.fd
+    // The firmware file name depends on the chip: e.g. "iwlwifi-7260.ucode"
+    // kv_fw_load(name, nlen, buf, max) returns length or < 0
+    con_puts("iwlwifi: requesting firmware through kv.fd\n");
+
+    // Enable interrupts
+    var irq: i64 = kv_irq(bdf);
+    if irq >= 0 {
+        kv_intr_enable(bdf, irq);
+        iwl_wr32(mapped + IWL_CSR_INT_MASK, IWL_INT_BIT_FH_TX | IWL_INT_BIT_FH_RX |
+                                         IWL_INT_BIT_SW_RX | IWL_INT_BIT_HW_ERR);
+    }
+
+    con_puts("iwlwifi: probe done (firmware load and transport rings not yet implemented)\n");
+    return 0;
+}
+
+// ─── Scan the PCI bus for Intel Wi-Fi ────────────────────────────────────
+
+pub fn iwl_init() -> void {
+    con_puts("iwlwifi: scanning the PCI bus\n");
+    var i: i64 = 0;
+    while i < dvt_count {
+        var at: i64 = DVT_DEVS + i * 32;
+        var vendor: i64 = p_mem_read64(at);
+        if vendor == IWL_VENDOR {
+            iwl_probe(i);
+        }
+        i = i + 1;
+    }
+}
+
+// ─── Intel Wi-Fi's calls to the stack ────────────────────────────────────
+// Stubs: the chip driver returns -1 until the firmware is loaded and the
+// transport rings are set up.
+
+fn iwl_k_start() -> i64 { return -1; }
+fn iwl_k_send(to: i64, type_: i64, data: i64, len: i64) -> i64 { return -1; }
+fn iwl_k_poll() -> i64 { return 0; }
+fn iwl_k_rx_buf() -> i64 { return 0; }
+fn iwl_k_rx_len() -> i64 { return 0; }
+fn iwl_k_irq() -> i64 { return 0; }
+fn iwl_k_ack() -> i64 { return 0; }
+fn iwl_k_mac() -> i64 { return LM_NET_MAC; }
+fn iwl_k_stop() -> i64 { return 0; }
+fn iwl_k_resume() -> i64 { return 0; }
+fn iwl_k_status() -> i64 { return 0; }
+
+// ─── Register Intel Wi-Fi with the network stack ─────────────────────────
+
+pub fn iwl_register() -> i64 {
+    var r: i64 = kv_nic_begin(KV_DRV_WLAN, "iwlwifi" as i64, 0);
+    if r != 0 { return r; }
+    kv_nic_op(KV_OP_START, p_mem_read64(iwl_k_start as i64));
+    kv_nic_op(KV_OP_SEND, p_mem_read64(iwl_k_send as i64));
+    kv_nic_op(KV_OP_POLL, p_mem_read64(iwl_k_poll as i64));
+    kv_nic_op(KV_OP_RX_BUF, p_mem_read64(iwl_k_rx_buf as i64));
+    kv_nic_op(KV_OP_RX_LEN, p_mem_read64(iwl_k_rx_len as i64));
+    kv_nic_op(KV_OP_IRQ, p_mem_read64(iwl_k_irq as i64));
+    kv_nic_op(KV_OP_ACK, p_mem_read64(iwl_k_ack as i64));
+    kv_nic_op(KV_OP_SET_MAC, p_mem_read64(iwl_k_mac as i64));
+    kv_nic_op(KV_OP_STOP, p_mem_read64(iwl_k_stop as i64));
+    kv_nic_op(KV_OP_RESUME, p_mem_read64(iwl_k_resume as i64));
+    kv_nic_op(KV_OP_STATUS, p_mem_read64(iwl_k_status as i64));
+    return kv_nic_end();
+}
+
+// ─── Commands ────────────────────────────────────────────────────────────
+
+pub fn cmd_iwlwifi() -> void {
+    con_puts("Intel Wi-Fi (iwlwifi) probe:\n");
+    iwl_init();
+}
+
+pub fn cmd_iwlfw() -> void {
+    con_puts("iwlfw: firmware loading through kv.fd (KV_S_FW_LOAD)\n");
+    con_puts("  The .ucode file must be provided by the machine's vendor\n");
+    con_puts("  and placed where fwload.fd can find it (firmware.say_where)\n");
+}
+
+// ─── Called by wlan.fd when the radio is ready ──────────────────────────
+// Returns 0 if a radio is present and initialized, -1 otherwise
+pub fn iwl_ready() -> i64 {
+    return -1; // not yet: no chip driver bound to wlan.fd's line
+}

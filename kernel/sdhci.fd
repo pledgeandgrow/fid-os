@@ -1,0 +1,434 @@
+// kernel/sdhci.fd — SD cards in a reader of the standard host interface
+//
+// Most laptops of 2015 on that have an SD slot wire it to a controller of
+// the SD Host Controller interface (PCI class 08, subclass 05: Intel's in
+// the chipset, O2 Micro's, Realtek's and Ricoh's on PCI Express — a
+// reader on USB is a USB stick to xhci.fd). This driver speaks to the
+// first slot of the first such controller, with the processor moving the
+// data (no DMA), and gives the card to the block layer as sd0:
+//   the card brought up as the SD specification says: CMD0 (to idle),
+//   CMD8 (a card of version 2.0 or later answers), ACMD41 until it is
+//   ready (and whether it is SDHC/SDXC: blocks counted by number), CMD2,
+//   CMD3 (its address), CMD9 (its size, from its CSD), CMD7 (chosen), CMD16
+//   (blocks of 512 for an SDSC card), ACMD6 (four data lines), and a clock
+//   of 25 MHz (from 400 kHz while it is brought up);
+//   blocks read and written by CMD17/CMD18 and CMD24/CMD25, the controller
+//   ending a run of blocks itself (auto CMD12).
+// Not here: the second slot of a controller, eMMC (the same controller, a
+// different bringing-up), the faster modes (UHS-I's 1.8 V signalling),
+// DMA, a card taken out and put in while the system runs (sdhci looks
+// again). Written December 20, 2026; run in QEMU (sdhci-pci with a card
+// of 64 MB, which QEMU makes SDSC, and one of 4 GB, SDHC: each mounted,
+// written, read back), never on a real reader.
+//
+// Commands:
+//   sdhci      the controller, the card, its size, what was done
+
+module sdhci;
+
+use layout;
+use console;
+use pci;
+use vm;
+use wait;
+
+// Registers (at the first BAR)
+const SR_BLKSIZE: i64 = 0x04;
+const SR_BLKCNT: i64 = 0x06;
+const SR_ARG: i64 = 0x08;
+const SR_XFER: i64 = 0x0C;
+const SR_CMD: i64 = 0x0E;
+const SR_RESP: i64 = 0x10;
+const SR_DATA: i64 = 0x20;
+const SR_STATE: i64 = 0x24;
+const SR_HOST: i64 = 0x28;
+const SR_POWER: i64 = 0x29;
+const SR_CLOCK: i64 = 0x2C;
+const SR_TIMEOUT: i64 = 0x2E;
+const SR_RESET: i64 = 0x2F;
+const SR_INT: i64 = 0x30;
+const SR_ERR: i64 = 0x32;
+const SR_INT_EN: i64 = 0x34;
+const SR_ERR_EN: i64 = 0x36;
+const SR_CAPS: i64 = 0x40;
+const SR_VERSION: i64 = 0xFE;
+// The interrupt status's bits
+const SI_CMD: i64 = 1;
+const SI_XFER: i64 = 2;
+const SI_WREADY: i64 = 0x10;
+const SI_RREADY: i64 = 0x20;
+const SI_ERROR: i64 = 0x8000;
+// A command's response, as the command register says it
+const SC_NONE: i64 = 0x00;
+const SC_R2: i64 = 0x09;        // 136 bits, its CRC checked
+const SC_R3: i64 = 0x02;        // 48 bits, nothing checked (the OCR)
+const SC_R1: i64 = 0x1A;        // 48 bits, CRC and index checked
+const SC_R1B: i64 = 0x1B;       // and busy after
+const SC_DATA: i64 = 0x20;
+
+pub var sd_ready: i64 = 0;
+var sd_base: i64 = 0;
+var sd_bdf: i64 = -1;
+var sd_found: i64 = 0;
+var sd_why: i64 = 0;            // the step that failed (0: none)
+var sd_rca: i64 = 0;
+var sd_hc: i64 = 0;             // SDHC/SDXC (1): the argument is a block number
+var sd_v2: i64 = 0;
+pub var sd_blocks: i64 = 0;
+var sd_base_mhz: i64 = 0;
+var sd_ver: i64 = 0;
+var sd_reads: i64 = 0;
+var sd_writes: i64 = 0;
+var sd_errors: i64 = 0;
+var sd_last_err: i64 = 0;
+var sd_khz: i64 = 0;
+var sd_wide: i64 = 0;
+var sd_cid: i64 = 0;            // the card's maker and product name (CID: 8 bytes)
+var sd_cid2: i64 = 0;
+
+fn sr8(r: i64) -> i64 { return p_mem_read8(sd_base + r) & 0xFF; }
+fn sr16(r: i64) -> i64 { return p_mem_read16(sd_base + r) & 0xFFFF; }
+fn sr32(r: i64) -> i64 { return p_mem_read32(sd_base + r) & 0xFFFFFFFF; }
+fn sw8(r: i64, v: i64) -> void { p_mem_write8(sd_base + r, v); }
+fn sw16(r: i64, v: i64) -> void { p_mem_write16(sd_base + r, v); }
+fn sw32(r: i64, v: i64) -> void { p_mem_write32(sd_base + r, v); }
+
+// Bit `i` of the long response (the CSD's bit i + 8: the controller keeps
+// it without its CRC byte)
+fn sd_rbit(i: i64) -> i64 {
+    return (sr32(SR_RESP + (i >> 5) * 4) >> (i & 31)) & 1;
+}
+
+fn sd_rbits(lo: i64, n: i64) -> i64 {
+    var v: i64 = 0;
+    var k: i64 = 0;
+    while k < n {
+        v = v | (sd_rbit(lo + k) << k);
+        k = k + 1;
+    }
+    return v;
+}
+
+// A reset of the controller's lines: 1 all, 2 the command line, 4 the data
+fn sd_reset(what: i64) -> i64 {
+    sw8(SR_RESET, what);
+    var dl: i64 = wait_begin(200);
+    while (sr8(SR_RESET) & what) != 0 {
+        if wait_past(dl) == 1 { return -1; }
+        wait_pause();
+    }
+    return 0;
+}
+
+// The card's clock at most `khz`: 0, or -1
+fn sd_clock(khz: i64) -> i64 {
+    sw16(SR_CLOCK, 0);
+    var base: i64 = sd_base_mhz * 1000;
+    if base == 0 { base = 50000; }
+    // A divisor of a power of two (every version of the interface has them):
+    // the clock is the base's over 2n
+    var n: i64 = 1;
+    while base / (2 * n) > khz && n < 512 { n = n * 2; }
+    var field: i64 = ((n & 0xFF) << 8) | (((n >> 8) & 3) << 6);
+    if base <= khz { field = 0; n = 0; }
+    sw16(SR_CLOCK, field | 1);
+    var dl: i64 = wait_begin(200);
+    while (sr16(SR_CLOCK) & 2) == 0 {
+        if wait_past(dl) == 1 { return -1; }
+        wait_pause();
+    }
+    sw16(SR_CLOCK, field | 1 | 4);
+    if n == 0 { sd_khz = base; } else { sd_khz = base / (2 * n); }
+    return 0;
+}
+
+// The end of a command (or of a transfer): the status bit `bit` waited for
+// and cleared. 0, or -1 on an error or after `ms`
+fn sd_wait(bit: i64, ms: i64) -> i64 {
+    var dl: i64 = wait_begin(ms);
+    while wait_past(dl) == 0 {
+        var s: i64 = sr16(SR_INT);
+        if (s & SI_ERROR) != 0 {
+            sd_last_err = sr16(SR_ERR);
+            sw16(SR_ERR, 0xFFFF);
+            sw16(SR_INT, 0xFFFF);
+            return -1;
+        }
+        if (s & bit) != 0 {
+            sw16(SR_INT, bit);
+            return 0;
+        }
+        wait_pause();
+    }
+    sd_last_err = 0x10000;
+    return -1;
+}
+
+// A command: its index, argument and response kind (SC_*), with the
+// transfer-mode bits `xfer` when it moves data. 0, or -1 (the lines reset)
+fn sd_cmd(index: i64, arg: i64, resp: i64, xfer: i64) -> i64 {
+    var dl: i64 = wait_begin(500);
+    var mask: i64 = 1;
+    if (resp & SC_DATA) != 0 || resp == SC_R1B { mask = 3; }
+    while (sr32(SR_STATE) & mask) != 0 {
+        if wait_past(dl) == 1 { sd_reset(6); return -1; }
+        wait_pause();
+    }
+    sw16(SR_INT, 0xFFFF);
+    sw16(SR_ERR, 0xFFFF);
+    sw32(SR_ARG, arg);
+    if (resp & SC_DATA) != 0 { sw16(SR_XFER, xfer); }
+    sw16(SR_CMD, (index << 8) | resp);
+    if sd_wait(SI_CMD, 1000) != 0 {
+        sd_reset(6);
+        return -1;
+    }
+    if resp == SC_R1B {
+        // Busy: the transfer-complete bit says when the card is done
+        sd_wait(SI_XFER, 1000);
+    }
+    return 0;
+}
+
+// An application command (CMD55 before it)
+fn sd_acmd(index: i64, arg: i64, resp: i64) -> i64 {
+    if sd_cmd(55, sd_rca << 16, SC_R1, 0) != 0 { return -1; }
+    return sd_cmd(index, arg, resp, 0);
+}
+
+fn sd_fail(step: i64) -> i64 {
+    sd_why = step;
+    return -1;
+}
+
+// The controller found, its card brought up: 0, or -1 (sd_why says where)
+pub fn sdhci_init() -> i64 {
+    sd_ready = 0;
+    sd_why = 0;
+    var i: i64 = 0;
+    sd_found = 0;
+    while i < pci_device_count && sd_found == 0 {
+        var packed: i64 = pci_dev_packed(i);
+        if ((packed >> 40) & 0xFF) == 0x08 && ((packed >> 32) & 0xFF) == 0x05 {
+            sd_found = 1;
+            sd_bdf = packed & 0xFFFFFF;
+        }
+        i = i + 1;
+    }
+    if sd_found == 0 { return -1; }
+    var b: i64 = (sd_bdf >> 16) & 0xFF;
+    var d: i64 = (sd_bdf >> 8) & 0xFF;
+    var f: i64 = sd_bdf & 0xFF;
+    var bar: i64 = pci_config_read(b, d, f, 0x10);
+    if (bar & 1) != 0 { return sd_fail(1); }
+    var addr: i64 = bar & 0xFFFFFFF0;
+    if ((bar >> 1) & 3) == 2 { addr = addr | ((pci_config_read(b, d, f, 0x14) & 0xFFFFFFFF) << 32); }
+    if addr == 0 { return sd_fail(1); }
+    if vm_map_identity(addr, 0x1000) != 0 { return sd_fail(1); }
+    pci_config_write(b, d, f, 0x04, pci_config_read(b, d, f, 0x04) | 0x06);
+    sd_base = addr;
+    sd_ver = sr16(SR_VERSION) & 0xFF;
+    var caps: i64 = sr32(SR_CAPS);
+    sd_base_mhz = (caps >> 8) & 0xFF;
+    if sd_ver < 2 { sd_base_mhz = sd_base_mhz & 0x3F; }
+    if sd_reset(1) != 0 { return sd_fail(2); }
+    // Every status bit shown (none of them interrupts: they are looked at)
+    sw16(SR_INT_EN, 0x01FF);
+    sw16(SR_ERR_EN, 0x03FF);
+    sw8(SR_TIMEOUT, 0x0E);
+    if (sr32(SR_STATE) & 0x10000) == 0 { return sd_fail(3); }
+    // 3.3 V, then the power, then 400 kHz
+    sw8(SR_POWER, 0x0E);
+    sw8(SR_POWER, 0x0F);
+    if sd_clock(400) != 0 { return sd_fail(4); }
+    var dl: i64 = wait_begin(10);
+    while wait_past(dl) == 0 { wait_pause(); }
+    // To idle; then CMD8 (2.7 to 3.6 V, the pattern 0xAA): a card of version
+    // 2.0 or later says it back
+    sd_rca = 0;
+    sd_cmd(0, 0, SC_NONE, 0);
+    sd_v2 = 0;
+    if sd_cmd(8, 0x1AA, SC_R1, 0) == 0 {
+        if (sr32(SR_RESP) & 0xFFF) != 0x1AA { return sd_fail(5); }
+        sd_v2 = 1;
+    }
+    // ACMD41 until the card is ready (bit 31), at most a second
+    var arg: i64 = 0x00FF8000;
+    if sd_v2 == 1 { arg = 0x40FF8000; }
+    var ocr: i64 = 0;
+    dl = wait_begin(1500);
+    while (ocr & 0x80000000) == 0 {
+        if wait_past(dl) == 1 { return sd_fail(6); }
+        if sd_acmd(41, arg, SC_R3) != 0 { return sd_fail(6); }
+        ocr = sr32(SR_RESP);
+        if (ocr & 0x80000000) == 0 {
+            var d2: i64 = wait_begin(10);
+            while wait_past(d2) == 0 { wait_pause(); }
+        }
+    }
+    sd_hc = (ocr >> 30) & 1;
+    // Its identity (kept: the maker and the name), its address
+    if sd_cmd(2, 0, SC_R2, 0) != 0 { return sd_fail(7); }
+    // CID[103:64]: the product name, 5 letters; CID[127:120]: the maker
+    sd_cid = sd_rbits(120 - 8, 8);
+    sd_cid2 = sd_rbits(64 - 8, 40);
+    if sd_cmd(3, 0, SC_R1, 0) != 0 { return sd_fail(8); }
+    sd_rca = (sr32(SR_RESP) >> 16) & 0xFFFF;
+    // Its size, from the CSD
+    if sd_cmd(9, sd_rca << 16, SC_R2, 0) != 0 { return sd_fail(9); }
+    var structure: i64 = sd_rbits(126 - 8, 2);
+    if structure == 1 {
+        var csize: i64 = sd_rbits(48 - 8, 22);
+        sd_blocks = (csize + 1) * 1024;
+    } else {
+        var cs: i64 = sd_rbits(62 - 8, 12);
+        var mult: i64 = sd_rbits(47 - 8, 3);
+        var bl: i64 = sd_rbits(80 - 8, 4);
+        sd_blocks = ((cs + 1) << (mult + 2)) << bl;
+        sd_blocks = sd_blocks / 512;
+    }
+    if sd_blocks < 16 { return sd_fail(10); }
+    // Chosen; blocks of 512 (an SDSC card's may be other); four lines
+    if sd_cmd(7, sd_rca << 16, SC_R1B, 0) != 0 { return sd_fail(11); }
+    if sd_hc == 0 {
+        if sd_cmd(16, 512, SC_R1, 0) != 0 { return sd_fail(12); }
+    }
+    sd_wide = 0;
+    if sd_acmd(6, 2, SC_R1) == 0 {
+        sw8(SR_HOST, sr8(SR_HOST) | 2);
+        sd_wide = 1;
+    }
+    if sd_clock(25000) != 0 { return sd_fail(13); }
+    sd_ready = 1;
+    return 0;
+}
+
+// `count` blocks from `lba` read into, or written from, `buf`: the number,
+// or -1
+pub fn sdhci_rw(lba: i64, count: i64, buf: i64, write: i64) -> i64 {
+    if sd_ready == 0 { return -1; }
+    if lba < 0 || count < 1 || lba + count > sd_blocks { return -1; }
+    var done: i64 = 0;
+    while done < count {
+        var n: i64 = count - done;
+        if n > 0xFFFF { n = 0xFFFF; }
+        if sd_run(lba + done, n, buf + done * 512, write) != 0 {
+            sd_errors = sd_errors + 1;
+            return -1;
+        }
+        done = done + n;
+    }
+    if write == 1 { sd_writes = sd_writes + count; } else { sd_reads = sd_reads + count; }
+    return count;
+}
+
+fn sd_run(lba: i64, n: i64, buf: i64, write: i64) -> i64 {
+    sw16(SR_BLKSIZE, 512);
+    sw16(SR_BLKCNT, n);
+    var arg: i64 = lba;
+    if sd_hc == 0 { arg = lba * 512; }
+    var xfer: i64 = 0;
+    var index: i64 = 17;
+    if write == 1 { index = 24; } else { xfer = 0x10; }
+    if n > 1 {
+        // Several blocks, counted by the controller, which sends CMD12 at the end
+        xfer = xfer | 0x20 | 0x02 | 0x04;
+        index = index + 1;
+    }
+    if sd_cmd(index, arg, SC_R1 | SC_DATA, xfer) != 0 { return -1; }
+    var k: i64 = 0;
+    while k < n {
+        var at: i64 = buf + k * 512;
+        if write == 1 {
+            if sd_wait(SI_WREADY, 1000) != 0 { sd_reset(6); return -1; }
+            var w: i64 = 0;
+            while w < 512 { sw32(SR_DATA, p_mem_read32(at + w)); w = w + 4; }
+        } else {
+            if sd_wait(SI_RREADY, 1000) != 0 { sd_reset(6); return -1; }
+            var r: i64 = 0;
+            while r < 512 { p_mem_write32(at + r, sr32(SR_DATA)); r = r + 4; }
+        }
+        k = k + 1;
+    }
+    if sd_wait(SI_XFER, 2000) != 0 { sd_reset(6); return -1; }
+    return 0;
+}
+
+fn sd_say_why(w: i64) -> void {
+    if w == 1 { con_puts("its registers are not in memory (BAR 0)"); }
+    if w == 2 { con_puts("it did not come out of its reset"); }
+    if w == 3 { con_puts("no card in the slot"); }
+    if w == 4 { con_puts("its clock did not become stable"); }
+    if w == 5 { con_puts("the card answered CMD8 wrongly"); }
+    if w == 6 { con_puts("the card did not become ready (ACMD41)"); }
+    if w == 7 { con_puts("the card gave no identity (CMD2)"); }
+    if w == 8 { con_puts("the card gave no address (CMD3)"); }
+    if w == 9 { con_puts("the card gave no CSD (CMD9)"); }
+    if w == 10 { con_puts("the card's size could not be read"); }
+    if w == 11 { con_puts("the card was not chosen (CMD7)"); }
+    if w == 12 { con_puts("blocks of 512 refused (CMD16)"); }
+    if w == 13 { con_puts("the clock of 25 MHz was not taken"); }
+}
+
+pub fn cmd_sdhci() -> void {
+    con_putc(10);
+    if sd_found == 0 {
+        con_puts("sdhci: no SD host controller on the bus (a reader on USB is a USB stick)\n");
+        return;
+    }
+    con_puts("SD host controller at ");
+    print_dec((sd_bdf >> 16) & 0xFF);
+    con_putc(58);
+    print_dec((sd_bdf >> 8) & 0xFF);
+    con_putc(46);
+    print_dec(sd_bdf & 0xFF);
+    con_puts(", interface version ");
+    print_dec(sd_ver + 1);
+    con_puts(".00, base clock ");
+    print_dec(sd_base_mhz);
+    con_puts(" MHz\n");
+    if sd_ready == 0 {
+        con_puts("  no card brought up: ");
+        sd_say_why(sd_why);
+        con_putc(10);
+        return;
+    }
+    con_puts("  card: ");
+    if sd_hc == 1 { con_puts("SDHC/SDXC"); } else {
+        if sd_v2 == 1 { con_puts("SDSC (version 2)"); } else { con_puts("SDSC (version 1)"); }
+    }
+    con_puts(", \"");
+    var k: i64 = 4;
+    while k >= 0 {
+        var c: i64 = (sd_cid2 >> (k * 8)) & 0xFF;
+        if c >= 32 && c < 127 { con_putc(c); }
+        k = k - 1;
+    }
+    con_puts("\" of maker ");
+    print_dec(sd_cid);
+    con_puts(", address ");
+    print_hex(sd_rca);
+    con_putc(10);
+    con_puts("  size: ");
+    print_dec(sd_blocks);
+    con_puts(" blocks (");
+    print_dec(sd_blocks / 2048);
+    con_puts(" MB), sd0 to the block layer\n");
+    con_puts("  bus: ");
+    if sd_wide == 1 { con_puts("4"); } else { con_puts("1"); }
+    con_puts(" data lines at ");
+    print_dec(sd_khz);
+    con_puts(" kHz, the processor moving the data\n");
+    con_puts("  blocks read ");
+    print_dec(sd_reads);
+    con_puts(", written ");
+    print_dec(sd_writes);
+    con_puts(", errors ");
+    print_dec(sd_errors);
+    if sd_errors > 0 {
+        con_puts(" (the last: ");
+        print_hex(sd_last_err);
+        con_puts(")");
+    }
+    con_putc(10);
+}

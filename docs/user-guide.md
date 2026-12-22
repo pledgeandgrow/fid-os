@@ -86,6 +86,13 @@ auto-lock; press `Esc` to return to the shell).
 | `Ctrl+C` / `Ctrl+V` | Copy / paste using the global clipboard (`clip`) |
 | `Esc` | Close menu/prompt, or leave desktop back to the text shell |
 
+The colours of the desktop, of the browser and of the console come from one
+table since December 22, 2026 (`kernel/theme.fd`): **light by default**, with
+one colour of accent; `theme dark` and `theme hc` (high contrast) change all
+three together, and `amber`, `green`, `blue` are the console's own. When the
+volume has a font (`FONT.TTF`), the writing of the desktop and of the
+browser's bars is drawn in it, as the pages of the browser are.
+
 ### Settings Window (`Alt+S` or `settings` command)
 Adjust with mouse clicks or keyboard (`Up`/`Down` to pick a row, `Left`/`Right`
 or `Enter`/`Space` to change):
@@ -129,6 +136,24 @@ or `Enter`/`Space` to change):
 - **Format**: `format <disk> <part> fat32|exfat YES` (FAT32 requires ≥ 33 MB;
   exFAT accepts any size). With `part` 0 the whole disk is made one volume,
   as the first partition of a new table: `mount <disk> 1 rw` mounts it.
+- **Installing on a disk (`install`)**: with the system running from the
+  stick, `install <disk> YES` puts Fides OS on one of the machine's disks so
+  the machine starts from it. Everything on the disk is erased; the command
+  without `YES` says that, and stops. A GPT goes on the disk: an EFI system
+  partition of 64 MB (slot 1) and the rest of the disk as one data partition
+  (slot 2), both made FAT32 volumes. The loader (`EFI/BOOT/BOOTX64.EFI`), the
+  kernel (`KERNEL.BIN`) and, when the stick has them, the files of Secure
+  Boot (`FIDES.CER`, `FIDES.PK`, `ENROLL.EFI`) are copied from the stick and
+  every copy is read back and compared byte for byte; `STARTUP.TXT` and
+  `README.TXT` are not copied, so an installed system boots straight into the
+  shell. The steps are said on the console as they are done; a difference in
+  a copy is said, and the install is called unfinished (run the line again to
+  begin anew). Start the installed system from the firmware's one-time boot
+  menu; with Secure Boot kept on, enroll the key first by starting from the
+  stick once and pressing `E` at the loader's menu. The data partition is an
+  empty FAT32 volume for files (`mount <disk> 2 rw` mounts it), and the stick
+  can be taken out afterwards. (December 18, 2026; run in QEMU under OVMF,
+  including a second boot from the installed disk alone.)
 - **Rescue assistants**: `guide rescue`, `guide backup`, `guide wipe`, plus
   `clone`, `wipe`, `badblocks`, `carve`, `diskhash`.
 - **What one program may do (`grant app`)**: a file beside a program, named as
@@ -232,9 +257,16 @@ hidden for the session passphrase:
   enables the firewall to block every other packet, including IPv6.
 - **Firewall & MAC spoofing**: `fw on`, `fw off`, `fw kill`, `macspoof random`.
 - **HTTPS (`fetch`) & Modern Browser (`browse`)**:
-  - TLS 1.3 with X25519, `TLS_CHACHA20_POLY1305_SHA256`, `TLS_AES_128_GCM_SHA256`,
+  - TLS 1.3 (and, since December 17, 2026, TLS 1.2) on X25519 or secp256r1,
+    `TLS_CHACHA20_POLY1305_SHA256`, `TLS_AES_128_GCM_SHA256`,
     and `TLS_AES_256_GCM_SHA384`; RSA (SHA-256/SHA-384, PKCS#1 v1.5 and PSS) and
-    ECDSA (P-256/P-384) against `ROOTS.PEM`, with clock sanity checks (`clock`, `ntp`).
+    ECDSA (P-256 and P-384: both met real signatures on December 22, 2026, in
+    the chain example.com sends)
+    against `ROOTS.PEM` (on every stick since December 22, 2026: the
+    certificates every browser trusts by default, `assets/roots/ROOTS.PEM`;
+    `tls roots` says how many this volume holds),
+    with clock sanity checks (`clock`, `ntp`). Servers are
+    asked for gzip, and an answer so sent is made plain.
   - **Multi-tab browsing** (up to 6 tabs): `t` or `Ctrl+T` opens a new tab, `Ctrl+W`
     closes the active tab, `Ctrl+Tab` / `Ctrl+Shift+Tab` and `Alt+1`–`Alt+6` switch
     tabs, or click tabs and their `x` button.
@@ -242,9 +274,39 @@ hidden for the session passphrase:
     links, form fields (`text`, `password`, `checkbox`, `radio`, `<select>`,
     `<textarea>`, `<button>`), and `<audio>`/`<video>` players; `Enter` activates,
     toggles, edits, submits (`GET` or `POST`), or plays media; `E` edits text fields;
-    `U` opens the URL bar (`Ctrl+V` pastes); `R` reloads; `Backspace`/`B` and `F`
-    move through history; `H` opens the home page; `j` shows the page's JavaScript
-    `console.log` output; `Esc` leaves.
+    `U` or `Ctrl+L` types in the address field at the top (`Ctrl+V` pastes); `R` reloads;
+    `Backspace`/`B` and `F` move through history; `H` opens the start page; `j` shows
+    the page's JavaScript `console.log` output; `Esc` leaves.
+  - **The toolbar, the start page, search** (December 22, 2026): under the tabs
+    there is a bar with four buttons (back, forward, the page again, the start
+    page), the lock (shut on a page that came over a secure connection, open on
+    one that came in plain http), the address field, and at the right end the
+    flame of Fire. An address is typed in the field where it is shown: what was
+    typed, `BOOKMARKS.TXT` and `HISTORY.TXT` suggest the rest (`Tab` takes it;
+    `Esc` puts the page's address back). Words that are not an address are
+    looked for: `search` says where (DuckDuckGo's results page in plain HTML by
+    default; `search ADDRESS` changes it, with `%s` where the words go). The
+    start page (`H`) has a form to look for words, the bookmarks as favourites,
+    where you have been, and the keys behind a link (`fides:keys`).
+  - **For a person's privacy, without being asked** (December 22, 2026): no
+    referrer is ever sent. A site's cookies are kept for that site's own pages
+    only. What a page asks of a host on the list of trackers (`adblock`) is not
+    asked for at all (`D`, or a click on the lock, lets them be asked for on
+    one site; the bar at the bottom counts them). Every request says
+    `Sec-GPC: 1`. An address in plain http is tried first the secure way; the
+    plain way is gone only where the host takes no secure connection, and a
+    certificate that is not trusted is an error, never a reason to go plain.
+    `X`, or the flame, is Fire: every tab but one, the cookies, `HISTORY.TXT`,
+    the addresses typed and what was written in forms are forgotten; the
+    bookmarks stay. (`browse -l` says in lines when it fetched a page the
+    secure way, and what it did not ask for.)
+  - **Find, the size of the text, the source, bookmarks** (December 16, 2026):
+    `/` looks for a word on the page and marks every place of it (`N`: the next,
+    `Shift+N`: the one before, `Esc`: done looking); `=` and `-` make the text
+    larger and smaller (`0`: the usual); `Ctrl+U` shows the page as it came, its
+    source; `m` keeps the page's address in `BOOKMARKS.TXT`, which the home page
+    (`H`) lists. On the console, `browse -l -f WORD`, `-z N` and `-b` do the same
+    and say it in a line.
   - **JavaScript, Cookies, WebSockets & CSS**: bounded ECMAScript-subset interpreter
     (`js`, `js -f <file.js>`) with live DOM (`getElementById`, `querySelector`,
     `innerText`/`innerHTML`/`style`, `onclick`, `fetch()`, `document.cookie`),
@@ -259,7 +321,10 @@ hidden for the session passphrase:
     and `g` loads the page from the network instead.
   - **What a page may ask for**: a page of the Web is given no file of the
     machine, and a page of the disk (opened as `browse PAGE.HTM`) is
-    answered by no network.
+    answered by no network. A script's numbers are whole numbers of 64 bits: one
+  that would not fit stops the script, and the page's console says so (since
+  December 17, 2026; until then such a line, or a number of twenty figures
+  from a server, stopped the machine).
 - **A file from one machine to another (`drop`)**: on the local network, sealed
   and signed from end to end. On the machine that waits, `drop receive`; on the
   other, `drop send FILE` (or `drop send FILE ADDRESS`). Four words are shown
@@ -311,12 +376,19 @@ hidden for the session passphrase:
   bounded ECMAScript-subset JS engine with live DOM. It is **not** a full modern
   browser engine (no JS ES6+ classes/promises/async/Canvas/WebGL/WASM, no H.264/VP9/AV1
   video, no frames/iframes), and has a unique handmade fingerprint (not equivalent
-  to Tor Browser). **No same-origin policy**: a page's script may read what
-  any site answers to `fetch()` and reach the local network; only files of
-  the machine are kept from it (`file://`), and a page of the disk is kept
-  from every network.
-- **Text encoding**: ASCII (full printable 32–126) + Latin-1 Supplement (Western
-  European accents) + `€`; no Cyrillic, Arabic, Greek, CJK, or right-to-left scripts.
+  to Tor Browser). **A page's script asks of the network its own origin only**
+  (since December 12, 2026): what it asks of another origin is a GET without
+  the person's cookies, read only when that server says any page may. Files of
+  the machine are kept from every page of the Web (`file://`), and a page of
+  the disk is kept from every network.
+- **Text encoding and fonts**: ASCII (full printable 32–126) + Latin-1 Supplement
+  (Western European accents) + `€` in the kernel's bitmap font; with a TrueType
+  font as `FONT.TTF` on the volume mounted (every stick has one since
+  December 22, 2026: Roboto, of `assets/fonts`) every
+  character the font has — Greek, Cyrillic, Chinese with a font that has
+  it — as the font draws it,
+  without kerning, shaping (Arabic and the Indic scripts come out letter by
+  letter), hinting or right-to-left order.
 - **Accessibility**: 2× logical canvas, high-contrast theme, keyboard
   navigation, window snapping/drag-and-drop, and audio cues are implemented;
   there is no voice screen reader (TTS).

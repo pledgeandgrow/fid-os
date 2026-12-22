@@ -1,6 +1,6 @@
 # Security policy
 
-State on December 8, 2026.
+State on December 18, 2026.
 
 ## Supported versions
 
@@ -19,6 +19,10 @@ fault is a way to defeat one of those, for example:
   firewall or the kill-switch says nothing leaves;
 - something of the user's left in memory or on a disk after power-off where
   the documentation says it is not;
+- a file a program of the user's (a document, a picture, a font, a disk image,
+  a certificate) that makes the kernel fault or write past a buffer;
+- a signed update or driver file that is taken with another key, or changed
+  by a byte, or with a file of the system's put in its place;
 - a command doing something else than `docs/command-reference.md` says.
 
 ## What does not count, today
@@ -27,7 +31,12 @@ These are known and written down, not faults to report:
 
 - the names that promise more than the code (the threat model's list, and the
   command reference's);
-- kernel modules not fully isolated from one another (19 modules now have zero hardware capabilities via `fid.exe`, while 137 remain in one ring-0 address space with `PhysMem`);
+- kernel modules not isolated from one another: 20 modules hold no hardware
+  grant, and 150 of the other 151 remain in one ring-0 address space with
+  `PhysMem` (the grants are checked when the kernel is built and confine
+  nothing while it runs: README, "Hardware capabilities");
+- a driver that programs its device to write anywhere by DMA (no IOMMU is
+  used);
 - Secure Boot on an unsigned stick, or `STARTUP.TXT` on a signed stick (with
   `EFISIGN`, the loader and `kernel.bin` are signed and verified in QEMU, not
   yet tried on real hardware);
@@ -48,6 +57,44 @@ These are known and written down, not faults to report:
 **There is no address yet.** Until the maintainers publish one, do not put
 the details of a fault in a public issue: open an issue that says what it
 concerns and that you have details, and wait to be asked where to send them.
+(A maintainer: publish an address in this section, or switch on private
+vulnerability reporting for the repository; until then the first way is the
+only one.)
+
+## For a reviewer
+
+Nobody outside the project has read the code yet. What a first reading
+should go to, in order:
+
+1. **The gate.** `syscall()` in `kernel/user.fd`: the checks on every pointer
+   a program hands over (`user_ok`, `user_ok_write`, the SMAP windows of
+   `kernel/vm.fd`), and the capability word each program carries.
+2. **The fault paths.** `exc_page_fault` in `kernel/isr.fd` and what it calls:
+   what a fault of the kernel ends, and what it leaves undone
+   (`docs/architecture.md`, the section on faults).
+3. **The signatures.** `up_signed_part` in `kernel/update.fd` (updates and
+   driver files), `boot/efi/verify.c` (the loader), `scripts/sign-efi.py` (what
+   it puts into a kernel and what it never puts on a stick).
+4. **The readers of what comes from outside.** The file systems
+   (`kernel/ext4.fd`, `exfat.fd`, `ntfs.fd`, `vfs.fd`), the fonts
+   (`kernel/truetype.fd`), the images (`kernel/jpeg.fd`, `png.fd`), the
+   archives (`kernel/zip.fd`), the tables of the firmware (`kernel/aml.fd`),
+   the browser's readers (`kernel/webdoc.fd`, `js.fd`), and the network
+   (`kernel/net.fd`, `tcpstream.fd`, `tlsclient.fd`, `x509.fd`).
+5. **The keys and their arithmetic.** `kernel/bignum.fd`, `curve.fd`,
+   `rsa.fd`, `ecdsa.fd`, `aesgcm.fd`, `sha384.fd`: where a value that comes
+   from the wire is turned into a size, a count or an index.
+6. **What is promised against a power-off.** `kernel/ramwipe.fd`,
+   `kernel/amnesia.fd`, and `docs/threat-model.md`'s list of what the wipe
+   does not reach.
+
+To see it run: build the kernel with the compiler (`fid emit kernel/shell.fd
+--boot --load 0x1000000 -o build/kernel.bin`), then `bash
+scripts/qemu-regress.sh CASE` for a case of the suite, or `bash
+scripts/qemu-try.sh "command"` for a boot by hand;
+`scripts/fuzzreplay.py` replays what `fuzzread` found. A
+report that comes with the line typed, the file offered and the log received
+is the one that can be acted on at once.
 
 ## What to expect
 

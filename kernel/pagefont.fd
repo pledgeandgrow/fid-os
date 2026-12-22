@@ -1,0 +1,342 @@
+// kernel/pagefont.fd — the font a page is shown in
+//
+// A TrueType file of the volume mounted, FONT.TTF, put there by whoever
+// builds the volume (as ROOTS.PEM is): once it has been read (pf_load), the
+// browser lays its pages out and draws them in it — every character the font
+// has a glyph for, of every script (the font's own .notdef for the rest) —
+// instead of the kernel's font of 8 by 16 pixels. No file, or one that
+// cannot be read as a font: the kernel's font, as before (pf_on is 0).
+//
+// What is kept: the file, the face (truetype.fd), a work block for the
+// rasterizer, and a cache of masks. A glyph at a size is rasterized once and
+// its mask kept in an arena (8 bits of coverage a pixel, with the mask's
+// place against the baseline), until the arena is full: from then on what
+// does not fit is rasterized again each time it is drawn.
+//
+// What is not done, and said so: no kerning (the table of pairs would be
+// walked for every two letters), no shaping (Arabic and the Indic scripts
+// come out letter by letter, not joined), no hinting, no bold face of the
+// font (bold is the same glyph drawn twice, a pixel apart), no right-to-left
+// order (the letters of Hebrew and Arabic are drawn from the left).
+module pagefont;
+
+use layout;
+use console;
+use vm;
+use fs;
+use user;
+use truetype;
+
+pub var pf_on: i64 = 0;
+
+var pf_tried: i64 = 0;           // FONT.TTF was looked for once
+var pf_data: i64 = 0;            // the file
+var pf_pages: i64 = 0;
+var pf_face: i64 = 0;            // the face's record (TT_FACE bytes, in a page)
+var pf_work: i64 = 0;            // the rasterizer's block
+var pf_work_pages: i64 = 0;
+var pf_tab: i64 = 0;             // the cache's table: PF_TAB slots of 32 bytes
+var pf_arena: i64 = 0;           // the masks
+var pf_arena_len: i64 = 0;
+var pf_scr: i64 = 0;             // a mask that is not kept, for the time of one drawing
+var pf_scr_pages: i64 = 0;
+
+const PF_MOST: i64 = 2097152;    // the file at most 2 MB
+const PF_TAB: i64 = 4096;
+const PF_SLOT: i64 = 32;
+const PF_TAB_PAGES: i64 = PF_TAB * PF_SLOT / 4096;
+const PF_ARENA: i64 = 1048576;   // a megabyte of masks
+const PF_SCR: i64 = 20552;       // a header and 96 by 96 pixels, and some
+
+// FONT.TTF of the volume mounted, read once: the font of the pages from
+// here. Said on the console when it is read, and when it is not a font.
+// Until there is a file of that name it is looked for again (a volume may
+// be mounted after the browser's first page)
+pub fn pf_load() -> void {
+    if pf_tried == 1 { return; }
+    user_lock = 1;
+    var k: i64 = fs_lookup("FONT.TTF" as i64, 8);
+    var got: i64 = -1;
+    // Where and how big the file is: said by the lookup, until the next one
+    var ref: i64 = 0;
+    var size: i64 = 0;
+    if k != FS_NONE {
+        pf_tried = 1;
+        ref = p_mem_read64(LM_FS_REF);
+        size = p_mem_read64(LM_FS_SIZE);
+        pf_pages = PF_MOST / 4096;
+        pf_data = vm_alloc_pages(pf_pages);
+        pf_face = vm_alloc_page();
+        if pf_data == 0 || pf_face == 0 {
+            user_lock = 0;
+            pf_give_back();
+            return;
+        }
+        got = fs_read_at(k, ref, size, 0, pf_data, PF_MOST);
+    }
+    user_lock = 0;
+    if got < 1000 || got > PF_MOST {
+        pf_give_back();
+        return;
+    }
+    // The pages beyond the file's end: given back
+    var keep: i64 = (got + 4095) / 4096;
+    while pf_pages > keep {
+        pf_pages = pf_pages - 1;
+        vm_free_page(pf_data + pf_pages * 4096);
+    }
+    var i: i64 = 0;
+    while i < TT_FACE {
+        p_mem_write8(pf_face + i, 0);
+        i = i + 1;
+    }
+    if tt_open(pf_face, pf_data, got) != 0 {
+        pf_give_back();
+        return;
+    }
+    // The rasterizer's block, as large as the face's bounds and a mask of
+    // 96 by 96 need (truetype.fd). A real font asks for about 600 KB (its
+    // greatest glyph may have 16,384 points); until December 17, 2026 the
+    // block was cut at 256 KB, and with a real font nothing at all was drawn
+    var need: i64 = tt_work_need(pf_face);
+    if need < 65536 { need = 65536; }
+    if need > 1048576 { pf_give_back(); return; }
+    pf_work_pages = (need + 4095) / 4096;
+    pf_scr_pages = (PF_SCR + 4095) / 4096;
+    pf_work = vm_alloc_pages(pf_work_pages);
+    pf_tab = vm_alloc_pages(PF_TAB_PAGES);
+    pf_arena = vm_alloc_pages(PF_ARENA / 4096);
+    pf_scr = vm_alloc_pages(pf_scr_pages);
+    if pf_work == 0 || pf_tab == 0 || pf_arena == 0 || pf_scr == 0 {
+        pf_give_back();
+        return;
+    }
+    i = 0;
+    while i < PF_TAB {
+        p_mem_write64(pf_tab + i * PF_SLOT, -1);
+        i = i + 1;
+    }
+    pf_arena_len = 0;
+    pf_on = 1;
+    con_puts("browser: the pages are shown in the font of FONT.TTF\n");
+}
+
+// Everything given back (a file that is no font, or no memory for the rest)
+fn pf_give_back() -> void {
+    var i: i64 = 0;
+    while i < pf_pages {
+        if pf_data != 0 { vm_free_page(pf_data + i * 4096); }
+        i = i + 1;
+    }
+    i = 0;
+    while i < pf_work_pages {
+        if pf_work != 0 { vm_free_page(pf_work + i * 4096); }
+        i = i + 1;
+    }
+    i = 0;
+    while i < PF_TAB_PAGES {
+        if pf_tab != 0 { vm_free_page(pf_tab + i * 4096); }
+        i = i + 1;
+    }
+    i = 0;
+    while i < PF_ARENA / 4096 {
+        if pf_arena != 0 { vm_free_page(pf_arena + i * 4096); }
+        i = i + 1;
+    }
+    i = 0;
+    while i < pf_scr_pages {
+        if pf_scr != 0 { vm_free_page(pf_scr + i * 4096); }
+        i = i + 1;
+    }
+    if pf_face != 0 { vm_free_page(pf_face); }
+    pf_data = 0; pf_pages = 0; pf_face = 0; pf_work = 0; pf_work_pages = 0;
+    pf_tab = 0; pf_arena = 0; pf_arena_len = 0; pf_scr = 0; pf_scr_pages = 0;
+    pf_on = 0;
+}
+
+// Whether the font has a glyph for the character
+pub fn pf_has(cp: i64) -> i64 {
+    return tt_has(pf_face, cp);
+}
+
+// How far the pen moves for the character at `ppem`, in whole pixels
+pub fn pf_advance(cp: i64, ppem: i64) -> i64 {
+    var a: i64 = tt_advance(pf_face, tt_glyph(pf_face, cp), ppem);
+    a = (a + 32) >> 6;
+    if a < 1 { a = 1; }
+    return a;
+}
+
+// The line at `ppem`: how far below its top the baseline is, how far below
+// the baseline the descender reaches, and the height of the line
+pub fn pf_ascent(ppem: i64) -> i64 {
+    return tt_ascent(pf_face, ppem);
+}
+
+pub fn pf_descent(ppem: i64) -> i64 {
+    return tt_descent(pf_face, ppem);
+}
+
+pub fn pf_line_h(ppem: i64) -> i64 {
+    var h: i64 = tt_ascent(pf_face, ppem) + tt_descent(pf_face, ppem) + tt_linegap(pf_face, ppem);
+    if h < ppem { h = ppem; }
+    return h;
+}
+
+// A character's glyph at `ppem`. `rec` is 32 bytes of the caller's, and what
+// it is told: [0] w and [8] h of the mask, [16] how many pixels its left is
+// right of the pen, [24] how many rows its top is above the baseline; *put:
+// the mask's address. 1 when there is a mask, 0 when the glyph is empty (a
+// space, or what cannot be rasterized: nothing to draw)
+pub fn pf_glyph(cp: i64, ppem: i64, rec: i64, put: i64) -> i64 {
+    if pf_on != 1 { return 0; }
+    if ppem < 6 { ppem = 6; }
+    if ppem > 96 { ppem = 96; }
+    var g: i64 = tt_glyph(pf_face, cp);
+    var k: i64 = (g * 97 + ppem * 131) & (PF_TAB - 1);
+    var slot: i64 = pf_tab + k * PF_SLOT;
+    var free: i64 = -1;
+    var found: i64 = -3;
+    var i: i64 = 0;
+    // A slot holds a glyph's number and its size, or -1 when it is nobody's;
+    // what a full slot says: the mask's place in the arena, -1 an empty
+    // glyph, -2 one that is rasterized again each time (the arena was full)
+    while i < PF_TAB {
+        var sg: i64 = p_mem_read64(slot);
+        if sg == g && p_mem_read64(slot + 8) == ppem {
+            found = p_mem_read64(slot + 16);
+            break;
+        }
+        if sg == -1 {
+            free = slot;
+            break;
+        }
+        slot = pf_tab + ((k + i + 1) & (PF_TAB - 1)) * PF_SLOT;
+        i = i + 1;
+    }
+    if found >= 0 {
+        pf_give(found, rec, put);
+        return 1;
+    }
+    if found == -1 { return 0; }
+    var n: i64 = tt_render(pf_face, g, ppem, pf_work, pf_work_pages * 4096, pf_arena + pf_arena_len, PF_ARENA - pf_arena_len);
+    if n < 0 { n = 0; }
+    if n == 0 {
+        pf_keep(free, g, ppem, -1);
+        return 0;
+    }
+    if 32 + n <= PF_ARENA - pf_arena_len {
+        // Kept in the arena
+        var at: i64 = pf_arena_len;
+        pf_arena_len = pf_arena_len + 32 + ((n + 7) & (0 - 8));
+        pf_keep(free, g, ppem, at);
+        pf_give(at, rec, put);
+        return 1;
+    }
+    // The arena is full: drawn from the scratch this time, rasterized again
+    // next time
+    n = tt_render(pf_face, g, ppem, pf_work, pf_work_pages * 4096, pf_scr, PF_SCR);
+    if n <= 0 || 32 + n > PF_SCR {
+        pf_keep(free, g, ppem, -1);
+        return 0;
+    }
+    pf_keep(free, g, ppem, -2);
+    p_mem_write64(rec, p_mem_read64(pf_scr));
+    p_mem_write64(rec + 8, p_mem_read64(pf_scr + 8));
+    p_mem_write64(rec + 16, p_mem_read64(pf_scr + 16));
+    p_mem_write64(rec + 24, p_mem_read64(pf_scr + 24));
+    p_mem_write64(put, pf_scr + 32);
+    return 1;
+}
+
+// What the slot says of the glyph (a slot that is nobody's is left alone)
+fn pf_keep(slot: i64, g: i64, ppem: i64, at: i64) -> void {
+    if slot < 0 { return; }
+    p_mem_write64(slot, g);
+    p_mem_write64(slot + 8, ppem);
+    p_mem_write64(slot + 16, at);
+}
+
+// The mask kept at `at` of the arena, told to the caller
+fn pf_give(at: i64, rec: i64, put: i64) -> void {
+    var m: i64 = pf_arena + at;
+    p_mem_write64(rec, p_mem_read64(m));
+    p_mem_write64(rec + 8, p_mem_read64(m + 8));
+    p_mem_write64(rec + 16, p_mem_read64(m + 16));
+    p_mem_write64(rec + 24, p_mem_read64(m + 24));
+    p_mem_write64(put, m + 32);
+}
+
+// One character of UTF-8 at `at`, from its first byte at `i` (the text is
+// `len` bytes from `at`; a character is never cut in two): its code point.
+// How many bytes it took is written at `took`. A byte that begins no
+// character is taken as Latin-1
+pub fn pf_char(at: i64, len: i64, i: i64, took: i64) -> i64 {
+    var b: i64 = p_mem_read8(at + i);
+    var n: i64 = 0;
+    var v: i64 = 0;
+    if b >= 0xC2 && b <= 0xDF {
+        n = 1;
+        v = b & 0x1F;
+    } else if b >= 0xE0 && b <= 0xEF {
+        n = 2;
+        v = b & 0x0F;
+    } else if b >= 0xF0 && b <= 0xF4 {
+        n = 3;
+        v = b & 0x07;
+    }
+    if n > 0 && i + n < len {
+        var k: i64 = 1;
+        var ok: i64 = 1;
+        while k <= n {
+            var cb: i64 = p_mem_read8(at + i + k);
+            if cb < 0x80 || cb > 0xBF {
+                ok = 0;
+            } else {
+                v = (v << 6) | (cb & 0x3F);
+            }
+            k = k + 1;
+        }
+        if ok == 1 {
+            p_mem_write64(took, n + 1);
+            return v;
+        }
+    }
+    p_mem_write64(took, 1);
+    return b;
+}
+
+// How wide `len` bytes of text are at `ppem` (the sum of what each character
+// advances; no kerning)
+pub fn pf_text_w(at: i64, len: i64, ppem: i64) -> i64 {
+    var i: i64 = 0;
+    var w: i64 = 0;
+    while i < len {
+        var cp: i64 = pf_char(at, len, i, pf_scratch());
+        w = w + pf_advance(cp, ppem);
+        i = i + p_mem_read64(pf_scratch());
+    }
+    return w;
+}
+
+// How many bytes of `len` fit in `room` pixels at `ppem` (never cutting a
+// character in two; 0 when not even the first fits)
+pub fn pf_fit(at: i64, len: i64, room: i64, ppem: i64) -> i64 {
+    var i: i64 = 0;
+    var used: i64 = 0;
+    while i < len {
+        var cp: i64 = pf_char(at, len, i, pf_scratch());
+        var n: i64 = p_mem_read64(pf_scratch());
+        var w: i64 = pf_advance(cp, ppem);
+        if used + w > room { break; }
+        used = used + w;
+        i = i + n;
+    }
+    return i;
+}
+
+// Eight bytes of the module's own (one page, made when the font is): what
+// pf_char says of how many bytes it took
+fn pf_scratch() -> i64 {
+    return pf_face + TT_FACE;
+}

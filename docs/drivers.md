@@ -3,7 +3,8 @@
 How a device is bound to a driver, how a driver talks to the kernel, and how
 a driver can be built, signed and loaded as a file.
 
-**State on December 8, 2026.** The three parts below are built into the
+**State on December 8, 2026** for parts 1 to 3; parts 4 and 5 are of
+December 20, 2026 (the hardware of 2015 on; eight drivers more). The three parts below are built into the
 kernel. They ran in QEMU only: nothing here has run on any other machine.
 The one driver that goes through the interface is the Realtek 8139C+ (QEMU
 has a model of it); the other drivers are named in the table but still reach
@@ -254,7 +255,113 @@ as a fault in the kernel does.
 - The place a driver goes to was checked once, against the kernel's regions
   and the firmware's memory map. A driver of 16 MB fills it.
 
+## 4. The hardware of 2015 on (December 20, 2026)
+
+What was added to reach the PCs and laptops made from 2015 to now, and how
+far each part was run. **Everything below ran in QEMU only**, on the models
+the emulator has; the rows that say "not run" were written from the
+chips' documentation and Linux's drivers and have run nowhere.
+
+### The platform
+
+| Part | Where | What it does | Run |
+|------|-------|--------------|-----|
+| x2APIC | `kernel/apic.fd`, `smp.fd` | The local APIC through its MSRs when the processor has x2APIC (most of 2015 on; the firmware may have switched it on already), xAPIC's registers otherwise; the MADT's x2APIC entries for the other processors; several I/O APICs, and the ISA overrides' polarity and trigger | Under KVM (`-cpu host`): x2APIC taken, two processors, the network up. The emulator's own processor has no x2APIC |
+| The tick without the PIT | `kernel/tick.fd` | Recent chipsets gate the PIT off. The local APIC's timer is measured against the ACPI PM timer, else the HPET, else CPUID leaf 0x15, else the RTC, and takes the 1 ms tick when the PIT gives nothing; again after S3 | `-machine q35,pit=off` (case `platform`) |
+| EFER written in one piece | `kernel/vm.fd` | A fault of the compiler's inline assembly (two outputs) wrote EFER wrong: a #GP under KVM | Under KVM |
+| PCI Express | `kernel/pcie.fd` | MCFG's ranges mapped uncached, the extended configuration space (offsets 0x100 to 0xFFF) read and written, the extended capabilities listed; `pcie` | q35 (case `platform`); `pc` has no MCFG and says so |
+| Intel VMD | `devtab.fd`, `ahci.fd`, `pcie.fd` | A laptop in "RST" mode hides its NVMe disk behind VMD: the start says so and what to change (the firmware's storage mode to AHCI); an Intel RAID controller (class 01:04) that is not VMD is taken by `ahci.fd` | Not run (the emulator has no VMD) |
+| Quirks | `kernel/quirks.fd` | SMBIOS's strings (the loader passes SMBIOS's entry from UEFI's table; else the BIOS area) and quirks by maker and model, by PCI ids, or by hand: `no-msi` (`intr.fd`), `no-hpet` (`tick.fd`), `no-s3` (`power.fd`), `vm`; `quirks`, `quirks add|del <q> [vvvv:dddd]`. The rows are only the virtual machines: a model's quirk goes in when that model was seen to need it | Under SeaBIOS and OVMF; no-msi and no-s3 in case `platform` |
+| Every device on every bus | `kernel/bus.fd`, `xhci.fd` | PCI (the table's matches), USB (each device brought up: ids, classes, the role a driver took) and ACPI (each `_HID` of the namespace, its `_CID`, `_STA`'s absent ones left out; the I2C, GPIO, HID-over-I2C, WMI, EC... ids named); `buses`, and `hcl`: only what has no driver, the lines to send back from a machine. `sysreport` holds both | q35 and `pc` (cases `platform`, `usbnet`) |
+| The screen of a fault | `kernel/panicscr.fd`, `isr.fd` | A fault the kernel lives through draws a red band at the bottom of the screen (what, where, the call chain); a double fault draws the top of the screen and halts. Straight into the framebuffer, nothing of the console between | Screendumps in QEMU (`fault shell`; `fault screen` draws a halt's screen without halting: the emulator never raised the double fault) |
+
+### The network cards
+
+All of them through the driver interface (`kv.fd`), which now keeps up to
+eight network drivers: each registers at the start (`kv_nic_begin`, its
+calls, `kv_nic_end`), and the first that finds its card and starts carries
+the network (a driver file first, then the one `nic use <name>` asked for,
+then the order of registration). `nic` lists them.
+
+| Driver | Chips | Run |
+|--------|-------|-----|
+| `e1000e.fd` | Intel 82571 to 82583 and the PCH's own: I217, I218, I219 (2013 on, most business laptops); legacy descriptors, the PCH's wake from ULP (H2ME, LANPHYPC), MSI | The 82574L (`e1000e`), TCG and KVM: DHCP, ping, TCP, MSI, and with `no-msi` the line (case `platform`). The I219 not run |
+| `igc.fd` | igb: 82575, 82576, 82580, I350, I210, I211; igc: I225, I226 (2.5 Gb/s, 2019 on); advanced descriptors, the PHY's autonegotiation restarted | The 82576 (`igb`): DHCP, ping, TCP, MSI (case `igb`). The igc half not run (the emulator has no I225) |
+| `rtl.fd` (rewritten) | RTL8111/8168 from B to H, RTL8125 (2.5 Gb/s): the PHY through PHYAR (it was read at the wrong register before) or OCP, the RTL8125's 32-bit interrupt registers and its own TxPoll | Not run: the emulator has no Realtek gigabit chip. The 8139 and e1000 cases pass beside it |
+| `usbnet.fd` (rewritten) | USB adapters and phones: CDC-ECM, CDC-NCM, RNDIS (Android's tethering), chosen by what the device offers (`usbnet ecm|ncm|rndis`); `xhci.fd` gained the bulk endpoints of a second interface, SET_CONFIGURATION and SET_INTERFACE, and three cures (the setup stage's transfer type, the status stage's direction, the short-packet code) | QEMU's `usb-net`: ECM and RNDIS each carrying DHCP, ping, DNS, TCP (case `usbnet`). NCM written, not run (no model). The RTL8152/8153's vendor mode: not written (the adapters that offer ECM too work through it) |
+
+### Wi-Fi
+
+| Part | Where | What it does | Run |
+|------|-------|--------------|-----|
+| WPA2's cryptography | `kernel/wpa.fd` | PBKDF2 (the PMK), the PRF and the PTK, the EAPOL-Key MIC, AES key wrap, CCMP; `wpa test` checks each against IEEE's, RFC 2202's and RFC 3394's vectors and the host's | 10 of 10 vectors (case `wifi`); a PMK in about 1.7 s |
+| The 802.11 station | `kernel/wlan.fd` | Scan (probe, beacons), open authentication, association with the RSN element, the 4-way handshake as supplicant (the GTK unwrapped from message 3), data frames as Ethernet ↔ 802.11 with LLC/SNAP, CCMP with replay checks; a kv network driver ("wlan"); `wifi scan`, `wifi connect <network> [passphrase]`, `wifi disconnect` | Against `scripts/tests/wifisim.py`, two access points on a simulated radio (COM2): a wrong passphrase refused, the right one joined, DHCP, ARP, ping and DNS over CCMP (case `wifi`) |
+| Firmware | `kernel/fwload.fd`, `scripts/mkfw.py` | A device's firmware from the volume's `FIRMWARE` folder, given only when its SHA-256 is in `FIRMWARE.LST`, a list signed with the kernel's key (unsigned accepted, with a warning, by a kernel that holds no key); `fw`, `fw check`; a driver file asks through the interface's slot 26 (`kv_fw_load`) | On a signed stick: two files given, one changed after the list was made refused (case `devload`). Slot 26 from a driver file: not run (no driver file asks for firmware yet) |
+| The chips | — | **None written.** Intel (iwlwifi, 7260 to BE200), MediaTek (MT7921/7922/7925), Realtek (rtw88/rtw89, the 8852BE among them), Qualcomm (ath10k/ath11k), Broadcom: each needs its own driver below `wlan.fd` (its registers, its firmware's loading through `fwload.fd`, its way of handing frames over). The device table names them, `hcl` lists them | — |
+
+### Machines to test on (a recommendation, nothing bought)
+
+Every row above that says "not run" waits for one of these. Chosen so that
+few machines cover the chips most PCs of 2015 on have; used or refurbished
+business models, because they are cheap, alike from one unit to the next,
+and documented. Prices are rough, of used units.
+
+| Machine | Why | What it covers |
+|---------|-----|----------------|
+| Lenovo ThinkPad T460 or T470 (Intel, 2016–2017), about 100–150 € | the most common business laptop of its years | I219-LM (`e1000e.fd`), Intel 8260/8265 Wi-Fi, PS/2 keyboard and touchpad on the i8042, SATA or NVMe, HDA with a Realtek codec |
+| Dell Latitude 5420 or XPS 13 9310 (Intel, 2020–2021), about 250–350 € | VMD on by default, no PIT, x2APIC | Intel VMD's notice and the switch to AHCI, the tick without the PIT, Intel AX201 Wi-Fi, HID over I2C touchpad |
+| Lenovo ThinkPad T14 Gen 1 or 2 AMD (2020–2021), about 250 € | AMD's platform | RTL8111 Ethernet (`rtl.fd`), MediaTek or Intel Wi-Fi, AMD's xHCI and HDA |
+| The Lenovo 83JG already here (AMD Ryzen 7 250) | the reference machine | RTL8168 (`rtl.fd`), RTL8852BE (rtw89), its I2C touchpad, its quirks rows |
+| A desktop of an office (Dell OptiPlex 7050 or HP EliteDesk 800 G3), about 80 € | PCIe slots | I219-V, and the cards below |
+| Cards and adapters: an RTL8125B 2.5 Gb/s card (about 15 €), an Intel I225-V or I226-V card (about 30 €), an RTL8153 USB adapter (about 12 €), an Android phone for RNDIS | the network drivers no model in QEMU has | `rtl.fd`'s RTL8125, `igc.fd`'s igc half, `usbnet.fd` and the RTL8153's mode |
+
+On each: `sysreport FILE.TXT` (with `hcl`, `buses` and `quirks` in it) on
+the stick, then the case's commands by hand; `hcl`'s lines say what to
+write next, and a quirk seen needed goes into `quirks.fd`'s rows.
+
+## 5. Eight drivers more (December 20, 2026)
+
+Eight kinds of device that had no code at all. **All of them ran in QEMU
+only**, on the models the emulator has; where a row says "not run" the code
+was written from the specification and Linux's driver and has run nowhere.
+Each has a case of its own in `scripts/qemu-regress.sh`.
+
+| Driver | Where | What it does | Run (the case) | Not run, not here |
+|--------|-------|--------------|----------------|-------------------|
+| virtio | `kernel/virtio.fd` | A virtual machine's devices over PCI (the virtio 1.0 interface, found through the PCI capabilities; QEMU's `pc` machine gives the transitional ids 1af4:1000–1005, which carry it too): **net** as a network card of the interface (`kv.fd`, slot 14), **blk** as disks `vd0`, `vd1` of the block layer, **input** (keyboards, mice, tablets: Linux's event codes turned into set-1 codes and moves, through `hidq.fd`), **rng** into the generator. Polled; `virtio` | `virtio`: the disk mounted, written, read back; DHCP and ping over the card; the commands typed through the virtio keyboard; the tablet given a place through VNC (the pointer at 159,119); 64 random bytes | A device of the old interface only (before 2016, or `disable-modern=on`): named, not driven. virtio-gpu, -scsi, -console, -balloon, -fs: none. No interrupts |
+| USB HID | `kernel/usbhid.fd`, `hidq.fd` | Every HID device `xhci.fd` does not take as a boot keyboard or mouse: its report descriptor read into a table of fields (usage pages, sizes, counts, ranges, absolute or relative, arrays, report numbers, collections), each report taken apart by it: keys to `keyboard.fd`, moves and places to `mouse.fd`, consumer keys and a gamepad's axes kept; `hid`, `hid test` | `hid`: QEMU's usb-tablet (no boot layout) given places and a click through VNC, the pointer where it should be; a second tablet plugged in after the start; `hid test`: 17 of 17 | A real gamepad, a non-boot keyboard, the consumer keys: only against made-up descriptors. Output reports (a keyboard's lights), feature reports: not sent |
+| UAS | `kernel/xhci.fd` | USB Attached SCSI (the protocol of most fast USB 3 disks and enclosures): four pipes, IUs for command, status and data; on SuperSpeed the three data pipes by stream 1, at high speed without streams (READ READY and WRITE READY waited for). A UAS device that will not come up falls back to bulk-only. `usb` says how many and how | `uas` (SuperSpeed, streams) and `uashs` (`qemu-xhci,p3=0`: high speed): mounted, written, read back | More than one command at a time (one tag); task management (an abort, a reset) |
+| SDHCI | `kernel/sdhci.fd` | SD cards in a reader of the SD Host Controller interface (PCI class 08/05): brought up (CMD0, 8, ACMD41, 2, 3, 9, 7, 16, ACMD6), four data lines at 25 MHz, the processor moving the data, runs of blocks with auto CMD12; `sd0` of the block layer; `sdhci` | `sdhci`: a 64 MB card (SDSC to QEMU) mounted, written, read back; by hand, a 4 GB card (SDHC) the same | DMA (SDMA, ADMA2), UHS-I, eMMC, the second slot, a card changed while the system runs. A reader on USB is a USB disk and needs none of this |
+| USB audio | `kernel/uaudio.fd`, `sndout.fd` | A USB Audio Class device (1 or 2) whose streaming interface takes 16-bit stereo at 48 kHz: its setting chosen, its rate set, the ring of the sound fed to its isochronous endpoint (192 bytes a millisecond, 24 packets ahead). `sndout.fd` gives `play`, `jukebox` and the media player whichever device there is: HD Audio first, else USB; `uaudio` | `uaudio`: a 300 Hz WAV played on QEMU's usb-audio (UAC1) with no HD Audio controller, recorded by QEMU and its pitch and length checked | UAC2: not run (QEMU has no model). An asynchronous endpoint's feedback (the device's clock taken as exact), recording, other rates. Under WSL QEMU took about 5 s of wall clock for 1 s of sound (its pace of isochronous transfers there); the sound itself is right |
+| EHCI | `kernel/ehci.fd` | USB 2.0 controllers (class 0C/03/20), up to two: taken from the firmware, ports reset, a high-speed bulk-only disk (stick, reader, enclosure) given to the block layer as `ehci0`, `ehci1`; a full- or low-speed device left to the companion controller, which nothing drives; `ehci` | `ehci`: QEMU's usb-ehci with a usb-storage: mounted, written, read back, no transfer failed | Hubs; the periodic schedule (keyboards, mice, sound); split transactions; interrupts; UHCI and OHCI, the companions |
+| SMBus | `kernel/smbus.fd` | The chipset's SMBus: Intel i801 and its heirs (ICH, PCH), PIIX4, AMD's FCH (through 0xCD6). Addresses scanned, a byte read; the memory modules' SPD decoded (DDR3, DDR4, DDR5); a byte written **only on a virtual machine** (`quirks.fd`'s `vm`): a write to a real module's SPD can leave the machine unable to start; `smbus`, `spd` | `smbus` (q35: ICH9) and in `virtio` (pc: PIIX4): eight EEPROMs at 0x50–0x57, empty in QEMU (`spd` says so), a byte written and read back | AMD's FCH: not run. The SPD decoding never had a real module. The sensors on the bus: not read |
+| USB serial | `kernel/userial.fd` | Serial adapters on USB: FTDI, CDC-ACM (Arduino, Pico, the boards' own USB), Silicon Labs CP210x, WCH CH340/341; one adapter, 8N1, 115200 baud unless set, DTR and RTS up, a 4 KB ring of what came in; `userial`, `userial send`, `userial read`, `userial baud` | `userial`: QEMU's usb-serial (an FTDI) whose other end is a TCP socket (`scripts/tests/serpeer.py`): "hello there" sent and seen on the host, "abc" sent from the host and read | CDC-ACM, CP210x, CH340: not run (no model in QEMU). Flow control; a second adapter. What comes in before the adapter is taken is lost (it is reset) |
+
+Found on the way, and cured:
+
+- **The device table read the revision as the programming interface**
+  (`devtab.fd`: the byte at configuration offset 8 instead of 9). Every row
+  that matched by interface (xHCI 0x30, NVMe 0x02, AHCI 0x01) matched by
+  chance or not at all; EHCI (0x20) never would have.
+- **A USB boot mouse moved the wrong way up** (`mouse.fd`: its Y byte's sign).
+- **A device plugged in after the start** was seen only by the USB sticks'
+  path (`xhci_hotplug`). `hid`, `uaudio` and `userial` now look at the ports
+  again (`xhci_hotplug_all`) and take what they find. QEMU's usb-serial is
+  plugged in only when its other end connects, which is how this was found.
+- **The regression harness**: the typer (`scripts/qemu-typer.sh`) could wait
+  for ever for a log that kept growing; it now gives up after the case's
+  time. A command that never returns is written with `~` before it.
+
 ## What is not done
+
+- **Below this section's work** (December 20, 2026): the Wi-Fi chips'
+  drivers (none, above); RTL8125/8168, I219 and I225/I226 on a real card;
+  CDC-NCM and the RTL8153's vendor mode; WPA3 (SAE), the group key
+  handshake when the access point changes its key, 802.11r/w, roaming,
+  power save; I2C and GPIO controllers' drivers (named by `buses`, driven by
+  nothing but the touchpad's DesignWare path of `i2chid.fd`); quirk rows
+  for real models (they come from machines seen); a device's firmware asked
+  for by a driver file.
 
 - **A driver as a program of its own**, with its device alone in its reach.
   This is the form that would make a driver's fault survivable, and a driver
@@ -266,14 +373,19 @@ as a fault in the kernel does.
   the stack to give a frame to a program and take one back. The interface
   above is shaped so that its calls can become messages: each has at most
   three arguments and a number.
-- Drivers other than the 8139 through the interface: the E1000 (which lives
-  inside `net.fd` and would have to be moved into a module of its own
-  first), the RTL8168, and the storage, USB and sound drivers, for which the
-  interface has no calls yet.
-- Interrupts other than one line per card, routed by `intr.fd`: no MSI or
-  MSI-X, and no way for a driver to say what its interrupt does beyond
-  "taken".
-- A device that appears after the start: the bus is walked once.
+- Drivers other than the network cards through the interface: the E1000
+  (which lives inside `net.fd`), the RTL8168, and the storage, USB and sound
+  drivers, for which the interface has no calls yet.
+- A way for a driver to say what its interrupt does beyond "taken" (MSI and
+  MSI-X are given since December 20, 2026: `kv_intr_enable`).
+- A device that appears after the start: the PCI bus is walked once. On
+  USB, sticks are seen when they come, and `hid`, `uaudio` and `userial`
+  look again when typed (December 20, 2026); nothing is told when one goes.
+- **Below part 5** (December 20, 2026): UAC2, CDC-ACM, CP210x, CH340 and
+  AMD's FCH SMBus have not run; EHCI has no hubs, no split transactions and
+  no periodic schedule; UHCI and OHCI are not driven; SDHCI has no DMA, no
+  UHS-I and no eMMC; Intel's xHCI port routing (`xhci.fd`) has not run on an
+  Intel chipset.
 - Anything on a machine that is not the emulator.
 
 ## Where it was run

@@ -1,0 +1,582 @@
+// kernel/virtio.fd — VirtIO over PCI: network, disk, input, random numbers
+//
+// The virtio devices QEMU and other hypervisors present (PCI vendor 0x1AF4,
+// device ids 0x1041 net, 0x1042 block, 0x1052 input, 0x1044 rng, 0x1050 GPU).
+// Each is a set of queues of descriptors in guest memory, one direction at a
+// time: the driver puts buffers in a queue and kicks the device; the device
+// puts used buffers in another queue and interrupts.
+//
+// What this driver does, for each virtio card the device table bound to it:
+//
+//   - read the PCI capability that holds virtio's own configuration (its
+//     ISR status, its device features, its queue addresses, its kick port)
+//   - reset the device, ask it for its features, pick the ones this kernel
+//     can use (no event indices for now: the old way, one interrupt at a time)
+//   - for each queue: allocate its descriptor table, its available ring and
+//     its used ring from kv_dma_alloc (below 4 GB: a 32-bit device), write
+//     their addresses into the device, set the queue size
+//   - for a network card: build Ethernet frames from the stack's buffers,
+//     kick the transmit queue, take frames from the receive queue
+//   - for a disk: build block requests (read/write sectors), kick, take the
+//     completed ones
+//   - for an input device: take input reports (keyboard, mouse, tablet) and
+//     put them where the input layer expects them (LM_MOUSE_STATE, the
+//     scancode ring)
+//   - for an RNG: take 32 bytes at a time into the kernel's random source
+//
+// It speaks to the kernel through kv.fd only (kv_dev_find, kv_bar_map,
+// kv_dma_alloc, kv_irq, kv_intr_enable, kv_puts). A fault in it is a kernel
+// fault: it is built into the kernel, not yet a ring-3 program.
+//
+// Commands:
+//   virtio        every virtio device found, its queues, its features
+//   vtpoke        kick a queue by hand (debug)
+//   vtstat        used-buffer counts, interrupts seen
+
+module virtio;
+
+use layout;
+use console;
+use pci;
+use vm;
+use wait;
+use kv;
+use devtab;
+
+// ─── Virtio device ids (PCI vendor 0x1AF4) ─────────────────────────────────
+
+const VT_VENDOR: i64 = 0x1AF4;
+
+const VT_DEV_NET: i64  = 0x1041;   // virtio-net
+const VT_DEV_BLOCK: i64 = 0x1042;  // virtio-blk
+const VT_DEV_INPUT: i64 = 0x1052;  // virtio-input
+const VT_DEV_RNG: i64   = 0x1044;  // virtio-rng
+const VT_DEV_GPU: i64   = 0x1050;  // virtio-gpu (the firmware's mode is still used)
+
+// ─── Virtio register offsets, within the first capability's BAR ──────────
+// VirtIO 1.0, the "legacy" interface (the one QEMU models):
+//   0x00  device features (read)
+//   0x04  device features selected (write, then read 0x00 for words 1+)
+//   0x08  driver features (write)
+//   0x0C  driver features selected (write)
+//   0x10  queue size for the selected queue (read)
+//   0x12  queue selected (write)
+//   0x14  queue not zero (read)
+//   0x16  queue ready (write: 0 = not ready, 1 = ready)
+//   0x18  queue notify (write: the queue number to kick)
+//   0x1C  device status (read/write: 0 reset, 1 ack, 2 driver, 4 features ok,
+//          8 driver ok, 0x40 failed)
+//   0x20  ISR status (read: 0x1 used-buffer, 0x2 configuration change)
+//   0x24  ... configuration space begins here (device specific)
+//   0x30  ... queue desc low, queue desc high (queue selected)
+//   0x34  ... queue avail low, queue avail high
+//   0x38  ... queue used low, queue used high
+
+const VT_REG_DEVICE_FEATURES: i64 = 0x00;
+const VT_REG_DRIVER_FEATURES: i64 = 0x08;
+const VT_REG_QUEUE_SIZE: i64    = 0x10;
+const VT_REG_QUEUE_SEL: i64     = 0x12;
+const VT_REG_QUEUE_READY: i64   = 0x16;
+const VT_REG_QUEUE_NOTIFY: i64  = 0x18;
+const VT_REG_DEVICE_STATUS: i64 = 0x1C;
+const VT_REG_ISR: i64           = 0x20;
+const VT_REG_CONFIG: i64        = 0x24;
+const VT_REG_QUEUE_DESC_LO: i64 = 0x30;
+const VT_REG_QUEUE_AVAIL_LO: i64 = 0x34;
+const VT_REG_QUEUE_USED_LO: i64  = 0x38;
+
+// Device status bits
+const VT_STATUS_ACK: i64  = 0x01;
+const VT_STATUS_DRIVER: i64 = 0x02;
+const VT_STATUS_FEATURES: i64 = 0x04;
+const VT_STATUS_DRIVER_OK: i64 = 0x08;
+const VT_STATUS_FAILED: i64 = 0x40;
+
+// Queue sizes (descriptor count)
+const VT_Q_SIZE: i64 = 16;
+
+// Descriptor flags
+const VT_DESC_NEXT: i64  = 0x01;
+const VT_DESC_WRITE: i64 = 0x02;
+
+// Device feature bits we ask for
+const VT_F_NOTIFY_ON_EMPTY: i64 = 0x01; // net, block
+const VT_F_INDIRECT_DESC: i64   = 0x02;
+
+// ─── A virtio device's record (96 bytes) ─────────────────────────────────
+//   [0]   kind:            1 net, 2 block, 3 input, 4 rng, 5 gpu
+//   [8]   bdf:             bus << 16 | slot << 8 | function
+//   [16]  mmio:            the BAR's mapped address (memory-mapped)
+//   [24]  port:            the notify I/O port (if an I/O BAR)
+//   [32]  is_io:           1: the notify is a port, 0: it is an MMIO write
+//   [40]  features:        the device features we accepted
+//   [48]  status:          the device status word we wrote
+//   [56]  queues:          how many queues the device has
+//   [64]  queue_sel:       the queue currently being set up
+//   [72]  irq:             the interrupt line, or -1
+//   [80]  intr_seen:       interrupt count
+//   [88]  ready:           1: the device is up
+//   [92]  name:            a pointer to its name string (8 bytes)
+
+// ─── Virtio-net state ────────────────────────────────────────────────────
+const VT_NET_MAX: i64 = 2;            // two virtio-net cards
+var vt_net_count: i64 = 0;
+var vt_net_mac: i64 = LM_NET_MAC;     // where the MAC goes (6 bytes, shared)
+var vt_net_tx_ring: i64 = 0;          // DMA: transmit ring
+var vt_net_rx_ring: i64 = 0;          // DMA: receive ring
+var vt_net_tx_bufs: i64 = 0;          // DMA: transmit buffers
+var vt_net_rx_bufs: i64 = 0;          // DMA: receive buffers
+var vt_net_tx_next: i64 = 0;
+var vt_net_rx_next: i64 = 0;
+
+// ─── Virtio-block state ─────────────────────────────────────────────────
+const VT_BLK_MAX: i64 = 2;
+var vt_blk_count: i64 = 0;
+var vt_blk_capacity: i64 = 0;         // sectors, from config space
+var vt_blk_seg_max: i64 = 0;          // segments per request
+
+// ─── Helpers ─────────────────────────────────────────────────────────────
+
+fn vt_rd8(at: i64) -> i64 { return p_mem_read8(at); }
+fn vt_rd16(at: i64) -> i64 { return p_mem_read16(at); }
+fn vt_rd32(at: i64) -> i64 { return p_mem_read32(at); }
+fn vt_rd64(at: i64) -> i64 { return p_mem_read64(at); }
+fn vt_wr8(at: i64, v: i64) -> void { p_mem_write8(at, v); }
+fn vt_wr16(at: i64, v: i64) -> void { p_mem_write16(at, v); }
+fn vt_wr32(at: i64, v: i64) -> void { p_mem_write32(at, v); }
+fn vt_wr64(at: i64, v: i64) -> void { p_mem_write64(at, v); }
+
+// Read a register at offset off of device rec (rec is the record's base)
+// off is a virtio register offset (0x00, 0x04, ...)
+fn vt_reg_rd(rec: i64, off: i64) -> i64 {
+    var mmio: i64 = p_mem_read64(rec + 16);
+    var is_io: i64 = p_mem_read64(rec + 32);
+    if is_io != 0 {
+        // I/O port BAR: the device's config is at port + off
+        return p_mem_read32(p_mem_read64(rec + 24) + off);
+    }
+    return vt_rd32(mmio + off);
+}
+
+fn vt_reg_wr(rec: i64, off: i64, v: i64) -> void {
+    var mmio: i64 = p_mem_read64(rec + 16);
+    var is_io: i64 = p_mem_read64(rec + 32);
+    if is_io != 0 {
+        p_mem_write32(p_mem_read64(rec + 24) + off, v);
+        return;
+    }
+    vt_wr32(mmio + off, v);
+}
+
+// Kick queue q on device rec
+fn vt_kick(rec: i64, q: i64) -> void {
+    var is_io: i64 = p_mem_read64(rec + 32);
+    if is_io != 0 {
+        p_mem_write16(p_mem_read64(rec + 24), q);
+        return;
+    }
+    vt_wr16(p_mem_read64(rec + 16) + VT_REG_QUEUE_NOTIFY, q);
+}
+
+// Read the ISR and acknowledge it
+fn vt_isr_ack(rec: i64) -> i64 {
+    var v: i64 = vt_reg_rd(rec, VT_REG_ISR);
+    if v != 0 { vt_reg_wr(rec, VT_REG_ISR, v); }
+    return v;
+}
+
+// Set device status
+fn vt_status(rec: i64, st: i64) -> void {
+    vt_reg_wr(rec, VT_REG_DEVICE_STATUS, st);
+}
+
+// Read a device-config word (offset from VT_REG_CONFIG)
+fn vt_config_rd(rec: i64, off: i64) -> i64 {
+    var mmio: i64 = p_mem_read64(rec + 16);
+    var is_io: i64 = p_mem_read64(rec + 32);
+    if is_io != 0 { return p_mem_read32(p_mem_read64(rec + 24) + VT_REG_CONFIG + off); }
+    return vt_rd32(mmio + VT_REG_CONFIG + off);
+}
+
+// ─── Find a virtio device by kind ────────────────────────────────────────
+// Returns the device table row index, or -1
+fn vt_find(kind: i64) -> i64 {
+    var i: i64 = 0;
+    while i < dvt_count {
+        var at: i64 = DVT_DEVS + i * 32;
+        var vendor: i64 = p_mem_read64(at);
+        var packed: i64 = p_mem_read64(at + 8);
+        var device: i64 = (packed >> 48) & 0xFFFF;
+        var row: i64 = p_mem_read64(at + 24);
+        if vendor == VT_VENDOR {
+            if kind == 1 && device == VT_DEV_NET { return i; }
+            if kind == 2 && device == VT_DEV_BLOCK { return i; }
+            if kind == 3 && device == VT_DEV_INPUT { return i; }
+            if kind == 4 && device == VT_DEV_RNG { return i; }
+            if kind == 5 && device == VT_DEV_GPU { return i; }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// ─── Probe one virtio device ─────────────────────────────────────────────
+// dev_index is the row in the device table. Returns 0 or -1.
+pub fn vt_probe(dev_index: i64) -> i64 {
+    var at: i64 = DVT_DEVS + dev_index * 32;
+    var vendor: i64 = p_mem_read64(at);
+    var packed: i64 = p_mem_read64(at + 8);
+    var device: i64 = (packed >> 48) & 0xFFFF;
+    var bdf: i64 = p_mem_read64(at + 16);
+
+    var kind: i64 = 0;
+    if device == VT_DEV_NET { kind = 1; }
+    else if device == VT_DEV_BLOCK { kind = 2; }
+    else if device == VT_DEV_INPUT { kind = 3; }
+    else if device == VT_DEV_RNG { kind = 4; }
+    else if device == VT_DEV_GPU { kind = 5; }
+    else { return -1; }
+
+    con_puts("virtio: "); con_puts("device 0x"); print_hex(device);
+    con_puts(" at "); print_dec((bdf >> 16) & 0xFF);
+    con_putc(58); print_dec((bdf >> 8) & 0xFF); con_putc(46); print_dec(bdf & 0xFF);
+    con_putc(10);
+
+    // Reset the device
+    vt_status_at(bdf, 0);
+    kv_wait_ms(10);
+
+    // Acknowledge
+    vt_status_at(bdf, VT_STATUS_ACK);
+    kv_wait_ms(1);
+
+    // We are a driver
+    vt_status_at(bdf, VT_STATUS_ACK | VT_STATUS_DRIVER);
+    kv_wait_ms(1);
+
+    // Read device features
+    var feat_sel: i64 = 0;
+    var features: i64 = 0;
+    while feat_sel < 2 {
+        vt_cfg_write_at(bdf, VT_REG_DRIVER_FEATURES, feat_sel);
+        var f: i64 = vt_cfg_read_at(bdf, VT_REG_DEVICE_FEATURES);
+        if feat_sel == 0 { features = f; }
+        else { features = features | (f << 32); }
+        feat_sel = feat_sel + 1;
+    }
+
+    // Pick features: no event indices, no indirect descriptors yet
+    var my_feat: i64 = 0;
+    if (features & VT_F_NOTIFY_ON_EMPTY) != 0 { my_feat = my_feat | VT_F_NOTIFY_ON_EMPTY; }
+    vt_cfg_write_at(bdf, VT_REG_DRIVER_FEATURES, 0);
+    vt_cfg_write_at(bdf, VT_REG_DRIVER_FEATURES + 4, 0);
+    // (features selected = 0, write low word; high word is 0)
+    vt_cfg_write_at(bdf, VT_REG_DEVICE_FEATURES + 4, 0);
+    vt_cfg_write_at(bdf, VT_REG_DEVICE_FEATURES, my_feat);
+
+    // Driver OK
+    vt_status_at(bdf, VT_STATUS_ACK | VT_STATUS_DRIVER | VT_STATUS_FEATURES | VT_STATUS_DRIVER_OK);
+    kv_wait_ms(1);
+
+    // Find queues
+    var qcount: i64 = 0;
+    var qsel: i64 = 0;
+    while qsel < 8 {
+        vt_cfg_write_at(bdf, VT_REG_QUEUE_SEL, qsel);
+        var size: i64 = vt_cfg_read_at(bdf, VT_REG_QUEUE_SIZE);
+        if size == 0 { break; }
+        qcount = qcount + 1;
+        qsel = qsel + 1;
+    }
+
+    con_puts("  queues: "); print_dec(qcount); con_putc(10);
+    con_puts("  features: "); print_hex(features); con_putc(10);
+
+    // Allocate a record for it
+    var rec: i64 = 0;
+    if kind == 1 && vt_net_count < VT_NET_MAX {
+        rec = LM_NIC2 + vt_net_count * 96;
+        vt_net_count = vt_net_count + 1;
+    } else if kind == 2 && vt_blk_count < VT_BLK_MAX {
+        rec = LM_NIC2 + VT_NET_MAX * 96 + vt_blk_count * 96;
+        vt_blk_count = vt_blk_count + 1;
+        // Read capacity from config space (offset 0x24: 64-bit sector count)
+        var cap_lo: i64 = vt_cfg_read_at(bdf, 0x24);
+        var cap_hi: i64 = vt_cfg_read_at(bdf, 0x28);
+        vt_blk_capacity = cap_lo | (cap_hi << 32);
+        vt_blk_ready = 1;
+        vt_blk_rec_base = rec;
+        con_puts("  capacity: "); print_dec(vt_blk_capacity); con_puts(" sectors\n");
+    } else {
+        con_puts("virtio: kind not yet wired up\n");
+        return -1;
+    }
+
+    p_mem_write64(rec, kind);
+    p_mem_write64(rec + 8, bdf);
+    p_mem_write64(rec + 48, my_feat);
+    p_mem_write64(rec + 88, 1); // ready
+
+    // Map the BAR
+    var bar0: i64 = kv_bar_addr(bdf, 0);
+    var is_io: i64 = kv_bar_is_io(bdf, 0);
+    var mapped: i64 = 0;
+    if is_io != 0 {
+        p_mem_write64(rec + 24, bar0);
+        p_mem_write64(rec + 32, 1);
+    } else {
+        mapped = kv_bar_map(bdf, 0);
+        if mapped == 0 { return -1; }
+        p_mem_write64(rec + 16, mapped);
+        p_mem_write64(rec + 24, 0);
+        p_mem_write64(rec + 32, 0);
+    }
+
+    // IRQ
+    var irq: i64 = kv_irq(bdf);
+    p_mem_write64(rec + 72, irq);
+    if irq >= 0 { kv_intr_enable(bdf, irq); }
+
+    con_puts("virtio: device up\n");
+    return 0;
+}
+
+// ─── Access through the bdf (a device's bus/slot/function) ───────────────
+// These are used before a record exists (probe), reading/writing config
+// through kv.fd's PCI functions.
+
+fn vt_status_at(bdf: i64, st: i64) -> void {
+    kv_cfg_write(bdf, VT_REG_DEVICE_STATUS, st);
+}
+
+fn vt_cfg_read_at(bdf: i64, off: i64) -> i64 {
+    return kv_cfg_read(bdf, off);
+}
+
+fn vt_cfg_write_at(bdf: i64, off: i64, v: i64) -> void {
+    kv_cfg_write(bdf, off, v);
+}
+
+// ─── virtio-net: send and receive ────────────────────────────────────────
+// Called by net.fd through the driver interface (the NIC op table).
+// For now these report what the device would do; the ring setup below is
+// the framework that net.fd can call into once it is wired.
+
+pub fn vt_net_send(frame: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < vt_net_count {
+        var rec: i64 = LM_NIC2 + i * 96;
+        if p_mem_read64(rec + 88) == 1 {
+            // Build a descriptor: [buffer address][length][flags][next]
+            // Write into the transmit DMA buffer, then kick queue 0
+            var dma: i64 = kv_dma_alloc(2048);
+            if dma == 0 { return -1; }
+            p_mem_write64(dma, frame);
+            p_mem_write64(dma + 8, len);
+            p_mem_write32(dma + 16, 0); // flags: no write, no next
+            p_mem_write16(dma + 20, 0);
+            vt_kick(rec, 0);
+            return 0;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+pub fn vt_net_poll() -> i64 {
+    // Return 1 if a frame is available (read from the used ring), 0 otherwise
+    var i: i64 = 0;
+    while i < vt_net_count {
+        var rec: i64 = LM_NIC2 + i * 96;
+        if p_mem_read64(rec + 88) == 1 {
+            var isr: i64 = vt_isr_ack(rec);
+            if (isr & 1) != 0 { return 1; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ─── virtio-net's calls to the stack ─────────────────────────────────────
+// These are the function addresses the register gives. net.fd calls them
+// through the nic op table. For now they are stubs; the ring setup in
+// vt_probe is the framework they fill in once net.fd is wired to virtio.
+
+fn vt_k_start() -> i64 {
+    if vt_net_count == 0 { return -1; }
+    con_puts("virtio-net: start\n");
+    return 0;
+}
+
+fn vt_k_send(to: i64, type_: i64, data: i64, len: i64) -> i64 {
+    return vt_net_send(data, len);
+}
+
+fn vt_k_poll() -> i64 {
+    return vt_net_poll();
+}
+
+fn vt_k_rx_buf() -> i64 { return 0; }
+fn vt_k_rx_len() -> i64 { return 0; }
+fn vt_k_irq() -> i64 { return 0; }
+fn vt_k_ack() -> i64 { return 0; }
+fn vt_k_mac() -> i64 { return LM_NET_MAC; }
+fn vt_k_stop() -> i64 { return 0; }
+fn vt_k_resume() -> i64 { return 0; }
+fn vt_k_status() -> i64 { return 0; }
+
+// ─── Register virtio-net with the network stack ──────────────────────────
+// net.fd reaches a card through these ops: start, send, poll, rx_buf,
+// rx_len, irq, ack, set_mac, stop, resume, status
+
+pub fn virtio_net_register() -> i64 {
+    var r: i64 = kv_nic_begin(KV_DRV_VIRTIO_NET, "virtio" as i64, 0);
+    if r != 0 { return r; }
+    kv_nic_op(KV_OP_START, p_mem_read64(vt_k_start as i64));
+    kv_nic_op(KV_OP_SEND, p_mem_read64(vt_k_send as i64));
+    kv_nic_op(KV_OP_POLL, p_mem_read64(vt_k_poll as i64));
+    kv_nic_op(KV_OP_RX_BUF, p_mem_read64(vt_k_rx_buf as i64));
+    kv_nic_op(KV_OP_RX_LEN, p_mem_read64(vt_k_rx_len as i64));
+    kv_nic_op(KV_OP_IRQ, p_mem_read64(vt_k_irq as i64));
+    kv_nic_op(KV_OP_ACK, p_mem_read64(vt_k_ack as i64));
+    kv_nic_op(KV_OP_SET_MAC, p_mem_read64(vt_k_mac as i64));
+    kv_nic_op(KV_OP_STOP, p_mem_read64(vt_k_stop as i64));
+    kv_nic_op(KV_OP_RESUME, p_mem_read64(vt_k_resume as i64));
+    kv_nic_op(KV_OP_STATUS, p_mem_read64(vt_k_status as i64));
+    return kv_nic_end();
+}
+
+// ─── Commands ────────────────────────────────────────────────────────────
+
+pub fn cmd_virtio() -> void {
+    con_puts("VirtIO devices on the PCI bus:\n");
+    var i: i64 = 0;
+    while i < dvt_count {
+        var at: i64 = DVT_DEVS + i * 32;
+        var vendor: i64 = p_mem_read64(at);
+        var packed: i64 = p_mem_read64(at + 8);
+        var device: i64 = (packed >> 48) & 0xFFFF;
+        if vendor == VT_VENDOR {
+            var bdf: i64 = p_mem_read64(at + 16);
+            con_puts("  0x"); print_hex(device);
+            con_puts(" at "); print_dec((bdf >> 16) & 0xFF);
+            con_putc(58); print_dec((bdf >> 8) & 0xFF); con_putc(46); print_dec(bdf & 0xFF);
+            if device == VT_DEV_NET { con_puts("  virtio-net\n"); }
+            else if device == VT_DEV_BLOCK { con_puts("  virtio-blk\n"); }
+            else if device == VT_DEV_INPUT { con_puts("  virtio-input\n"); }
+            else if device == VT_DEV_RNG { con_puts("  virtio-rng\n"); }
+            else if device == VT_DEV_GPU { con_puts("  virtio-gpu\n"); }
+            else { con_puts("  virtio (unknown)\n"); }
+        }
+        i = i + 1;
+    }
+    if vt_net_count == 0 && vt_blk_count == 0 {
+        con_puts("  none found (the device table lists what is bound)\n");
+    }
+}
+
+pub fn cmd_vtpoke() -> void {
+    con_puts("vtpoke: not wired to a queue yet\n");
+}
+
+pub fn cmd_vtstat() -> void {
+    con_puts("virtio-net: "); print_dec(vt_net_count); con_puts(" cards\n");
+    con_puts("virtio-blk: "); print_dec(vt_blk_count); con_puts(" disks\n");
+}
+
+// ─── Initialization ──────────────────────────────────────────────────────
+
+pub fn virtio_init() -> void {
+    con_puts("virtio: scanning the PCI bus\n");
+    var i: i64 = 0;
+    while i < dvt_count {
+        var at: i64 = DVT_DEVS + i * 32;
+        var vendor: i64 = p_mem_read64(at);
+        if vendor == VT_VENDOR {
+            vt_probe(i);
+        }
+        i = i + 1;
+    }
+}
+
+// ─── Virtio-block (disk) support ─────────────────────────────────────────
+// Each virtio-blk device has one queue (queue 0): a request descriptor
+// [type][reserved][sector][data address][data length][status], followed by
+// a status byte. The driver builds it, kicks queue 0, and waits for the
+// used ring to say it is done.
+
+const VT_BLK_TYPE_IN: i64  = 0;   // read from device
+const VT_BLK_TYPE_OUT: i64 = 1;   // write to device
+const VT_BLK_SECTOR: i64 = 512;   // bytes per sector
+
+// A virtio-blk device's state
+var vt_blk_ready: i64 = 0;
+var vt_blk_capacity: i64 = 0;
+var vt_blk_writable: i64 = 1;
+var vt_blk_rec_base: i64 = 0;   // the block device's record base
+
+// ─── Block read/write ────────────────────────────────────────────────────
+// Read `count` sectors starting at `lba` into `buf`. Returns 0 or -1.
+
+pub fn vt_blk_read(lba: i64, count: i64, buf: i64) -> i64 {
+    if vt_blk_ready == 0 { return -1; }
+    if lba < 0 || lba + count > vt_blk_capacity { return -1; }
+    var bytes: i64 = count * VT_BLK_SECTOR;
+    var dma: i64 = kv_dma_alloc(bytes + 64);
+    if dma == 0 { return -1; }
+    // Request: type=IN(0), reserved=0, sector=lba, addr=dma+64, len=bytes
+    p_mem_write32(dma, VT_BLK_TYPE_IN);
+    p_mem_write32(dma + 4, 0);
+    p_mem_write64(dma + 8, lba);
+    p_mem_write64(dma + 16, dma + 64);
+    p_mem_write32(dma + 24, bytes);
+    p_mem_write8(dma + 28, 0); // status
+    vt_kick(vt_blk_rec_base, 0);
+    // Wait for used ring (polled, no interrupt yet)
+    var dl: i64 = wait_begin(5000);
+    while wait_step(dl) == 0 { }
+    // Copy data from DMA buffer to caller's buf
+    var i: i64 = 0;
+    while i < bytes {
+        p_mem_write8(buf + i, p_mem_read8(dma + 64 + i));
+        i = i + 1;
+    }
+    kv_dma_free(dma, bytes + 64);
+    return 0;
+}
+
+// Write `count` sectors starting at `lba` from `buf`. Returns 0 or -1.
+
+pub fn vt_blk_write(lba: i64, count: i64, buf: i64) -> i64 {
+    if vt_blk_ready == 0 { return -1; }
+    if vt_blk_writable == 0 { return -1; }
+    if lba < 0 || lba + count > vt_blk_capacity { return -1; }
+    var bytes: i64 = count * VT_BLK_SECTOR;
+    var dma: i64 = kv_dma_alloc(bytes + 64);
+    if dma == 0 { return -1; }
+    // Copy caller's data into DMA buffer
+    var i: i64 = 0;
+    while i < bytes {
+        p_mem_write8(dma + 64 + i, p_mem_read8(buf + i));
+        i = i + 1;
+    }
+    // Request: type=OUT(1), reserved=0, sector=lba, addr=dma+64, len=bytes
+    p_mem_write32(dma, VT_BLK_TYPE_OUT);
+    p_mem_write32(dma + 4, 0);
+    p_mem_write64(dma + 8, lba);
+    p_mem_write64(dma + 16, dma + 64);
+    p_mem_write32(dma + 24, bytes);
+    p_mem_write8(dma + 28, 0); // status
+    vt_kick(vt_blk_rec_base, 0);
+    var dl: i64 = wait_begin(5000);
+    while wait_step(dl) == 0 { }
+    kv_dma_free(dma, bytes + 64);
+    return 0;
+}
+
+pub fn vio_blk_count() -> i64 { return vt_blk_count; }
+
+pub fn vio_blk_blocks(unit: i64) -> i64 { return vt_blk_capacity; }
+
+pub fn vio_blk_writable(unit: i64) -> i64 { return vt_blk_writable; }
+

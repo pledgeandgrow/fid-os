@@ -1,0 +1,419 @@
+// kernel/userial.fd — serial ports on USB
+//
+// The serial console cables and adapters people plug into a laptop with no
+// serial port of its own (to reach a router's console, a board, a
+// microcontroller) are one of four kinds:
+//   - FTDI (0403:6001 FT232R, 6010 FT2232, 6011, 6014 FT232H, 6015 FT-X):
+//     vendor requests for the line, two status bytes before every packet in;
+//   - CDC-ACM, the class every modern board speaks (an Arduino, a Raspberry
+//     Pi Pico, an STM32's or an ESP32-S3's own USB): SET_LINE_CODING and
+//     SET_CONTROL_LINE_STATE on the communications interface, the bytes on
+//     the data interface's bulk endpoints;
+//   - Silicon Labs CP210x (10C4:EA60, EA70): IFC_ENABLE, SET_BAUDRATE;
+//   - WCH CH340/CH341 (1A86:7523, 5523): their registers written by vendor
+//     requests (the divisor as Linux's ch341 driver made it).
+// One device (the first found) is driven: 8 data bits, no parity, one stop
+// bit, DTR and RTS up, 115200 baud unless `userial baud` says otherwise.
+// What comes in is kept in a ring of 4 KB (`userial read` shows it); what
+// is sent goes at once. The adapter is reset when it is taken: what came in
+// before that is lost (a real FTDI's purge does the same). An adapter
+// plugged in after the start is found when `userial` is typed.
+// Written December 20, 2026; the FTDI run in QEMU (usb-serial, its other
+// end a TCP socket that scripts/tests/serpeer.py talks on: both ways);
+// CDC-ACM, CP210x and CH340 written from their documents and Linux's
+// drivers, never run (QEMU has no model of them).
+//
+// Commands:
+//   userial                 the adapter, its line, the bytes moved
+//   userial send <text>     the text sent, with CR LF after it
+//   userial read            what came in since the last read
+//   userial baud <n>        the speed set
+
+module userial;
+
+use layout;
+use console;
+use vm;
+use wait;
+use xhci;
+
+const US_FTDI: i64 = 1;
+const US_ACM: i64 = 2;
+const US_CP210X: i64 = 3;
+const US_CH340: i64 = 4;
+
+pub var us_ready: i64 = 0;
+var us_kind: i64 = 0;
+var us_slot: i64 = 0;
+var us_vid: i64 = 0;
+var us_pid: i64 = 0;
+var us_iface: i64 = 0;          // the interface the line's requests go to
+var us_in: i64 = -1;            // the endpoints (as xhci.fd numbers them)
+var us_out: i64 = -1;
+var us_mps: i64 = 64;
+var us_baud: i64 = 115200;
+var us_page: i64 = 0;           // [0..2047] the packet in, [2048..] the packet out
+var us_ring: i64 = 0;           // 4 KB of what came in
+var us_head: i64 = 0;
+var us_tail: i64 = 0;
+var us_rx: i64 = 0;
+var us_tx: i64 = 0;
+var us_lost: i64 = 0;
+var us_status: i64 = 0;         // FTDI: the modem and line status bytes last seen
+var us_busy: i64 = 0;
+var us_why: i64 = 0;
+var us_err: i64 = 0;            // the last transfer's end: -1 time out, else the xHCI code
+
+fn us_ctl(s0: i64, s1: i64, buf: i64, len: i64) -> i64 {
+    var cc: i64 = xhci_control_to(us_slot, s0, s1, buf, len, 0);
+    if cc == 1 { return 0; }
+    return -1;
+}
+
+// A vendor request out, with no data: bRequest `req`, wValue, wIndex
+fn us_vendor(req: i64, value: i64, index: i64) -> i64 {
+    return us_ctl(0x40 | (req << 8) | (value << 16), index, 0, 0);
+}
+
+// ─── The line ────────────────────────────────────────────────────────────
+
+// FTDI's divisor of 3 MHz: the integer part, and eighths in three bits
+// spread over wValue's top two bits and wIndex's bit 0
+fn us_ftdi_baud(baud: i64) -> i64 {
+    var d8: i64 = (24000000 + baud / 2) / baud;
+    var whole: i64 = d8 >> 3;
+    var frac: i64 = d8 & 7;
+    var code: i64 = 0;
+    if frac == 1 { code = 3; }
+    if frac == 2 { code = 2; }
+    if frac == 3 { code = 4; }
+    if frac == 4 { code = 1; }
+    if frac == 5 { code = 5; }
+    if frac == 6 { code = 6; }
+    if frac == 7 { code = 7; }
+    var value: i64 = (whole & 0x3FFF) | ((code & 3) << 14);
+    if whole == 1 && frac == 0 { value = 0; }
+    return us_vendor(3, value, (code >> 2) & 1);
+}
+
+fn us_ch340_baud(baud: i64) -> i64 {
+    var factor: i64 = 1532620800 / baud;
+    var divisor: i64 = 3;
+    while factor > 0xFFF0 && divisor > 0 {
+        factor = factor >> 3;
+        divisor = divisor - 1;
+    }
+    factor = 0x10000 - factor;
+    var a: i64 = (factor & 0xFF00) | divisor;
+    if us_vendor(0x9A, 0x1312, a) != 0 { return -1; }
+    return us_vendor(0x9A, 0x0F2C, factor & 0xFF);
+}
+
+// The speed set: 0, or -1
+fn us_set_baud(baud: i64) -> i64 {
+    if baud < 300 || baud > 3000000 { return -1; }
+    var rc: i64 = -1;
+    if us_kind == US_FTDI { rc = us_ftdi_baud(baud); }
+    if us_kind == US_ACM {
+        // SET_LINE_CODING: the rate, one stop bit, no parity, 8 bits
+        var b: i64 = us_page + 2048;
+        p_mem_write32(b, baud);
+        p_mem_write8(b + 4, 0);
+        p_mem_write8(b + 5, 0);
+        p_mem_write8(b + 6, 8);
+        rc = us_ctl(0x00002021, us_iface | (7 << 16), b, 7);
+    }
+    if us_kind == US_CP210X {
+        var b2: i64 = us_page + 2048;
+        p_mem_write32(b2, baud);
+        rc = us_ctl(0x00001E41, us_iface | (4 << 16), b2, 4);
+    }
+    if us_kind == US_CH340 { rc = us_ch340_baud(baud); }
+    if rc == 0 { us_baud = baud; }
+    return rc;
+}
+
+// The line made ready: 8N1, the speed, DTR and RTS up
+fn us_line() -> i64 {
+    if us_kind == US_FTDI {
+        us_vendor(0, 0, 0);                 // reset
+        us_vendor(4, 8, 0);                 // 8 bits, no parity, one stop bit
+        us_vendor(2, 0, 0);                 // no flow control
+        us_vendor(1, 0x0303, 0);            // DTR and RTS up
+    }
+    if us_kind == US_CP210X {
+        us_ctl(0x00010041, us_iface, 0, 0);          // IFC_ENABLE
+        us_ctl(0x08000341, us_iface, 0, 0);          // SET_LINE_CTL: 8N1
+        us_ctl(0x03030741, us_iface, 0, 0);          // SET_MHS: DTR, RTS
+    }
+    if us_kind == US_CH340 {
+        us_vendor(0xA1, 0, 0);
+        us_vendor(0x9A, 0x2518, 0x00C3);
+        us_vendor(0xA4, 0xFF ^ 0x60, 0);             // DTR and RTS up (the bits low)
+    }
+    var rc: i64 = us_set_baud(us_baud);
+    if us_kind == US_ACM {
+        // SET_CONTROL_LINE_STATE: DTR and RTS
+        us_ctl(0x00032221, us_iface, 0, 0);
+    }
+    return rc;
+}
+
+// ─── The device ──────────────────────────────────────────────────────────
+
+// Its kind from its vendor and product (0: none of the vendor kinds)
+fn us_kind_of(vid: i64, pid: i64) -> i64 {
+    if vid == 0x0403 && (pid == 0x6001 || pid == 0x6010 || pid == 0x6011 || pid == 0x6014 || pid == 0x6015) { return US_FTDI; }
+    if vid == 0x10C4 && (pid == 0xEA60 || pid == 0xEA70 || pid == 0xEA71) { return US_CP210X; }
+    if vid == 0x1A86 && (pid == 0x7523 || pid == 0x5523 || pid == 0x7522) { return US_CH340; }
+    return 0;
+}
+
+// The free device in `slot` looked at, taken when it is one of ours: 1, or 0
+fn us_take(slot: i64) -> i64 {
+    var c: i64 = us_page;
+    if xhci_control_to(slot, 0x01000680, 0x00120000, c, 18, 1) != 1 { return 0; }
+    var vid: i64 = p_mem_read8(c + 8) | (p_mem_read8(c + 9) << 8);
+    var pid: i64 = p_mem_read8(c + 10) | (p_mem_read8(c + 11) << 8);
+    var kind: i64 = us_kind_of(vid, pid);
+    var total: i64 = xhci_config_read(slot, 0, c, 2048);
+    if total < 9 { return 0; }
+    // The interfaces: for CDC-ACM the communications one (2/2) and the data
+    // one (0x0A); for the vendor kinds the first with two bulk endpoints
+    var at: i64 = 0;
+    var cur: i64 = -1;
+    var cls: i64 = 0;
+    var comm: i64 = -1;
+    var ein: i64 = 0;
+    var eout: i64 = 0;
+    var mps: i64 = 64;
+    while at + 2 <= total {
+        var dl: i64 = p_mem_read8(c + at);
+        if dl < 2 { at = total; } else {
+            var ty: i64 = p_mem_read8(c + at + 1);
+            if ty == 4 && at + 9 <= total {
+                cur = p_mem_read8(c + at + 2);
+                cls = p_mem_read8(c + at + 5);
+                if cls == 2 && p_mem_read8(c + at + 6) == 2 && comm < 0 { comm = cur; }
+            }
+            if ty == 5 && at + 7 <= total && (p_mem_read8(c + at + 3) & 3) == 2 {
+                var mine: i64 = 0;
+                if kind != 0 { mine = 1; }
+                if kind == 0 && comm >= 0 && cls == 0x0A { mine = 1; }
+                if mine == 1 {
+                    var ea: i64 = p_mem_read8(c + at + 2);
+                    var m: i64 = (p_mem_read8(c + at + 4) | (p_mem_read8(c + at + 5) << 8)) & 0x7FF;
+                    if (ea & 0x80) != 0 { if ein == 0 { ein = ea; mps = m; } } else { if eout == 0 { eout = ea; } }
+                }
+            }
+            at = at + dl;
+        }
+    }
+    if kind == 0 && comm >= 0 && ein != 0 && eout != 0 { kind = US_ACM; }
+    if kind == 0 || ein == 0 || eout == 0 { return 0; }
+    if xhci_claim(slot, XHCI_ROLE_SERIAL) != 0 { return 0; }
+    var cfg: i64 = p_mem_read8(c + 5);
+    if xhci_control_to(slot, 0x00000900 | (cfg << 16), 0, 0, 0, 0) != 1 { us_why = 2; return 0; }
+    us_slot = slot;
+    us_kind = kind;
+    us_vid = vid;
+    us_pid = pid;
+    us_iface = 0;
+    if kind == US_ACM { us_iface = comm; }
+    us_in = xhci_ep_open(slot, ein, 2, mps, 0);
+    us_out = xhci_ep_open(slot, eout, 2, mps, 0);
+    if us_in < 0 || us_out < 0 { us_why = 3; return 0; }
+    us_mps = mps;
+    if mps > 512 { us_mps = 512; }
+    if us_line() != 0 { us_why = 4; }
+    xhci_xfer(us_slot, us_in, us_page, us_mps);
+    us_ready = 1;
+    return 1;
+}
+
+// At the start: the first serial adapter among the free devices taken
+pub fn userial_init() -> i64 {
+    if xhci_ready == 0 { return 0; }
+    if us_page == 0 { us_page = vm_alloc_page(); }
+    if us_ring == 0 { us_ring = vm_alloc_page(); }
+    if us_page == 0 || us_ring == 0 { return 0; }
+    var s: i64 = xhci_next_free(0);
+    while s != 0 && us_ready == 0 {
+        us_take(s);
+        s = xhci_next_free(s);
+    }
+    return us_ready;
+}
+
+// What came in, into the ring; the next packet asked for
+pub fn userial_step() -> void {
+    if us_ready == 0 || us_busy == 1 { return; }
+    us_busy = 1;
+    var got: i64 = xhci_xfer_done(us_slot, us_in);
+    var guard: i64 = 0;
+    while got != -1 && guard < 16 {
+        if got > 0 {
+            var from: i64 = 0;
+            if us_kind == US_FTDI {
+                // Two status bytes first, in every packet
+                if got >= 2 { us_status = p_mem_read8(us_page) | (p_mem_read8(us_page + 1) << 8); }
+                from = 2;
+            }
+            var i: i64 = from;
+            while i < got {
+                var next: i64 = (us_head + 1) & 4095;
+                if next == us_tail { us_lost = us_lost + 1; } else {
+                    p_mem_write8(us_ring + us_head, p_mem_read8(us_page + i));
+                    us_head = next;
+                    us_rx = us_rx + 1;
+                }
+                i = i + 1;
+            }
+        }
+        xhci_xfer(us_slot, us_in, us_page, us_mps);
+        got = xhci_xfer_done(us_slot, us_in);
+        guard = guard + 1;
+    }
+    us_busy = 0;
+}
+
+// `len` bytes at `data` sent: the number, or -1
+pub fn userial_send(data: i64, len: i64) -> i64 {
+    if us_ready == 0 { return -1; }
+    var b: i64 = us_page + 2048;
+    var done: i64 = 0;
+    while done < len {
+        var n: i64 = len - done;
+        if n > 1024 { n = 1024; }
+        var i: i64 = 0;
+        while i < n { p_mem_write8(b + i, p_mem_read8(data + done + i)); i = i + 1; }
+        var rc: i64 = xhci_xfer_wait(us_slot, us_out, b, n, 2000);
+        if rc < 0 {
+            us_err = rc;
+            if rc == -2 { us_err = xhci_last_code(); }
+            return -1;
+        }
+        done = done + n;
+    }
+    us_tx = us_tx + len;
+    return len;
+}
+
+// A byte of what came in, or -1
+pub fn userial_getc() -> i64 {
+    userial_step();
+    if us_head == us_tail { return -1; }
+    var c: i64 = p_mem_read8(us_ring + us_tail);
+    us_tail = (us_tail + 1) & 4095;
+    return c;
+}
+
+// ─── `userial` ───────────────────────────────────────────────────────────
+
+fn us_kind_say() -> void {
+    if us_kind == US_FTDI { con_puts("FTDI"); }
+    if us_kind == US_ACM { con_puts("CDC-ACM (never run)"); }
+    if us_kind == US_CP210X { con_puts("Silicon Labs CP210x (never run)"); }
+    if us_kind == US_CH340 { con_puts("WCH CH340 (never run)"); }
+}
+
+fn us_num(at: i64, len: i64) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    var any: i64 = 0;
+    while i < len && p_mem_read8(at + i) >= 48 && p_mem_read8(at + i) <= 57 {
+        v = v * 10 + p_mem_read8(at + i) - 48;
+        any = 1;
+        i = i + 1;
+    }
+    if any == 0 { return -1; }
+    return v;
+}
+
+pub fn cmd_userial(arg: i64, alen: i64) -> void {
+    con_putc(10);
+    if us_ready == 0 {
+        // One plugged in since the start (or whose other end has just come:
+        // QEMU's adapter appears only then)
+        xhci_hotplug_all();
+        userial_init();
+    }
+    if us_ready == 0 {
+        con_puts("userial: no serial adapter on USB (FTDI, CDC-ACM, CP210x, CH340)\n");
+        return;
+    }
+    if alen >= 5 && p_mem_read8(arg) == 115 && p_mem_read8(arg + 1) == 101 {
+        // send <text>
+        var t: i64 = arg + 5;
+        var n: i64 = alen - 5;
+        if userial_send(t, n) < 0 {
+            con_puts("userial: not sent (");
+            if us_err == -1 { con_puts("no end came"); } else { con_puts("xHCI code "); print_dec(us_err); }
+            con_puts("; endpoints: out ");
+            print_hex(xhci_ep_state(us_slot, us_out));
+            con_puts(", in ");
+            print_hex(xhci_ep_state(us_slot, us_in));
+            con_puts(")\n");
+            return;
+        }
+        var crlf: i64 = us_page + 4000;
+        p_mem_write8(crlf, 13);
+        p_mem_write8(crlf + 1, 10);
+        userial_send(crlf, 2);
+        con_puts("userial: ");
+        print_dec(n + 2);
+        con_puts(" bytes sent\n");
+        return;
+    }
+    if alen >= 4 && p_mem_read8(arg) == 114 && p_mem_read8(arg + 1) == 101 {
+        // read: what came in (a short wait for what is on its way)
+        var dl: i64 = wait_begin(200);
+        while wait_past(dl) == 0 { userial_step(); wait_pause(); }
+        con_puts("userial: received \"");
+        var shown: i64 = 0;
+        var c: i64 = userial_getc();
+        while c >= 0 {
+            if c >= 32 && c < 127 { con_putc(c); } else {
+                if c == 10 { con_puts("\\n"); } else if c == 13 { con_puts("\\r"); } else { con_putc(46); }
+            }
+            shown = shown + 1;
+            c = userial_getc();
+        }
+        con_puts("\" (");
+        print_dec(shown);
+        con_puts(" bytes)\n");
+        return;
+    }
+    if alen >= 6 && p_mem_read8(arg) == 98 && p_mem_read8(arg + 1) == 97 {
+        var baud: i64 = us_num(arg + 5, alen - 5);
+        if us_set_baud(baud) != 0 { con_puts("userial: that speed was not taken\n"); return; }
+        con_puts("userial: ");
+        print_dec(us_baud);
+        con_puts(" baud\n");
+        return;
+    }
+    userial_step();
+    con_puts("USB serial: ");
+    us_kind_say();
+    con_puts(" (");
+    print_hex(us_vid);
+    con_putc(58);
+    print_hex(us_pid);
+    con_puts("), slot ");
+    print_dec(us_slot);
+    con_putc(10);
+    con_puts("  line: ");
+    print_dec(us_baud);
+    con_puts(" baud, 8 bits, no parity, 1 stop bit, DTR and RTS up");
+    if us_why != 0 { con_puts(" (a request of the line was refused)"); }
+    con_putc(10);
+    con_puts("  bytes: received ");
+    print_dec(us_rx);
+    con_puts(", sent ");
+    print_dec(us_tx);
+    con_puts(", lost (the ring full) ");
+    print_dec(us_lost);
+    con_puts(", waiting ");
+    print_dec((us_head - us_tail) & 4095);
+    con_putc(10);
+}

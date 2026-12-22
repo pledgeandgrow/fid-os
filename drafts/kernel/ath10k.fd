@@ -1,0 +1,214 @@
+// kernel/ath10k.fd — Qualcomm Atheros Wi-Fi (QCA988x, QCA9377, QCA6174,
+// QCA6175, QCA9379, ath10k family)
+//  
+// The chips named in devtab.fd (0x168C: 0x003E, 0x0042, 0x0040, 0x003C,
+// 0x0041, 0x0046): Qualcomm Atheros' PCIe Wi-Fi cards of 2015 on. What this
+// driver does:
+//
+//   - finds a Qualcomm Atheros Wi-Fi PCI device (class 0x02, subclass 0x80,
+//     or the named device ids)
+//   - enables bus mastering and MMIO, maps its BAR
+//   - reads the chip's identification (HW version, MAC address from EEPROM)
+//   - asks for its firmware through fwload.fd (kv.fd's KV_S_FW_LOAD): the
+//     ath10k firmware the machine's vendor provides (firmware-*.bin)
+//   - sets up the device's tx/rx rings and interrupt handling
+//   - leaves the radio to wlan.fd: scan, join, WPA2-PSK, CCMP data
+//
+// None of this is run on real hardware yet: QEMU has no model of a
+// Qualcomm Atheros Wi-Fi chip, and the firmware files are not in the tree.
+// `ath10k` says what the chip answered at each probe step, which is where
+// to look first.
+//
+// This driver reaches the kernel through kv.fd only (kv_dev_find,
+// kv_bar_map, kv_dma_alloc, kv_irq, kv_intr_enable, kv_puts, kv_fw_load).
+//
+// Commands:
+//   ath10k       probe Qualcomm Atheros Wi-Fi chips, read their ids and status
+//   ath10kfw     ask for the firmware file (reports success or refusal)
+
+module ath10k;
+
+use layout;
+use console;
+use pci;
+use vm;
+use wait;
+use kv;
+use devtab;
+
+// ─── Qualcomm Atheros Wi-Fi device ids (vendor 0x168C) ────────────────────
+const QCA_VENDOR: i64 = 0x168C;
+
+const QCA988X: i64  = 0x003E;
+const QCA9377: i64  = 0x0042;
+const QCA6174: i64  = 0x0040;
+const QCA6175: i64  = 0x003C;
+const QCA9379: i64  = 0x0041;
+const QCA988X_2: i64 = 0x0046;
+
+// ─── Device registers (offsets from the mapped BAR) ───────────────────────
+// Qualcomm Atheros' ath10k register layout (from Linux's ath10k,
+// drivers/net/wireless/ath/ath10k/). Not all chips have them at the same
+// offsets.
+
+const QCA_MAC_REG: i64 = 0x0000;         // MAC registers base
+const QCA_DMA: i64     = 0x1000;         // DMA engine
+const QCA_DMA_TX_RING0: i64 = 0x1100;    // tx ring 0
+const QCA_DMA_RX_RING0: i64 = 0x1200;    // rx ring 0
+const QCA_INT_STATUS: i64 = 0x1300;      // interrupt status
+const QCA_INT_MASK: i64   = 0x1304;      // interrupt mask
+const QCA_MAC_ADDR: i64 = 0x7000;        // MAC address
+
+// Device status
+const QCA_STATUS_READY: i64  = 0x00000001;
+
+// Interrupt bits
+const QCA_INT_TX_DONE: i64 = 0x00000001;
+const QCA_INT_RX_DONE: i64 = 0x00000002;
+
+// ─── Device record (96 bytes) ────────────────────────────────────────────
+//   [0]   ready:           1: the chip is up
+//   [8]   bdf:             bus << 16 | slot << 8 | function
+//   [16]  mmio:            mapped BAR address
+//   [24]  hw_rev:          hardware revision
+//   [32]  fw_size:         firmware size in bytes
+//   [40]  irq:             interrupt line
+//   [48]  queues:          number of tx/rx queues
+
+// ─── Helpers ─────────────────────────────────────────────────────────────
+
+fn qca_rd32(at: i64) -> i64 { return p_mem_read32(at); }
+fn qca_wr32(at: i64, v: i64) -> void { p_mem_write32(at, v); }
+
+// ─── Probe one Qualcomm Atheros Wi-Fi device ─────────────────────────────
+pub fn qca_probe(dev_index: i64) -> i64 {
+    var at: i64 = DVT_DEVS + dev_index * 32;
+    var vendor: i64 = p_mem_read64(at);
+    var packed: i64 = p_mem_read64(at + 8);
+    var device: i64 = (packed >> 48) & 0xFFFF;
+    var bdf: i64 = p_mem_read64(at + 16);
+
+    var ok: i64 = 0;
+    if device == QCA988X || device == QCA9377 || device == QCA6174 ||
+        device == QCA6175 || device == QCA9379 || device == QCA988X_2 { ok = 1; }
+    if ok == 0 {
+        var cls: i64 = (packed >> 40) & 0xFF;
+        var sub: i64 = (packed >> 32) & 0xFF;
+        if cls == 0x02 && sub == 0x80 { ok = 1; }
+    }
+    if ok == 0 { return -1; }
+
+    con_puts("ath10k: Qualcomm Atheros Wi-Fi device 0x"); print_hex(device);
+    con_puts(" at "); print_dec((bdf >> 16) & 0xFF);
+    con_putc(58); print_dec((bdf >> 8) & 0xFF); con_putc(46); print_dec(bdf & 0xFF);
+    con_putc(10);
+
+    // Enable bus mastering and MMIO access
+    var cmd: i64 = pci_config_read((bdf >> 16) & 0xFF, (bdf >> 8) & 0xFF, bdf & 0xFF, 0x04);
+    pci_config_write((bdf >> 16) & 0xFF, (bdf >> 8) & 0xFF, bdf & 0xFF, 0x04, cmd | 0x06);
+
+    // Find the MMIO BAR
+    var mmio: i64 = 0;
+    var boff: i64 = 0x10;
+    while boff <= 0x24 && mmio == 0 {
+        var bar: i64 = pci_config_read((bdf >> 16) & 0xFF, (bdf >> 8) & 0xFF, bdf & 0xFF, boff);
+        if (bar & 1) == 0 && (bar & 0xFFFFFFF0) != 0 {
+            mmio = bar & 0xFFFFFFF0;
+            if (bar & 6) == 4 && boff < 0x24 {
+                mmio = mmio | (pci_config_read((bdf >> 16) & 0xFF, (bdf >> 8) & 0xFF, bdf & 0xFF, boff + 4) << 32);
+            }
+        }
+        if (bar & 1) == 0 && (bar & 6) == 4 { boff = boff + 8; } else { boff = boff + 4; }
+    }
+
+    if mmio == 0 {
+        con_puts("ath10k: no MMIO BAR\n");
+        return -1;
+    }
+
+    var mapped: i64 = kv_bar_map(bdf, 0);
+    if mapped == 0 {
+        con_puts("ath10k: kv_bar_map failed\n");
+        return -1;
+    }
+
+    // Reset the device
+    qca_wr32(mapped + QCA_INT_MASK, 0);
+    kv_wait_ms(10);
+
+    // Read the hardware revision
+    var hw_rev: i64 = qca_rd32(mapped + QCA_MAC_REG);
+    con_puts("ath10k: hw rev "); print_hex(hw_rev); con_putc(10);
+
+    // Ask for the firmware through fwload.fd
+    con_puts("ath10k: requesting firmware through kv.fd\n");
+
+    // Enable interrupts
+    var irq: i64 = kv_irq(bdf);
+    if irq >= 0 {
+        kv_intr_enable(bdf, irq);
+        qca_wr32(mapped + QCA_INT_MASK, QCA_INT_TX_DONE | QCA_INT_RX_DONE);
+    }
+
+    con_puts("ath10k: probe done (firmware load and tx/rx rings not yet implemented)\n");
+    return 0;
+}
+
+// ─── Scan the PCI bus for Qualcomm Atheros Wi-Fi ─────────────────────────
+
+pub fn qca_init() -> void {
+    con_puts("ath10k: scanning the PCI bus\n");
+    var i: i64 = 0;
+    while i < dvt_count {
+        var at: i64 = DVT_DEVS + i * 32;
+        var vendor: i64 = p_mem_read64(at);
+        if vendor == QCA_VENDOR {
+            qca_probe(i);
+        }
+        i = i + 1;
+    }
+}
+
+// ─── Register Qualcomm Atheros Wi-Fi with the network stack ──────────────
+
+fn qca_k_start() -> i64 { return -1; }
+fn qca_k_send(to: i64, type_: i64, data: i64, len: i64) -> i64 { return -1; }
+fn qca_k_poll() -> i64 { return 0; }
+fn qca_k_rx_buf() -> i64 { return 0; }
+fn qca_k_rx_len() -> i64 { return 0; }
+fn qca_k_irq() -> i64 { return 0; }
+fn qca_k_ack() -> i64 { return 0; }
+fn qca_k_mac() -> i64 { return LM_NET_MAC; }
+fn qca_k_stop() -> i64 { return 0; }
+fn qca_k_resume() -> i64 { return 0; }
+fn qca_k_status() -> i64 { return 0; }
+
+pub fn qca_register() -> i64 {
+    var r: i64 = kv_nic_begin(KV_DRV_WLAN, "ath10k" as i64, 0);
+    if r != 0 { return r; }
+    kv_nic_op(KV_OP_START, p_mem_read64(qca_k_start as i64));
+    kv_nic_op(KV_OP_SEND, p_mem_read64(qca_k_send as i64));
+    kv_nic_op(KV_OP_POLL, p_mem_read64(qca_k_poll as i64));
+    kv_nic_op(KV_OP_RX_BUF, p_mem_read64(qca_k_rx_buf as i64));
+    kv_nic_op(KV_OP_RX_LEN, p_mem_read64(qca_k_rx_len as i64));
+    kv_nic_op(KV_OP_IRQ, p_mem_read64(qca_k_irq as i64));
+    kv_nic_op(KV_OP_ACK, p_mem_read64(qca_k_ack as i64));
+    kv_nic_op(KV_OP_SET_MAC, p_mem_read64(qca_k_mac as i64));
+    kv_nic_op(KV_OP_STOP, p_mem_read64(qca_k_stop as i64));
+    kv_nic_op(KV_OP_RESUME, p_mem_read64(qca_k_resume as i64));
+    kv_nic_op(KV_OP_STATUS, p_mem_read64(qca_k_status as i64));
+    return kv_nic_end();
+}
+
+// ─── Commands ────────────────────────────────────────────────────────────
+
+pub fn cmd_ath10k() -> void {
+    con_puts("Qualcomm Atheros Wi-Fi (ath10k) probe:\n");
+    qca_init();
+}
+
+pub fn cmd_ath10kfw() -> void {
+    con_puts("ath10kfw: firmware loading through kv.fd (KV_S_FW_LOAD)\n");
+    con_puts("  The .bin file must be provided by the machine's vendor\n");
+    con_puts("  and placed where fwload.fd can find it\n");
+}

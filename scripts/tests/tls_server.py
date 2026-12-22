@@ -1,25 +1,38 @@
 #!/usr/bin/env python3
 # tls_server.py — an HTTPS server for trying the kernel's TLS client against
 # (the `fetch https://` command of kernel/tlsclient.fd). It runs next to QEMU,
-# where the guest sees it as 10.0.2.2; scripts/netlab.sh starts four of them,
-# one for each chain of scripts/mktlspki.py.
+# where the guest sees it as 10.0.2.2; scripts/netlab.sh starts one for each
+# chain of scripts/mktlspki.py and scripts/mkecpki.py, in the modes below.
 #
-# What it answers, over TLS 1.3 alone, with HTTP/1.1 and the connection
-# closed after each answer:
+# What it answers, with HTTP/1.1 and the connection closed after each answer:
 #
-#   /hello            a short text
+#   /hello            a short text, saying the version the connection took
 #   /page.html        a page of two kilobytes
 #   /size/N           N bytes of lines that can be told apart (line 100071 of
 #                     the file is "line 100071 of N"), by their length
 #   /chunked/N        the same, in chunks of a thousand bytes
 #   /redirect/N       302, to /size/N on the same server
+#   /biglen           Content-Length of twenty figures, ten bytes sent, the
+#                     stream closed: a number too long to be read (until
+#                     December 17, 2026 the machine stopped on it)
+#   /bigchunk         a chunk line of twenty-four figures: the same
 #   anything else     404
 #
 # Every request is written to its standard output, one line each.
 #
-# Usage: python3 tls_server.py <port> <chain.crt> <server.key> [cipher]
-#   cipher: "chacha" to offer ChaCha20-Poly1305 alone, "aes" for AES-GCM alone,
-#           anything else for both (the client's choice is then seen)
+# Usage: python3 tls_server.py <port> <chain.crt> <server.key> [mode]
+#   mode (TLS 1.3 alone unless said):
+#     "chacha"         ChaCha20-Poly1305 alone;  "aes": AES-128-GCM alone;
+#     (nothing else)   both (the client's choice is then seen)
+#     "p256"           both, and secp256r1 alone for the key exchange: a
+#                      client whose hello carries an X25519 key alone is
+#                      asked again (a HelloRetryRequest), as a server with
+#                      that curve alone asks one
+#     "tls12"          TLS 1.2 alone, any of its ECDHE AEAD suites
+#     "tls12chacha"    TLS 1.2 alone, its ChaCha20-Poly1305 suites alone
+#     "tls12aes"       TLS 1.2 alone, its AES-128-GCM suites alone
+#     "wide"           TLS 1.2 to TLS 1.3, as most servers are (the server
+#                      scripts/tests/tls_mitm.py stands before)
 import hashlib
 import os
 import socket
@@ -28,8 +41,15 @@ import sys
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-# (the fifth argument: a suite the server offers alone)
-CIPHERS = {'chacha': 'TLS_CHACHA20_POLY1305_SHA256', 'aes': 'TLS_AES_128_GCM_SHA256'}
+# What a mode puts into OpenSSL's configuration (read by the process when it
+# starts: a TLS 1.3 suite or the groups are not Python's to choose)
+SETTINGS = {
+    'chacha': 'CipherSuites = TLS_CHACHA20_POLY1305_SHA256\n',
+    'aes': 'CipherSuites = TLS_AES_128_GCM_SHA256\n',
+    'p256': 'Groups = P-256\n',
+    'tls12chacha': 'CipherString = ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305\n',
+    'tls12aes': 'CipherString = ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256\n',
+}
 
 
 def body(n):
@@ -81,8 +101,36 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
             print('GET %s -> 302 /size/%d' % (path, n), flush=True)
             return
+        elif path == '/biglen':
+            # A length of twenty figures: more than the kernel's arithmetic
+            # keeps. Ten bytes, and the stream ends: cut off. (Written on
+            # December 17, 2026: until that day the machine stopped on it)
+            data = b'BIGLEN-end'
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/plain')
+            self.send_header('Content-Length', '99999999999999999999')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(data)
+            self.wfile.flush()
+            self.close_connection = True
+            return
+        elif path == '/bigchunk':
+            # A chunk line of twenty-four figures: the same
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/plain')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(b'ffffffffffffffffffffffff\r\nBIGCHUNK-end\r\n')
+            self.wfile.flush()
+            self.close_connection = True
+            return
         elif path == '/hello':
-            data = b"Fides OS over TLS 1.3: hello from the test server.\nTwo lines, both in the clear now.\n"
+            # The version this connection took, as "TLS 1.3" or "TLS 1.2"
+            ver = (self.connection.version() or 'TLS ?').replace('TLSv', 'TLS ')
+            data = ('Fides OS over %s: hello from the test server.\n'
+                    'Two lines, both in the clear now.\n' % ver).encode()
             headers['Content-Type'] = 'text/plain'
         elif path == '/page.html':
             data = ('<html><head><title>Fides OS</title></head><body>\n<h1>It works</h1>\n<p>' + 'The quick brown fox jumps over the lazy dog. ' * 28
@@ -159,24 +207,30 @@ def main():
     if len(sys.argv) < 4:
         sys.exit(__doc__)
     port, chain, key = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+    mode = sys.argv[4] if len(sys.argv) > 4 else ''
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.maximum_version = ssl.TLSVersion.TLSv1_3
-    # One suite alone: through OpenSSL's own configuration (a TLS 1.3 suite is
-    # not Python's set_ciphers to choose), read by the process once it starts
-    # again with the file named
-    if len(sys.argv) > 4 and sys.argv[4] in CIPHERS and not os.environ.get('OPENSSL_CONF'):
-        conf = os.path.join(tempfile.gettempdir(), 'fides-openssl-' + sys.argv[4] + '.cnf')
+    # A setting of OpenSSL's configuration (a TLS 1.3 suite, or the groups):
+    # read by the process once it starts, so the file is written and the
+    # process started again with it named
+    if mode in SETTINGS and not os.environ.get('OPENSSL_CONF'):
+        conf = os.path.join(tempfile.gettempdir(), 'fides-openssl-' + mode + '.cnf')
         with open(conf, 'w', newline='\n') as f:
             f.write('openssl_conf = openssl_init\n'
                     '[openssl_init]\n'
                     'ssl_conf = ssl_configuration\n'
                     '[ssl_configuration]\n'
                     'system_default = tls_default\n'
-                    '[tls_default]\n'
-                    'CipherSuites = %s\n' % CIPHERS[sys.argv[4]])
+                    '[tls_default]\n' + SETTINGS[mode])
         os.environ['OPENSSL_CONF'] = conf
         os.execv(sys.executable, [sys.executable] + sys.argv)
+    if mode in ('tls12', 'tls12chacha', 'tls12aes'):
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    elif mode == 'wide':
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.maximum_version = ssl.TLSVersion.TLSv1_3
     ctx.load_cert_chain(chain, key)
     if os.environ.get('TLS_KEYLOG'):
         # What the server derives, for comparing with what the guest says
@@ -184,7 +238,10 @@ def main():
         ctx.keylog_filename = os.environ['TLS_KEYLOG']
     global SERVER_CTX
     SERVER_CTX = ctx
-    httpd = Server(('0.0.0.0', port), Handler)
+    # The address it listens on: every one, unless BIND names one (netlab.sh
+    # keeps the server of port 443 to 127.0.0.1, which the emulator's guest
+    # reaches as 10.0.2.2 and nothing else does: the case `brpriv`)
+    httpd = Server((os.environ.get('BIND', '0.0.0.0'), port), Handler)
     print('tls_server: port %d, chain %s' % (port, chain), flush=True)
     httpd.serve_forever()
 

@@ -3,7 +3,7 @@
 These are large, multi-week / multi-month subsystems moved out of the short-term feature roadmap so they can be designed, tested, and verified on real hardware one at a time.
 
 ## Graphics & Display
-- TrueType / OpenType anti-aliased vector font rasterizer
+- TrueType / OpenType anti-aliased vector font rasterizer — the TrueType part is built (December 2026; feature roadmap 51); OpenType of CFF outlines, hinting and shaping are not
 - Multi-monitor / external HDMI & DisplayPort modesetting (DRM/KMS-style)
 - Hardware-accelerated 2D/3D GPU drivers (AMD Radeon 780M / Intel Xe)
 - Video player (H.264 / VP9 / MJPEG with A/V sync) and screen recorder
@@ -26,7 +26,7 @@ These are large, multi-week / multi-month subsystems moved out of the short-term
 - Full SSH-2.0 encrypted transport (`NEWKEYS`, ChaCha20-Poly1305, Ed25519/password auth, PTY) — built with password auth and a shell channel, December 2026; run in QEMU against a server written for it (91)
 - SFTP / SCP secure file transfer client — SFTP built and run in QEMU against a server written for it; SCP not built (92)
 - Full IMAP/POP3/SMTP email client over TLS 1.3 — SMTP and IMAP over TLS built and run in QEMU against a server written for it; POP3 is plain still (94)
-- BitTorrent peer-wire & DHT client — the peer wire with one peer of an HTTP tracker built and run in QEMU against a seeder written for it; no DHT (96)
+- BitTorrent peer-wire & DHT client — the peer wire with one peer of an HTTP tracker built and run in QEMU against a seeder written for it, in the suite's case `torrent` since December 17, 2026; no DHT (96)
 - Live PCAP packet sniffer wired into `net.fd` RX/TX paths
 - Full Git client over HTTPS (packfile, clone, commit, push)
 

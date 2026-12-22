@@ -7,6 +7,11 @@
 #   bbox RRGGBB           print "x0 y0 x1 y1" of the colour's bounding box,
 #                         or "none" when absent
 #   has RRGGBB            exit 0 when the colour exists, 1 otherwise
+#   mixed X0 Y0 X1 Y1 A B  count the pixels of the rectangle (X1, Y1 not
+#                         counted) that are neither colour A nor colour B:
+#                         writing drawn from outlines blends its edges with
+#                         the ground, the kernel's bitmap font has the two
+#                         alone
 #   png OUT.png           convert to PNG (zlib only, no dependencies)
 #
 # Colours are hex without '#':  ff0000 is red. QEMU writes P6 with a
@@ -114,6 +119,20 @@ def main():
             sys.exit(0 if n > 0 else 1)
         else:
             print(f"{x0} {y0} {x1} {y1}" if n else "none")
+        return
+    if cmd == "mixed":
+        x0, y0, x1, y1 = (int(v) for v in sys.argv[3:7])
+        a, b = to_rgb(sys.argv[7]), to_rgb(sys.argv[8])
+        n = 0
+        stride = w * 3
+        for y in range(max(0, y0), min(h, y1)):
+            row = y * stride
+            for x in range(max(0, x0), min(w, x1)):
+                o = row + x * 3
+                c = (raw[o], raw[o + 1], raw[o + 2])
+                if c != a and c != b:
+                    n += 1
+        print(n)
         return
     if cmd == "png":
         write_png(sys.argv[3], w, h, raw)

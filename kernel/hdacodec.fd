@@ -1,0 +1,179 @@
+// kernel/hdacodec.fd — Realtek / Conexant / Analog Devices HD Audio codec quirks
+//
+// hda.fd drives the controller and walks the widgets generically. Real
+// codecs (Realtek ALC255/ALC282/ALC3253 on laptops, Conexant on others,
+// Analog Devices on workstations) need vendor-specific pin configs, jack
+// detection, and volume steps that the generic walk does not know. This
+// driver adds them:
+//
+//   - finds each codec on the HD Audio bus (CAD 0..3)
+//   - reads the vendor/device ID (GET_PARAMETER verb)
+//   - maps known Realtek pin nids to headphone/mic/speaker roles
+//   - polls jack presence (GET_PIN_SENSE) so headphone unmute works
+//   - sets volume with fine-grained steps (SET_AMP_GAIN_MUTE)
+//   - unmutes the speaker pin and routes the converter to it
+//
+// It speaks to the controller through hda.fd's hda_cmd() (CORB/RIRB rings).
+// It does not touch the codec's MMIO directly: all verbs go through the
+// controller.
+//
+// Commands:
+//   hda-codec   probe codecs, print vendor and pin map
+//   hda-volume  <0-100>  set master volume percent
+//   hda-jack    poll headphone/mic jack presence
+
+module hdacodec;
+
+use layout;
+use console;
+use hda;
+use wait;
+
+// ─── HD Audio verbs (4-byte: [cad:8][nid:8][verb:8][param:8]) ─────────────
+const HDA_VERB_GET_PARAMETER: i64 = 0xF00;   // vendor/device ID
+const HDA_VERB_GET_PIN_SENSE: i64 = 0xF09;   // jack presence, bit 31
+const HDA_VERB_SET_PIN_WIDGET_CONTROL: i64 = 0x707; // pin mode
+const HDA_VERB_SET_AMP_GAIN_MUTE: i64  = 0x300; // volume/mute
+const HDA_VERB_SET_CONVERTER_CHANNEL: i64 = 0x706; // stream channel
+const HDA_VERB_SET_DIGI_CONVERT_1: i64 = 0x70D; // digital convert
+const HDA_VERB_GET_CONFIG_DEFAULT: i64 = 0xF00; // pin default config
+
+// Pin widget control values
+const HDA_PIN_EN_AMP: i64 = 0x80;
+const HDA_PIN_EN_AMP_OWN: i64 = 0x40;
+const HDA_PIN_VREFEN_GRD: i64 = 0x00;
+const HDA_PIN_VREFEN_80: i64  = 0x10;
+const HDA_PIN_VREFEN_100: i64 = 0x20;
+
+// Amp gain/mute: [mute:7][step:6-0], step 0 = max volume
+const HDA_AMP_MUTE: i64 = 0x80;
+
+// ─── Codec state ──────────────────────────────────────────────────────────
+pub var hdac_ready: i64 = 0;
+pub var hdac_vendor: i64 = 0;   // codec vendor ID (e.g. 0x10EC Realtek)
+pub var hdac_device: i64 = 0;   // codec device ID
+pub var hdac_cad: i64 = 0;      // codec address on the bus
+pub var hdac_pin_spk: i64 = 0;  // speaker pin nid
+pub var hdac_pin_hp: i64 = 0;   // headphone pin nid
+pub var hdac_pin_mic: i64 = 0;  // microphone pin nid
+pub var hdac_vol: i64 = 50;     // current volume 0..100
+pub var hdac_jack_hp: i64 = 0;  // 1: headphone plugged
+pub var hdac_jack_mic: i64 = 0; // 1: mic plugged
+
+// ─── Helpers ─────────────────────────────────────────────────────────────
+
+fn hdac_send_verb(cad: i64, nid: i64, verb: i64, param: i64) -> i64 {
+    return hda.hda_cmd(cad, nid, verb, param);
+}
+
+// ─── Probe codecs ─────────────────────────────────────────────────────────
+pub fn hdac_probe() -> i64 {
+    con_puts("hdacodec: scanning HD Audio codecs\n");
+    hdac_ready = 0;
+
+    // Try CAD 0..3; for each, read vendor ID via GET_PARAMETER
+    var cad: i64 = 0;
+    while cad < 4 {
+        var resp: i64 = hda.hda_cmd(cad, 0, HDA_VERB_GET_PARAMETER, 0);
+        if resp >= 0 {
+            hdac_vendor = (resp >> 16) & 0xFFFF;
+            hdac_device = resp & 0xFFFF;
+            hdac_cad = cad;
+            hdac_ready = 1;
+            con_puts("hdacodec: codec CAD "); print_dec(cad);
+            con_puts(" vendor 0x"); print_hex(hdac_vendor);
+            con_puts(" device 0x"); print_hex(hdac_device); con_putc(10);
+
+            // Map pins by vendor (typical laptop layouts)
+            if hdac_vendor == 0x10EC { // Realtek
+                hdac_pin_spk = 0x14;   // common Realtek speaker pin
+                hdac_pin_hp  = 0x1b;   // common Realtek headphone pin
+                hdac_pin_mic = 0x18;   // common Realtek mic pin
+            } else if hdac_vendor == 0x14F1 { // Conexant
+                hdac_pin_spk = 0x12;
+                hdac_pin_hp  = 0x14;
+                hdac_pin_mic = 0x11;
+            } else if hdac_vendor == 0x1013 { // Analog Devices
+                hdac_pin_spk = 0x14;
+                hdac_pin_hp  = 0x15;
+                hdac_pin_mic = 0x12;
+            }
+            con_puts("hdacodec: pins spk="); print_hex(hdac_pin_spk);
+            con_puts(" hp="); print_hex(hdac_pin_hp);
+            con_puts(" mic="); print_hex(hdac_pin_mic); con_putc(10);
+            return 0;
+        }
+        cad = cad + 1;
+    }
+
+    con_puts("hdacodec: no codec answered on CAD 0..3\n");
+    return -1;
+}
+
+// ─── Jack polling ─────────────────────────────────────────────────────────
+pub fn hdac_jack_poll() -> void {
+    if hdac_ready == 0 { return; }
+    if hdac_pin_hp != 0 {
+        var resp: i64 = hda.hda_cmd(hdac_cad, hdac_pin_hp, HDA_VERB_GET_PIN_SENSE, 0);
+        if resp >= 0 { hdac_jack_hp = (resp >> 31) & 1; }
+    }
+    if hdac_pin_mic != 0 {
+        var resp: i64 = hda.hda_cmd(hdac_cad, hdac_pin_mic, HDA_VERB_GET_PIN_SENSE, 0);
+        if resp >= 0 { hdac_jack_mic = (resp >> 31) & 1; }
+    }
+}
+
+// ─── Volume ───────────────────────────────────────────────────────────────
+pub fn hdac_volume_set(pct: i64) -> void {
+    if hdac_ready == 0 { return; }
+    if pct < 0 { pct = 0; }
+    if pct > 100 { pct = 100; }
+    hdac_vol = pct;
+    // Convert percent to amp step: 0 = mute, 1..127 = volume
+    var step: i64 = 0;
+    if pct > 0 { step = 127 - (pct * 127 / 100); } // invert: 100% = step 0
+    var amp: i64 = step; // mute bit clear
+    if pct == 0 { amp = amp | HDA_AMP_MUTE; }
+    // Apply to output converter and input amp
+    if hdac_pin_spk != 0 {
+        hda.hda_cmd(hdac_cad, hdac_pin_spk, HDA_VERB_SET_AMP_GAIN_MUTE, amp);
+    }
+    if hdac_pin_hp != 0 {
+        hda.hda_cmd(hdac_cad, hdac_pin_hp, HDA_VERB_SET_AMP_GAIN_MUTE, amp);
+    }
+    con_puts("hdacodec: volume "); print_dec(pct); con_puts("%\n");
+}
+
+// ─── Commands ─────────────────────────────────────────────────────────────
+pub fn cmd_hda_codec() -> void {
+    con_puts("HD Audio Codec:\n");
+    if hdac_ready == 0 {
+        con_puts("  not probed\n");
+        return;
+    }
+    con_puts("  vendor: 0x"); print_hex(hdac_vendor);
+    con_puts(" device: 0x"); print_hex(hdac_device);
+    con_puts(" cad: "); print_dec(hdac_cad); con_putc(10);
+    con_puts("  volume: "); print_dec(hdac_vol); con_puts("%\n");
+    con_puts("  jack headphone: "); print_dec(hdac_jack_hp); con_putc(10);
+    con_puts("  jack mic: "); print_dec(hdac_jack_mic); con_putc(10);
+}
+
+pub fn cmd_hda_volume() -> void {
+    con_puts("hda-volume <0-100>: set master volume\n");
+}
+
+pub fn cmd_hda_jack() -> void {
+    hdac_jack_poll();
+    con_puts("jack headphone: "); print_dec(hdac_jack_hp); con_putc(10);
+    con_puts("jack mic: "); print_dec(hdac_jack_mic); con_putc(10);
+}
+
+pub fn hdacodec_init() -> void {
+    con_puts("hdacodec: initializing codec quirks\n");
+    hdac_probe();
+    hdac_volume_set(hdac_vol);
+}
+
+// Wire into shell.fd after hda_init():
+//   hdacodec_init();

@@ -1,0 +1,278 @@
+// kernel/pcie.fd — PCI Express: the memory-mapped configuration space
+//
+// pci.fd reaches a device's configuration through the two ports of the
+// first PCs (0xCF8, 0xCFC): its first 256 bytes, in segment 0. PCI Express
+// gives each function 4 KB, mapped in memory: the "enhanced configuration
+// access mechanism" (ECAM). The ACPI table MCFG says where, one range a
+// segment (a PCI domain) and its buses. Through it:
+//   - the extended capabilities (from offset 0x100: advanced errors, the
+//     power states of the link, resizable BARs, ...) can be read;
+//   - a machine with more than one segment (servers, some workstations)
+//     has its other segments' devices seen at all.
+//
+// It also says, at the start, what on the bus hides what a person would
+// expect to see: an Intel VMD (Volume Management Device), behind which the
+// NVMe disks of many laptops of 2020 on sit in a domain of their own until
+// the firmware's storage mode is set to AHCI.
+//
+// The ranges are kept at LM_PLATFORM + 0x400: 16 × 32 bytes,
+// [base][segment][first bus][last bus].
+
+module pcie;
+
+use layout;
+use console;
+use acpi;
+use vm;
+use pci;
+use ahci;
+
+const PCIE_TAB: i64 = LM_PLATFORM + 0x400;
+const PCIE_MAX: i64 = 16;
+pub var pcie_ranges: i64 = 0;
+// Devices found in segments other than 0 (pci.fd sees segment 0 only)
+pub var pcie_other_devs: i64 = 0;
+// The VMDs seen, and the first one's place
+pub var pcie_vmd_count: i64 = 0;
+var pcie_vmd_bdf: i64 = 0;
+
+fn pr_base(i: i64) -> i64 { return p_mem_read64(PCIE_TAB + i * 32); }
+fn pr_seg(i: i64) -> i64 { return p_mem_read64(PCIE_TAB + i * 32 + 8); }
+fn pr_first(i: i64) -> i64 { return p_mem_read64(PCIE_TAB + i * 32 + 16); }
+fn pr_last(i: i64) -> i64 { return p_mem_read64(PCIE_TAB + i * 32 + 24); }
+
+// Read the MCFG: each entry of 16 bytes from offset 44 is a range. Each
+// range is mapped, uncached, in pages of 2 MB (a bus takes 1 MB).
+pub fn pcie_init() -> void {
+    pcie_ranges = 0;
+    var t: i64 = acpi_find("MCFG" as i64);
+    if t == 0 { return; }
+    var len: i64 = p_mem_read32(t + 4);
+    var at: i64 = t + 44;
+    while at + 16 <= t + len && pcie_ranges < PCIE_MAX {
+        var base: i64 = p_mem_read64(at);
+        var seg: i64 = p_mem_read16(at + 8);
+        var first: i64 = p_mem_read8(at + 10);
+        var last: i64 = p_mem_read8(at + 11);
+        if base != 0 && last >= first {
+            var e: i64 = PCIE_TAB + pcie_ranges * 32;
+            p_mem_write64(e, base);
+            p_mem_write64(e + 8, seg);
+            p_mem_write64(e + 16, first);
+            p_mem_write64(e + 24, last);
+            pcie_map(base + first * 0x100000, (last - first + 1) * 0x100000);
+            pcie_ranges = pcie_ranges + 1;
+        }
+        at = at + 16;
+    }
+    pcie_scan_others();
+}
+
+// Map [addr, addr + len) at its own address, cache off
+fn pcie_map(addr: i64, len: i64) -> void {
+    if addr + len > 0x100000000 {
+        vm_map_identity(addr, len);
+        return;
+    }
+    var p: i64 = addr - (addr & 0x1FFFFF);
+    while p < addr + len {
+        vm_map(p, p, PTE_PCD);
+        p = p + 0x200000;
+    }
+}
+
+// The address of a function's configuration space, or 0 where no range
+// covers it
+pub fn pcie_addr(seg: i64, bus: i64, dev: i64, func: i64) -> i64 {
+    var i: i64 = 0;
+    while i < pcie_ranges {
+        if pr_seg(i) == seg && bus >= pr_first(i) && bus <= pr_last(i) {
+            return pr_base(i) + (bus << 20) + (dev << 15) + (func << 12);
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// A long word of the configuration space, anywhere in its 4 KB: through
+// ECAM where a range covers it, else (segment 0, first 256 bytes) through
+// the ports; all ones when neither reaches it
+pub fn pcie_read(seg: i64, bus: i64, dev: i64, func: i64, off: i64) -> i64 {
+    var a: i64 = pcie_addr(seg, bus, dev, func);
+    if a != 0 { return p_mem_read32(a + (off & 0xFFC)); }
+    if seg == 0 && off < 256 { return pci_config_read(bus, dev, func, off); }
+    return 0xFFFFFFFF;
+}
+
+pub fn pcie_write(seg: i64, bus: i64, dev: i64, func: i64, off: i64, val: i64) -> void {
+    var a: i64 = pcie_addr(seg, bus, dev, func);
+    if a != 0 {
+        p_mem_write32(a + (off & 0xFFC), val);
+        return;
+    }
+    if seg == 0 && off < 256 { pci_config_write(bus, dev, func, off, val); }
+}
+
+// The offset of an extended capability `id` (from 0x100), or -1
+pub fn pcie_ext_cap(seg: i64, bus: i64, dev: i64, func: i64, id: i64) -> i64 {
+    if pcie_addr(seg, bus, dev, func) == 0 { return -1; }
+    var at: i64 = 0x100;
+    var steps: i64 = 0;
+    while at >= 0x100 && at < 0x1000 && steps < 64 {
+        var h: i64 = pcie_read(seg, bus, dev, func, at);
+        if h == 0 || h == 0xFFFFFFFF { return -1; }
+        if (h & 0xFFFF) == id { return at; }
+        at = (h >> 20) & 0xFFC;
+        steps = steps + 1;
+    }
+    return -1;
+}
+
+// The devices of the segments pci.fd does not see (counted, and named by
+// `pcie`)
+fn pcie_scan_others() -> void {
+    pcie_other_devs = 0;
+    var i: i64 = 0;
+    while i < pcie_ranges {
+        if pr_seg(i) != 0 {
+            var bus: i64 = pr_first(i);
+            while bus <= pr_last(i) {
+                var dev: i64 = 0;
+                while dev < 32 {
+                    if (pcie_read(pr_seg(i), bus, dev, 0, 0) & 0xFFFF) != 0xFFFF {
+                        pcie_other_devs = pcie_other_devs + 1;
+                    }
+                    dev = dev + 1;
+                }
+                bus = bus + 1;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+// ─── What hides the disks ───────────────────────────────────────────────
+
+// Said at the start, after the bus is known: a VMD, where there is one
+pub fn pcie_boot_notes() -> void {
+    pcie_vmd_count = 0;
+    var i: i64 = 0;
+    while i < pci_device_count {
+        var v: i64 = pci_dev_vendor(i);
+        var p: i64 = pci_dev_packed(i);
+        var d: i64 = (p >> 48) & 0xFFFF;
+        if v == 0x8086 && ahci_intel_vmd(d) == 1 {
+            if pcie_vmd_count == 0 { pcie_vmd_bdf = p & 0xFFFFFF; }
+            pcie_vmd_count = pcie_vmd_count + 1;
+        }
+        i = i + 1;
+    }
+    if pcie_vmd_count > 0 { pcie_say_vmd(); }
+}
+
+pub fn pcie_say_vmd() -> void {
+    con_puts("Storage: an Intel VMD (RST) at ");
+    print_dec((pcie_vmd_bdf >> 16) & 0xFF);
+    con_putc(58);
+    print_dec((pcie_vmd_bdf >> 8) & 0xFF);
+    con_putc(46);
+    print_dec(pcie_vmd_bdf & 0xFF);
+    con_puts(": the NVMe disks behind it are not seen by this kernel.\n");
+    con_puts("  In the firmware's setup, set the storage (SATA) mode from RST/RAID to AHCI\n");
+    con_puts("  (on Windows, switch it to AHCI first, or Windows will not start).\n");
+}
+
+// ─── `pcie` ─────────────────────────────────────────────────────────────
+
+fn say_bdf(seg: i64, bus: i64, dev: i64, func: i64) -> void {
+    if seg != 0 {
+        print_hex(seg);
+        con_putc(58);
+    }
+    print_dec(bus);
+    con_putc(58);
+    print_dec(dev);
+    con_putc(46);
+    print_dec(func);
+}
+
+fn ext_cap_name(id: i64) -> void {
+    if id == 0x01 { con_puts("advanced error reporting"); return; }
+    if id == 0x02 { con_puts("virtual channels"); return; }
+    if id == 0x03 { con_puts("serial number"); return; }
+    if id == 0x0B { con_puts("vendor-specific"); return; }
+    if id == 0x0D { con_puts("access control"); return; }
+    if id == 0x0E { con_puts("alternative routing ID"); return; }
+    if id == 0x10 { con_puts("SR-IOV"); return; }
+    if id == 0x15 { con_puts("resizable BAR"); return; }
+    if id == 0x18 { con_puts("latency tolerance (LTR)"); return; }
+    if id == 0x19 { con_puts("secondary PCI Express"); return; }
+    if id == 0x1E { con_puts("L1 PM substates"); return; }
+    if id == 0x1F { con_puts("precision time"); return; }
+    if id == 0x25 { con_puts("data link feature"); return; }
+    if id == 0x26 { con_puts("16 GT/s physical layer"); return; }
+    con_puts("id ");
+    print_hex(id);
+}
+
+// `pcie`: the ranges, the devices of other segments, the VMD; and for each
+// device of segment 0 its extended capabilities
+pub fn cmd_pcie() -> void {
+    con_puts("\nPCI Express configuration space (MCFG): ");
+    if pcie_ranges == 0 {
+        con_puts("no MCFG table; the first 256 bytes of each function through the ports only\n");
+    } else {
+        print_dec(pcie_ranges);
+        con_puts(" range(s)\n");
+    }
+    var i: i64 = 0;
+    while i < pcie_ranges {
+        con_puts("  segment ");
+        print_dec(pr_seg(i));
+        con_puts(", buses ");
+        print_dec(pr_first(i));
+        con_puts(" to ");
+        print_dec(pr_last(i));
+        con_puts(" at ");
+        print_hex(pr_base(i));
+        con_putc(10);
+        i = i + 1;
+    }
+    if pcie_other_devs > 0 {
+        con_puts("  devices in other segments: ");
+        print_dec(pcie_other_devs);
+        con_puts(" (not driven)\n");
+    }
+    if pcie_vmd_count > 0 { pcie_say_vmd(); }
+    if pcie_ranges == 0 { return; }
+    var k: i64 = 0;
+    while k < pci_device_count {
+        var p: i64 = pci_dev_packed(k);
+        var bus: i64 = (p >> 16) & 0xFF;
+        var dev: i64 = (p >> 8) & 0xFF;
+        var func: i64 = p & 0xFF;
+        var at: i64 = 0x100;
+        var steps: i64 = 0;
+        var first: i64 = 1;
+        while at >= 0x100 && at < 0x1000 && steps < 32 {
+            var h: i64 = pcie_read(0, bus, dev, func, at);
+            if h == 0 || h == 0xFFFFFFFF {
+                at = 0;
+            } else {
+                if first == 1 {
+                    con_puts("  ");
+                    say_bdf(0, bus, dev, func);
+                    con_puts(":");
+                    first = 0;
+                }
+                con_puts(" [");
+                ext_cap_name(h & 0xFFFF);
+                con_puts("]");
+                at = (h >> 20) & 0xFFC;
+            }
+            steps = steps + 1;
+        }
+        if first == 0 { con_putc(10); }
+        k = k + 1;
+    }
+}

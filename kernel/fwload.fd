@@ -1,0 +1,340 @@
+// kernel/fwload.fd — a device's firmware, from the stick, checked
+//
+// Most Wi-Fi chips (Intel, MediaTek, Realtek, Qualcomm), some USB network
+// adapters and the newer Realtek PHYs run code of their maker's that the
+// driver gives them when it starts: a firmware file. Those files are the
+// makers' (in Linux's linux-firmware tree, under licences that let them be
+// copied but not changed); this system does not build them, it carries
+// them, in the folder FIRMWARE of the stick or the disk.
+//
+// A firmware file runs on the device, and most devices can write anywhere
+// in memory: so no file is given to a driver unless its SHA-256 is in the
+// list FIRMWARE/FIRMWARE.LST, and that list is signed with this kernel's
+// key (as a kernel update and a driver file are: update.fd). A kernel that
+// holds no key (one not started from a signed stick) takes an unsigned
+// list, and says so each time.
+//
+// The list is text, a line a file:
+//     <SHA-256, 64 hex digits> <size in bytes> <name>
+// the name as it is in the folder (8.3 on FAT: scripts/mkfw.py makes the
+// list, the short names and the signature, from a folder of Linux's long
+// names); a line that begins with # is a remark (mkfw.py pads the list with
+// them to the 4 KB a signed file holds at least).
+//
+// The loads are kept at LM_FWLOAD (32 records of 128 bytes): `fw` lists them.
+//   [0] the name (48 bytes)  [48] its size  [56] the result (0 given, < 0 why)
+//   [64] the first 8 bytes of its SHA-256
+
+module fwload;
+
+use layout;
+use console;
+use fs;
+use vfs;
+use vm;
+use crypt;
+use update;
+
+const FW_REC: i64 = LM_FWLOAD;
+const FW_REC_MAX: i64 = 32;
+const FW_LIST_MAX: i64 = 0x10000;
+var fw_recs: i64 = 0;
+// The list, read once and kept: its address and length (0: not read yet;
+// -1 read and refused)
+var fw_list: i64 = 0;
+var fw_list_len: i64 = 0;
+var fw_list_signed: i64 = 0;          // 1 signed with this kernel's key, 0 not
+var fw_list_why: i64 = 0;             // why it was refused (fw_say_why)
+pub var fw_why: i64 = 0;
+// Scratch: the path, a digest, its text
+const FW_PATH: i64 = LM_FWLOAD + 0xF00;   // 96 bytes
+const FW_SHA: i64 = LM_FWLOAD + 0xF60;    // 32
+const FW_HEX: i64 = LM_FWLOAD + 0xF80;    // 64 (+1)
+
+// Why a load or the list was refused
+pub const FW_NO_FILE: i64 = -1;
+pub const FW_TOO_BIG: i64 = -2;
+pub const FW_NO_LIST: i64 = -3;
+pub const FW_LIST_UNSIGNED: i64 = -4;
+pub const FW_NOT_LISTED: i64 = -5;
+pub const FW_BAD_HASH: i64 = -6;
+pub const FW_READ: i64 = -7;
+pub const FW_BAD_SIZE: i64 = -8;
+
+// "FIRMWARE/" and the name at FW_PATH: its length
+fn fw_path(name: i64, nlen: i64) -> i64 {
+    var pre: i64 = "FIRMWARE/" as i64;
+    var i: i64 = 0;
+    while i < 9 {
+        p_mem_write8(FW_PATH + i, p_mem_read8(pre + i));
+        i = i + 1;
+    }
+    var k: i64 = 0;
+    while k < nlen && k < 80 {
+        p_mem_write8(FW_PATH + 9 + k, p_mem_read8(name + k));
+        k = k + 1;
+    }
+    p_mem_write8(FW_PATH + 9 + k, 0);
+    return 9 + k;
+}
+
+// A file of the folder read whole into `buf` (at most `max` bytes): its
+// length, or FW_NO_FILE / FW_TOO_BIG / FW_READ. The folder is the volume's
+// root's, wherever the shell's present directory is
+fn fw_read_file(name: i64, nlen: i64, buf: i64, max: i64) -> i64 {
+    var plen: i64 = fw_path(name, nlen);
+    var kind: i64 = fs_lookup(FW_PATH, plen);
+    var ref: i64 = 0;
+    var size: i64 = 0;
+    if kind == FS_DISK {
+        ref = p_mem_read64(LM_FS_REF);
+        size = p_mem_read64(LM_FS_SIZE);
+    } else {
+        // From the root of the FAT volume: "/FIRMWARE/name"
+        if p_mem_read8(FAT_INITIALIZED) != 1 { return FW_NO_FILE; }
+        var j: i64 = plen;
+        while j >= 0 {
+            p_mem_write8(FW_PATH + j + 1, p_mem_read8(FW_PATH + j));
+            j = j - 1;
+        }
+        p_mem_write8(FW_PATH, 47);
+        var c: i64 = fat32_find_file(FW_PATH, plen + 1, FAT_SIZE_SCRATCH);
+        if c <= 0 { return FW_NO_FILE; }
+        ref = c;
+        size = p_mem_read32(FAT_SIZE_SCRATCH);
+        kind = FS_DISK;
+    }
+    if size > max { return FW_TOO_BIG; }
+    if size <= 0 { return FW_READ; }
+    var got: i64 = 0;
+    while got < size {
+        var n: i64 = fs_read_at(kind, ref, size, got, buf + got, size - got);
+        if n <= 0 { return FW_READ; }
+        got = got + n;
+    }
+    return size;
+}
+
+// The list, read and checked once. 0, or why not
+fn fw_list_ready() -> i64 {
+    if fw_list > 0 { return 0; }
+    if fw_list < 0 { return fw_list_why; }
+    var buf: i64 = vm_alloc_pages(FW_LIST_MAX / 4096);
+    if buf == 0 { return FW_READ; }
+    var n: i64 = fw_read_file("FIRMWARE.LST" as i64, 12, buf, FW_LIST_MAX);
+    if n < 0 {
+        // Read again next time (a stick put in later)
+        var p: i64 = 0;
+        while p < FW_LIST_MAX / 4096 {
+            vm_free_page(buf + p * 4096);
+            p = p + 1;
+        }
+        return FW_NO_LIST;
+    }
+    fw_list_signed = 0;
+    fw_list_len = n;
+    if n >= 8 && p_mem_read8(buf + n - 8) == 70 && p_mem_read8(buf + n - 7) == 83 && p_mem_read8(buf + n - 6) == 71 && p_mem_read8(buf + n - 5) == 49 {
+        if up_has_key() == 1 {
+            var signed: i64 = up_signed_part(buf, n);
+            if signed < 0 {
+                fw_list = 0 - 1;
+                fw_list_why = FW_LIST_UNSIGNED;
+                return fw_list_why;
+            }
+            fw_list_len = signed;
+            fw_list_signed = 1;
+        } else {
+            // No key to check it with: its bytes before the signature
+            var said: i64 = p_mem_read8(buf + n - 4) | (p_mem_read8(buf + n - 3) << 8) | (p_mem_read8(buf + n - 2) << 16) | (p_mem_read8(buf + n - 1) << 24);
+            if said > 0 && said < n - 8 { fw_list_len = n - 8 - said; }
+        }
+    } else {
+        if up_has_key() == 1 {
+            fw_list = 0 - 1;
+            fw_list_why = FW_LIST_UNSIGNED;
+            return fw_list_why;
+        }
+    }
+    fw_list = buf;
+    return 0;
+}
+
+fn fw_lower(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; }
+    return c;
+}
+
+// The line of the list for `name` (letters compared without case): its
+// start, or -1
+fn fw_list_find(name: i64, nlen: i64) -> i64 {
+    var at: i64 = 0;
+    while at < fw_list_len {
+        var end: i64 = at;
+        while end < fw_list_len && p_mem_read8(fw_list + end) != 10 { end = end + 1; }
+        var line_end: i64 = end;
+        if line_end > at && p_mem_read8(fw_list + line_end - 1) == 13 { line_end = line_end - 1; }
+        if p_mem_read8(fw_list + at) != 35 && line_end - at > 66 {
+            // The name: after the second space
+            var k: i64 = at + 65;
+            while k < line_end && p_mem_read8(fw_list + k) != 32 { k = k + 1; }
+            k = k + 1;
+            if line_end - k == nlen {
+                var same: i64 = 1;
+                var i: i64 = 0;
+                while i < nlen && same == 1 {
+                    if fw_lower(p_mem_read8(fw_list + k + i)) != fw_lower(p_mem_read8(name + i)) { same = 0; }
+                    i = i + 1;
+                }
+                if same == 1 { return at; }
+            }
+        }
+        at = end + 1;
+    }
+    return -1;
+}
+
+fn fw_line_size(line: i64) -> i64 {
+    var k: i64 = line + 65;
+    var v: i64 = 0;
+    while p_mem_read8(fw_list + k) >= 48 && p_mem_read8(fw_list + k) <= 57 {
+        v = v * 10 + p_mem_read8(fw_list + k) - 48;
+        k = k + 1;
+    }
+    return v;
+}
+
+fn fw_note(name: i64, nlen: i64, size: i64, result: i64) -> void {
+    if fw_recs >= FW_REC_MAX { return; }
+    var r: i64 = FW_REC + fw_recs * 128;
+    var i: i64 = 0;
+    while i < nlen && i < 47 {
+        p_mem_write8(r + i, p_mem_read8(name + i));
+        i = i + 1;
+    }
+    p_mem_write8(r + i, 0);
+    p_mem_write64(r + 48, size);
+    p_mem_write64(r + 56, result);
+    p_mem_write64(r + 64, p_mem_read64(FW_SHA));
+    fw_recs = fw_recs + 1;
+}
+
+// The firmware file `name` (nlen letters, as in the list) into `buf`, at
+// most `max` bytes: its length, or one of FW_... (< 0; fw_why keeps it).
+// What a driver calls (kv.fd gives it to a driver file as KV_S_FW_LOAD).
+pub fn fw_load(name: i64, nlen: i64, buf: i64, max: i64) -> i64 {
+    fw_why = 0;
+    cr_zero(FW_SHA, 32);
+    var r: i64 = fw_list_ready();
+    if r != 0 { fw_why = r; fw_note(name, nlen, 0, r); return r; }
+    var line: i64 = fw_list_find(name, nlen);
+    if line < 0 { fw_why = FW_NOT_LISTED; fw_note(name, nlen, 0, fw_why); return fw_why; }
+    var want: i64 = fw_line_size(line);
+    if want > max { fw_why = FW_TOO_BIG; fw_note(name, nlen, want, fw_why); return fw_why; }
+    var n: i64 = fw_read_file(name, nlen, buf, max);
+    if n < 0 { fw_why = n; fw_note(name, nlen, want, n); return n; }
+    if n != want { fw_why = FW_BAD_SIZE; fw_note(name, nlen, n, fw_why); return fw_why; }
+    cr_sha_buf(buf, n, FW_SHA);
+    cr_hex(FW_SHA, 32, FW_HEX);
+    var i: i64 = 0;
+    while i < 64 {
+        if fw_lower(p_mem_read8(fw_list + line + i)) != p_mem_read8(FW_HEX + i) {
+            fw_why = FW_BAD_HASH;
+            cr_zero(buf, n);
+            fw_note(name, nlen, n, fw_why);
+            return fw_why;
+        }
+        i = i + 1;
+    }
+    fw_note(name, nlen, n, 0);
+    if fw_list_signed == 0 {
+        con_puts("firmware: ");
+        con_putn(name, nlen);
+        con_puts(" given from a list not signed (this kernel holds no key to check one with)\n");
+    }
+    return n;
+}
+
+pub fn fw_say_why(r: i64) -> void {
+    if r == FW_NO_FILE { con_puts("no such file in FIRMWARE"); return; }
+    if r == FW_TOO_BIG { con_puts("larger than the driver's buffer"); return; }
+    if r == FW_NO_LIST { con_puts("no list FIRMWARE/FIRMWARE.LST (scripts/mkfw.py makes it)"); return; }
+    if r == FW_LIST_UNSIGNED { con_puts("the list is not signed with this kernel's key"); return; }
+    if r == FW_NOT_LISTED { con_puts("not in the list"); return; }
+    if r == FW_BAD_HASH { con_puts("its SHA-256 is not the list's: refused"); return; }
+    if r == FW_READ { con_puts("could not be read"); return; }
+    if r == FW_BAD_SIZE { con_puts("its size is not the list's"); return; }
+    con_puts("given");
+}
+
+// `fw`: the list, and the files given or refused since the start.
+// `fw check`: every file of the list read and checked.
+pub fn cmd_fw(arg: i64, alen: i64) -> void {
+    con_puts("\nFirmware (FIRMWARE/FIRMWARE.LST): ");
+    var r: i64 = fw_list_ready();
+    if r != 0 {
+        fw_say_why(r);
+        con_putc(10);
+    } else {
+        if fw_list_signed == 1 { con_puts("signed with this kernel's key"); } else { con_puts("NOT signed (this kernel holds no key)"); }
+        var lines: i64 = 0;
+        var at: i64 = 0;
+        while at < fw_list_len {
+            if p_mem_read8(fw_list + at) != 35 && p_mem_read8(fw_list + at) != 10 { lines = lines + 1; }
+            while at < fw_list_len && p_mem_read8(fw_list + at) != 10 { at = at + 1; }
+            at = at + 1;
+        }
+        con_puts(", ");
+        print_dec(lines);
+        con_puts(" file(s)\n");
+        if alen >= 5 && p_mem_read8(arg) == 99 && p_mem_read8(arg + 1) == 104 {
+            fw_check_all();
+        }
+    }
+    var i: i64 = 0;
+    while i < fw_recs {
+        var rec: i64 = FW_REC + i * 128;
+        con_puts("  ");
+        var k: i64 = 0;
+        while p_mem_read8(rec + k) != 0 {
+            con_putc(p_mem_read8(rec + k));
+            k = k + 1;
+        }
+        con_puts(": ");
+        print_dec(p_mem_read64(rec + 48));
+        con_puts(" bytes, ");
+        fw_say_why(p_mem_read64(rec + 56));
+        con_putc(10);
+        i = i + 1;
+    }
+}
+
+// Each file of the list loaded (into pages taken for it and given back)
+fn fw_check_all() -> void {
+    var at: i64 = 0;
+    while at < fw_list_len {
+        var end: i64 = at;
+        while end < fw_list_len && p_mem_read8(fw_list + end) != 10 { end = end + 1; }
+        var line_end: i64 = end;
+        if line_end > at && p_mem_read8(fw_list + line_end - 1) == 13 { line_end = line_end - 1; }
+        if p_mem_read8(fw_list + at) != 35 && line_end - at > 66 {
+            var size: i64 = fw_line_size(at);
+            var k: i64 = at + 65;
+            while k < line_end && p_mem_read8(fw_list + k) != 32 { k = k + 1; }
+            k = k + 1;
+            var pages: i64 = (size + 4095) / 4096;
+            if pages < 1 { pages = 1; }
+            if pages <= 1024 {
+                var buf: i64 = vm_alloc_pages(pages);
+                if buf != 0 {
+                    fw_load(fw_list + k, line_end - k, buf, pages * 4096);
+                    var p: i64 = 0;
+                    while p < pages {
+                        vm_free_page(buf + p * 4096);
+                        p = p + 1;
+                    }
+                }
+            }
+        }
+        at = end + 1;
+    }
+}

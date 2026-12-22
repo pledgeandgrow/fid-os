@@ -1,0 +1,329 @@
+// kernel/uaudio.fd — sound out through a USB audio device
+//
+// Headsets, USB speakers, the small "USB sound cards" and the DACs of
+// 2015 on are USB Audio Class devices: version 1 (full speed: most
+// headsets and dongles) or version 2 (high speed: DACs, interfaces). Their
+// sound goes out on an isochronous endpoint of an "audio streaming"
+// interface, in packets each service interval (a millisecond at full
+// speed), at the rate the device was told.
+// This driver takes the first such device with a streaming interface that
+// takes 16-bit stereo at 48 kHz, chooses that alternate setting, sets the
+// rate (UAC1: the endpoint's sampling-frequency control; UAC2: the clock
+// source's), and plays a ring of 16 pages of 1024 frames as the HD Audio
+// driver does — the same five calls (begin, free, fill, page, end), so
+// that `play` and `jukebox` (wav.fd) play on it when there is no HD Audio
+// controller. The ring is sent in packets of 48 frames a millisecond,
+// up to 24 of them asked for ahead.
+// Not here: a device's own clock (an asynchronous endpoint's feedback:
+// the rate is taken as exact), recording, other rates and sizes, the
+// device's volume control (the volume is applied to the samples, as for
+// HD Audio). Written December 20, 2026; UAC1 run in QEMU (usb-audio,
+// recorded by its wav backend); UAC2 written from the specification,
+// never run.
+//
+// Commands:
+//   uaudio     the device, its format, the packets sent
+
+module uaudio;
+
+use layout;
+use console;
+use vm;
+use wait;
+use xhci;
+use hda;
+
+const UA_PAGES: i64 = 16;
+const UA_RING: i64 = 65536;
+const UA_AHEAD: i64 = 24;
+
+pub var uaudio_ready: i64 = 0;
+var ua_slot: i64 = 0;
+var ua_uac: i64 = 0;            // 1 or 2
+var ua_iface: i64 = 0;          // the streaming interface
+var ua_alt: i64 = 0;
+var ua_ac: i64 = 0;             // the control interface
+var ua_clock: i64 = 0;          // UAC2: the clock source's id
+var ua_ep: i64 = 0;             // the endpoint's address
+var ua_k: i64 = -1;
+var ua_mps: i64 = 0;
+var ua_iv: i64 = 1;
+var ua_packet: i64 = 192;       // bytes a service interval
+var ua_rate_ok: i64 = 0;
+var ua_ring: i64 = 0;           // 64 KB, the 16 pages one after the other
+var ua_filled: i64 = 0;
+var ua_qpos: i64 = 0;           // where the next packet asked for starts
+var ua_dpos: i64 = 0;           // where the first not yet played starts
+var ua_out: i64 = 0;            // packets asked for and not yet ended
+var ua_sent: i64 = 0;
+var ua_running: i64 = 0;
+var ua_vid: i64 = 0;
+var ua_pid: i64 = 0;
+var ua_why: i64 = 0;
+var ua_scratch: i64 = 0;
+
+// ─── The device ──────────────────────────────────────────────────────────
+
+// The free device in `slot` looked at: taken when it has a streaming
+// interface of 16-bit stereo at 48 kHz. 1, or 0
+fn ua_take(slot: i64) -> i64 {
+    var c: i64 = ua_scratch;
+    if xhci_control_to(slot, 0x01000680, 0x00120000, c, 18, 1) != 1 { return 0; }
+    var vid: i64 = p_mem_read8(c + 8) | (p_mem_read8(c + 9) << 8);
+    var pid: i64 = p_mem_read8(c + 10) | (p_mem_read8(c + 11) << 8);
+    var total: i64 = xhci_config_read(slot, 0, c, 4096);
+    if total < 9 { return 0; }
+    var at: i64 = 0;
+    var cur: i64 = -1;
+    var alt: i64 = 0;
+    var sub: i64 = 0;
+    var proto: i64 = 0;
+    var cls: i64 = 0;
+    var fmt_ok: i64 = 0;
+    var ch: i64 = 0;
+    var found: i64 = 0;
+    var ac: i64 = -1;
+    var clock: i64 = 0;
+    while at + 2 <= total && found == 0 {
+        var dl: i64 = p_mem_read8(c + at);
+        if dl < 2 { at = total; } else {
+            var ty: i64 = p_mem_read8(c + at + 1);
+            if ty == 4 && at + 9 <= total {
+                cur = p_mem_read8(c + at + 2);
+                alt = p_mem_read8(c + at + 3);
+                cls = p_mem_read8(c + at + 5);
+                sub = p_mem_read8(c + at + 6);
+                proto = p_mem_read8(c + at + 7);
+                fmt_ok = 0;
+                ch = 0;
+                if cls == 1 && sub == 1 && ac < 0 { ac = cur; }
+            }
+            if ty == 0x24 && cls == 1 && sub == 1 && at + 4 <= total {
+                // UAC2's clock source (subtype 0x0A): its id
+                if proto == 0x20 && p_mem_read8(c + at + 2) == 0x0A && clock == 0 { clock = p_mem_read8(c + at + 3); }
+            }
+            if ty == 0x24 && cls == 1 && sub == 2 && at + 4 <= total {
+                var st: i64 = p_mem_read8(c + at + 2);
+                if proto == 0x20 {
+                    // UAC2: AS_GENERAL has the channels (offset 10), the
+                    // format type the slot size and the bits
+                    if st == 1 && at + 11 <= total { ch = p_mem_read8(c + at + 10); }
+                    if st == 2 && at + 6 <= total {
+                        if p_mem_read8(c + at + 3) == 1 && p_mem_read8(c + at + 4) == 2 && p_mem_read8(c + at + 5) == 16 && ch == 2 { fmt_ok = 1; }
+                    }
+                } else if st == 2 && at + 8 <= total {
+                    // UAC1's format type: 2 channels, 2 bytes, 16 bits, and
+                    // 48 kHz among its rates (or within its range)
+                    if p_mem_read8(c + at + 3) == 1 && p_mem_read8(c + at + 4) == 2 && p_mem_read8(c + at + 5) == 2 && p_mem_read8(c + at + 6) == 16 {
+                        var nf: i64 = p_mem_read8(c + at + 7);
+                        var k: i64 = 0;
+                        if nf == 0 && at + 14 <= total {
+                            var lo: i64 = p_mem_read8(c + at + 8) | (p_mem_read8(c + at + 9) << 8) | (p_mem_read8(c + at + 10) << 16);
+                            var hi: i64 = p_mem_read8(c + at + 11) | (p_mem_read8(c + at + 12) << 8) | (p_mem_read8(c + at + 13) << 16);
+                            if lo <= 48000 && hi >= 48000 { fmt_ok = 1; }
+                        }
+                        while k < nf && at + 8 + k * 3 + 3 <= total {
+                            var f: i64 = p_mem_read8(c + at + 8 + k * 3) | (p_mem_read8(c + at + 9 + k * 3) << 8) | (p_mem_read8(c + at + 10 + k * 3) << 16);
+                            if f == 48000 { fmt_ok = 1; }
+                            k = k + 1;
+                        }
+                    }
+                }
+            }
+            if ty == 5 && cls == 1 && sub == 2 && fmt_ok == 1 && at + 7 <= total {
+                var ea: i64 = p_mem_read8(c + at + 2);
+                var attrs: i64 = p_mem_read8(c + at + 3);
+                if (ea & 0x80) == 0 && (attrs & 3) == 1 {
+                    ua_iface = cur;
+                    ua_alt = alt;
+                    ua_ep = ea;
+                    ua_mps = (p_mem_read8(c + at + 4) | (p_mem_read8(c + at + 5) << 8)) & 0x7FF;
+                    ua_iv = p_mem_read8(c + at + 6);
+                    ua_uac = 1;
+                    if proto == 0x20 { ua_uac = 2; }
+                    found = 1;
+                }
+            }
+            at = at + dl;
+        }
+    }
+    if found == 0 { return 0; }
+    if xhci_claim(slot, XHCI_ROLE_AUDIO) != 0 { return 0; }
+    var cfg: i64 = p_mem_read8(c + 5);
+    if xhci_control_to(slot, 0x00000900 | (cfg << 16), 0, 0, 0, 0) != 1 { ua_why = 2; return 0; }
+    ua_slot = slot;
+    ua_vid = vid;
+    ua_pid = pid;
+    ua_ac = ac;
+    if ua_ac < 0 { ua_ac = 0; }
+    ua_clock = clock;
+    // The bytes of a service interval: 48 frames of 4 bytes a millisecond
+    var period_us: i64 = 1000;
+    var sp: i64 = xhci_slot_speed(slot);
+    var iv: i64 = ua_iv;
+    if iv < 1 { iv = 1; }
+    if iv > 16 { iv = 16; }
+    if sp >= 3 { period_us = 125 << (iv - 1); } else { period_us = 1000 << (iv - 1); }
+    ua_packet = 192 * period_us / 1000;
+    if ua_packet < 4 { ua_packet = 4; }
+    if ua_packet > ua_mps { ua_packet = ua_mps - (ua_mps & 3); }
+    uaudio_ready = 1;
+    return 1;
+}
+
+// At the start: the first USB audio device among the free ones
+pub fn uaudio_init() -> i64 {
+    if xhci_ready == 0 { return 0; }
+    if ua_scratch == 0 { ua_scratch = vm_alloc_page(); }
+    if ua_ring == 0 { ua_ring = vm_alloc_pages(UA_PAGES); }
+    if ua_scratch == 0 || ua_ring == 0 { return 0; }
+    var s: i64 = xhci_next_free(0);
+    while s != 0 && uaudio_ready == 0 {
+        ua_take(s);
+        s = xhci_next_free(s);
+    }
+    return uaudio_ready;
+}
+
+// ─── The stream ──────────────────────────────────────────────────────────
+
+// The packets that ended counted, and more asked for, UA_AHEAD at most
+fn ua_pump() -> void {
+    if ua_running == 0 { return; }
+    var n: i64 = xhci_iso_done(ua_slot, ua_k);
+    while n > 0 && ua_out > 0 {
+        var len: i64 = ua_packet;
+        if ua_dpos + len > UA_RING { len = UA_RING - ua_dpos; }
+        ua_dpos = ua_dpos + len;
+        if ua_dpos >= UA_RING { ua_dpos = 0; }
+        ua_out = ua_out - 1;
+        n = n - 1;
+    }
+    while ua_out < UA_AHEAD {
+        var l2: i64 = ua_packet;
+        if ua_qpos + l2 > UA_RING { l2 = UA_RING - ua_qpos; }
+        if xhci_iso(ua_slot, ua_k, ua_ring + ua_qpos, l2) != 0 { return; }
+        ua_qpos = ua_qpos + l2;
+        if ua_qpos >= UA_RING { ua_qpos = 0; }
+        ua_out = ua_out + 1;
+        ua_sent = ua_sent + 1;
+    }
+}
+
+// The stream started (the ring silent): 0, or -1
+pub fn uaudio_stream_begin() -> i64 {
+    if uaudio_ready == 0 { return -1; }
+    var i: i64 = 0;
+    while i < UA_RING { p_mem_write64(ua_ring + i, 0); i = i + 8; }
+    // The alternate setting with the endpoint; the rate
+    if xhci_control_to(ua_slot, 0x00000B01 | (ua_alt << 16), ua_iface, 0, 0, 0) != 1 { ua_why = 3; return -1; }
+    var b: i64 = ua_scratch;
+    ua_rate_ok = 0;
+    if ua_uac == 1 {
+        p_mem_write8(b, 48000 & 0xFF);
+        p_mem_write8(b + 1, (48000 >> 8) & 0xFF);
+        p_mem_write8(b + 2, 0);
+        // SET_CUR of the endpoint's sampling frequency (a device with one
+        // rate may refuse it: it plays at that rate)
+        if xhci_control_to(ua_slot, 0x01000122, ua_ep | (3 << 16), b, 3, 0) == 1 { ua_rate_ok = 1; }
+    } else {
+        p_mem_write32(b, 48000);
+        if xhci_control_to(ua_slot, 0x01000121, ((ua_clock << 8) | ua_ac) | (4 << 16), b, 4, 0) == 1 { ua_rate_ok = 1; }
+    }
+    if ua_k < 0 {
+        ua_k = xhci_ep_open(ua_slot, ua_ep, 1, ua_mps, ua_iv);
+        if ua_k < 0 { ua_why = 4; return -1; }
+    }
+    ua_filled = 0;
+    ua_qpos = 0;
+    ua_dpos = 0;
+    ua_out = 0;
+    ua_running = 1;
+    xhci_iso_done(ua_slot, ua_k);
+    ua_pump();
+    return 0;
+}
+
+// The page being played (0 to 15)
+pub fn uaudio_stream_page() -> i64 {
+    ua_pump();
+    return ua_dpos / 4096;
+}
+
+// The next page that may be filled, or -1 while it is the one playing
+pub fn uaudio_stream_free() -> i64 {
+    var next: i64 = ua_filled + 1;
+    if next >= UA_PAGES { next = 0; }
+    if next == uaudio_stream_page() { return -1; }
+    ua_filled = next;
+    return next;
+}
+
+// Page `page` filled with `frames` frames from `data`, the rest silent; the
+// volume applied (hda.fd's, the one `play` changes)
+pub fn uaudio_stream_fill(page: i64, data: i64, frames: i64) -> void {
+    var at: i64 = ua_ring + page * 4096;
+    if frames > 1024 { frames = 1024; }
+    var f: i64 = 0;
+    while f < 1024 {
+        var v: i64 = 0;
+        if f < frames { v = p_mem_read32(data + f * 4); }
+        v = hda_scale(v & 0xFFFF) | (hda_scale(v >> 16) << 16);
+        p_mem_write32(at + f * 4, v);
+        f = f + 1;
+    }
+    ua_pump();
+}
+
+// The stream stopped: what was asked for left to end, the zero-bandwidth
+// setting chosen again
+pub fn uaudio_stream_end() -> void {
+    if ua_running == 0 { return; }
+    var dl: i64 = wait_begin(100);
+    while ua_out > 0 && wait_past(dl) == 0 {
+        var n: i64 = xhci_iso_done(ua_slot, ua_k);
+        ua_out = ua_out - n;
+        wait_pause();
+    }
+    ua_running = 0;
+    xhci_control_to(ua_slot, 0x00000B01, ua_iface, 0, 0, 0);
+}
+
+pub fn cmd_uaudio() -> void {
+    con_putc(10);
+    if uaudio_ready == 0 {
+        xhci_hotplug_all();
+        uaudio_init();
+    }
+    if uaudio_ready == 0 {
+        con_puts("uaudio: no USB audio device that plays 16-bit stereo at 48 kHz\n");
+        return;
+    }
+    con_puts("USB audio: ");
+    print_hex(ua_vid);
+    con_putc(58);
+    print_hex(ua_pid);
+    con_puts(", slot ");
+    print_dec(ua_slot);
+    con_puts(", USB Audio Class ");
+    print_dec(ua_uac);
+    if ua_uac == 2 { con_puts(" (never run)"); }
+    con_putc(10);
+    con_puts("  out: interface ");
+    print_dec(ua_iface);
+    con_puts(" setting ");
+    print_dec(ua_alt);
+    con_puts(", endpoint ");
+    print_hex(ua_ep);
+    con_puts(", 48000 Hz, 2 channels, 16 bits, ");
+    print_dec(ua_packet);
+    con_puts(" bytes a packet (of ");
+    print_dec(ua_mps);
+    con_puts(")\n");
+    con_puts("  the rate: ");
+    if ua_rate_ok == 1 { con_puts("set"); } else { con_puts("not set (the device's own is taken)"); }
+    con_puts("; packets sent ");
+    print_dec(ua_sent);
+    if hda_ready == 1 { con_puts("; play goes to HD Audio, which is here too"); } else { con_puts("; play goes here"); }
+    con_putc(10);
+}

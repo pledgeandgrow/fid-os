@@ -1,0 +1,3728 @@
+// engine/parse.fd — the parser: statements, expressions, functions and
+// classes, modules (the engine's Phase 1, step 2; December 18, 2026).
+//
+// One file. Until December 22, 2026 these were six modules (parses,
+// parsee, parsef, parselhs, parsem, parsec) that imported one another,
+// as a recursive-descent parser's parts must (a statement has
+// expressions, an expression's function has a body of statements). The
+// compiler walks the imports with a stack and skips a module it meets
+// again while that one still waits for imports of its own: in a ring
+// nothing of the six was visible (found the day the parser was first
+// compiled). So each part is a section of this file, under the comment
+// it had; parsebase (the parser's state), parsescope (what a scope
+// declares), ast and names are modules of their own, which nothing of
+// the six imports.
+//
+// Nothing of the core is used: the file builds in a bare image.
+
+module parse;
+
+use mem;
+use lexbase;
+use lex;
+use names;
+use ast;
+use parsebase;
+use parsescope;
+
+// ─── statements ─────────────────────────────────────────────
+//
+// engine/parses.fd — statements and declarations (the engine's Phase 1,
+// step 2; December 18, 2026).
+//
+//   val p: Parser = ps_new_expr(src, len, false);
+//   val prog: i64 = parse_program(&mut p, false);     // p.err says when it failed
+//
+// A directive (a string literal alone at the start of a program or of a
+// function) may turn strict mode on for what follows it. The forms Annex B
+// gives sloppy code (a function declared in a block or as the body of an if,
+// var in the head of a for-in) are taken in sloppy code only, as V8 does.
+
+// What a list of statements is the body of
+pub const LK_BLOCK: i64 = 0;
+pub const LK_FUNCTION: i64 = 1;
+pub const LK_PROGRAM: i64 = 2;
+
+// ---- the program ----
+
+pub fn parse_program(p: &mut Parser, module: bool) -> i64 {
+    if p.err != 0 {
+        return 0;
+    }
+    // The program is the whole source, what comes before the first token
+    // and after the last (as acorn has it)
+    val prog: i64 = p.ast.mk(NK_PROGRAM, 0, p.lx.len);
+    if module {
+        n_or_flags(&mut p.ast, prog, NF_MODULE);
+        ps_scope_open(p, SK_MODULE);
+    } else {
+        // V8 allows a return and new.target at the top level of a script
+        p.ctx = p.ctx | CF_RETURN;
+        ps_scope_open(p, SK_FUNCTION);
+    }
+    parse_statement_list(p, TK_EOF, LK_PROGRAM);
+    n_set_a(&mut p.ast, prog, p.o1);
+    if module {
+        parse_module_end(p);
+    } else if p.err == 0 && p.await_decl && p.await_name {
+        // A script with an `await using` at its top level: await is no name in
+        // it anywhere (ps_using_declares says where V8 has it read)
+        ps_fail(p, PE_UNEXPECTED, p.await_decl_pos);
+    }
+    ps_scope_close(p);
+    if p.err != 0 {
+        n_set_end(&mut p.ast, prog, p.err_pos);
+    }
+    return prog;
+}
+
+// Statements to the token `end` (left alone). p.o1: the chain's first.
+// list_kind: LK_*. A directive (a string literal alone at the start of the
+// list) keeps its flag; a string literal alone later in the list has none.
+// Only a function's and a program's own directives turn strict code on; a
+// function's sets p.directive (and p.directive_pos), for the look at its
+// parameters afterwards.
+pub fn parse_statement_list(p: &mut Parser, end: i64, list_kind: i64) {
+    var list: List = List::new();
+    var prologue: bool = true;
+    var strict_seen: bool = false;
+    var legacy_pos: i64 = 0;
+    while p.err == 0 && p.tok.kind != end && p.tok.kind != TK_EOF {
+        val s: i64 = parse_statement(p, p.labels.n);
+        val is_string_statement: bool = s != 0 && n_kind(&p.ast, s) == NK_EXPRESSION_STATEMENT
+            && n_kind(&p.ast, n_a(&p.ast, s)) == NK_LITERAL && ast_lit_kind(&p.ast, n_a(&p.ast, s)) == LT_STRING;
+        if !prologue || !is_string_statement {
+            prologue = false;
+        }
+        if s != 0 {
+            if prologue {
+                val e: i64 = n_a(&p.ast, s);
+                if (n_flags(&p.ast, e) & LF_STRING_LEGACY) != 0 && legacy_pos == 0 {
+                    legacy_pos = n_start(&p.ast, e);
+                }
+                if list_kind != LK_BLOCK && !strict_seen
+                    && ast_text_is(p.lx.units, n_a(&p.ast, e), n_b(&p.ast, e), "use strict" as i64, 10) {
+                    strict_seen = true;
+                    // an octal escape in a directive before this one is in strict code
+                    if legacy_pos != 0 {
+                        ps_fail(p, PE_OCTAL, legacy_pos);
+                    }
+                    p.ctx = p.ctx | CF_STRICT;
+                    if list_kind == LK_FUNCTION {
+                        p.directive = 1;
+                        p.directive_pos = n_start(&p.ast, s);
+                    }
+                }
+            } else if n_kind(&p.ast, s) == NK_EXPRESSION_STATEMENT {
+                // (Only an expression's statement carries the bit: on a function
+                // declared here the bit is its async, which stayed cleared until
+                // December 22, 2026)
+                n_set_flags(&mut p.ast, s, n_flags(&p.ast, s) & (-1 - NF_DIRECTIVE));
+            }
+        }
+        list.add(&mut p.ast, s);
+    }
+    p.o1 = list.head;
+}
+
+// ---- one statement ----
+
+pub fn parse_statement(p: &mut Parser, chain_base: i64) -> i64 {
+    if p.err != 0 {
+        return 0;
+    }
+    if !ps_enter(p) {
+        return 0;
+    }
+    val s: i64 = ps_statement(p, chain_base);
+    ps_leave(p);
+    return s;
+}
+
+// Does `let` here begin a declaration? (It is followed by [ , { or a name;
+// a line terminator does not stop it: the declaration then says the error.)
+pub fn ps_let_declares(p: &mut Parser) -> bool {
+    val n: Tok = ps_peek(p);
+    if n.kind == TK_LBRACKET || n.kind == TK_LBRACE {
+        return true;
+    }
+    return n.kind == TK_NAME;
+}
+
+// Does `using` (or `await using`) here begin a declaration? The kind of the
+// declaration (DK_*), or 0. In the head of a for statement `using of` is
+// not one (it is the name `using`, iterated over).
+// At the top level of the code, outside every function, class initializer and
+// static block? (A block, a loop's head or a catch of the top level is the
+// top level: the chain of scopes has a block's kinds only, up to the
+// program's own.) A script's `await using` stands only there (ps_using_declares).
+pub fn ps_outside_function(p: &Parser) -> bool {
+    var s: i64 = p.scope;
+    loop {
+        val parent: i64 = re_get(&p.scopes, s, SO_PARENT);
+        if parent < 0 {
+            return true;
+        }
+        val kind: i64 = re_get(&p.scopes, s, SO_KIND);
+        if kind == SK_FUNCTION || kind == SK_CLASS_STATIC || kind == SK_MODULE {
+            return false;
+        }
+        s = parent;
+    }
+}
+
+pub fn ps_using_declares(p: &mut Parser, in_for: bool) -> i64 {
+    // `await using`, the word `using` written with an escape too (Node reads
+    // `await us\u0069ng x = 1` as the declaration): where await is the language's
+    // word (an async function, a module), and at the top level of a script,
+    // where V8 reads it too (Node 24.10: it runs such a file), not inside a
+    // function of the script. A name only after it: `await using [x]` is
+    // `await (using[x])`, an expression (Node reads `await using [x];` and
+    // refuses `await using [x] = res();`). (Until December 22, 2026: neither
+    // the script's top level nor the expression was read as V8 has them.)
+    val await_word: bool = (p.ctx & CF_AWAIT) != 0 || ps_outside_function(p);
+    if ps_word_is(p, KW_AWAIT) && await_word {
+        val u: Tok = ps_peek(p);
+        if u.kind == TK_NAME && u.c == KW_USING && (u.flags & TF_NEWLINE) == 0 {
+            val n: Tok = ps_peek_n(p, 2);
+            if n.kind == TK_NAME && !tk_is_reserved(n.c) {
+                if (p.ctx & CF_AWAIT) == 0 {
+                    // at the top level of a script: await is no name in the
+                    // script any more, anywhere (looked for when it is over)
+                    if !p.await_decl {
+                        p.await_decl = true;
+                        p.await_decl_pos = p.tok.start;
+                    }
+                }
+                return DK_AWAIT_USING;
+            }
+        }
+    }
+    // `using`, written with an escape too (Node reads `us\u0069ng x = 1` as the
+    // declaration). A name only: `using [a] = res()` is `using[a] = res()`,
+    // a member's assignment, and `using {` a name before a block (until
+    // December 22, 2026 a bracket made it a declaration with a pattern)
+    if p.tok.kind == TK_NAME && p.tok.c == KW_USING {
+        val n: Tok = ps_peek(p);
+        if (n.flags & TF_NEWLINE) != 0 {
+            return 0;
+        }
+        if n.kind == TK_NAME && !tk_is_reserved(n.c) && !(in_for && n.c == KW_OF) {
+            return DK_USING;
+        }
+    }
+    return 0;
+}
+
+fn ps_statement(p: &mut Parser, chain_base: i64) -> i64 {
+    val k: i64 = p.tok.kind;
+    val start: i64 = p.tok.start;
+    // The one statement that is the body of an if, a loop, a with or a label
+    // (ps_single). The bits are cleared here: what this statement holds of
+    // nested (a block, a function's body) is a list of statements again.
+    val single: bool = (p.ctx & CF_SINGLE) != 0;
+    val annex: bool = (p.ctx & CF_ANNEX_BODY) != 0;
+    p.ctx = bits_clear(p.ctx, CF_SINGLE | CF_ANNEX_BODY);
+    if k == TK_LBRACE {
+        return parse_block(p);
+    }
+    if k == TK_SEMI {
+        ps_next(p);
+        return p.ast.mk(NK_EMPTY_STATEMENT, start, start + 1);
+    }
+    if k == TK_EOF {
+        ps_unexpected(p);
+        return 0;
+    }
+    if k == KW_VAR {
+        return ps_declaration_statement(p, DK_VAR);
+    }
+    if k == KW_CONST {
+        if single {
+            ps_unexpected_at(p, start);
+            return 0;
+        }
+        return ps_declaration_statement(p, DK_CONST);
+    }
+    if k == KW_FUNCTION {
+        // alone in another statement: Annex B has a plain function under an
+        // if or a label, in sloppy code; V8 has no other there
+        if single && ((p.ctx & CF_STRICT) != 0 || !annex) {
+            ps_unexpected_at(p, start);
+            return 0;
+        }
+        val d: i64 = ps_function_declaration(p);
+        if single && d != 0 && (n_flags(&p.ast, d) & NF_GENERATOR) != 0 {
+            ps_unexpected_at(p, start);
+            return 0;
+        }
+        return d;
+    }
+    if k == KW_CLASS {
+        if single {
+            ps_unexpected_at(p, start);
+            return 0;
+        }
+        return ps_class_declaration(p);
+    }
+    if k == KW_IMPORT {
+        if (p.ctx & CF_MODULE) != 0 {
+            return parse_import_declaration(p);
+        }
+        // a script: import( ... ) and import.meta are refused by the expression's reader
+        return parse_expression_statement(p);
+    }
+    if k == KW_EXPORT {
+        if (p.ctx & CF_MODULE) != 0 {
+            return parse_export_declaration(p);
+        }
+        ps_fail(p, PE_IMPORT, start);
+        return 0;
+    }
+    if k == KW_IF {
+        return ps_if(p);
+    }
+    if k == KW_WHILE {
+        return ps_while(p);
+    }
+    if k == KW_DO {
+        return ps_do_while(p);
+    }
+    if k == KW_FOR {
+        return ps_for(p);
+    }
+    if k == KW_RETURN {
+        return ps_return(p);
+    }
+    if k == KW_BREAK || k == KW_CONTINUE {
+        return ps_break_continue(p, k == KW_CONTINUE);
+    }
+    if k == KW_THROW {
+        ps_next(p);
+        ps_no_lt(p, PE_NEWLINE);
+        val a: i64 = parse_expression(p, false);
+        var end: i64 = ps_x_end(p, a);
+        if p.tok.kind == TK_SEMI {
+            end = p.tok.end;
+        }
+        val s: i64 = p.ast.mk(NK_THROW_STATEMENT, start, end);
+        n_set_a(&mut p.ast, s, a);
+        ps_semi(p);
+        return s;
+    }
+    if k == KW_TRY {
+        return ps_try(p);
+    }
+    if k == KW_SWITCH {
+        return ps_switch(p);
+    }
+    if k == KW_DEBUGGER {
+        ps_next(p);
+        var end: i64 = p.prev_end;
+        if p.tok.kind == TK_SEMI {
+            end = p.tok.end;
+        }
+        ps_semi(p);
+        val s: i64 = p.ast.mk(NK_DEBUGGER_STATEMENT, start, end);
+        return s;
+    }
+    if k == KW_WITH {
+        ps_next(p);
+        if (p.ctx & CF_STRICT) != 0 {
+            ps_fail(p, PE_WITH, start);
+            return 0;
+        }
+        ps_expect(p, TK_LPAREN);
+        val o: i64 = parse_expression(p, false);
+        ps_expect(p, TK_RPAREN);
+        val b: i64 = ps_single(p, false);
+        val s: i64 = p.ast.mk(NK_WITH_STATEMENT, start, ps_x_end(p, b));
+        n_set_a(&mut p.ast, s, o);
+        n_set_b(&mut p.ast, s, b);
+        return s;
+    }
+    if k == TK_NAME {
+        val kw: i64 = p.tok.c;
+        val n: Tok = ps_peek(p);
+        if n.kind == TK_COLON {
+            return ps_labeled(p, chain_base);
+        }
+        if kw == KW_LET && ps_let_declares(p) {
+            if single {
+                // a lexical declaration is not the one statement of another
+                ps_unexpected_at(p, start);
+                return 0;
+            }
+            // (No look for a line terminator here: the flag is the `let`
+            // token's own, set whenever the statement begins a line)
+            return ps_declaration_statement(p, DK_LET);
+        }
+        val using: i64 = ps_using_declares(p, false);
+        if using != 0 {
+            if single {
+                ps_unexpected_at(p, start);
+                return 0;
+            }
+            return ps_declaration_statement(p, using);
+        }
+        if kw == KW_ASYNC && n.kind == KW_FUNCTION && (n.flags & TF_NEWLINE) == 0 && (p.tok.flags & TF_ESCAPED) == 0 {
+            // async function f() {}: a declaration (never the one statement
+            // of another)
+            if single {
+                ps_unexpected_at(p, start);
+                return 0;
+            }
+            return ps_async_function_declaration(p);
+        }
+    }
+    return parse_expression_statement(p);
+}
+
+// A function declared where a statement may be one. Where var goes it is one
+// of var's names; in a block it is a name of the block.
+pub fn ps_function_declaration(p: &mut Parser) -> i64 {
+    val d: i64 = parse_function(p, true, false);
+    if d != 0 && p.err == 0 {
+        ps_declare_function(p, d);
+    }
+    return d;
+}
+
+// An async function declared where a statement may be one
+pub fn ps_async_function_declaration(p: &mut Parser) -> i64 {
+    val d: i64 = parse_async_function(p, true, false);
+    if d != 0 && p.err == 0 {
+        ps_declare_function(p, d);
+    }
+    return d;
+}
+
+fn ps_declare_function(p: &mut Parser, d: i64) {
+    val id: i64 = n_a(&p.ast, d);
+    if id != 0 {
+        val kind: i64 = re_get(&p.scopes, p.scope, SO_KIND);
+        var bk: i64 = BK_BLOCK_FUNCTION;
+        if kind == SK_FUNCTION || kind == SK_MODULE || kind == SK_CLASS_STATIC {
+            bk = BK_VAR;
+        }
+        ps_declare(p, n_op(&p.ast, id), bk, n_start(&p.ast, id));
+    }
+}
+
+// A class declared where a statement may be one: its name is a name of the block
+pub fn ps_class_declaration(p: &mut Parser) -> i64 {
+    return parse_class(p, true, false);
+}
+
+// A block: a scope of its own
+pub fn parse_block(p: &mut Parser) -> i64 {
+    ps_scope_open(p, SK_BLOCK);
+    val b: i64 = ps_block_in_scope(p, LK_BLOCK);
+    ps_scope_close(p);
+    return b;
+}
+
+// { statements } in the scope that is open. list_kind: LK_* (the directives
+// of a function's body are the function's own).
+pub fn ps_block_in_scope(p: &mut Parser, list_kind: i64) -> i64 {
+    val start: i64 = p.tok.start;
+    ps_expect(p, TK_LBRACE);
+    parse_statement_list(p, TK_RBRACE, list_kind);
+    val body: i64 = p.o1;
+    val end: i64 = p.tok.end;
+    ps_expect(p, TK_RBRACE);
+    val b: i64 = p.ast.mk(NK_BLOCK_STATEMENT, start, end);
+    n_set_a(&mut p.ast, b, body);
+    return b;
+}
+
+// An expression and the end of its statement
+pub fn parse_expression_statement(p: &mut Parser) -> i64 {
+    val start: i64 = p.tok.start;
+    if p.tok.kind == KW_FUNCTION || p.tok.kind == KW_CLASS {
+        // a declaration without a name is no statement
+        ps_fail(p, PE_UNEXPECTED, start);
+        return 0;
+    }
+    val e: i64 = parse_expression(p, false);
+    var end: i64 = ps_x_end(p, e);
+    if p.tok.kind == TK_SEMI {
+        end = p.tok.end;
+    }
+    val s: i64 = p.ast.mk(NK_EXPRESSION_STATEMENT, start, end);
+    n_set_a(&mut p.ast, s, e);
+    if e != 0 && n_kind(&p.ast, e) == NK_LITERAL && ast_lit_kind(&p.ast, e) == LT_STRING {
+        n_or_flags(&mut p.ast, s, NF_DIRECTIVE);
+    }
+    ps_semi(p);
+    return s;
+}
+
+// A declaration as a statement: it ends where its semicolon does (the one
+// written, or the one inserted)
+pub fn ps_declaration_statement(p: &mut Parser, kind: i64) -> i64 {
+    val d: i64 = parse_declaration(p, kind, false, false);
+    if d != 0 && p.tok.kind == TK_SEMI {
+        n_set_end(&mut p.ast, d, p.tok.end);
+    }
+    ps_semi(p);
+    return d;
+}
+
+// A declaration: var, let, const, using, await using. Its keyword is the
+// current token (await, for await using). p.o1: 1 when there is one
+// declarator and it has no initializer. p.o2: where the first binding is.
+pub fn parse_declaration(p: &mut Parser, kind: i64, no_in: bool, for_head: bool) -> i64 {
+    val start: i64 = p.tok.start;
+    if kind == DK_AWAIT_USING {
+        ps_next(p);
+    }
+    ps_next(p);
+    val d: i64 = p.ast.mk(NK_VARIABLE_DECLARATION, start, p.prev_end);
+    n_set_op(&mut p.ast, d, kind);
+    var list: List = List::new();
+    var n: i64 = 0;
+    var without: i64 = 0;
+    var first_pos: i64 = 0;
+    while p.err == 0 {
+        val bs: i64 = p.tok.start;
+        val binding: i64 = parse_binding(p);
+        var bk: i64 = BK_VAR;
+        if kind != DK_VAR {
+            bk = BK_LEX;
+        }
+        ps_declare_pattern(p, binding, bk);
+        var init: i64 = 0;
+        if ps_eat(p, TK_ASSIGN) {
+            init = parse_assignment(p, no_in);
+        } else {
+            without = without + 1;
+        }
+        val dt: i64 = p.ast.mk(NK_VARIABLE_DECLARATOR, bs, p.prev_end);
+        n_set_a(&mut p.ast, dt, binding);
+        n_set_b(&mut p.ast, dt, init);
+        list.add(&mut p.ast, dt);
+        if n == 0 {
+            first_pos = bs;
+        }
+        n = n + 1;
+        if !ps_eat(p, TK_COMMA) {
+            break;
+        }
+    }
+    n_set_a(&mut p.ast, d, list.head);
+    n_set_end(&mut p.ast, d, p.prev_end);
+    if !for_head && without > 0 && (kind == DK_CONST || kind == DK_USING || kind == DK_AWAIT_USING) {
+        ps_fail(p, PE_CONST_INIT, first_pos);
+    }
+    if n == 1 && without == 1 {
+        p.o1 = 1;
+    } else {
+        p.o1 = 0;
+    }
+    p.o2 = first_pos;
+    return d;
+}
+
+// ---- the statements of the flow ----
+
+fn ps_labeled(p: &mut Parser, chain_base: i64) -> i64 {
+    val start: i64 = p.tok.start;
+    val label: i64 = parse_name(p, false);
+    if p.err != 0 {
+        return 0;
+    }
+    val name: i64 = n_op(&p.ast, label);
+    if ps_label_in_chain(p, name, chain_base) {
+        ps_fail(p, PE_LABEL, start);
+        return 0;
+    }
+    ps_label_push(p, name, start);
+    val own: i64 = p.labels.n;
+    // parse_name went over the label: the colon is the current token
+    ps_expect(p, TK_COLON);
+    var body: i64 = 0;
+    var iteration: bool = false;
+    // A label of an iteration statement is one before the statement is
+    // read: `continue` inside it names the label
+    if p.tok.kind == KW_FOR || p.tok.kind == KW_WHILE || p.tok.kind == KW_DO {
+        ps_label_iteration(p, chain_base);
+        iteration = true;
+    }
+    if p.tok.kind == KW_CLASS {
+        ps_unexpected(p);
+    } else if p.tok.kind == KW_FUNCTION {
+        // Annex B: a function declared under a label, in sloppy code (a
+        // plain one: a generator is never the one statement of another)
+        val fstart: i64 = p.tok.start;
+        if (p.ctx & CF_STRICT) != 0 {
+            ps_unexpected_at(p, fstart);
+        } else {
+            body = ps_function_declaration(p);
+            if body != 0 && (n_flags(&p.ast, body) & NF_GENERATOR) != 0 {
+                ps_unexpected_at(p, fstart);
+            }
+        }
+    } else if p.tok.kind == KW_IMPORT || p.tok.kind == KW_EXPORT {
+        ps_fail(p, PE_IMPORT, p.tok.start);
+    } else {
+        // the one statement under the label (ps_single says what may stand there)
+        val saved: i64 = p.ctx;
+        p.ctx = bits_clear(p.ctx, CF_SINGLE | CF_ANNEX_BODY) | CF_SINGLE | CF_ANNEX_BODY;
+        body = parse_statement(p, chain_base);
+        p.ctx = saved;
+        val k: i64 = n_kind(&p.ast, body);
+        iteration = k == NK_WHILE_STATEMENT || k == NK_DO_WHILE_STATEMENT || k == NK_FOR_STATEMENT
+            || k == NK_FOR_IN_STATEMENT || k == NK_FOR_OF_STATEMENT;
+    }
+    if iteration {
+        ps_label_iteration(p, chain_base);
+    }
+    p.labels.n = own - 1;
+    val s: i64 = p.ast.mk(NK_LABELED_STATEMENT, start, ps_x_end(p, body));
+    n_set_a(&mut p.ast, s, label);
+    n_set_b(&mut p.ast, s, body);
+    return s;
+}
+
+fn ps_if(p: &mut Parser) -> i64 {
+    val start: i64 = p.tok.start;
+    ps_next(p);
+    ps_expect(p, TK_LPAREN);
+    val test: i64 = parse_expression(p, false);
+    ps_expect(p, TK_RPAREN);
+    val cons: i64 = ps_body_annex(p);
+    var alt: i64 = 0;
+    if ps_eat(p, KW_ELSE) {
+        alt = ps_body_annex(p);
+    }
+    val s: i64 = p.ast.mk(NK_IF_STATEMENT, start, ps_x_last_end(p, cons, alt));
+    n_set_a(&mut p.ast, s, test);
+    n_set_b(&mut p.ast, s, cons);
+    n_set_c(&mut p.ast, s, alt);
+    return s;
+}
+
+// One statement as the body of an if, a loop, a with or a label. No
+// declaration of a name of its own stands there (let, const, class, using:
+// V8 says "Lexical declaration cannot appear in a single-statement
+// context"), and a function only as Annex B has it: a plain one, in sloppy
+// code, under an if or a label (never under a loop or a with), never a
+// generator or an async one. (Until December 22, 2026 `if (x) let y = 1;`,
+// `while (0) const y = 1;`, `for (;;) class C {}`, `label: using x = res()`
+// and `while (0) function f() {}` were read.) The bits are read by the
+// statement's own reader (ps_statement), which clears them at once: what is
+// nested (a block, a function's body) is a list of statements again.
+// of_if_or_label: the body of an if, or under a label.
+fn ps_single(p: &mut Parser, of_if_or_label: bool) -> i64 {
+    val saved: i64 = p.ctx;
+    p.ctx = bits_clear(p.ctx, CF_SINGLE | CF_ANNEX_BODY) | CF_SINGLE;
+    if of_if_or_label {
+        p.ctx = p.ctx | CF_ANNEX_BODY;
+    }
+    val s: i64 = parse_statement(p, p.labels.n);
+    p.ctx = saved;
+    return s;
+}
+
+// The body of an if: a statement, or (Annex B, sloppy code) a function declaration
+fn ps_body_annex(p: &mut Parser) -> i64 {
+    return ps_single(p, true);
+}
+
+fn ps_while(p: &mut Parser) -> i64 {
+    val start: i64 = p.tok.start;
+    ps_next(p);
+    ps_expect(p, TK_LPAREN);
+    val test: i64 = parse_expression(p, false);
+    ps_expect(p, TK_RPAREN);
+    p.brk_depth = p.brk_depth + 1;
+    p.cont_depth = p.cont_depth + 1;
+    val body: i64 = ps_single(p, false);
+    p.brk_depth = p.brk_depth - 1;
+    p.cont_depth = p.cont_depth - 1;
+    val s: i64 = p.ast.mk(NK_WHILE_STATEMENT, start, ps_x_end(p, body));
+    n_set_a(&mut p.ast, s, test);
+    n_set_b(&mut p.ast, s, body);
+    return s;
+}
+
+fn ps_do_while(p: &mut Parser) -> i64 {
+    val start: i64 = p.tok.start;
+    ps_next(p);
+    p.brk_depth = p.brk_depth + 1;
+    p.cont_depth = p.cont_depth + 1;
+    val body: i64 = ps_single(p, false);
+    p.brk_depth = p.brk_depth - 1;
+    p.cont_depth = p.cont_depth - 1;
+    ps_expect(p, KW_WHILE);
+    ps_expect(p, TK_LPAREN);
+    val test: i64 = parse_expression(p, false);
+    ps_expect(p, TK_RPAREN);
+    var end: i64 = p.prev_end;
+    if p.tok.kind == TK_SEMI {
+        end = p.tok.end;
+    } else if p.tok.kind == TK_SLASH || p.tok.kind == TK_SLASHEQ {
+        // No semicolon, and the next statement begins with a regular
+        // expression (do ; while (0) /re/.test(1)): the statement ends here.
+        // The token stays what the lexer read; the expression's reader reads
+        // it again as the pattern it is
+        val s: i64 = p.ast.mk(NK_DO_WHILE_STATEMENT, start, end);
+        n_set_a(&mut p.ast, s, body);
+        n_set_b(&mut p.ast, s, test);
+        return s;
+    }
+    ps_semi(p);
+    val s: i64 = p.ast.mk(NK_DO_WHILE_STATEMENT, start, end);
+    n_set_a(&mut p.ast, s, body);
+    n_set_b(&mut p.ast, s, test);
+    return s;
+}
+
+fn ps_for(p: &mut Parser) -> i64 {
+    val start: i64 = p.tok.start;
+    ps_next(p);
+    var is_await: bool = false;
+    if ps_word_is(p, KW_AWAIT) && (p.ctx & CF_AWAIT) != 0 {
+        val n: Tok = ps_peek(p);
+        if n.kind == TK_LPAREN {
+            is_await = true;
+            ps_next(p);
+        }
+    }
+    ps_expect(p, TK_LPAREN);
+    var init: i64 = 0;
+    var is_decl: bool = false;
+    var decl_kind: i64 = 0;
+    var head_scope: i64 = -1;
+    if p.tok.kind != TK_SEMI {
+        if p.tok.kind == KW_VAR || p.tok.kind == KW_CONST || (ps_word_is(p, KW_LET) && ps_let_declares(p)) || ps_using_declares(p, true) != 0 {
+            is_decl = true;
+            if p.tok.kind == KW_VAR {
+                decl_kind = DK_VAR;
+            } else if p.tok.kind == KW_CONST {
+                decl_kind = DK_CONST;
+            } else if ps_word_is(p, KW_LET) {
+                decl_kind = DK_LET;
+            } else {
+                decl_kind = ps_using_declares(p, true);
+            }
+            if decl_kind != DK_VAR {
+                head_scope = ps_scope_open(p, SK_FOR);
+            }
+            init = parse_declaration(p, decl_kind, true, true);
+        } else {
+            init = parse_expression(p, true);
+        }
+    }
+    if p.err != 0 {
+        return 0;
+    }
+    var s: i64 = 0;
+    if p.tok.kind == TK_SEMI {
+        // for ( init ; test ; update ) body
+        if is_await {
+            ps_unexpected(p);
+            return 0;
+        }
+        if is_decl && p.o1 != 0 && decl_kind != DK_VAR {
+            // for (const a;;): an initializer is due
+            ps_fail(p, PE_CONST_INIT, p.o2);
+            return 0;
+        }
+        ps_next(p);
+        var test: i64 = 0;
+        if p.tok.kind != TK_SEMI {
+            test = parse_expression(p, false);
+        }
+        ps_expect(p, TK_SEMI);
+        var update: i64 = 0;
+        if p.tok.kind != TK_RPAREN {
+            update = parse_expression(p, false);
+        }
+        ps_expect(p, TK_RPAREN);
+        p.brk_depth = p.brk_depth + 1;
+        p.cont_depth = p.cont_depth + 1;
+        val body: i64 = ps_single(p, false);
+        p.brk_depth = p.brk_depth - 1;
+        p.cont_depth = p.cont_depth - 1;
+        if head_scope >= 0 {
+            ps_scope_close(p);
+        }
+        s = p.ast.mk(NK_FOR_STATEMENT, start, ps_x_end(p, body));
+        n_set_a(&mut p.ast, s, init);
+        n_set_b(&mut p.ast, s, test);
+        n_set_c(&mut p.ast, s, update);
+        n_set_op(&mut p.ast, s, body);
+        return s;
+    }
+    val is_of: bool = ps_word_is(p, KW_OF);
+    if !is_of && p.tok.kind != KW_IN {
+        ps_unexpected(p);
+        return 0;
+    }
+    if is_await && !is_of {
+        ps_unexpected(p);
+        return 0;
+    }
+    if is_decl && !is_of && (decl_kind == DK_USING || decl_kind == DK_AWAIT_USING) {
+        // for (using x in y): a using binds in the head of a for-of only
+        // (Node 24.10: "Invalid 'using' in for-in loop")
+        ps_fail(p, PE_FOR_HEAD, p.tok.start);
+        return 0;
+    }
+    if is_decl {
+        if p.o1 == 0 && !(decl_kind == DK_VAR && !is_of && (p.ctx & CF_STRICT) == 0) {
+            // an initializer in the head of a for-in/of: Annex B keeps it for var in a for-in of sloppy code
+            ps_fail(p, PE_FOR_HEAD, p.o2);
+            return 0;
+        }
+    } else {
+        if is_of {
+            // the left side may not start with let, and (unless for await) may not be async
+            val leftmost: i64 = ps_leftmost(p, init);
+            if leftmost != 0 && n_kind(&p.ast, leftmost) == NK_IDENTIFIER && n_op(&p.ast, leftmost) == p.w_let {
+                ps_fail(p, PE_FOR_HEAD, n_start(&p.ast, leftmost));
+                return 0;
+            }
+            if !is_await && n_kind(&p.ast, init) == NK_IDENTIFIER && n_op(&p.ast, init) == p.w_async
+                && (n_flags(&p.ast, init) & NF_NAME_ESCAPED) == 0 {
+                ps_fail(p, PE_FOR_HEAD, n_start(&p.ast, init));
+                return 0;
+            }
+        }
+        init = ps_to_target(p, init);
+        if p.err != 0 {
+            return 0;
+        }
+    }
+    ps_next(p);
+    var right: i64 = 0;
+    if is_of {
+        right = parse_assignment(p, false);
+    } else {
+        right = parse_expression(p, false);
+    }
+    ps_expect(p, TK_RPAREN);
+    p.brk_depth = p.brk_depth + 1;
+    p.cont_depth = p.cont_depth + 1;
+    val body: i64 = ps_single(p, false);
+    p.brk_depth = p.brk_depth - 1;
+    p.cont_depth = p.cont_depth - 1;
+    if head_scope >= 0 {
+        ps_scope_close(p);
+    }
+    if is_of {
+        s = p.ast.mk(NK_FOR_OF_STATEMENT, start, ps_x_end(p, body));
+        if is_await {
+            n_or_flags(&mut p.ast, s, NF_AWAIT);
+        }
+    } else {
+        s = p.ast.mk(NK_FOR_IN_STATEMENT, start, ps_x_end(p, body));
+    }
+    n_set_a(&mut p.ast, s, init);
+    n_set_b(&mut p.ast, s, right);
+    n_set_op(&mut p.ast, s, body);
+    return s;
+}
+
+// The leftmost thing of a member expression chain
+fn ps_leftmost(p: &mut Parser, id: i64) -> i64 {
+    var e: i64 = id;
+    while e != 0 && (n_kind(&p.ast, e) == NK_MEMBER_EXPRESSION || n_kind(&p.ast, e) == NK_CALL_EXPRESSION) {
+        e = n_a(&p.ast, e);
+    }
+    return e;
+}
+
+fn ps_return(p: &mut Parser) -> i64 {
+    val start: i64 = p.tok.start;
+    if (p.ctx & CF_RETURN) == 0 {
+        ps_unexpected(p);
+        return 0;
+    }
+    ps_next(p);
+    var a: i64 = 0;
+    if p.tok.kind != TK_SEMI && p.tok.kind != TK_RBRACE && p.tok.kind != TK_EOF && (p.tok.flags & TF_NEWLINE) == 0 {
+        a = parse_expression(p, false);
+    }
+    var end: i64 = p.prev_end;
+    if p.tok.kind == TK_SEMI {
+        end = p.tok.end;
+    }
+    ps_semi(p);
+    val s: i64 = p.ast.mk(NK_RETURN_STATEMENT, start, end);
+    n_set_a(&mut p.ast, s, a);
+    return s;
+}
+
+fn ps_break_continue(p: &mut Parser, is_continue: bool) -> i64 {
+    val start: i64 = p.tok.start;
+    ps_next(p);
+    var label: i64 = 0;
+    if p.tok.kind == TK_NAME && (p.tok.flags & TF_NEWLINE) == 0 {
+        label = parse_name(p, false);
+        if p.err == 0 {
+            val i: i64 = ps_label_find(p, n_op(&p.ast, label), is_continue);
+            if i < 0 {
+                ps_fail(p, PE_BREAK, n_start(&p.ast, label));
+            }
+        }
+    } else {
+        if is_continue {
+            if p.cont_depth == 0 {
+                ps_fail(p, PE_CONTINUE, start);
+            }
+        } else {
+            if p.brk_depth == 0 {
+                ps_fail(p, PE_BREAK, start);
+            }
+        }
+    }
+    var end: i64 = p.prev_end;
+    if p.tok.kind == TK_SEMI {
+        end = p.tok.end;
+    }
+    ps_semi(p);
+    val s: i64 = p.ast.mk(if is_continue { NK_CONTINUE_STATEMENT } else { NK_BREAK_STATEMENT }, start, end);
+    n_set_a(&mut p.ast, s, label);
+    return s;
+}
+
+fn ps_try(p: &mut Parser) -> i64 {
+    val start: i64 = p.tok.start;
+    ps_next(p);
+    val block: i64 = parse_block(p);
+    var handler: i64 = 0;
+    var finalizer: i64 = 0;
+    if p.tok.kind == KW_CATCH {
+        val cs: i64 = p.tok.start;
+        ps_next(p);
+        ps_scope_open(p, SK_CATCH);
+        var param: i64 = 0;
+        if ps_eat(p, TK_LPAREN) {
+            param = parse_binding(p);
+            if param != 0 && (p.ctx & CF_STRICT) != 0 && n_kind(&p.ast, param) == NK_IDENTIFIER {
+                val name: i64 = n_op(&p.ast, param);
+                if name == p.w_eval || name == p.w_arguments {
+                    ps_fail(p, PE_STRICT_NAME, n_start(&p.ast, param));
+                }
+            }
+            if param != 0 && n_kind(&p.ast, param) == NK_IDENTIFIER {
+                re_set(&mut p.scopes, p.scope, SO_SIMPLE, 1);
+            }
+            ps_declare_pattern(p, param, BK_CATCH);
+            ps_expect(p, TK_RPAREN);
+        }
+        val body: i64 = ps_block_in_scope(p, LK_BLOCK);
+        ps_scope_close(p);
+        handler = p.ast.mk(NK_CATCH_CLAUSE, cs, ps_x_end(p, body));
+        n_set_a(&mut p.ast, handler, param);
+        n_set_b(&mut p.ast, handler, body);
+    }
+    if ps_eat(p, KW_FINALLY) {
+        finalizer = parse_block(p);
+    }
+    if handler == 0 && finalizer == 0 {
+        ps_unexpected(p);
+        return 0;
+    }
+    val s: i64 = p.ast.mk(NK_TRY_STATEMENT, start, ps_x_last_end(p, handler, finalizer));
+    n_set_a(&mut p.ast, s, block);
+    n_set_b(&mut p.ast, s, handler);
+    n_set_c(&mut p.ast, s, finalizer);
+    return s;
+}
+
+fn ps_switch(p: &mut Parser) -> i64 {
+    val start: i64 = p.tok.start;
+    ps_next(p);
+    ps_expect(p, TK_LPAREN);
+    val disc: i64 = parse_expression(p, false);
+    ps_expect(p, TK_RPAREN);
+    ps_expect(p, TK_LBRACE);
+    ps_scope_open(p, SK_BLOCK);
+    p.brk_depth = p.brk_depth + 1;
+    var list: List = List::new();
+    while p.err == 0 && p.tok.kind != TK_RBRACE && p.tok.kind != TK_EOF {
+        val cs: i64 = p.tok.start;
+        var test: i64 = 0;
+        if ps_eat(p, KW_CASE) {
+            test = parse_expression(p, false);
+        } else if !ps_eat(p, KW_DEFAULT) {
+            ps_unexpected(p);
+            break;
+        }
+        ps_expect(p, TK_COLON);
+        var body: List = List::new();
+        while p.err == 0 && p.tok.kind != KW_CASE && p.tok.kind != KW_DEFAULT && p.tok.kind != TK_RBRACE && p.tok.kind != TK_EOF {
+            body.add(&mut p.ast, parse_statement(p, p.labels.n));
+        }
+        val c: i64 = p.ast.mk(NK_SWITCH_CASE, cs, p.prev_end);
+        n_set_a(&mut p.ast, c, test);
+        n_set_b(&mut p.ast, c, body.head);
+        list.add(&mut p.ast, c);
+    }
+    p.brk_depth = p.brk_depth - 1;
+    ps_scope_close(p);
+    val end: i64 = p.tok.end;
+    ps_expect(p, TK_RBRACE);
+    val s: i64 = p.ast.mk(NK_SWITCH_STATEMENT, start, end);
+    n_set_a(&mut p.ast, s, disc);
+    n_set_b(&mut p.ast, s, list.head);
+    return s;
+}
+
+
+// ─── expressions ─────────────────────────────────────────────
+//
+// engine/parsee.fd — expressions (the engine's Phase 1, step 2; December 18,
+// 2026). engine/parselhs.fd reads the operands (the literals, the chains of
+// member accesses and calls, the parenthesis groups and the arrows).
+//
+//   parse_expression(p, no_in)     Expression: a comma list (one node, or a SequenceExpression)
+//   parse_assignment(p, no_in)     AssignmentExpression: an arrow, yield, a conditional, an assignment
+//   parse_name(p, binding)         the current token, which is a name: an Identifier node
+//
+// no_in: the expression is in the head of a for statement, where `in` is
+// the statement's own.
+//
+// The left side of an assignment, and what stands for a pattern, is read as
+// an expression and made a target or a pattern afterwards (engine/parsef.fd),
+// as the grammar's cover says.
+
+// An identifier from the current token: the node. A binding (a declaration's
+// or a parameter's name) or a reference.
+pub fn parse_name(p: &mut Parser, binding: bool) -> i64 {
+    if p.err != 0 {
+        return 0;
+    }
+    val t: Tok = p.tok;
+    if binding {
+        if !ps_check_binding(p, t) {
+            return 0;
+        }
+    } else {
+        if !ps_check_reference(p, t) {
+            return 0;
+        }
+    }
+    val units: i64 = p.lx.units;
+    val id: i64 = nm_intern(&mut p.nm, units, t.a, t.b);
+    if binding && (p.ctx & CF_STRICT) != 0 && (id == p.w_eval || id == p.w_arguments) {
+        ps_fail(p, PE_STRICT_NAME, t.start);
+        return 0;
+    }
+    val n: i64 = p.ast.mk(NK_IDENTIFIER, t.start, t.end);
+    n_set_a(&mut p.ast, n, t.a);
+    n_set_b(&mut p.ast, n, t.b);
+    n_set_op(&mut p.ast, n, id);
+    var flags: i64 = 0;
+    if binding {
+        flags = t.c << NF_NAME_WORD_SHIFT;
+    }
+    if (t.flags & TF_ESCAPED) != 0 {
+        flags = flags | NF_NAME_ESCAPED;
+    }
+    if flags != 0 {
+        n_set_flags(&mut p.ast, n, flags);
+    }
+    ps_next(p);
+    return n;
+}
+
+// The current token, a literal: the node (over the token)
+pub fn ps_literal(p: &mut Parser, lt: i64) -> i64 {
+    val t: Tok = p.tok;
+    ps_check_legacy(p, t);
+    val n: i64 = p.ast.mk(NK_LITERAL, t.start, t.end);
+    var flags: i64 = lt;
+    if lt == LT_NUMBER {
+        n_set_a(&mut p.ast, n, t.a);
+        flags = flags | (t.b << LF_NUMBER_SHIFT);
+    } else if lt == LT_STRING {
+        n_set_a(&mut p.ast, n, t.a);
+        n_set_b(&mut p.ast, n, t.b);
+        if (t.flags & TF_LEGACY) != 0 {
+            flags = flags | LF_STRING_LEGACY;
+        }
+    } else if lt == LT_REGEXP {
+        n_set_a(&mut p.ast, n, t.a);
+        n_set_b(&mut p.ast, n, t.b);
+        n_set_c(&mut p.ast, n, t.c);
+        n_set_op(&mut p.ast, n, t.d);
+    }
+    n_set_flags(&mut p.ast, n, flags);
+    ps_next(p);
+    return n;
+}
+
+// The parts of a template, the token being its first: a TemplateLiteral.
+// tagged: the template follows a tag's expression, where an escape that is
+// not valid is allowed (the cooked text of that part is then nothing)
+pub fn ps_template_literal(p: &mut Parser, tagged: bool) -> i64 {
+    val start: i64 = p.tok.start;
+    var quasis: List = List::new();
+    var exprs: List = List::new();
+    var bad: i64 = 0;
+    var t: Tok = p.tok;
+    quasis.add(&mut p.ast, ps_template_element(p, t));
+    if (t.flags & TF_INVALID) != 0 {
+        bad = t.start;
+    }
+    while t.kind == TK_TEMPLATE_HEAD || t.kind == TK_TEMPLATE_MIDDLE {
+        ps_next(p);
+        exprs.add(&mut p.ast, parse_expression(p, false));
+        if p.err != 0 {
+            break;
+        }
+        if p.tok.kind != TK_RBRACE {
+            ps_unexpected(p);
+            break;
+        }
+        // the brace begins the rest of the template
+        t = lex_rescan_template_tail(&mut p.lx, p.tok.start);
+        p.tok = t;
+        if p.lx.err != 0 {
+            ps_fail_detail(p, PE_LEX, p.lx.err, p.lx.err_pos);
+            break;
+        }
+        quasis.add(&mut p.ast, ps_template_element(p, t));
+        if (t.flags & TF_INVALID) != 0 && bad == 0 {
+            bad = t.start;
+        }
+    }
+    val n: i64 = p.ast.mk(NK_TEMPLATE_LITERAL, start, t.end);
+    n_set_a(&mut p.ast, n, quasis.head);
+    n_set_b(&mut p.ast, n, exprs.head);
+    if bad != 0 && !tagged {
+        // a template that is not tagged may not have an escape that is not valid
+        ps_fail_detail(p, PE_LEX, LE_ESCAPE, bad);
+    }
+    ps_next(p);
+    return n;
+}
+
+// One part of a template from its token: the text between the signs (as
+// acorn's is), after the backtick or the brace that ended an expression,
+// before ${ or the backtick
+pub fn ps_template_element(p: &mut Parser, t: Tok) -> i64 {
+    var b: i64 = t.end - 1;
+    if t.kind == TK_TEMPLATE_HEAD || t.kind == TK_TEMPLATE_MIDDLE {
+        b = t.end - 2;
+    }
+    val n: i64 = p.ast.mk(NK_TEMPLATE_ELEMENT, t.start + 1, b);
+    n_set_a(&mut p.ast, n, t.a);
+    n_set_b(&mut p.ast, n, t.b);
+    n_set_c(&mut p.ast, n, t.c);
+    n_set_op(&mut p.ast, n, t.d);
+    if (t.flags & TF_INVALID) != 0 {
+        n_set_flags(&mut p.ast, n, NF_NO_COOKED);
+    }
+    return n;
+}
+
+// ---- Expression ----
+
+pub fn parse_expression(p: &mut Parser, no_in: bool) -> i64 {
+    if !ps_enter(p) {
+        return 0;
+    }
+    val first: i64 = parse_assignment(p, no_in);
+    var s: i64 = first;
+    if p.tok.kind == TK_COMMA && p.err == 0 {
+        var list: List = List::new();
+        list.add(&mut p.ast, first);
+        val start: i64 = ps_x_start(p, first);
+        while ps_eat(p, TK_COMMA) && p.err == 0 {
+            list.add(&mut p.ast, parse_assignment(p, no_in));
+        }
+        s = p.ast.mk(NK_SEQUENCE_EXPRESSION, start, p.prev_end);
+        n_set_a(&mut p.ast, s, list.head);
+    }
+    ps_leave(p);
+    return s;
+}
+
+// ---- AssignmentExpression ----
+
+pub fn parse_assignment(p: &mut Parser, no_in: bool) -> i64 {
+    if !ps_enter(p) {
+        return 0;
+    }
+    val r: i64 = ps_assignment(p, no_in);
+    ps_leave(p);
+    return r;
+}
+
+// Is a kind of token one of the assignment operators (= += -= ...)?
+fn ps_is_assign_op(k: i64) -> bool {
+    return k == TK_ASSIGN || k == TK_PLUSEQ || k == TK_MINUSEQ || k == TK_STAREQ || k == TK_POWEQ || k == TK_SLASHEQ
+        || k == TK_PERCENTEQ || k == TK_AMPEQ || k == TK_ANDEQ || k == TK_PIPEEQ || k == TK_OREQ || k == TK_CARETEQ
+        || k == TK_SHLEQ || k == TK_SHREQ || k == TK_USHREQ || k == TK_QQEQ;
+}
+
+fn ps_assignment(p: &mut Parser, no_in: bool) -> i64 {
+    if p.err != 0 {
+        return 0;
+    }
+    // yield, in the body of a generator
+    if ps_word_is(p, KW_YIELD) && (p.ctx & CF_YIELD) != 0 {
+        return ps_yield(p, no_in);
+    }
+    val start: i64 = p.tok.start;
+    val left: i64 = ps_conditional(p, no_in);
+    if p.err != 0 {
+        return 0;
+    }
+    val k: i64 = p.tok.kind;
+    if k == TK_ARROW {
+        // an arrow whose one parameter is a name: x => e
+        if n_kind(&p.ast, left) == NK_IDENTIFIER && (n_flags(&p.ast, left) & NF_PAREN) == 0 {
+            ps_no_lt(p, PE_NEWLINE);
+            var params: List = List::new();
+            params.add(&mut p.ast, left);
+            ps_next(p);
+            return ps_arrow(p, params.head, start, false);
+        }
+        ps_unexpected(p);
+        return 0;
+    }
+    if ps_is_assign_op(k) {
+        ps_next(p);
+        val right: i64 = ps_assignment(p, no_in);
+        if p.err != 0 {
+            return 0;
+        }
+        val target: i64 = ps_to_target(p, left);
+        if p.err != 0 {
+            return 0;
+        }
+        val n: i64 = p.ast.mk(NK_ASSIGNMENT_EXPRESSION, start, ps_x_end(p, right));
+        n_set_a(&mut p.ast, n, target);
+        n_set_b(&mut p.ast, n, right);
+        n_set_op(&mut p.ast, n, k);
+        return n;
+    }
+    return left;
+}
+
+// yield, yield e, yield* e (no line terminator between yield and what follows it)
+fn ps_yield(p: &mut Parser, no_in: bool) -> i64 {
+    val start: i64 = p.tok.start;
+    ps_next(p);
+    var arg: i64 = 0;
+    var delegate: bool = false;
+    val same_line: bool = (p.tok.flags & TF_NEWLINE) == 0;
+    if same_line && p.tok.kind == TK_STAR {
+        delegate = true;
+        ps_next(p);
+        arg = parse_assignment(p, no_in);
+    } else if same_line && ps_expr_starts(p) {
+        arg = parse_assignment(p, no_in);
+    }
+    val n: i64 = p.ast.mk(NK_YIELD_EXPRESSION, start, ps_x_end_or(p, arg, p.prev_end));
+    n_set_a(&mut p.ast, n, arg);
+    if delegate {
+        n_or_flags(&mut p.ast, n, NF_DELEGATE);
+    }
+    p.yield_n = p.yield_n + 1;
+    p.yield_pos = start;
+    return n;
+}
+
+// May a token of this kind begin an expression?
+pub fn ps_expr_starts(p: &Parser) -> bool {
+    val k: i64 = p.tok.kind;
+    if k == TK_NAME || k == TK_NUM || k == TK_BIGINT || k == TK_STRING || k == TK_REGEXP || k == TK_PRIVATE {
+        return true;
+    }
+    if k == TK_TEMPLATE || k == TK_TEMPLATE_HEAD || k == TK_LBRACE || k == TK_LBRACKET || k == TK_LPAREN {
+        return true;
+    }
+    if k == KW_THIS || k == KW_TRUE || k == KW_FALSE || k == KW_NULL || k == KW_NEW || k == KW_FUNCTION || k == KW_CLASS {
+        return true;
+    }
+    if k == KW_SUPER || k == KW_IMPORT || k == KW_TYPEOF || k == KW_DELETE || k == KW_VOID {
+        return true;
+    }
+    if k == TK_PLUS || k == TK_INC || k == TK_MINUS || k == TK_DEC || k == TK_TILDE || k == TK_BANG {
+        return true;
+    }
+    return k == TK_SLASH || k == TK_SLASHEQ;
+}
+
+// a ? b : c
+fn ps_conditional(p: &mut Parser, no_in: bool) -> i64 {
+    val test: i64 = ps_binary(p, 1, no_in);
+    if p.tok.kind != TK_QUESTION || p.err != 0 {
+        return test;
+    }
+    ps_next(p);
+    val cons: i64 = parse_assignment(p, false);
+    ps_expect(p, TK_COLON);
+    // The third part is an assignment expression as the second is: await and
+    // yield are its operators wherever they are the code's (c ? a : await b:
+    // until December 22, 2026 the await there was refused)
+    val alt: i64 = parse_assignment(p, no_in);
+    if p.err != 0 {
+        return 0;
+    }
+    val n: i64 = p.ast.mk(NK_CONDITIONAL_EXPRESSION, ps_x_start(p, test), ps_x_end(p, alt));
+    n_set_a(&mut p.ast, n, test);
+    n_set_b(&mut p.ast, n, cons);
+    n_set_c(&mut p.ast, n, alt);
+    return n;
+}
+
+// The precedence of a binary operator (1 is the loosest); 0: the token is not one here
+fn ps_bin_prec(k: i64) -> i64 {
+    if k == TK_QQ {
+        return 1;
+    }
+    if k == TK_OROR {
+        return 2;
+    }
+    if k == TK_ANDAND {
+        return 3;
+    }
+    if k == TK_PIPE {
+        return 4;
+    }
+    if k == TK_CARET {
+        return 5;
+    }
+    if k == TK_AMP {
+        return 6;
+    }
+    if k == TK_EQ || k == TK_NE || k == TK_EQEQ || k == TK_NEQ {
+        return 7;
+    }
+    if k == KW_INSTANCEOF || k == KW_IN || k == TK_LT || k == TK_GT || k == TK_LE || k == TK_GE {
+        return 8;
+    }
+    if k == TK_SHL || k == TK_SHR || k == TK_USHR {
+        return 9;
+    }
+    if k == TK_PLUS || k == TK_MINUS {
+        return 10;
+    }
+    if k == TK_STAR || k == TK_SLASH || k == TK_PERCENT {
+        return 11;
+    }
+    return 0;
+}
+
+fn ps_binary(p: &mut Parser, min_prec: i64, no_in: bool) -> i64 {
+    var left: i64 = ps_unary(p, no_in);
+    while p.err == 0 {
+        val k: i64 = p.tok.kind;
+        if k == KW_IN && no_in {
+            break;
+        }
+        val prec: i64 = ps_bin_prec(k);
+        if prec == 0 || prec < min_prec {
+            break;
+        }
+        // ?? is not mixed with && or || without parentheses
+        val lk: i64 = n_kind(&p.ast, left);
+        val lop: i64 = n_op(&p.ast, left);
+        val paren: bool = (n_flags(&p.ast, left) & NF_PAREN) != 0;
+        if lk == NK_LOGICAL_EXPRESSION && !paren {
+            if (k == TK_QQ && (lop == TK_ANDAND || lop == TK_OROR)) || ((k == TK_ANDAND || k == TK_OROR) && lop == TK_QQ) {
+                ps_unexpected(p);
+                break;
+            }
+        }
+        // a private name stands only before in (#x in obj)
+        if lk == NK_PRIVATE_IDENTIFIER && k != KW_IN {
+            ps_unexpected(p);
+            break;
+        }
+        ps_next(p);
+        val right: i64 = ps_binary(p, prec + 1, no_in);
+        if p.err != 0 {
+            break;
+        }
+        var kind: i64 = NK_BINARY_EXPRESSION;
+        if k == TK_QQ || k == TK_ANDAND || k == TK_OROR {
+            kind = NK_LOGICAL_EXPRESSION;
+        }
+        val n: i64 = p.ast.mk(kind, ps_x_start(p, left), ps_x_end(p, right));
+        n_set_a(&mut p.ast, n, left);
+        n_set_b(&mut p.ast, n, right);
+        n_set_op(&mut p.ast, n, k);
+        left = n;
+    }
+    return left;
+}
+
+// ---- unary ----
+
+// ++x, --x, x++, x--: what they change must be a name or a member access
+fn ps_check_simple_target(p: &mut Parser, e: i64) -> bool {
+    val k: i64 = n_kind(&p.ast, e);
+    if k == NK_IDENTIFIER {
+        return true;
+    }
+    if k == NK_MEMBER_EXPRESSION && (n_flags(&p.ast, e) & NF_OPTIONAL) == 0 {
+        return true;
+    }
+    ps_fail(p, PE_BAD_TARGET, n_start(&p.ast, e));
+    return false;
+}
+
+// The operator before the operand is read; the operand then may not be
+// the left side of ** (-a ** b)
+fn ps_after_unary(p: &mut Parser, n: i64) -> i64 {
+    if p.tok.kind == TK_POW && p.err == 0 {
+        ps_fail(p, PE_UNARY_POW, p.tok.start);
+    }
+    return n;
+}
+
+fn ps_unary(p: &mut Parser, no_in: bool) -> i64 {
+    if p.err != 0 {
+        return 0;
+    }
+    if !ps_enter(p) {
+        return 0;
+    }
+    val e: i64 = ps_unary_body(p, no_in);
+    ps_leave(p);
+    return e;
+}
+
+fn ps_unary_body(p: &mut Parser, no_in: bool) -> i64 {
+    val k: i64 = p.tok.kind;
+    val start: i64 = p.tok.start;
+    // await
+    if ps_word_is(p, KW_AWAIT) && (p.ctx & CF_AWAIT) != 0 {
+        ps_next(p);
+        val a: i64 = ps_unary(p, no_in);
+        p.await_n = p.await_n + 1;
+        p.await_pos = start;
+        val n: i64 = p.ast.mk(NK_AWAIT_EXPRESSION, start, ps_x_end(p, a));
+        n_set_a(&mut p.ast, n, a);
+        return ps_after_unary(p, n);
+    }
+    if k == KW_DELETE {
+        ps_next(p);
+        val a: i64 = ps_unary(p, no_in);
+        if p.err == 0 {
+            val ak: i64 = n_kind(&p.ast, a);
+            if ak == NK_IDENTIFIER && (p.ctx & CF_STRICT) != 0 {
+                ps_fail(p, PE_DELETE_NAME, n_start(&p.ast, a));
+            } else if ak == NK_MEMBER_EXPRESSION && (n_flags(&p.ast, a) & NF_COMPUTED) == 0 && n_kind(&p.ast, n_b(&p.ast, a)) == NK_PRIVATE_IDENTIFIER {
+                ps_fail(p, PE_DELETE_PRIVATE, start);
+            }
+        }
+        val n: i64 = p.ast.mk(NK_UNARY_EXPRESSION, start, ps_x_end(p, a));
+        n_set_a(&mut p.ast, n, a);
+        n_set_op(&mut p.ast, n, k);
+        return ps_after_unary(p, n);
+    }
+    if k == KW_VOID || k == KW_TYPEOF || k == TK_PLUS || k == TK_MINUS || k == TK_TILDE || k == TK_BANG {
+        ps_next(p);
+        val a: i64 = ps_unary(p, no_in);
+        val n: i64 = p.ast.mk(NK_UNARY_EXPRESSION, start, ps_x_end(p, a));
+        n_set_a(&mut p.ast, n, a);
+        n_set_op(&mut p.ast, n, k);
+        return ps_after_unary(p, n);
+    }
+    if k == TK_INC || k == TK_DEC {
+        ps_next(p);
+        val a: i64 = ps_unary(p, no_in);
+        if p.err == 0 && !ps_check_simple_target(p, a) {
+            return 0;
+        }
+        val n: i64 = p.ast.mk(NK_UPDATE_EXPRESSION, start, ps_x_end(p, a));
+        n_set_a(&mut p.ast, n, a);
+        n_set_op(&mut p.ast, n, k);
+        n_or_flags(&mut p.ast, n, NF_PREFIX);
+        // ++a ** b is allowed (++a is an update, not a unary expression)
+        return ps_pow_tail(p, n, no_in);
+    }
+    val e: i64 = ps_lhs(p, no_in);
+    if p.err != 0 {
+        return 0;
+    }
+    if (p.tok.kind == TK_INC || p.tok.kind == TK_DEC) && (p.tok.flags & TF_NEWLINE) == 0 {
+        if !ps_check_simple_target(p, e) {
+            return 0;
+        }
+        val op: i64 = p.tok.kind;
+        val end: i64 = p.tok.end;
+        ps_next(p);
+        val n: i64 = p.ast.mk(NK_UPDATE_EXPRESSION, start, end);
+        n_set_a(&mut p.ast, n, e);
+        n_set_op(&mut p.ast, n, op);
+        return ps_pow_tail(p, n, no_in);
+    }
+    // ** binds tighter than the others on its left, and on its right a unary operator is allowed
+    return ps_pow_tail(p, e, no_in);
+}
+
+// left ** right when ** follows; left alone else
+fn ps_pow_tail(p: &mut Parser, left: i64, no_in: bool) -> i64 {
+    if p.tok.kind != TK_POW || p.err != 0 {
+        return left;
+    }
+    ps_next(p);
+    val right: i64 = ps_pow_right(p, no_in);
+    if p.err != 0 {
+        return 0;
+    }
+    val n: i64 = p.ast.mk(NK_BINARY_EXPRESSION, ps_x_start(p, left), ps_x_end(p, right));
+    n_set_a(&mut p.ast, n, left);
+    n_set_b(&mut p.ast, n, right);
+    n_set_op(&mut p.ast, n, TK_POW);
+    return n;
+}
+
+// The right side of **: a unary expression, or itself ** something (it groups from the right)
+fn ps_pow_right(p: &mut Parser, no_in: bool) -> i64 {
+    val left: i64 = ps_unary(p, no_in);
+    if p.tok.kind != TK_POW || p.err != 0 {
+        return left;
+    }
+    ps_next(p);
+    val right: i64 = ps_pow_right(p, no_in);
+    if p.err != 0 {
+        return 0;
+    }
+    val n: i64 = p.ast.mk(NK_BINARY_EXPRESSION, ps_x_start(p, left), ps_x_end(p, right));
+    n_set_a(&mut p.ast, n, left);
+    n_set_b(&mut p.ast, n, right);
+    n_set_op(&mut p.ast, n, TK_POW);
+    return n;
+}
+
+
+// ─── functions, their parameters and patterns, classes ─────────────────────────────────────────────
+//
+// engine/parsef.fd — functions, their parameters, arrows, and patterns
+// (the engine's Phase 1, step 2; December 18, 2026). engine/parsec.fd reads
+// the classes.
+//
+// A function is read in the context that is its own: what the grammar's
+// parameters say (yield, await, return, super) is kept in p.ctx, saved here
+// and put back when the function is over. Its parameters and the names
+// declared at the top of its body are in one scope, as the grammar's errors
+// need them to be.
+//
+// A pattern (the left side of an assignment, the binding of a declaration)
+// is read as an expression and made a pattern afterwards, as the grammar's
+// cover says.
+
+// ---- patterns ----
+
+// Is an identifier the name eval or arguments, in strict code? (Never a binding.)
+fn ps_strict_special(p: &mut Parser, e: i64) -> bool {
+    if (p.ctx & CF_STRICT) == 0 {
+        return false;
+    }
+    val name: i64 = n_op(&p.ast, e);
+    if name == p.w_eval || name == p.w_arguments {
+        ps_fail(p, PE_STRICT_NAME, n_start(&p.ast, e));
+        return true;
+    }
+    return false;
+}
+
+// One property of an object made a pattern. (An expression may be made a
+// pattern twice: first as the left side of an assignment, then as the
+// parameter of an arrow; what was made a rest element is one already.)
+fn ps_property_to_pattern(p: &mut Parser, q: i64, binding: bool, last: bool) -> bool {
+    val qk: i64 = n_kind(&p.ast, q);
+    if qk == NK_SPREAD_ELEMENT || qk == NK_REST_ELEMENT {
+        if !last {
+            ps_fail(p, PE_REST, n_start(&p.ast, q));
+            return false;
+        }
+        val arg: i64 = ps_to_pattern(p, n_a(&p.ast, q), binding);
+        n_set_kind(&mut p.ast, q, NK_REST_ELEMENT);
+        n_set_a(&mut p.ast, q, arg);
+        return p.err == 0;
+    }
+    if qk != NK_PROPERTY || n_op(&p.ast, q) != 0 {
+        // an accessor is not a pattern
+        ps_fail(p, PE_BAD_TARGET, n_start(&p.ast, q));
+        return false;
+    }
+    val v: i64 = ps_to_pattern(p, n_b(&p.ast, q), binding);
+    n_set_b(&mut p.ast, q, v);
+    // {a = 1} is a default now: the cover is used
+    n_set_flags(&mut p.ast, q, n_flags(&p.ast, q) & (-1 - NF_COVER_DEFAULT));
+    return p.err == 0;
+}
+
+// An expression made a pattern (binding: the binding of a declaration or a
+// parameter; else the left side of an assignment). The node is changed where
+// it can be: an object literal is an object pattern. 0 when it cannot be one.
+pub fn ps_to_pattern(p: &mut Parser, e: i64, binding: bool) -> i64 {
+    if e == 0 || p.err != 0 {
+        return 0;
+    }
+    val k: i64 = n_kind(&p.ast, e);
+    if k == NK_IDENTIFIER {
+        if (n_flags(&p.ast, e) & NF_PAREN) != 0 {
+            ps_fail(p, PE_BAD_TARGET, n_start(&p.ast, e));
+            return 0;
+        }
+        if binding {
+            if ps_strict_special(p, e) {
+                return 0;
+            }
+        } else if (p.ctx & CF_STRICT) != 0 && (n_op(&p.ast, e) == p.w_eval || n_op(&p.ast, e) == p.w_arguments) {
+            ps_fail(p, PE_ASSIGN_EVAL, n_start(&p.ast, e));
+            return 0;
+        }
+        return e;
+    }
+    if k == NK_ASSIGNMENT_PATTERN {
+        // made one already ({a = 1}: a property's shorthand with a default)
+        return e;
+    }
+    if k == NK_ASSIGNMENT_EXPRESSION {
+        if n_op(&p.ast, e) != TK_ASSIGN || (n_flags(&p.ast, e) & NF_PAREN) != 0 {
+            ps_fail(p, PE_BAD_TARGET, n_start(&p.ast, e));
+            return 0;
+        }
+        // a default: the left side is the pattern, the right side stays
+        val left: i64 = ps_to_pattern(p, n_a(&p.ast, e), binding);
+        if p.err != 0 {
+            return 0;
+        }
+        n_set_kind(&mut p.ast, e, NK_ASSIGNMENT_PATTERN);
+        n_set_a(&mut p.ast, e, left);
+        n_set_op(&mut p.ast, e, 0);
+        return e;
+    }
+    if k == NK_MEMBER_EXPRESSION {
+        if binding || (n_flags(&p.ast, e) & NF_OPTIONAL) != 0 {
+            ps_fail(p, PE_BAD_TARGET, n_start(&p.ast, e));
+            return 0;
+        }
+        return e;
+    }
+    if k == NK_OBJECT_EXPRESSION || k == NK_OBJECT_PATTERN {
+        val total: i64 = list_len(&p.ast, n_a(&p.ast, e));
+        var q: i64 = n_a(&p.ast, e);
+        var count: i64 = 0;
+        while q != 0 && p.err == 0 {
+            count = count + 1;
+            if !ps_property_to_pattern(p, q, binding, count == total) {
+                return 0;
+            }
+            q = n_next(&p.ast, q);
+        }
+        if p.err != 0 {
+            return 0;
+        }
+        n_set_kind(&mut p.ast, e, NK_OBJECT_PATTERN);
+        return e;
+    }
+    if k == NK_ARRAY_EXPRESSION || k == NK_ARRAY_PATTERN {
+        val total: i64 = list_len(&p.ast, n_a(&p.ast, e));
+        var q: i64 = n_a(&p.ast, e);
+        var count: i64 = 0;
+        while q != 0 && p.err == 0 {
+            count = count + 1;
+            val qk: i64 = n_kind(&p.ast, q);
+            if qk == NK_SPREAD_ELEMENT || qk == NK_REST_ELEMENT {
+                if count != total {
+                    ps_fail(p, PE_REST, n_start(&p.ast, q));
+                    return 0;
+                }
+                val arg: i64 = ps_to_pattern(p, n_a(&p.ast, q), binding);
+                n_set_kind(&mut p.ast, q, NK_REST_ELEMENT);
+                n_set_a(&mut p.ast, q, arg);
+            } else if qk != NK_HOLE {
+                val v: i64 = ps_to_pattern(p, q, binding);
+                if v == 0 && p.err == 0 {
+                    return 0;
+                }
+            }
+            q = n_next(&p.ast, q);
+        }
+        if p.err != 0 {
+            return 0;
+        }
+        n_set_kind(&mut p.ast, e, NK_ARRAY_PATTERN);
+        return e;
+    }
+    if binding {
+        ps_fail(p, PE_BAD_BINDING, n_start(&p.ast, e));
+    } else {
+        ps_fail(p, PE_BAD_TARGET, n_start(&p.ast, e));
+    }
+    return 0;
+}
+
+// The left side of an assignment
+pub fn ps_to_target(p: &mut Parser, e: i64) -> i64 {
+    if e == 0 || p.err != 0 {
+        return 0;
+    }
+    // (a) = 1: what is in parentheses is looked at as it is
+    n_set_flags(&mut p.ast, e, n_flags(&p.ast, e) & (-1 - NF_PAREN));
+    return ps_to_pattern(p, e, false);
+}
+
+// The binding of a declaration, of a parameter or of a catch: a name or a pattern
+pub fn parse_binding(p: &mut Parser) -> i64 {
+    val k: i64 = p.tok.kind;
+    if k == TK_NAME {
+        return parse_name(p, true);
+    }
+    if k == TK_LBRACKET {
+        val e: i64 = ps_array_literal(p);
+        return ps_to_pattern(p, e, true);
+    }
+    if k == TK_LBRACE {
+        val e: i64 = ps_object_literal(p);
+        return ps_to_pattern(p, e, true);
+    }
+    ps_unexpected(p);
+    return 0;
+}
+
+// Is there, in an expression, a property {a = 1} that nothing made a default?
+// (Only the parameters of an arrow may have it.) Where it is, or 0.
+pub fn ps_dangling_cover(p: &mut Parser, e: i64) -> i64 {
+    if e == 0 {
+        return 0;
+    }
+    val k: i64 = n_kind(&p.ast, e);
+    if k == NK_PROPERTY {
+        if (n_flags(&p.ast, e) & NF_COVER_DEFAULT) != 0 {
+            return n_start(&p.ast, e);
+        }
+        return ps_dangling_cover(p, n_b(&p.ast, e));
+    }
+    if k == NK_OBJECT_EXPRESSION || k == NK_ARRAY_EXPRESSION || k == NK_SEQUENCE_EXPRESSION {
+        return ps_dangling_cover(p, n_a(&p.ast, e));
+    }
+    if k == NK_ASSIGNMENT_EXPRESSION || k == NK_ASSIGNMENT_PATTERN || k == NK_BINARY_EXPRESSION || k == NK_LOGICAL_EXPRESSION
+        || k == NK_MEMBER_EXPRESSION || k == NK_TAGGED_TEMPLATE_EXPRESSION || k == NK_REST_ELEMENT || k == NK_SPREAD_ELEMENT {
+        val a: i64 = ps_dangling_cover(p, n_a(&p.ast, e));
+        if a != 0 {
+            return a;
+        }
+        return ps_dangling_cover(p, n_b(&p.ast, e));
+    }
+    if k == NK_CONDITIONAL_EXPRESSION {
+        val a: i64 = ps_dangling_cover(p, n_a(&p.ast, e));
+        if a != 0 {
+            return a;
+        }
+        val b: i64 = ps_dangling_cover(p, n_b(&p.ast, e));
+        if b != 0 {
+            return b;
+        }
+        return ps_dangling_cover(p, n_c(&p.ast, e));
+    }
+    if k == NK_UNARY_EXPRESSION || k == NK_UPDATE_EXPRESSION || k == NK_AWAIT_EXPRESSION || k == NK_YIELD_EXPRESSION {
+        return ps_dangling_cover(p, n_a(&p.ast, e));
+    }
+    if k == NK_CALL_EXPRESSION || k == NK_NEW_EXPRESSION || k == NK_TEMPLATE_LITERAL {
+        val a: i64 = ps_dangling_cover(p, n_a(&p.ast, e));
+        if a != 0 {
+            return a;
+        }
+        return ps_dangling_cover(p, n_b(&p.ast, e));
+    }
+    return 0;
+}
+
+// ---- functions ----
+
+// function (a declaration, or an expression): the token is `function`. A
+// declaration has a name, unless it may be without one (export default).
+pub fn parse_function(p: &mut Parser, declaration: bool, name_optional: bool) -> i64 {
+    return ps_function_head(p, p.tok.start, false, declaration, name_optional);
+}
+
+// async function: the token is `async`
+pub fn parse_async_function(p: &mut Parser, declaration: bool, name_optional: bool) -> i64 {
+    val start: i64 = p.tok.start;
+    ps_next(p);
+    return ps_function_head(p, start, true, declaration, name_optional);
+}
+
+// The token is `function` (async is read). `start` is where the function begins.
+pub fn ps_function_head(p: &mut Parser, start: i64, is_async: bool, declaration: bool, name_optional: bool) -> i64 {
+    ps_next(p);
+    var generator: bool = false;
+    if p.tok.kind == TK_STAR {
+        generator = true;
+        ps_next(p);
+    }
+    var id: i64 = 0;
+    if p.tok.kind == TK_NAME {
+        // the name: not yield in a generator, not await in an async function
+        val saved: i64 = p.ctx;
+        p.ctx = bits_clear(p.ctx, CF_YIELD | CF_AWAIT) | CF_FUNCTION;
+        if generator {
+            p.ctx = p.ctx | CF_GEN_PARAMS;
+        }
+        if is_async {
+            p.ctx = p.ctx | CF_ASYNC;
+        }
+        id = parse_name(p, true);
+        p.ctx = saved;
+    } else if declaration && !name_optional {
+        ps_unexpected(p);
+        return 0;
+    }
+    var kind: i64 = NK_FUNCTION_EXPRESSION;
+    if declaration {
+        kind = NK_FUNCTION_DECLARATION;
+    }
+    return ps_function_rest(p, start, kind, id, is_async, generator, 0, 0);
+}
+
+// ( parameters ) { body } after the name: the function's node. rule: 0 none,
+// 1 a getter (no parameter), 2 a setter (one). super_kind: 0 no super at all
+// (a plain function); 1 super.x only (a method of an object literal or of a
+// class: until December 22, 2026 it was refused there too); 2 super(...) and
+// super.x (a constructor of a class with a superclass).
+pub fn ps_function_rest(p: &mut Parser, start: i64, kind: i64, id: i64, is_async: bool, generator: bool, rule: i64, super_kind: i64) -> i64 {
+    val n: i64 = p.ast.mk(kind, start, start);
+    var flags: i64 = 0;
+    if is_async {
+        flags = flags | NF_ASYNC;
+    }
+    if generator {
+        flags = flags | NF_GENERATOR;
+    }
+    n_set_flags(&mut p.ast, n, flags);
+    n_set_a(&mut p.ast, n, id);
+    // the context of the parameters
+    val saved: i64 = p.ctx;
+    p.ctx = bits_clear(p.ctx, CF_YIELD | CF_AWAIT | CF_ASYNC | CF_GEN_PARAMS | CF_RETURN | CF_SUPER_CALL | CF_SUPER_PROP | CF_CLASS_INIT)
+        | CF_FUNCTION | CF_NEW_TARGET;
+    if generator {
+        p.ctx = p.ctx | CF_GEN_PARAMS;
+    }
+    if is_async {
+        p.ctx = p.ctx | CF_ASYNC;
+    }
+    if super_kind >= 1 {
+        p.ctx = p.ctx | CF_SUPER_PROP;
+    }
+    if super_kind == 2 {
+        p.ctx = p.ctx | CF_SUPER_CALL;
+    }
+    val labels0: i64 = p.labels.n;
+    val brk0: i64 = p.brk_depth;
+    val cont0: i64 = p.cont_depth;
+    p.brk_depth = 0;
+    p.cont_depth = 0;
+    val directive0: i64 = p.directive;
+    p.directive = 0;
+    // what the body makes of await and yield is not the code around's (a parenthesis group does not count it)
+    val await0: i64 = p.await_n;
+    val yield0: i64 = p.yield_n;
+    ps_scope_open(p, SK_FUNCTION);
+    val params: i64 = ps_formal_parameters(p, rule);
+    val simple: bool = p.o1 == 0;
+    val dup_pos: i64 = p.o3;
+    // the names of the parameters are bound in the scope of the function
+    var q: i64 = params;
+    while q != 0 && p.err == 0 {
+        ps_declare_pattern_quiet(p, q, BK_PARAM);
+        q = n_next(&p.ast, q);
+    }
+    // the context of the body
+    p.ctx = bits_clear(p.ctx, CF_GEN_PARAMS) | CF_RETURN;
+    if generator {
+        p.ctx = p.ctx | CF_YIELD;
+    }
+    if is_async {
+        p.ctx = p.ctx | CF_AWAIT;
+    }
+    val body: i64 = ps_block_in_scope(p, LK_FUNCTION);
+    if p.err == 0 && p.directive != 0 {
+        // "use strict" was a directive: the parameters are looked at again
+        if !simple {
+            ps_fail_detail(p, PE_DIRECTIVE, DR_NON_SIMPLE, p.directive_pos);
+        } else if dup_pos != 0 {
+            ps_fail_detail(p, PE_PARAM, PR_DUPLICATE, dup_pos);
+        } else {
+            ps_params_strict(p, params);
+        }
+    }
+    p.await_n = await0;
+    p.yield_n = yield0;
+    p.directive = directive0;
+    ps_scope_close(p);
+    p.ctx = saved;
+    p.labels.n = labels0;
+    p.brk_depth = brk0;
+    p.cont_depth = cont0;
+    n_set_b(&mut p.ast, n, params);
+    n_set_c(&mut p.ast, n, body);
+    n_set_end(&mut p.ast, n, n_end_or(&p.ast, body, p.prev_end));
+    return n;
+}
+
+// The parameters were read in sloppy code and the body says "use strict":
+// what strict code refuses in a binding is refused
+fn ps_params_strict(p: &mut Parser, params: i64) {
+    var q: i64 = params;
+    while q != 0 && p.err == 0 {
+        ps_pattern_strict(p, q);
+        q = n_next(&p.ast, q);
+    }
+}
+
+fn ps_pattern_strict(p: &mut Parser, e: i64) {
+    if p.err != 0 {
+        return;
+    }
+    val k: i64 = n_kind(&p.ast, e);
+    if k == NK_IDENTIFIER {
+        // the word is a reserved one in strict code (its number is kept in the flags)
+        if tk_is_strict_reserved(n_flags(&p.ast, e) >> NF_NAME_WORD_SHIFT) {
+            ps_fail(p, PE_STRICT_NAME, n_start(&p.ast, e));
+            return;
+        }
+        ps_strict_special(p, e);
+        return;
+    }
+    if k == NK_ASSIGNMENT_PATTERN || k == NK_REST_ELEMENT {
+        ps_pattern_strict(p, n_a(&p.ast, e));
+        return;
+    }
+    if k == NK_OBJECT_PATTERN {
+        var q: i64 = n_a(&p.ast, e);
+        while q != 0 && p.err == 0 {
+            if n_kind(&p.ast, q) == NK_REST_ELEMENT {
+                ps_pattern_strict(p, n_a(&p.ast, q));
+            } else {
+                ps_pattern_strict(p, n_b(&p.ast, q));
+            }
+            q = n_next(&p.ast, q);
+        }
+        return;
+    }
+    if k == NK_ARRAY_PATTERN {
+        var q: i64 = n_a(&p.ast, e);
+        while q != 0 && p.err == 0 {
+            ps_pattern_strict(p, q);
+            q = n_next(&p.ast, q);
+        }
+    }
+}
+
+// ( parameters ). The chain of the parameters. p.o1: 1 when the list is not
+// simple (a pattern, a default or a rest). p.o3: where a name is twice, 0
+// when none is (said at once unless sloppy code and a simple list allow it).
+pub fn ps_formal_parameters(p: &mut Parser, rule: i64) -> i64 {
+    ps_expect(p, TK_LPAREN);
+    var list: List = List::new();
+    var simple: bool = true;
+    var has_rest: bool = false;
+    var rest_comma: bool = false;
+    while p.err == 0 && p.tok.kind != TK_RPAREN {
+        if has_rest {
+            // ...rest is the last: nothing follows it
+            ps_fail_detail(p, PE_PARAM, PR_REST_LAST, p.tok.start);
+            break;
+        }
+        val bs: i64 = p.tok.start;
+        if p.tok.kind == TK_ELLIPSIS {
+            ps_next(p);
+            val arg: i64 = parse_binding(p);
+            val r: i64 = p.ast.mk(NK_REST_ELEMENT, bs, ps_x_end_or(p, arg, p.prev_end));
+            n_set_a(&mut p.ast, r, arg);
+            list.add(&mut p.ast, r);
+            has_rest = true;
+            simple = false;
+        } else {
+            var param: i64 = parse_binding(p);
+            if ps_eat(p, TK_ASSIGN) {
+                val def: i64 = parse_assignment(p, false);
+                val ap: i64 = p.ast.mk(NK_ASSIGNMENT_PATTERN, bs, ps_x_end_or(p, def, p.prev_end));
+                n_set_a(&mut p.ast, ap, param);
+                n_set_b(&mut p.ast, ap, def);
+                param = ap;
+                simple = false;
+            }
+            list.add(&mut p.ast, param);
+        }
+        if ps_eat(p, TK_COMMA) {
+            if has_rest {
+                rest_comma = true;
+            }
+        } else {
+            break;
+        }
+    }
+    ps_expect(p, TK_RPAREN);
+    if p.err != 0 {
+        return 0;
+    }
+    if rest_comma && list.tail != 0 {
+        // ...rest, ): not even a comma follows a rest parameter
+        ps_fail_detail(p, PE_PARAM, PR_REST_LAST, n_start(&p.ast, list.tail));
+    }
+    val count: i64 = list_len(&p.ast, list.head);
+    if rule == 1 && count != 0 {
+        ps_fail_detail(p, PE_PARAM, PR_GETTER, p.prev_end);
+    }
+    if rule == 2 && (count != 1 || has_rest || !simple) {
+        ps_fail_detail(p, PE_PARAM, PR_SETTER, p.prev_end);
+    }
+    val twice: i64 = ps_twice_in_chain(p, list.head);
+    if twice != 0 && (rule != 0 || !simple || (p.ctx & CF_STRICT) != 0) {
+        // always for an accessor, for a list that is not simple, and in strict code
+        ps_fail_detail(p, PE_PARAM, PR_DUPLICATE, twice);
+    }
+    p.o1 = 0;
+    if !simple {
+        p.o1 = 1;
+    }
+    p.o3 = twice;
+    return list.head;
+}
+
+// ---- arrows ----
+
+// What a parenthesis group read, as the parameters of an arrow: the chain.
+// p.o3: 1 when the parameters are not simple.
+pub fn ps_params_of_arrow(p: &mut Parser, head: i64, flags: i64, spread_pos: i64, async: bool) -> i64 {
+    val saved: i64 = p.ctx;
+    if async {
+        // await is no name in an async arrow
+        p.ctx = p.ctx | CF_ASYNC;
+    }
+    if (flags & 16) != 0 {
+        // ...rest, ): the rest is last
+        ps_fail_detail(p, PE_PARAM, PR_REST_LAST, spread_pos);
+    }
+    var q: i64 = head;
+    var simple: bool = true;
+    while q != 0 && p.err == 0 {
+        if n_kind(&p.ast, q) == NK_SPREAD_ELEMENT || n_kind(&p.ast, q) == NK_REST_ELEMENT {
+            if n_next(&p.ast, q) != 0 {
+                ps_fail_detail(p, PE_PARAM, PR_REST_LAST, n_start(&p.ast, q));
+                break;
+            }
+            val arg: i64 = ps_to_pattern(p, n_a(&p.ast, q), true);
+            n_set_kind(&mut p.ast, q, NK_REST_ELEMENT);
+            n_set_a(&mut p.ast, q, arg);
+            simple = false;
+        } else {
+            val v: i64 = ps_to_pattern(p, q, true);
+            if v == 0 || n_kind(&p.ast, v) != NK_IDENTIFIER {
+                simple = false;
+            }
+        }
+        q = n_next(&p.ast, q);
+    }
+    if p.err == 0 {
+        // a name is never twice among the parameters of an arrow
+        val twice: i64 = ps_twice_in_chain(p, head);
+        if twice != 0 {
+            ps_fail_detail(p, PE_PARAM, PR_DUPLICATE, twice);
+        }
+    }
+    p.ctx = saved;
+    p.o3 = 0;
+    if !simple {
+        p.o3 = 1;
+    }
+    return head;
+}
+
+// The token is `=>`: the arrow's node. The parameters are a chain.
+pub fn ps_arrow(p: &mut Parser, params: i64, start: i64, async: bool) -> i64 {
+    val n: i64 = p.ast.mk(NK_ARROW_FUNCTION_EXPRESSION, start, start);
+    var flags: i64 = 0;
+    val saved: i64 = p.ctx;
+    // the arrow has no this of its own: what it has of super is what the code around allows
+    p.ctx = bits_clear(p.ctx, CF_YIELD | CF_AWAIT | CF_ASYNC | CF_GEN_PARAMS | CF_RETURN) | CF_RETURN | CF_FUNCTION;
+    if async {
+        flags = flags | NF_ASYNC;
+        p.ctx = p.ctx | CF_AWAIT | CF_ASYNC;
+    }
+    val labels0: i64 = p.labels.n;
+    val brk0: i64 = p.brk_depth;
+    val cont0: i64 = p.cont_depth;
+    p.brk_depth = 0;
+    p.cont_depth = 0;
+    val directive0: i64 = p.directive;
+    p.directive = 0;
+    val not_simple: bool = p.o3 != 0;
+    // the body's await and yield are not the code around's
+    val await0: i64 = p.await_n;
+    val yield0: i64 = p.yield_n;
+    ps_scope_open(p, SK_FUNCTION);
+    var q: i64 = params;
+    while q != 0 && p.err == 0 {
+        ps_declare_pattern_quiet(p, q, BK_PARAM);
+        q = n_next(&p.ast, q);
+    }
+    var body: i64 = 0;
+    if p.tok.kind == TK_LBRACE {
+        body = parse_block(p);
+    } else {
+        flags = flags | NF_EXPRESSION;
+        body = parse_assignment(p, false);
+    }
+    if p.err == 0 && p.directive != 0 && not_simple {
+        // "use strict" in the body of an arrow whose parameters are not simple
+        ps_fail_detail(p, PE_DIRECTIVE, DR_NON_SIMPLE, p.directive_pos);
+    }
+    p.await_n = await0;
+    p.yield_n = yield0;
+    p.directive = directive0;
+    ps_scope_close(p);
+    p.ctx = saved;
+    p.labels.n = labels0;
+    p.brk_depth = brk0;
+    p.cont_depth = cont0;
+    n_set_flags(&mut p.ast, n, flags);
+    n_set_a(&mut p.ast, n, params);
+    n_set_b(&mut p.ast, n, body);
+    // It ends where the last token of its body does (a body in parentheses
+    // ends at its parenthesis, as acorn's does, not at what is in them)
+    n_set_end(&mut p.ast, n, p.prev_end);
+    return n;
+}
+
+
+// ─── the left-hand sides: names, literals, members, calls, `new` ─────────────────────────────────────────────
+//
+// engine/parselhs.fd — the operands of the expressions (the engine's Phase
+// 1, step 2; December 18, 2026): the primaries (the literals, the array and
+// object literals, the templates, the parenthesis groups), the chains of
+// member accesses, calls and optional links, new, and the heads of arrows.
+//
+// A parenthesis group is read once, as expressions. When `=>` follows, what
+// was read is made the parameters of an arrow (engine/parsef.fd); else it
+// is a parenthesized expression, or the arguments of a call. So the
+// parenthesis is never read twice.
+//
+// An optional chain (a?.b.c) is marked on each of its links from the ?. on
+// (op) and on its head (NF_CHAIN_HEAD): the engine will know where a short
+// cut ends.
+
+// ---- names that are property names ----
+
+// A name token (plain, written with an escape, or a keyword used as a name):
+// an Identifier node; nothing is checked
+pub fn ps_plain_name(p: &mut Parser, t: Tok) -> i64 {
+    val units: i64 = p.lx.units;
+    val id: i64 = nm_intern(&mut p.nm, units, t.a, t.b);
+    val n: i64 = p.ast.mk(NK_IDENTIFIER, t.start, t.end);
+    n_set_a(&mut p.ast, n, t.a);
+    n_set_b(&mut p.ast, n, t.b);
+    n_set_op(&mut p.ast, n, id);
+    if (t.flags & TF_ESCAPED) != 0 {
+        n_or_flags(&mut p.ast, n, NF_NAME_ESCAPED);
+    }
+    ps_next(p);
+    return n;
+}
+
+// One of the parser's own words (the token is over it): an Identifier node
+pub fn ps_word_node(p: &mut Parser, word: i64, start: i64, end: i64) -> i64 {
+    val n: i64 = p.ast.mk(NK_IDENTIFIER, start, end);
+    n_set_a(&mut p.ast, n, nm_off(&p.nm, word));
+    n_set_b(&mut p.ast, n, nm_len(&p.nm, word));
+    n_set_op(&mut p.ast, n, word);
+    return n;
+}
+
+// The current token, a private name: the node. A use of it, unless the class
+// declares it (`declared`).
+pub fn ps_private_name(p: &mut Parser, declared: bool) -> i64 {
+    val t: Tok = p.tok;
+    val units: i64 = p.lx.units;
+    val id: i64 = nm_intern(&mut p.nm, units, t.a, t.b);
+    val n: i64 = p.ast.mk(NK_PRIVATE_IDENTIFIER, t.start, t.end);
+    n_set_a(&mut p.ast, n, t.a);
+    n_set_b(&mut p.ast, n, t.b);
+    n_set_op(&mut p.ast, n, id);
+    if !declared {
+        ps_private_use(p, id, t.start);
+    }
+    ps_next(p);
+    return n;
+}
+
+// After a dot: a name or a private name
+fn ps_after_dot(p: &mut Parser) -> i64 {
+    val k: i64 = p.tok.kind;
+    if k == TK_PRIVATE {
+        return ps_private_name(p, false);
+    }
+    if k == TK_NAME || tk_is_reserved(k) {
+        val t: Tok = p.tok;
+        return ps_plain_name(p, t);
+    }
+    ps_unexpected(p);
+    return 0;
+}
+
+// ---- the chain ----
+
+// A left-hand-side expression: what the operators work on
+pub fn ps_lhs(p: &mut Parser, no_in: bool) -> i64 {
+    if !ps_enter(p) {
+        return 0;
+    }
+    val e: i64 = ps_lhs_body(p, no_in);
+    ps_leave(p);
+    return e;
+}
+
+fn ps_lhs_body(p: &mut Parser, no_in: bool) -> i64 {
+    var e: i64 = 0;
+    if p.tok.kind == KW_NEW {
+        e = ps_new_expr(p, no_in);
+    } else if p.tok.kind == KW_SUPER {
+        e = ps_super(p);
+    } else {
+        e = ps_primary(p, no_in);
+    }
+    var in_chain: bool = false;
+    while p.err == 0 {
+        val k: i64 = p.tok.kind;
+        if k == TK_DOT {
+            ps_next(p);
+            val prop: i64 = ps_after_dot(p);
+            e = ps_member(p, e, prop, false, false, in_chain, n_end_or(&p.ast, prop, p.prev_end));
+        } else if k == TK_QDOT {
+            in_chain = true;
+            ps_next(p);
+            if p.tok.kind == TK_LPAREN {
+                val args: i64 = parse_arguments(p);
+                e = ps_call(p, e, args, true, true);
+            } else if p.tok.kind == TK_LBRACKET {
+                ps_next(p);
+                val prop: i64 = parse_expression(p, false);
+                ps_expect(p, TK_RBRACKET);
+                e = ps_member(p, e, prop, true, true, true, p.prev_end);
+            } else {
+                val prop: i64 = ps_after_dot(p);
+                e = ps_member(p, e, prop, false, true, true, n_end_or(&p.ast, prop, p.prev_end));
+            }
+        } else if k == TK_LBRACKET {
+            ps_next(p);
+            val prop: i64 = parse_expression(p, false);
+            ps_expect(p, TK_RBRACKET);
+            e = ps_member(p, e, prop, true, false, in_chain, p.prev_end);
+        } else if k == TK_LPAREN {
+            val args: i64 = parse_arguments(p);
+            e = ps_call(p, e, args, false, in_chain);
+        } else if k == TK_TEMPLATE || k == TK_TEMPLATE_HEAD {
+            if in_chain {
+                // a tagged template is not a link of an optional chain
+                ps_fail(p, PE_UNEXPECTED, p.tok.start);
+                break;
+            }
+            if n_kind(&p.ast, e) == NK_SUPER && (p.ctx & CF_SUPER_PROP) == 0 {
+                ps_fail(p, PE_SUPER, n_start(&p.ast, e));
+                break;
+            }
+            val quasi: i64 = ps_template_literal(p, true);
+            val n: i64 = p.ast.mk(NK_TAGGED_TEMPLATE_EXPRESSION, ps_x_start(p, e), ps_x_end_or(p, quasi, p.prev_end));
+            n_set_a(&mut p.ast, n, e);
+            n_set_b(&mut p.ast, n, quasi);
+            e = n;
+        } else {
+            break;
+        }
+    }
+    if in_chain && e != 0 {
+        n_or_flags(&mut p.ast, e, NF_CHAIN_HEAD);
+    }
+    if e != 0 && n_kind(&p.ast, e) == NK_SUPER {
+        ps_fail(p, PE_SUPER, n_start(&p.ast, e));
+    }
+    return e;
+}
+
+fn ps_member(p: &mut Parser, object: i64, property: i64, computed: bool, optional: bool, in_chain: bool, end: i64) -> i64 {
+    val n: i64 = p.ast.mk(NK_MEMBER_EXPRESSION, ps_x_start(p, object), end);
+    n_set_a(&mut p.ast, n, object);
+    n_set_b(&mut p.ast, n, property);
+    var flags: i64 = 0;
+    if computed {
+        flags = flags | NF_COMPUTED;
+    }
+    if optional {
+        flags = flags | NF_OPTIONAL;
+    }
+    if in_chain {
+        n_set_op(&mut p.ast, n, 1);
+    }
+    n_set_flags(&mut p.ast, n, flags);
+    if n_kind(&p.ast, object) == NK_SUPER && (p.ctx & CF_SUPER_PROP) == 0 {
+        ps_fail(p, PE_SUPER, n_start(&p.ast, object));
+    }
+    return n;
+}
+
+fn ps_call(p: &mut Parser, callee: i64, args: i64, optional: bool, in_chain: bool) -> i64 {
+    val n: i64 = p.ast.mk(NK_CALL_EXPRESSION, ps_x_start(p, callee), p.prev_end);
+    n_set_a(&mut p.ast, n, callee);
+    n_set_b(&mut p.ast, n, args);
+    if optional {
+        n_or_flags(&mut p.ast, n, NF_OPTIONAL);
+    }
+    if in_chain {
+        n_set_op(&mut p.ast, n, 1);
+    }
+    if n_kind(&p.ast, callee) == NK_SUPER && (p.ctx & CF_SUPER_CALL) == 0 {
+        ps_fail(p, PE_SUPER, n_start(&p.ast, callee));
+    }
+    return n;
+}
+
+fn ps_super(p: &mut Parser) -> i64 {
+    val start: i64 = p.tok.start;
+    ps_next(p);
+    return p.ast.mk(NK_SUPER, start, p.prev_end);
+}
+
+// new expr, new expr(args), new.target. What follows `new` is a member
+// expression (calls are made after: new a()() is (new a())()).
+fn ps_new_expr(p: &mut Parser, no_in: bool) -> i64 {
+    val start: i64 = p.tok.start;
+    ps_next(p);
+    if p.tok.kind == TK_DOT {
+        // new.target (no line terminator is forbidden around the point; a
+        // word written with an escape is not the word)
+        ps_next(p);
+        if !ps_word_named(p, p.w_target) {
+            ps_unexpected(p);
+            return 0;
+        }
+        ps_check_new_target(p, start);
+        val n: i64 = p.ast.mk(NK_META_PROPERTY, start, p.tok.end);
+        n_set_a(&mut p.ast, n, ps_word_node(p, p.w_new, start, start + 3));
+        n_set_b(&mut p.ast, n, ps_word_node(p, p.w_target, p.tok.start, p.tok.end));
+        ps_next(p);
+        return n;
+    }
+    val callee: i64 = ps_new_callee(p, no_in);
+    if n_kind(&p.ast, callee) == NK_SUPER {
+        // new super(...) is not
+        ps_fail(p, PE_SUPER, n_start(&p.ast, callee));
+    }
+    var args: i64 = 0;
+    if p.tok.kind == TK_LPAREN {
+        args = parse_arguments(p);
+    }
+    val n: i64 = p.ast.mk(NK_NEW_EXPRESSION, start, p.prev_end);
+    n_set_a(&mut p.ast, n, callee);
+    n_set_b(&mut p.ast, n, args);
+    // an optional chain may not begin with new
+    if p.tok.kind == TK_QDOT {
+        ps_fail(p, PE_UNEXPECTED, p.tok.start);
+    }
+    return n;
+}
+
+// What new makes: no call of its own. (new async(x) is new with the name
+// async and the arguments: the head of an async arrow is not looked for
+// there, as the grammar's cover gives the arguments to new.)
+fn ps_new_callee(p: &mut Parser, no_in: bool) -> i64 {
+    var e: i64 = 0;
+    val n: Tok = ps_peek(p);
+    if ps_word_is(p, KW_ASYNC) && n.kind == TK_LPAREN && (n.flags & TF_NEWLINE) == 0 {
+        val t: Tok = p.tok;
+        e = ps_plain_name(p, t);
+    } else if p.tok.kind == KW_NEW {
+        e = ps_new_expr(p, no_in);
+    } else if p.tok.kind == KW_SUPER {
+        e = ps_super(p);
+    } else {
+        e = ps_primary(p, no_in);
+    }
+    if p.err == 0 && e != 0 && n_kind(&p.ast, e) == NK_ARROW_FUNCTION_EXPRESSION {
+        // new () => 1: an arrow is not what new makes
+        ps_fail(p, PE_UNEXPECTED, n_start(&p.ast, e));
+        return 0;
+    }
+    while p.err == 0 {
+        val k: i64 = p.tok.kind;
+        if k == TK_DOT {
+            ps_next(p);
+            val prop: i64 = ps_after_dot(p);
+            e = ps_member(p, e, prop, false, false, false, n_end_or(&p.ast, prop, p.prev_end));
+        } else if k == TK_LBRACKET {
+            ps_next(p);
+            val prop: i64 = parse_expression(p, false);
+            ps_expect(p, TK_RBRACKET);
+            e = ps_member(p, e, prop, true, false, false, p.prev_end);
+        } else {
+            break;
+        }
+    }
+    return e;
+}
+
+// The arguments of a call: ( a, ...b, ); the chain of the arguments
+pub fn parse_arguments(p: &mut Parser) -> i64 {
+    ps_group(p);
+    if p.err == 0 && (p.o2 & 2) != 0 {
+        ps_fail(p, PE_COVER_DEFAULT, p.o3);
+    }
+    return p.o1;
+}
+
+// ( ... ), read as expressions. p.o1: the chain's first. p.o2: 1 when ... is
+// in it; 2 when a {a = 1} is left in it (p.o3: where); 4 after an await
+// expression; 8 after a yield expression (p.o5: where); 16 when a comma
+// followed a ... (p.o4: where the ... is).
+pub fn ps_group(p: &mut Parser) {
+    ps_next(p);
+    var list: List = List::new();
+    var flags: i64 = 0;
+    var spread_pos: i64 = 0;
+    var await_pos: i64 = 0;
+    var yield_pos: i64 = 0;
+    val await0: i64 = p.await_n;
+    val yield0: i64 = p.yield_n;
+    var after_spread: bool = false;
+    while p.err == 0 && p.tok.kind != TK_RPAREN {
+        if p.tok.kind == TK_ELLIPSIS {
+            if (flags & 1) == 0 {
+                spread_pos = p.tok.start;
+                flags = flags | 1;
+            }
+            after_spread = true;
+            val ss: i64 = p.tok.start;
+            ps_next(p);
+            val a: i64 = parse_assignment(p, false);
+            val n: i64 = p.ast.mk(NK_SPREAD_ELEMENT, ss, ps_x_end_or(p, a, p.prev_end));
+            n_set_a(&mut p.ast, n, a);
+            list.add(&mut p.ast, n);
+        } else {
+            after_spread = false;
+            list.add(&mut p.ast, parse_assignment(p, false));
+        }
+        if (flags & 4) == 0 && p.await_n > await0 {
+            flags = flags | 4;
+            await_pos = p.await_pos;
+        }
+        if (flags & 8) == 0 && p.yield_n > yield0 {
+            flags = flags | 8;
+            yield_pos = p.yield_pos;
+        }
+        if ps_eat(p, TK_COMMA) {
+            if after_spread {
+                flags = flags | 16;
+            }
+        } else {
+            break;
+        }
+    }
+    ps_expect(p, TK_RPAREN);
+    // a {a = 1} that nothing made a default: only the parameters of an arrow may keep it
+    var q: i64 = list.head;
+    while q != 0 && (flags & 2) == 0 {
+        val at: i64 = ps_dangling_cover(p, q);
+        if at != 0 {
+            flags = flags | 2;
+            p.o3 = at;
+        }
+        q = n_next(&p.ast, q);
+    }
+    p.o1 = list.head;
+    p.o2 = flags;
+    if (flags & 2) == 0 {
+        p.o3 = 0;
+    }
+    p.o4 = spread_pos;
+    p.o5 = await_pos;
+    if yield_pos != 0 {
+        p.o5 = yield_pos;
+    }
+}
+
+// A parenthesis group in an expression: a parenthesized expression, or the
+// parameters of an arrow. `start` is where the group begins.
+fn ps_paren(p: &mut Parser, start: i64) -> i64 {
+    // the word async just before, on another line: V8 refuses what follows an =>
+    val async_before: bool = p.pt.kind == TK_NAME && p.pt.c == KW_ASYNC && (p.pt.flags & TF_ESCAPED) == 0;
+    ps_group(p);
+    if p.err != 0 {
+        return 0;
+    }
+    val end: i64 = p.prev_end;
+    val head: i64 = p.o1;
+    val flags: i64 = p.o2;
+    if p.tok.kind == TK_ARROW && (p.tok.flags & TF_NEWLINE) == 0 {
+        if async_before {
+            ps_fail(p, PE_ARROW_PARAM, start);
+            return 0;
+        }
+        if (flags & 12) != 0 {
+            // an await or a yield expression in the parameters of an arrow
+            ps_fail(p, PE_ARROW_PARAM, p.o5);
+            return 0;
+        }
+        val params: i64 = ps_params_of_arrow(p, head, flags, p.o4, false);
+        if p.err != 0 {
+            return 0;
+        }
+        ps_next(p);
+        return ps_arrow(p, params, start, false);
+    }
+    // a parenthesized expression
+    if (flags & 1) != 0 {
+        ps_fail(p, PE_UNEXPECTED, p.o4);
+        return 0;
+    }
+    if (flags & 2) != 0 {
+        ps_fail(p, PE_COVER_DEFAULT, p.o3);
+        return 0;
+    }
+    if head == 0 {
+        // ( ): nothing in it
+        ps_fail(p, PE_UNEXPECTED, start);
+        return 0;
+    }
+    if list_len(&p.ast, head) == 1 {
+        n_or_flags(&mut p.ast, head, NF_PAREN);
+        ps_paren_mark(p, head, start, end);
+        return head;
+    }
+    // A sequence: its own place is what is in the parentheses (as acorn's
+    // is), and it is marked as parenthesized, that what encloses it begins
+    // at the parenthesis
+    var last: i64 = head;
+    while n_next(&p.ast, last) != 0 {
+        last = n_next(&p.ast, last);
+    }
+    val n: i64 = p.ast.mk(NK_SEQUENCE_EXPRESSION, ps_x_start(p, head), ps_x_end(p, last));
+    n_set_a(&mut p.ast, n, head);
+    n_or_flags(&mut p.ast, n, NF_PAREN);
+    ps_paren_mark(p, n, start, end);
+    return n;
+}
+
+// ---- the primaries ----
+
+fn ps_primary(p: &mut Parser, no_in: bool) -> i64 {
+    val k: i64 = p.tok.kind;
+    val start: i64 = p.tok.start;
+    if k == TK_NAME {
+        if ps_word_is(p, KW_ASYNC) {
+            val n: Tok = ps_peek(p);
+            if n.kind == KW_FUNCTION && (n.flags & TF_NEWLINE) == 0 {
+                return parse_async_function(p, false, true);
+            }
+            if n.kind == TK_NAME && (n.flags & TF_NEWLINE) == 0 {
+                val n2: Tok = ps_peek_n(p, 2);
+                if n2.kind == TK_ARROW && (n2.flags & TF_NEWLINE) == 0 {
+                    // async x => e (the arrow on the same line as the name: V8 refuses `async x` then => )
+                    ps_next(p);
+                    val saved: i64 = p.ctx;
+                    p.ctx = p.ctx | CF_ASYNC;
+                    val param: i64 = parse_name(p, true);
+                    p.ctx = saved;
+                    if p.err != 0 {
+                        return 0;
+                    }
+                    var params: List = List::new();
+                    params.add(&mut p.ast, param);
+                    ps_next(p);
+                    return ps_arrow(p, params.head, start, true);
+                }
+            }
+            if n.kind == TK_LPAREN && (n.flags & TF_NEWLINE) == 0 {
+                return ps_async_group(p, start);
+            }
+        }
+        return parse_name(p, false);
+    }
+    if k == TK_NUM {
+        return ps_literal(p, LT_NUMBER);
+    }
+    if k == TK_BIGINT {
+        return ps_literal(p, LT_BIGINT);
+    }
+    if k == TK_STRING {
+        return ps_literal(p, LT_STRING);
+    }
+    if k == TK_SLASH || k == TK_SLASHEQ {
+        // a regular expression literal: the token again, from its start
+        p.tok = lex_rescan_regex(&mut p.lx, start);
+        if p.lx.err != 0 {
+            ps_fail_detail(p, PE_LEX, p.lx.err, p.lx.err_pos);
+            return 0;
+        }
+        return ps_literal(p, LT_REGEXP);
+    }
+    if k == TK_TEMPLATE || k == TK_TEMPLATE_HEAD {
+        return ps_template_literal(p, false);
+    }
+    if k == KW_THIS {
+        ps_next(p);
+        return p.ast.mk(NK_THIS_EXPRESSION, start, p.prev_end);
+    }
+    if k == KW_TRUE {
+        return ps_literal(p, LT_TRUE);
+    }
+    if k == KW_FALSE {
+        return ps_literal(p, LT_FALSE);
+    }
+    if k == KW_NULL {
+        return ps_literal(p, LT_NULL);
+    }
+    if k == KW_FUNCTION {
+        return parse_function(p, false, true);
+    }
+    if k == KW_CLASS {
+        return parse_class(p, false, true);
+    }
+    if k == TK_LBRACKET {
+        return ps_array_literal(p);
+    }
+    if k == TK_LBRACE {
+        return ps_object_literal(p);
+    }
+    if k == TK_LPAREN {
+        return ps_paren(p, start);
+    }
+    if k == KW_IMPORT {
+        return ps_import(p);
+    }
+    if k == TK_PRIVATE {
+        return ps_private_name(p, false);
+    }
+    ps_unexpected(p);
+    return 0;
+}
+
+// async ( ... ): the arguments of a call of async, or the parameters of an
+// async arrow. The token is async.
+fn ps_async_group(p: &mut Parser, start: i64) -> i64 {
+    val word: Tok = p.tok;
+    ps_next(p);
+    ps_group(p);
+    if p.err != 0 {
+        return 0;
+    }
+    val head: i64 = p.o1;
+    val flags: i64 = p.o2;
+    if p.tok.kind == TK_ARROW && (p.tok.flags & TF_NEWLINE) == 0 {
+        if (flags & 12) != 0 {
+            ps_fail(p, PE_ARROW_PARAM, p.o5);
+            return 0;
+        }
+        val params: i64 = ps_params_of_arrow(p, head, flags, p.o4, true);
+        if p.err != 0 {
+            return 0;
+        }
+        ps_next(p);
+        return ps_arrow(p, params, start, true);
+    }
+    // a call of the name async
+    if (flags & 1) != 0 {
+        ps_fail(p, PE_UNEXPECTED, p.o4);
+        return 0;
+    }
+    if (flags & 2) != 0 {
+        ps_fail(p, PE_COVER_DEFAULT, p.o3);
+        return 0;
+    }
+    if !ps_check_reference(p, word) {
+        return 0;
+    }
+    val callee: i64 = ps_plain_name_node(p, word);
+    val n: i64 = p.ast.mk(NK_CALL_EXPRESSION, start, p.prev_end);
+    n_set_a(&mut p.ast, n, callee);
+    n_set_b(&mut p.ast, n, head);
+    return n;
+}
+
+// A name token as an Identifier node, the token being already over
+fn ps_plain_name_node(p: &mut Parser, t: Tok) -> i64 {
+    val units: i64 = p.lx.units;
+    val id: i64 = nm_intern(&mut p.nm, units, t.a, t.b);
+    val n: i64 = p.ast.mk(NK_IDENTIFIER, t.start, t.end);
+    n_set_a(&mut p.ast, n, t.a);
+    n_set_b(&mut p.ast, n, t.b);
+    n_set_op(&mut p.ast, n, id);
+    if (t.flags & TF_ESCAPED) != 0 {
+        n_or_flags(&mut p.ast, n, NF_NAME_ESCAPED);
+    }
+    return n;
+}
+
+// import( source, options ), import.meta, import.source( source )
+fn ps_import(p: &mut Parser) -> i64 {
+    val start: i64 = p.tok.start;
+    val n: Tok = ps_peek(p);
+    var phase: i64 = 0;
+    if n.kind == TK_DOT {
+        ps_next(p);
+        ps_next(p);
+        if ps_word_named(p, p.w_meta) {
+            // import.meta: V8 reads it in a script too (it fails when run)
+            ps_next(p);
+            val m: i64 = p.ast.mk(NK_META_PROPERTY, start, p.prev_end);
+            n_set_a(&mut p.ast, m, ps_word_node(p, p.w_import, start, start + 6));
+            n_set_b(&mut p.ast, m, ps_word_node(p, p.w_meta, n.end, p.prev_end));
+            return m;
+        }
+        // a phase: import.source, then a call (import.defer is not in Node 24: refused there, and here).
+        // The parenthesis is looked for by what follows, over the word.
+        // (Until December 22, 2026 the word was gone over twice, and
+        // `import.source("m")` was refused at its string.)
+        if ps_word_named(p, p.w_source) {
+            phase = NF_IMPORT_SOURCE;
+        } else {
+            ps_unexpected(p);
+            return 0;
+        }
+    } else if n.kind != TK_LPAREN {
+        // a declaration, which only a module has
+        ps_fail(p, PE_IMPORT, start);
+        return 0;
+    }
+    ps_next(p);
+    ps_expect(p, TK_LPAREN);
+    val source: i64 = parse_assignment(p, false);
+    var options: i64 = 0;
+    if ps_eat(p, TK_COMMA) {
+        if p.tok.kind != TK_RPAREN {
+            options = parse_assignment(p, false);
+        }
+    }
+    ps_expect(p, TK_RPAREN);
+    val i: i64 = p.ast.mk(NK_IMPORT_EXPRESSION, start, p.prev_end);
+    n_set_a(&mut p.ast, i, source);
+    n_set_b(&mut p.ast, i, options);
+    if phase != 0 {
+        n_or_flags(&mut p.ast, i, phase);
+    }
+    return i;
+}
+
+// [ a, , b = 1, ...c, ]
+pub fn ps_array_literal(p: &mut Parser) -> i64 {
+    val start: i64 = p.tok.start;
+    ps_next(p);
+    var list: List = List::new();
+    while p.err == 0 && p.tok.kind != TK_RBRACKET {
+        if p.tok.kind == TK_COMMA {
+            val hole: i64 = p.ast.mk(NK_HOLE, p.tok.start, p.tok.start);
+            list.add(&mut p.ast, hole);
+        } else if p.tok.kind == TK_ELLIPSIS {
+            val ss: i64 = p.tok.start;
+            ps_next(p);
+            val a: i64 = parse_assignment(p, false);
+            val n: i64 = p.ast.mk(NK_SPREAD_ELEMENT, ss, ps_x_end_or(p, a, p.prev_end));
+            n_set_a(&mut p.ast, n, a);
+            list.add(&mut p.ast, n);
+        } else {
+            list.add(&mut p.ast, parse_assignment(p, false));
+        }
+        if !ps_eat(p, TK_COMMA) {
+            break;
+        }
+    }
+    val n: i64 = p.ast.mk(NK_ARRAY_EXPRESSION, start, p.tok.end);
+    n_set_a(&mut p.ast, n, list.head);
+    ps_expect(p, TK_RBRACKET);
+    return n;
+}
+
+// { a, "s": 1, 2: x, [k]: y, m() {}, get g() {}, set s(v) {}, async am() {}, *gm() {}, ...r }
+pub fn ps_object_literal(p: &mut Parser) -> i64 {
+    val start: i64 = p.tok.start;
+    ps_next(p);
+    var list: List = List::new();
+    val keys0: i64 = p.okeys.n;
+    while p.err == 0 && p.tok.kind != TK_RBRACE {
+        list.add(&mut p.ast, ps_property(p, keys0));
+        if !ps_eat(p, TK_COMMA) {
+            break;
+        }
+    }
+    p.okeys.n = keys0;
+    val n: i64 = p.ast.mk(NK_OBJECT_EXPRESSION, start, p.tok.end);
+    n_set_a(&mut p.ast, n, list.head);
+    ps_expect(p, TK_RBRACE);
+    return n;
+}
+
+// May a token of this kind begin the key of a property? (A private name
+// cannot in an object literal, but can in a class: `get #g() {}`,
+// `async #m() {}`, where the modifiers are looked past the same way.)
+pub fn ps_key_follows(t: Tok) -> bool {
+    val k: i64 = t.kind;
+    return k == TK_NAME || tk_is_reserved(k) || k == TK_STRING || k == TK_NUM || k == TK_LBRACKET || k == TK_PRIVATE;
+}
+
+// A key of a property: [ expr ], a name, a string or a number
+fn ps_property_key(p: &mut Parser) -> i64 {
+    val k: i64 = p.tok.kind;
+    if k == TK_LBRACKET {
+        ps_next(p);
+        val e: i64 = parse_assignment(p, false);
+        ps_expect(p, TK_RBRACKET);
+        return e;
+    }
+    if k == TK_STRING {
+        val n: i64 = ps_literal(p, LT_STRING);
+        val units: i64 = p.lx.units;
+        val ka: i64 = n_a(&p.ast, n);
+        val kb: i64 = n_b(&p.ast, n);
+        n_set_op(&mut p.ast, n, nm_intern(&mut p.nm, units, ka, kb));
+        return n;
+    }
+    if k == TK_NUM {
+        return ps_literal(p, LT_NUMBER);
+    }
+    if k == TK_NAME || tk_is_reserved(k) {
+        val t: Tok = p.tok;
+        return ps_plain_name(p, t);
+    }
+    ps_unexpected(p);
+    return 0;
+}
+
+// The one key an object literal may not have twice is __proto__ written with
+// a colon ({ __proto__: 1, __proto__: 2 }): V8 refuses it in sloppy code too.
+// A key given again in any other way, an accessor beside a property, a getter
+// twice, is read by V8 in strict code too (the old error went with ES2015;
+// until December 22, 2026 every key twice was refused). base: the first
+// record of this literal.
+fn ps_object_key(p: &mut Parser, base: i64, key: i64, computed: bool, pos: i64) {
+    if computed || key == 0 {
+        return;
+    }
+    val kk: i64 = n_kind(&p.ast, key);
+    // the word, written as a name or as a string (its text is in op)
+    if kk != NK_IDENTIFIER && !(kk == NK_LITERAL && ast_lit_kind(&p.ast, key) == LT_STRING) {
+        return;
+    }
+    if n_op(&p.ast, key) != p.w_proto {
+        return;
+    }
+    var i: i64 = base;
+    while i < p.okeys.n {
+        if re_get(&p.okeys, i, OK_KEY) == p.w_proto {
+            ps_fail(p, PE_DUPLICATE, pos);
+            return;
+        }
+        i = i + 1;
+    }
+    val r: i64 = p.okeys.push();
+    if r < 0 {
+        return;
+    }
+    re_set(&mut p.okeys, r, OK_KEY, p.w_proto);
+    re_set(&mut p.okeys, r, OK_POS, pos);
+}
+
+// One property of an object literal
+fn ps_property(p: &mut Parser, keys0: i64) -> i64 {
+    val start: i64 = p.tok.start;
+    if ps_eat(p, TK_ELLIPSIS) {
+        val a: i64 = parse_assignment(p, false);
+        val n: i64 = p.ast.mk(NK_SPREAD_ELEMENT, start, ps_x_end_or(p, a, p.prev_end));
+        n_set_a(&mut p.ast, n, a);
+        return n;
+    }
+    var kind: i64 = 0;            // 0 a property or a method, 1 a getter, 2 a setter
+    var is_async: bool = false;
+    var is_generator: bool = false;
+    val n: Tok = ps_peek(p);
+    if (ps_word_is(p, KW_GET) || ps_word_is(p, KW_SET)) && ps_key_follows(n) {
+        if ps_word_is(p, KW_GET) {
+            kind = 1;
+        } else {
+            kind = 2;
+        }
+        ps_next(p);
+    } else if ps_word_is(p, KW_ASYNC) && (n.flags & TF_NEWLINE) == 0 && (ps_key_follows(n) || n.kind == TK_STAR) {
+        is_async = true;
+        ps_next(p);
+    }
+    if p.tok.kind == TK_STAR {
+        is_generator = true;
+        ps_next(p);
+    }
+    val computed: bool = p.tok.kind == TK_LBRACKET;
+    val key: i64 = ps_property_key(p);
+    if p.err != 0 {
+        return 0;
+    }
+    val key_kind: i64 = n_kind(&p.ast, key);
+    val prop: i64 = p.ast.mk(NK_PROPERTY, start, start);
+    var flags: i64 = 0;
+    if computed {
+        flags = flags | NF_COMPUTED;
+    }
+    n_set_a(&mut p.ast, prop, key);
+    n_set_op(&mut p.ast, prop, kind);
+    if p.tok.kind == TK_LPAREN {
+        // a method: its function is from the parenthesis (as acorn's is)
+        val value: i64 = ps_function_rest(p, p.tok.start, NK_FUNCTION_EXPRESSION, 0, is_async, is_generator, kind, 1);
+        n_set_b(&mut p.ast, prop, value);
+        n_set_end(&mut p.ast, prop, n_end_or(&p.ast, value, p.prev_end));
+    } else if kind != 0 || is_async {
+        // get, set and async are modifiers only before a method
+        ps_unexpected(p);
+        return 0;
+    } else if ps_eat(p, TK_COLON) {
+        ps_object_key(p, keys0, key, computed, start);
+        val value: i64 = parse_assignment(p, false);
+        n_set_b(&mut p.ast, prop, value);
+        // It ends where the last token of its value does (a value in
+        // parentheses ends at its parenthesis, as acorn's does)
+        n_set_end(&mut p.ast, prop, p.prev_end);
+    } else if p.tok.kind == TK_ASSIGN {
+        // {a = 1}: only the parameters of an arrow may have it (the grammar's cover)
+        if computed || key_kind != NK_IDENTIFIER || p.pt.kind != TK_NAME || (p.pt.flags & TF_ESCAPED) != 0 {
+            ps_unexpected(p);
+            return 0;
+        }
+        ps_check_reference(p, p.pt);
+        ps_next(p);
+        val init: i64 = parse_assignment(p, false);
+        val ap: i64 = p.ast.mk(NK_ASSIGNMENT_PATTERN, ps_x_start(p, key), ps_x_end_or(p, init, p.prev_end));
+        n_set_a(&mut p.ast, ap, key);
+        n_set_b(&mut p.ast, ap, init);
+        n_set_b(&mut p.ast, prop, ap);
+        flags = flags | NF_SHORTHAND | NF_COVER_DEFAULT;
+        n_set_end(&mut p.ast, prop, n_end_or(&p.ast, ap, p.prev_end));
+    } else {
+        // {a}
+        if computed || key_kind != NK_IDENTIFIER || p.pt.kind != TK_NAME || (p.pt.flags & TF_ESCAPED) != 0 {
+            ps_unexpected(p);
+            return 0;
+        }
+        ps_check_reference(p, p.pt);
+        n_set_b(&mut p.ast, prop, key);
+        flags = flags | NF_SHORTHAND;
+        n_set_end(&mut p.ast, prop, n_end(&p.ast, key));
+    }
+    n_set_flags(&mut p.ast, prop, flags);
+    return prop;
+}
+
+
+// ─── modules: import and export ─────────────────────────────────────────────
+//
+// engine/parsem.fd — the declarations of a module: import and export (the
+// engine's Phase 1, step 2; December 18, 2026). They stand only at the top
+// level of a module, and the names a module binds are bound once: an import
+// is a binding as a declaration is. A name that an export names must be one
+// of the module's own: that is looked at when the module is over
+// (parse_module_end).
+
+// An import or an export where only the top level of a module has it
+fn ps_at_top(p: &mut Parser, start: i64) -> bool {
+    if re_get(&p.scopes, p.scope, SO_KIND) != SK_MODULE {
+        ps_fail(p, PE_IMPORT, start);
+        return false;
+    }
+    return true;
+}
+
+// The current token is the word `kw` written plain (as, from): over it
+fn ps_eat_word(p: &mut Parser, kw: i64) -> bool {
+    if ps_word_is(p, kw) {
+        ps_next(p);
+        return true;
+    }
+    return false;
+}
+
+// A name the module exports (a number in the table of names). Twice is an error.
+// An exported name: exported once. binding: the number of the local name's
+// word when the name is one of the module's own bindings (which must be
+// there when the module is over), 0 when it comes from another module
+fn ps_export_name(p: &mut Parser, name: i64, pos: i64, binding: i64) {
+    if name == 0 || p.err != 0 {
+        return;
+    }
+    var i: i64 = 0;
+    while i < p.exports.n {
+        if re_get(&p.exports, i, EX_NAME) == name {
+            ps_fail(p, PE_DUPLICATE, pos);
+            return;
+        }
+        i = i + 1;
+    }
+    val r: i64 = p.exports.push();
+    if r < 0 {
+        return;
+    }
+    re_set(&mut p.exports, r, EX_NAME, name);
+    re_set(&mut p.exports, r, EX_POS, pos);
+    re_set(&mut p.exports, r, EX_BINDING, binding);
+}
+
+// A word the grammar asks about by name: is the token `t` that word, written plain?
+fn ps_word_tok(t: Tok, kw: i64) -> bool {
+    return t.kind == TK_NAME && t.c == kw && (t.flags & TF_ESCAPED) == 0;
+}
+
+// import source x from "m": is the token the word of the source phase? Node
+// reads it and acorn does not (a form newer than it), so no tree of a
+// reference's is held against it: its shape is ESTree's, an import with one
+// default specifier and the phase `source`. `import source from "m"` is a
+// plain import of the name `source`: the word is the phase's when `from` and
+// a string do not follow it (`import source from from "m"` is of the phase,
+// with the name `from`). (Until December 22, 2026 this was not read, and
+// `import defer * as ns from "m"` was: Node 24 refuses that, and the parser
+// refuses it as Node does.)
+fn ps_source_phase(p: &mut Parser) -> bool {
+    if !ps_word_named(p, p.w_source) {
+        return false;
+    }
+    val a: Tok = ps_peek(p);
+    if !ps_word_tok(a, KW_FROM) {
+        return true;
+    }
+    val b: Tok = ps_peek_n(p, 2);
+    return b.kind != TK_STRING;
+}
+
+// The name after the word of the source phase: V8 takes for it only what it
+// scans as an identifier, and get, set, of, async and using are words of its
+// own, written plainly (Node 24.10 refuses `import source get from "m"`;
+// `fr\u006fm` it reads). The proposal's grammar asks a BindingIdentifier, any
+// name (my reading): when V8 reads those, so will the parser.
+fn ps_source_binding(p: &mut Parser) -> bool {
+    if p.tok.kind != TK_NAME {
+        return false;
+    }
+    if (p.tok.flags & TF_ESCAPED) == 0 {
+        val units: i64 = p.lx.units;
+        val w: i64 = nm_intern(&mut p.nm, units, p.tok.a, p.tok.b);
+        if w == p.w_get || w == p.w_set || w == p.w_of || w == p.w_async || w == p.w_using {
+            return false;
+        }
+    }
+    return true;
+}
+
+// with { key: "value", ... }: the clause of import attributes, after the name
+// of the module (import ... from "m", import "m", export ... from "m"). Read
+// only when the word `with` is followed by `{`: in a script `with` begins a
+// statement of its own. A key is any word (a keyword too) or a string, a
+// value a string only. Two keys of one text are an error whatever their
+// spelling (`"\u0061"` and `a` are one key: as V8 and acorn have it). A line
+// break is free anywhere around the clause; it comes once; `assert { ... }`
+// is not read. (Until December 22, 2026 the clause was not read at all: a
+// file of npm that uses it was refused.) The list of the attributes is
+// given back: 0 when there is no clause.
+fn ps_import_attributes(p: &mut Parser) -> i64 {
+    if p.err != 0 || p.tok.kind != KW_WITH || (p.tok.flags & TF_ESCAPED) != 0 {
+        return 0;
+    }
+    val x: Tok = ps_peek(p);
+    if x.kind != TK_LBRACE {
+        return 0;
+    }
+    // over `with`, over `{`
+    ps_next(p);
+    ps_next(p);
+    var list: List = List::new();
+    while p.err == 0 && p.tok.kind != TK_RBRACE {
+        val ks: i64 = p.tok.start;
+        var key: i64 = 0;
+        if p.tok.kind == TK_STRING {
+            key = ps_literal(p, LT_STRING);
+            // the word of its text, as a key that is a name has
+            val units: i64 = p.lx.units;
+            val ka: i64 = n_a(&p.ast, key);
+            val kb: i64 = n_b(&p.ast, key);
+            n_set_op(&mut p.ast, key, nm_intern(&mut p.nm, units, ka, kb));
+        } else {
+            if p.tok.kind == TK_NAME || tk_is_reserved(p.tok.kind) {
+                val t: Tok = p.tok;
+                key = ps_plain_name(p, t);
+            } else {
+                ps_unexpected(p);
+                break;
+            }
+        }
+        ps_expect(p, TK_COLON);
+        if p.tok.kind != TK_STRING {
+            ps_unexpected(p);
+            break;
+        }
+        val value: i64 = ps_literal(p, LT_STRING);
+        val a: i64 = p.ast.mk(NK_IMPORT_ATTRIBUTE, ks, ps_x_end(p, value));
+        n_set_a(&mut p.ast, a, key);
+        n_set_b(&mut p.ast, a, value);
+        list.add(&mut p.ast, a);
+        // the key once only
+        var q: i64 = list.head;
+        while q != a {
+            if n_op(&p.ast, n_a(&p.ast, q)) == n_op(&p.ast, key) {
+                ps_fail(p, PE_DUPLICATE, ks);
+                break;
+            }
+            q = n_next(&p.ast, q);
+        }
+        if !ps_eat(p, TK_COMMA) {
+            break;
+        }
+    }
+    ps_expect(p, TK_RBRACE);
+    return list.head;
+}
+
+// import: the token is `import`
+pub fn parse_import_declaration(p: &mut Parser) -> i64 {
+    val start: i64 = p.tok.start;
+    val n: Tok = ps_peek(p);
+    if n.kind == TK_DOT || n.kind == TK_LPAREN {
+        // import.meta, import( ... ): an expression
+        return parse_expression_statement(p);
+    }
+    ps_next(p);
+    if !ps_at_top(p, start) {
+        return 0;
+    }
+    val d: i64 = p.ast.mk(NK_IMPORT_DECLARATION, start, start);
+    var list: List = List::new();
+    var source: i64 = 0;
+    var of_source: bool = false;
+    if p.tok.kind == TK_STRING {
+        // import "m";
+        source = ps_literal(p, LT_STRING);
+    } else if ps_source_phase(p) {
+        // import source x from "m": one name, the module's (a module of
+        // WebAssembly), and no with { ... } (Node 24.10: "Unexpected token")
+        ps_next(p);
+        if !ps_source_binding(p) {
+            ps_unexpected(p);
+            return 0;
+        }
+        val local: i64 = parse_name(p, true);
+        val s: i64 = p.ast.mk(NK_IMPORT_DEFAULT_SPECIFIER, ps_x_start(p, local), ps_x_end(p, local));
+        n_set_a(&mut p.ast, s, local);
+        list.add(&mut p.ast, s);
+        ps_declare(p, n_op(&p.ast, local), BK_IMPORT, n_start(&p.ast, local));
+        n_or_flags(&mut p.ast, d, NF_IMPORT_SOURCE);
+        if !ps_word_tok(p.tok, KW_FROM) {
+            ps_unexpected(p);
+            return 0;
+        }
+        ps_next(p);
+        if p.tok.kind != TK_STRING {
+            ps_unexpected(p);
+            return 0;
+        }
+        source = ps_literal(p, LT_STRING);
+        of_source = true;
+    } else {
+        var any: bool = false;
+        if p.tok.kind == TK_NAME && !ps_word_tok(p.tok, KW_FROM) {            // import a from "m"
+            val local: i64 = parse_name(p, true);
+            val s: i64 = p.ast.mk(NK_IMPORT_DEFAULT_SPECIFIER, ps_x_start(p, local), ps_x_end(p, local));
+            n_set_a(&mut p.ast, s, local);
+            list.add(&mut p.ast, s);
+            ps_declare(p, n_op(&p.ast, local), BK_IMPORT, n_start(&p.ast, local));
+            any = true;
+        }
+        if p.tok.kind == TK_COMMA {
+            // import a, * as ns from "m": the comma comes after the name
+            // only (until December 22, 2026 `import a * as ns from "m"` and
+            // `import , { b } from "m"` were read)
+            if !any || !(ps_peek(p).kind == TK_STAR || ps_peek(p).kind == TK_LBRACE) {
+                ps_unexpected(p);
+                return 0;
+            }
+            ps_next(p);
+            any = false;
+        } else if any {
+            // import a from "m": after the name comes `from`, and nothing
+            // else (until December 22, 2026 `import a * as ns from "m"` and
+            // `import a { b } from "m"` were read)
+            if !ps_word_tok(p.tok, KW_FROM) {
+                ps_unexpected(p);
+                return 0;
+            }
+        }
+        if p.tok.kind == TK_STAR {
+            // * as ns (from the star, as acorn's is)
+            val star: i64 = p.tok.start;
+            ps_next(p);
+            if !ps_eat_word(p, KW_AS) {
+                ps_unexpected(p);
+                return 0;
+            }
+            val local: i64 = parse_name(p, true);
+            val s: i64 = p.ast.mk(NK_IMPORT_NAMESPACE_SPECIFIER, star, ps_x_end(p, local));
+            n_set_a(&mut p.ast, s, local);
+            list.add(&mut p.ast, s);
+            ps_declare(p, n_op(&p.ast, local), BK_IMPORT, n_start(&p.ast, local));
+            any = true;
+        } else if p.tok.kind == TK_LBRACE {
+            ps_next(p);
+            while p.err == 0 && p.tok.kind != TK_RBRACE {
+                val ss: i64 = p.tok.start;
+                var imported: i64 = 0;
+                var local: i64 = 0;
+                if p.tok.kind == TK_STRING {
+                    imported = ps_literal(p, LT_STRING);
+                    val units: i64 = p.lx.units;
+                    val ka: i64 = n_a(&p.ast, imported);
+                    val kb: i64 = n_b(&p.ast, imported);
+                    n_set_op(&mut p.ast, imported, nm_intern(&mut p.nm, units, ka, kb));
+                    if !ps_eat_word(p, KW_AS) {
+                        ps_unexpected(p);
+                        break;
+                    }
+                    local = parse_name(p, true);
+                } else {
+                    if p.tok.kind == TK_NAME || tk_is_reserved(p.tok.kind) {
+                        val t: Tok = p.tok;
+                        imported = ps_plain_name(p, t);
+                    } else {
+                        ps_unexpected(p);
+                        break;
+                    }
+                    if ps_eat_word(p, KW_AS) {
+                        local = parse_name(p, true);
+                    } else {
+                        local = imported;
+                    }
+                }
+                val s: i64 = p.ast.mk(NK_IMPORT_SPECIFIER, ss, ps_x_end(p, local));
+                n_set_a(&mut p.ast, s, imported);
+                n_set_b(&mut p.ast, s, local);
+                list.add(&mut p.ast, s);
+                ps_declare(p, n_op(&p.ast, local), BK_IMPORT, n_start(&p.ast, local));
+                if !ps_eat(p, TK_COMMA) {
+                    break;
+                }
+            }
+            ps_expect(p, TK_RBRACE);
+            any = true;
+        } else if !any {
+            ps_unexpected(p);
+            return 0;
+        }
+        // the word from
+        if !ps_word_tok(p.tok, KW_FROM) {
+            ps_unexpected(p);
+            return 0;
+        }
+        ps_next(p);
+        if p.tok.kind != TK_STRING {
+            ps_unexpected(p);
+            return 0;
+        }
+        source = ps_literal(p, LT_STRING);
+    }
+    var attrs: i64 = 0;
+    if !of_source {
+        attrs = ps_import_attributes(p);
+    }
+    ps_semi(p);
+    n_set_a(&mut p.ast, d, list.head);
+    n_set_b(&mut p.ast, d, source);
+    n_set_op(&mut p.ast, d, attrs);
+    // (to the semicolon, when there is one: the last token read)
+    n_set_end(&mut p.ast, d, p.prev_end);
+    return d;
+}
+// export: the token is `export`
+pub fn parse_export_declaration(p: &mut Parser) -> i64 {
+    val start: i64 = p.tok.start;
+    ps_next(p);
+    if !ps_at_top(p, start) {
+        return 0;
+    }
+    if ps_eat(p, KW_DEFAULT) {
+        // export default: a function, a class, or an expression. `default` is
+        // an exported name, once.
+        ps_export_name(p, p.w_default, start, 0);
+        var decl: i64 = 0;
+        var is_function: bool = false;
+        var is_class: bool = false;
+        if p.tok.kind == KW_FUNCTION {
+            is_function = true;
+            decl = parse_function(p, true, true);
+        } else if ps_word_tok(p.tok, KW_ASYNC) {
+            val n: Tok = ps_peek(p);
+            if n.kind != KW_FUNCTION || (n.flags & TF_NEWLINE) != 0 {
+                ps_unexpected(p);
+                return 0;
+            }
+            is_function = true;
+            decl = parse_async_function(p, true, true);
+        } else if p.tok.kind == KW_CLASS {
+            is_class = true;
+            decl = parse_class(p, true, true);
+        } else {
+            decl = parse_assignment(p, false);
+            if p.tok.kind == TK_SEMI {
+                ps_next(p);
+            } else {
+                ps_semi(p);
+            }
+        }
+        if p.err == 0 && decl != 0 && is_function {
+            // The name of the function, when there is one, is a binding of
+            // the module. (A class's reader declares its own: until December
+            // 22, 2026 it was declared here a second time, and `export
+            // default class Diff {}` was refused as a name declared twice.)
+            val id: i64 = n_a(&p.ast, decl);
+            if id != 0 {
+                ps_declare(p, n_op(&p.ast, id), BK_VAR, n_start(&p.ast, id));
+            }
+        }
+        // It ends where the last token of it does (the semicolon included,
+        // as acorn has it)
+        val n: i64 = p.ast.mk(NK_EXPORT_DEFAULT_DECLARATION, start, p.prev_end);
+        n_set_a(&mut p.ast, n, decl);
+        return n;
+    }
+    if p.tok.kind == TK_STAR {
+        // export * from "m"; export * as ns from "m"
+        ps_next(p);
+        var exported: i64 = 0;
+        if ps_eat_word(p, KW_AS) {
+            exported = ps_exported_name(p);
+        }
+        // export * as ns from "m": the name is exported
+        ps_export_name(p, n_op(&p.ast, exported), n_start(&p.ast, exported), 0);
+        if !ps_word_tok(p.tok, KW_FROM) {
+            ps_unexpected(p);
+            return 0;
+        }
+        ps_next(p);
+        if p.tok.kind != TK_STRING {
+            ps_unexpected(p);
+            return 0;
+        }
+        val source: i64 = ps_literal(p, LT_STRING);
+        val attrs: i64 = ps_import_attributes(p);
+        ps_semi(p);
+        val n: i64 = p.ast.mk(NK_EXPORT_ALL_DECLARATION, start, p.prev_end);
+        n_set_a(&mut p.ast, n, exported);
+        n_set_b(&mut p.ast, n, source);
+        n_set_op(&mut p.ast, n, attrs);
+        return n;
+    }
+    if p.tok.kind == TK_LBRACE {
+        // export { a, b as c, d as "s" } [from "m"]
+        ps_next(p);
+        var list: List = List::new();
+        while p.err == 0 && p.tok.kind != TK_RBRACE {
+            val ss: i64 = p.tok.start;
+            // the local name is any word too (export { default as d } from "m"),
+            // or a string
+            val local: i64 = ps_exported_name(p);
+            if p.err != 0 {
+                break;
+            }
+            var exported: i64 = local;
+            if ps_eat_word(p, KW_AS) {
+                exported = ps_exported_name(p);
+            }
+            val s: i64 = p.ast.mk(NK_EXPORT_SPECIFIER, ss, ps_x_end(p, exported));
+            n_set_a(&mut p.ast, s, local);
+            n_set_b(&mut p.ast, s, exported);
+            list.add(&mut p.ast, s);
+            if !ps_eat(p, TK_COMMA) {
+                break;
+            }
+        }
+        ps_expect(p, TK_RBRACE);
+        var source: i64 = 0;
+        var attrs: i64 = 0;
+        if ps_word_tok(p.tok, KW_FROM) {
+            ps_next(p);
+            if p.tok.kind != TK_STRING {
+                ps_unexpected(p);
+                return 0;
+            }
+            source = ps_literal(p, LT_STRING);
+            attrs = ps_import_attributes(p);
+            // from another module: the names are exported once, that is all
+            var q: i64 = list.head;
+            while q != 0 {
+                ps_export_name(p, n_op(&p.ast, n_b(&p.ast, q)), n_start(&p.ast, n_b(&p.ast, q)), 0);
+                q = n_next(&p.ast, q);
+            }
+        } else {
+            // the names are the module's own bindings: looked at when the module is over
+            var q: i64 = list.head;
+            while q != 0 {
+                val l: i64 = n_a(&p.ast, q);
+                if n_kind(&p.ast, l) != NK_IDENTIFIER {
+                    ps_unexpected(p);
+                    break;
+                }
+                // the exported name is exported once, and the local name is a
+                // binding of the module (looked for when the module is over)
+                ps_export_name(p, n_op(&p.ast, n_b(&p.ast, q)), n_start(&p.ast, n_b(&p.ast, q)), n_op(&p.ast, l));
+                q = n_next(&p.ast, q);
+            }
+        }
+        ps_semi(p);
+        val n: i64 = p.ast.mk(NK_EXPORT_NAMED_DECLARATION, start, p.prev_end);
+        n_set_a(&mut p.ast, n, 0);
+        n_set_b(&mut p.ast, n, list.head);
+        n_set_c(&mut p.ast, n, source);
+        n_set_op(&mut p.ast, n, attrs);
+        return n;
+    }
+    // export var ... | let ... | const ... | using ... | function ... | class ... | async function ...
+    var decl: i64 = 0;
+    val k: i64 = p.tok.kind;
+    if k == KW_VAR {
+        decl = ps_declaration_statement(p, DK_VAR);
+    } else if k == KW_CONST {
+        decl = ps_declaration_statement(p, DK_CONST);
+    } else if k == TK_NAME && ps_word_tok(p.tok, KW_LET) && ps_let_declares(p) {
+        decl = ps_declaration_statement(p, DK_LET);
+    } else if k == TK_NAME && ps_using_declares(p, false) != 0 {
+        decl = ps_declaration_statement(p, ps_using_declares(p, false));
+    } else if k == KW_FUNCTION {
+        decl = ps_function_declaration(p);
+    } else if ps_word_tok(p.tok, KW_ASYNC) {
+        val n: Tok = ps_peek(p);
+        if n.kind != KW_FUNCTION || (n.flags & TF_NEWLINE) != 0 {
+            ps_unexpected(p);
+            return 0;
+        }
+        decl = ps_async_function_declaration(p);
+    } else if k == KW_CLASS {
+        decl = ps_class_declaration(p);
+    } else {
+        ps_unexpected(p);
+        return 0;
+    }
+    val n: i64 = p.ast.mk(NK_EXPORT_NAMED_DECLARATION, start, ps_x_end_or(p, decl, p.prev_end));
+    n_set_a(&mut p.ast, n, decl);
+    return n;
+}
+
+// The name an export gives: a name (any word) or a string, as the node; its
+// word is in op
+fn ps_exported_name(p: &mut Parser) -> i64 {
+    val k: i64 = p.tok.kind;
+    val units: i64 = p.lx.units;
+    if k == TK_STRING {
+        val s: i64 = ps_literal(p, LT_STRING);
+        val ka: i64 = n_a(&p.ast, s);
+        val kb: i64 = n_b(&p.ast, s);
+        n_set_op(&mut p.ast, s, nm_intern(&mut p.nm, units, ka, kb));
+        return s;
+    }
+    if k == TK_NAME || tk_is_reserved(k) {
+        val t: Tok = p.tok;
+        return ps_plain_name(p, t);
+    }
+    ps_unexpected(p);
+    return 0;
+}
+
+// The module is over: a name an export names is one of its bindings
+pub fn parse_module_end(p: &mut Parser) {
+    if p.err != 0 {
+        return;
+    }
+    var i: i64 = 0;
+    while i < p.exports.n && p.err == 0 {
+        // export { a as b }: a is a binding of the module
+        val binding: i64 = re_get(&p.exports, i, EX_BINDING);
+        if binding != 0 {
+            if !ps_bound_above(p, 0, binding) {
+                ps_fail(p, PE_IMPORT, re_get(&p.exports, i, EX_POS));
+            }
+        }
+        i = i + 1;
+    }
+}
+
+
+// ─── classes, their bodies and keys ─────────────────────────────────────────────
+//
+// engine/parsec.fd — classes (the engine's Phase 1, step 2; December 18,
+// 2026).
+//
+// The body of a class is strict code. What super may do in it is said member
+// by member: super(...) only in a constructor of a class with a superclass,
+// super.x in every method, in every field's initializer and in a static
+// block. A private name is declared by the class that has it; a use is
+// answered when the body is over (a name may be declared after its use).
+
+// The token is `class`. A declaration has a name, unless it may be without
+// one (export default).
+pub fn parse_class(p: &mut Parser, declaration: bool, name_optional: bool) -> i64 {
+    val start: i64 = p.tok.start;
+    ps_next(p);
+    var id: i64 = 0;
+    if p.tok.kind == TK_NAME {
+        // the name of a class is a name of strict code
+        val saved: i64 = p.ctx;
+        p.ctx = bits_clear(p.ctx, CF_YIELD | CF_AWAIT | CF_ASYNC | CF_GEN_PARAMS) | CF_STRICT | CF_FUNCTION;
+        id = parse_name(p, true);
+        p.ctx = saved;
+    } else if declaration && !name_optional {
+        ps_unexpected(p);
+        return 0;
+    }
+    var super_class: i64 = 0;
+    if ps_eat(p, KW_EXTENDS) {
+        // the superclass is of the code around the class
+        super_class = ps_lhs(p, false);
+    }
+    val saved: i64 = p.ctx;
+    // the body is strict; its computed keys and its initializers are still in the code around for yield and await
+    p.ctx = bits_clear(p.ctx, CF_GEN_PARAMS | CF_RETURN | CF_SUPER_CALL | CF_SUPER_PROP | CF_CLASS_INIT) | CF_STRICT | CF_FUNCTION;
+    val labels0: i64 = p.labels.n;
+    val brk0: i64 = p.brk_depth;
+    val cont0: i64 = p.cont_depth;
+    val directive0: i64 = p.directive;
+    p.brk_depth = 0;
+    p.cont_depth = 0;
+    ps_class_open(p);
+    val body: i64 = ps_class_body(p, super_class != 0);
+    ps_class_close(p);
+    p.directive = directive0;
+    p.brk_depth = brk0;
+    p.cont_depth = cont0;
+    p.labels.n = labels0;
+    p.ctx = saved;
+    var kind: i64 = NK_CLASS_EXPRESSION;
+    if declaration {
+        kind = NK_CLASS_DECLARATION;
+    }
+    val n: i64 = p.ast.mk(kind, start, p.prev_end);
+    n_set_a(&mut p.ast, n, id);
+    n_set_b(&mut p.ast, n, super_class);
+    n_set_c(&mut p.ast, n, body);
+    if declaration && id != 0 {
+        ps_declare(p, n_op(&p.ast, id), BK_LEX, n_start(&p.ast, id));
+    }
+    return n;
+}
+
+// { members }: a NK_CLASS_BODY node
+fn ps_class_body(p: &mut Parser, has_super: bool) -> i64 {
+    val start: i64 = p.tok.start;
+    ps_expect(p, TK_LBRACE);
+    var list: List = List::new();
+    while p.err == 0 && p.tok.kind != TK_RBRACE && p.tok.kind != TK_EOF {
+        list.add(&mut p.ast, ps_class_member(p, has_super));
+    }
+    val end: i64 = p.tok.end;
+    ps_expect(p, TK_RBRACE);
+    val n: i64 = p.ast.mk(NK_CLASS_BODY, start, end);
+    n_set_a(&mut p.ast, n, list.head);
+    return n;
+}
+
+// A key of a member: [ expr ], a name, a string, a number or a private name
+fn ps_class_key(p: &mut Parser) -> i64 {
+    val k: i64 = p.tok.kind;
+    if k == TK_LBRACKET {
+        ps_next(p);
+        val e: i64 = parse_assignment(p, false);
+        ps_expect(p, TK_RBRACKET);
+        return e;
+    }
+    if k == TK_PRIVATE {
+        return ps_private_name(p, true);
+    }
+    if k == TK_STRING {
+        val n: i64 = ps_literal(p, LT_STRING);
+        val units: i64 = p.lx.units;
+        val ka: i64 = n_a(&p.ast, n);
+        val kb: i64 = n_b(&p.ast, n);
+        n_set_op(&mut p.ast, n, nm_intern(&mut p.nm, units, ka, kb));
+        return n;
+    }
+    if k == TK_NUM {
+        return ps_literal(p, LT_NUMBER);
+    }
+    if k == TK_NAME || tk_is_reserved(k) {
+        val t: Tok = p.tok;
+        return ps_plain_name(p, t);
+    }
+    ps_unexpected(p);
+    return 0;
+}
+
+// One member
+fn ps_class_member(p: &mut Parser, has_super: bool) -> i64 {
+    val start: i64 = p.tok.start;
+    var is_static: bool = false;
+    if ps_word_is(p, KW_STATIC) {
+        val n: Tok = ps_peek(p);
+        if (n.flags & TF_NEWLINE) == 0 && n.kind != TK_LPAREN && n.kind != TK_ASSIGN && n.kind != TK_SEMI && n.kind != TK_RBRACE {
+            is_static = true;
+            ps_next(p);
+        }
+    }
+    if is_static && p.tok.kind == TK_LBRACE {
+        return ps_static_block(p, start);
+    }
+    var kind: i64 = 0;            // 0 a method, 1 a getter, 2 a setter
+    var is_async: bool = false;
+    var is_generator: bool = false;
+    val n: Tok = ps_peek(p);
+    if (ps_word_is(p, KW_GET) || ps_word_is(p, KW_SET)) && ps_key_follows(n) {
+        if ps_word_is(p, KW_GET) {
+            kind = 1;
+        } else {
+            kind = 2;
+        }
+        ps_next(p);
+    } else if ps_word_is(p, KW_ASYNC) && (n.flags & TF_NEWLINE) == 0 && (ps_key_follows(n) || n.kind == TK_STAR) {
+        is_async = true;
+        ps_next(p);
+    }
+    if p.tok.kind == TK_STAR {
+        is_generator = true;
+        ps_next(p);
+    }
+    val computed: bool = p.tok.kind == TK_LBRACKET;
+    val key: i64 = ps_class_key(p);
+    if p.err != 0 {
+        return 0;
+    }
+    val key_kind: i64 = n_kind(&p.ast, key);
+    var is_private: bool = false;
+    // the word of the key when it is a name or a string
+    var key_name: i64 = 0;
+    if key_kind == NK_IDENTIFIER {
+        key_name = n_op(&p.ast, key);
+    } else if key_kind == NK_PRIVATE_IDENTIFIER {
+        is_private = true;
+    } else if key_kind == NK_LITERAL && ast_lit_kind(&p.ast, key) == LT_STRING {
+        key_name = n_op(&p.ast, key);
+    }
+    // (A private name is declared when what kind of member declares it is known: a getter and a setter may share one)
+    var stat: i64 = 0;
+    if is_static {
+        stat = 1;
+    }
+    // `constructor` written as a name or as a string is the constructor
+    val is_constructor: bool = !is_static && !computed && !is_private && key_name == p.w_constructor;
+    var flags: i64 = 0;
+    if computed {
+        flags = flags | NF_COMPUTED;
+    }
+    if is_static {
+        flags = flags | NF_STATIC;
+    }
+    if p.tok.kind == TK_LPAREN {
+        // a method
+        if is_private {
+            ps_private_declare(p, n_op(&p.ast, key), n_start(&p.ast, key), kind, stat);
+        }
+        val m: i64 = p.ast.mk(NK_METHOD_DEFINITION, start, start);
+        n_set_a(&mut p.ast, m, key);
+        var op: i64 = kind;
+        if is_private && !is_static && n_op(&p.ast, key) == p.w_constructor {
+            ps_fail_detail(p, PE_CLASS, CL_CONSTRUCTOR_PRIVATE, start);
+        }
+        if is_constructor {
+            if kind != 0 {
+                ps_fail_detail(p, PE_CLASS, CL_CONSTRUCTOR_ACCESSOR, start);
+            } else if is_async {
+                ps_fail_detail(p, PE_CLASS, CL_CONSTRUCTOR_ASYNC, start);
+            } else if is_generator {
+                ps_fail_detail(p, PE_CLASS, CL_CONSTRUCTOR_GENERATOR, start);
+            } else if p.classes.n > 0 && re_get(&p.classes, p.classes.n - 1, CL_CONSTRUCTOR) != 0 {
+                ps_fail_detail(p, PE_CLASS, CL_CONSTRUCTOR_TWICE, start);
+            } else if p.classes.n > 0 {
+                re_set(&mut p.classes, p.classes.n - 1, CL_CONSTRUCTOR, start);
+            }
+            op = 3;
+        }
+        if is_static && !computed && key_name == p.w_prototype {
+            ps_fail_detail(p, PE_CLASS, CL_STATIC_PROTOTYPE, start);
+        }
+        // super(...) only in a constructor of a class with a superclass. The
+        // function is from the parenthesis (as acorn's is), not from the key
+        var super_kind: i64 = 1;
+        if is_constructor && has_super {
+            super_kind = 2;
+        }
+        val value: i64 = ps_function_rest(p, p.tok.start, NK_FUNCTION_EXPRESSION, 0, is_async, is_generator, kind, super_kind);
+        n_set_b(&mut p.ast, m, value);
+        n_set_op(&mut p.ast, m, op);
+        n_set_flags(&mut p.ast, m, flags);
+        n_set_end(&mut p.ast, m, n_end_or(&p.ast, value, p.prev_end));
+        return m;
+    }
+    // a field
+    if kind != 0 || is_async || is_generator {
+        // get, set and async are modifiers only before a method
+        ps_unexpected(p);
+        return 0;
+    }
+    // a field
+    if is_private {
+        ps_private_declare(p, n_op(&p.ast, key), n_start(&p.ast, key), 0, stat);
+    }
+    if is_constructor || (!is_static && is_private && n_op(&p.ast, key) == p.w_constructor) {
+        ps_fail_detail(p, PE_CLASS, CL_CONSTRUCTOR_FIELD, start);
+    }
+    if is_static && !computed && key_name == p.w_prototype {
+        ps_fail_detail(p, PE_CLASS, CL_STATIC_PROTOTYPE, start);
+    }
+    var init: i64 = 0;
+    val saved: i64 = p.ctx;
+    // in an initializer arguments is no name, and super.x is of the class
+    p.ctx = bits_clear(p.ctx, CF_RETURN | CF_SUPER_CALL) | CF_CLASS_INIT | CF_SUPER_PROP | CF_NEW_TARGET;
+    if ps_eat(p, TK_ASSIGN) {
+        init = parse_assignment(p, false);
+    }
+    p.ctx = saved;
+    var end: i64 = ps_x_end_or(p, init, p.prev_end);
+    if p.tok.kind == TK_SEMI {
+        end = p.tok.end;
+        ps_next(p);
+    } else if p.tok.kind != TK_RBRACE && p.tok.kind != TK_EOF && (p.tok.flags & TF_NEWLINE) == 0 {
+        ps_unexpected(p);
+    }
+    val f: i64 = p.ast.mk(NK_PROPERTY_DEFINITION, start, end);
+    n_set_a(&mut p.ast, f, key);
+    n_set_b(&mut p.ast, f, init);
+    n_set_flags(&mut p.ast, f, flags);
+    return f;
+}
+
+// static { statements }: the var of the block is the block's own
+fn ps_static_block(p: &mut Parser, start: i64) -> i64 {
+    val saved: i64 = p.ctx;
+    p.ctx = bits_clear(p.ctx, CF_YIELD | CF_AWAIT | CF_ASYNC | CF_GEN_PARAMS | CF_RETURN | CF_SUPER_CALL)
+        | CF_CLASS_INIT | CF_SUPER_PROP | CF_FUNCTION | CF_NEW_TARGET;
+    val labels0: i64 = p.labels.n;
+    val brk0: i64 = p.brk_depth;
+    val cont0: i64 = p.cont_depth;
+    val directive0: i64 = p.directive;
+    p.brk_depth = 0;
+    p.cont_depth = 0;
+    p.directive = 0;
+    ps_scope_open(p, SK_CLASS_STATIC);
+    val body: i64 = ps_block_in_scope(p, LK_BLOCK);
+    p.directive = directive0;
+    ps_scope_close(p);
+    p.brk_depth = brk0;
+    p.cont_depth = cont0;
+    p.labels.n = labels0;
+    p.ctx = saved;
+    val n: i64 = p.ast.mk(NK_STATIC_BLOCK, start, ps_x_end(p, body));
+    n_set_a(&mut p.ast, n, n_a(&p.ast, body));
+    return n;
+}

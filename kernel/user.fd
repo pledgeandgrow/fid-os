@@ -70,6 +70,7 @@ use ata;
 use vm;
 use fs;
 use capability;
+use capability_enforce;
 use user_programs;
 use smtp;
 use smpp;
@@ -1509,6 +1510,16 @@ fn syscall(nr: i64, a1: i64, a2: i64, a3: i64, hbp: i64) -> i64 {
         user_return_to_kernel(hbp, a1);
         return;
     }
+    // Capability enforcement: deny the syscall if the process lacks the grant.
+    // proc_cur == 0 means the foreground shell (no process context): allow.
+    if proc_cur != 0 {
+        if capability_enforce.cap_check_proc(proc_cur, nr) != 0 {
+            p_mem_write64(hbp + 112, -1); // -EPERM
+            user_in_call = 0;
+            user_lock = 0;
+            return;
+        }
+    }
     // What the kernel does for the call is not cut through by a switch to
     // another context; a fault in it ends the program, not the kernel
     user_lock = 1;
@@ -1586,6 +1597,17 @@ pub fn user_prepare() -> void {
     grant_cap(CAPS, CAP_MEMORY, CAP_TYPE_MEMORY, CAP_PERM_READ | CAP_PERM_WRITE, pr_given(3));
     // The network: the kernel's own capability for the card's registers
     grant_cap(CAPS, CAP_NETWORK, CAP_TYPE_MMIO, CAP_PERM_READ | CAP_PERM_WRITE, pr_given(4));
+
+    // Set the process capability mask for runtime enforcement (capability_enforce.fd)
+    if proc_cur != 0 {
+        var mask: i64 = 0;
+        if pr_given(1) == 1 { mask = mask | (1 << 1); } // CAP_CONSOLE
+        if pr_given(2) == 1 { mask = mask | (1 << 2); } // CAP_FILES
+        if pr_given(3) == 1 { mask = mask | (1 << 3); } // CAP_MEMORY
+        if pr_given(4) == 1 { mask = mask | (1 << 4); } // CAP_NETWORK
+        if pr_given(1) == 1 { mask = mask | (1 << 7); } // CAP_KEYBOARD (with console)
+        p_mem_write64(proc_cur + 56, mask); // PROC_CAP_OFFSET
+    }
 }
 
 // One hex digit of the built-in programs' bytes
@@ -2098,6 +2120,92 @@ fn pr_phys(p: i64, vaddr: i64) -> i64 {
     return (t & PTE_ADDR) | (vaddr & 0xFFF);
 }
 
+// ─── Where a program comes from ──────────────────────────────────────────
+// The loader takes a program from memory, or from a file of the volume. A
+// file is not read whole: the first 64 KB of it go into LM_PROGRAM_BUF (for
+// an ELF program that holds its headers), and each segment is read from the
+// file straight into the pages it goes to, a page at a time (fs_read_at).
+// Until December 22, 2026 the whole file had to be in that buffer: a program
+// of more than 64 KB was not loaded.
+//
+// The source is made before pr_build runs and is looked at only while it
+// does (the lock is held then, or the shell is: nothing else loads).
+
+const PSRC_MEM: i64 = 0;         // `n` bytes at pr_src_addr (a built-in program at 0x10000)
+const PSRC_FILE: i64 = 1;        // a file: fs_lookup said what it is
+var pr_src_kind: i64 = 0;
+var pr_src_addr: i64 = 0;        // in memory: where its bytes are; from a file: where its first 64 KB are
+var pr_src_size: i64 = 0;        // how many bytes it is
+var pr_src_got: i64 = 0;         // from a file: how many of them are at pr_src_addr
+var pr_src_fk: i64 = 0;          // the file's kind (FS_*)
+var pr_src_ref: i64 = 0;         // what fs_lookup found it to be
+
+// `n` bytes of the program from its place `off`, to `to`. 0, or -1 (the
+// file did not give them)
+fn pr_src_copy(off: i64, to: i64, n: i64) -> i64 {
+    if n <= 0 { return 0; }
+    if pr_src_kind == PSRC_FILE {
+        if fs_read_at(pr_src_fk, pr_src_ref, pr_src_size, off, to, n) != n { return -1; }
+        return 0;
+    }
+    var i: i64 = 0;
+    while i + 8 <= n {
+        p_mem_write64(to + i, p_mem_read64(pr_src_addr + off + i));
+        i = i + 8;
+    }
+    while i < n {
+        p_mem_write8(to + i, p_mem_read8(pr_src_addr + off + i));
+        i = i + 1;
+    }
+    return 0;
+}
+
+// A built-in program: `n` bytes at `addr`
+fn pr_src_mem(addr: i64, n: i64) -> void {
+    pr_src_kind = PSRC_MEM;
+    pr_src_addr = addr;
+    pr_src_size = n;
+}
+
+// A program from a file of the volume: the source is made from it. 1 an ELF
+// program (any size: its segments are read from the file), 2 a flat binary
+// (at most 8 KB: all of it is in the buffer), 0 no such file, -1 a file
+// that cannot be read (or whose headers are not in its first 64 KB).
+fn pr_src_file(name: i64, name_len: i64) -> i64 {
+    var kind: i64 = fs_lookup(name, name_len);
+    if kind == FS_NONE { return 0; }
+    var size: i64 = p_mem_read64(LM_FS_SIZE);
+    if size <= 0 { return -1; }
+    var most: i64 = size;
+    if most > 0x10000 { most = 0x10000; }
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    var got: i64 = 0;
+    while got < most {
+        var n: i64 = fs_read_at(kind, ref, size, got, LM_PROGRAM_BUF + got, most - got);
+        if n <= 0 { break; }
+        got = got + n;
+    }
+    if got <= 0 { return -1; }
+    pr_src_fk = kind;
+    pr_src_ref = ref;
+    pr_src_got = got;
+    pr_src_size = size;
+    pr_src_addr = LM_PROGRAM_BUF;
+    pr_src_kind = PSRC_FILE;
+    if got < 64 || elf_is_valid(LM_PROGRAM_BUF) == 0 {
+        // a flat binary: it is all here (a longer one is refused by its size)
+        pr_src_kind = PSRC_MEM;
+        return 2;
+    }
+    // The table of its segment headers is read from the buffer: it lies in what was read
+    var phoff: i64 = p_mem_read64(LM_PROGRAM_BUF + 32);
+    var phentsize: i64 = elf_read_u16(LM_PROGRAM_BUF, 54);
+    var phnum: i64 = elf_read_u16(LM_PROGRAM_BUF, 56);
+    if phoff < 0 || phnum < 0 || phentsize < 0 { return -1; }
+    if phnum > 0 && (phoff > got || phnum * phentsize > got - phoff) { return -1; }
+    return 1;
+}
+
 // Put a flat binary (linked at 0x10000, `len` bytes at `src`) into the
 // process where user.fd has always put a program and its stack:
 // 0x10000-0x13FFF, four pages of its own. Its heap is not the foreground
@@ -2134,12 +2242,14 @@ fn pr_load_flat(p: i64, src: i64, len: i64) -> i64 {
     return 0;
 }
 
-// Put the ELF program in the buffer (`len` bytes at `buf`) into the process:
-// each loadable segment where its address says and as its flags say, then
-// the stack, and the heap and the mmap area after it. Returns 0; -1 when it
-// is not one this kernel loads (a segment outside the file, or where its
-// memory cannot go); -2 when a segment is both writable and executable;
-// -3 when a page was not to be had.
+// Put the ELF program whose source is made (pr_src_*: its headers at
+// `buf`, the first of `len` bytes, a file or memory) into the process: each
+// loadable segment where its address says and as its flags say (its bytes
+// from where the program comes from, a page at a time), then the stack, and
+// the heap and the mmap area after it. Returns 0; -1 when it is not one
+// this kernel loads (a segment outside the file, or where its memory cannot
+// go, or the file that did not give a page of it); -2 when a segment is both
+// writable and executable; -3 when a page was not to be had.
 fn pr_load_elf(p: i64, buf: i64, len: i64) -> i64 {
     var top: i64 = 0x100000;
     var n: i64 = 0;
@@ -2177,16 +2287,15 @@ fn pr_load_elf(p: i64, buf: i64, len: i64) -> i64 {
                 }
                 if pr_own(p, frame) != 0 { return -3; }
                 // The file's bytes that fall in this page (the rest of the
-                // page is zero, as a segment says it is)
+                // page is zero, as a segment says it is): from the file, a
+                // page at a time, or from memory. (What was mapped and made
+                // the process's own is given back with the process: pr_release)
                 var from: i64 = vaddr;
                 if v > from { from = v; }
                 var to: i64 = vaddr + filesz;
                 if to > v + 0x1000 { to = v + 0x1000; }
-                var i: i64 = 0;
-                while from + i < to {
-                    p_mem_write8(frame + (from - v) + i,
-                                 p_mem_read8(buf + p_mem_read64(p + PR_SEG + 8) + (from - vaddr) + i));
-                    i = i + 1;
+                if pr_src_copy(p_mem_read64(p + PR_SEG + 8) + (from - vaddr), frame + (from - v), to - from) != 0 {
+                    return -1;
                 }
                 v = v + 0x1000;
             }
@@ -2317,21 +2426,22 @@ fn pr_release(p: i64) -> void {
     pr_zero(p + PR_CAPS, 40);
 }
 
-// Start a program as a process: `len` bytes at `src`, an ELF program if
-// they begin with its mark, else a flat binary. Its name is copied in.
+// Start a program as a process: the source is made first (pr_src_mem for a
+// built-in one, pr_src_file for a file of the volume), and its name is given.
 // Returns its number, or -1 (said why).
-fn pr_start(name: i64, name_len: i64, src: i64, len: i64) -> i64 {
+fn pr_start(name: i64, name_len: i64) -> i64 {
     pr_init();
     proc_reap();
     // Until the thread is made and said, no switch to another context: it
     // must not start before its process is whole
     user_lock = 1;
-    var r: i64 = pr_build(name, name_len, src, len);
+    var r: i64 = pr_build(name, name_len);
     user_lock = 0;
     return r;
 }
 
-fn pr_build(name: i64, name_len: i64, src: i64, len: i64) -> i64 {
+// The source is made (pr_src_*). Returns its number, or -1 (said why).
+fn pr_build(name: i64, name_len: i64) -> i64 {
     if proc_tab == 0 {
         con_puts("spawn: no page for the table of processes\n");
         return -1;
@@ -2342,13 +2452,13 @@ fn pr_build(name: i64, name_len: i64, src: i64, len: i64) -> i64 {
         return -1;
     }
     var why: i64 = 0;
-    var is_elf: i64 = elf_is_valid(src);
+    var is_elf: i64 = elf_is_valid(pr_src_addr);
     if pr_tables(p) != 0 {
         why = -3;
     } else if is_elf == 1 {
-        why = pr_load_elf(p, src, len);
+        why = pr_load_elf(p, pr_src_addr, pr_src_size);
     } else {
-        why = pr_load_flat(p, src, len);
+        why = pr_load_flat(p, pr_src_addr, pr_src_size);
     }
     if why == 0 {
         // Its kernel stack: pages next to each other, a guard below them
@@ -2894,19 +3004,19 @@ fn pr_fork(hbp: i64) -> i64 {
 fn pr_exec(name: i64, name_len: i64) -> i64 {
     var old: i64 = proc_cur;
     if old == 0 { return -1; }
-    var got: i64 = fs_read(name, name_len, LM_PROGRAM_BUF, 0x10000);
-    if got <= 0 { return -1; }
+    var what: i64 = pr_src_file(name, name_len);
+    if what <= 0 { return -1; }
     var fresh: i64 = pr_alloc();
     if fresh == 0 { return -1; }
     // If this process faults before the new program stands on its own, what
     // was given to it is given back (pr_building_give_back)
     p_mem_write64(old + PR_BUILDING, fresh);
     var why: i64 = -3;
-    var is_elf: i64 = elf_is_valid(LM_PROGRAM_BUF);
+    var is_elf: i64 = what == 1;
     if pr_tables(fresh) == 0 {
         why = -3;
-        if is_elf == 1 { why = pr_load_elf(fresh, LM_PROGRAM_BUF, got); }
-        else { why = pr_load_flat(fresh, LM_PROGRAM_BUF, got); }
+        if is_elf == 1 { why = pr_load_elf(fresh, pr_src_addr, pr_src_size); }
+        else { why = pr_load_flat(fresh, pr_src_addr, pr_src_size); }
     }
     if why == 0 { why = pr_kstack(fresh); }
     if why != 0 {
@@ -2979,24 +3089,25 @@ fn pr_wait(pid: i64) -> i64 {
 }
 
 // `elf FILE`: an ELF program from a file of the volume, in the foreground, wherever its
-// segments say they go.
+// segments say they go. (A file of any size: its segments are read from the
+// file, a page at a time.)
 pub fn user_cmd_elf(name_addr: i64, name_len: i64) -> void {
     con_putc(10);
     con_puts("elf: ");
     con_putn(name_addr, name_len);
     con_putc(10);
     user_lock = 1;
-    var got: i64 = fs_read(name_addr, name_len, LM_PROGRAM_BUF, 0x10000);
+    var what: i64 = pr_src_file(name_addr, name_len);
     user_lock = 0;
-    if got <= 0 {
+    if what <= 0 {
         con_puts("No such file\n");
         return;
     }
-    if elf_is_valid(LM_PROGRAM_BUF) == 0 {
+    if what != 1 {
         con_puts("Not an ELF64 program this kernel loads\n");
         return;
     }
-    var pid: i64 = pr_start(name_addr, name_len, LM_PROGRAM_BUF, got);
+    var pid: i64 = pr_start(name_addr, name_len);
     if pid < 0 { return; }
     pr_run_wait(pr_by_pid(pid));
 }
@@ -3037,19 +3148,20 @@ pub fn cmd_spawn(input_len: i64) -> void {
             con_puts("spawn: the program does not fit\n");
             return;
         }
-        pr_start(program_name(n), pr_text_len(program_name(n), 47), PROGRAM_START, program_size(n));
+        pr_src_mem(PROGRAM_START, program_size(n));
+        pr_start(program_name(n), pr_text_len(program_name(n), 47));
         return;
     }
     user_lock = 1;
-    var got: i64 = fs_read(arg_addr, arg_len, LM_PROGRAM_BUF, 0x10000);
+    var what: i64 = pr_src_file(arg_addr, arg_len);
     user_lock = 0;
-    if got <= 0 {
+    if what <= 0 {
         con_puts("spawn: no such file: ");
         con_putn(arg_addr, arg_len);
         con_putc(10);
         return;
     }
-    pr_start(arg_addr, arg_len, LM_PROGRAM_BUF, got);
+    pr_start(arg_addr, arg_len);
 }
 
 // `jobs`: the programs started with spawn, those that ended still among them
