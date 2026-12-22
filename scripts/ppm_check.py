@@ -4,6 +4,7 @@
 #   size                  print "WIDTH HEIGHT"
 #   px X Y                print the pixel at X,Y as rrggbb
 #   count RRGGBB          count pixels of exactly that colour
+#   count RRGGBB X0 Y0 X1 Y1  the same, in that rectangle (X1, Y1 not counted)
 #   bbox RRGGBB           print "x0 y0 x1 y1" of the colour's bounding box,
 #                         or "none" when absent
 #   has RRGGBB            exit 0 when the colour exists, 1 otherwise
@@ -114,6 +115,14 @@ def main():
                     if y > y1:
                         y1 = y
         if cmd == "count":
+            if len(sys.argv) >= 8:
+                # only in a rectangle
+                rx0, ry0, rx1, ry1 = (int(v) for v in sys.argv[4:8])
+                c, n = bytes(to_rgb(sys.argv[3])), 0
+                for y in range(max(0, ry0), min(h, ry1)):
+                    for x in range(max(0, rx0), min(w, rx1)):
+                        o = (y * w + x) * 3
+                        n += raw[o:o + 3] == c
             print(n)
         elif cmd == "has":
             sys.exit(0 if n > 0 else 1)

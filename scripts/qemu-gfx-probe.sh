@@ -53,6 +53,7 @@ bin=$1; log=$2; out=$3; script=$4; tmax=$5; q=$6
 rm -f "$log" "$out/status"
 fifo=$(mktemp -u); mkfifo "$fifo" || exit 1
 "$q" -kernel "$bin" -m 256 -display none -no-reboot \
+  -fw_cfg name=opt/org.fides/start,string=text \
   -serial "file:$log" -device isa-debug-exit,iobase=0xf4,iosize=0x01 \
   -monitor stdio < "$fifo" > "$log.qemu" 2>&1 &
 p=$!

@@ -85,6 +85,9 @@ fifo=$(mktemp -u); mkfifo "$fifo" || exit 1
 # QEMU gone (the guest reset with -no-reboot): writing to it must not end
 # this script before the log is copied out
 trap "" PIPE
+# The kernel starts in its desktop; the commands are typed at the text
+# console, so that is asked for (kernel/fwcfg.fd). START=desktop leaves it be.
+start="-fw_cfg name=opt/org.fides/start,string=${START:-text}"
 if [ "$bin" = none ]; then
   # No kernel of ours is handed to QEMU: the firmware boots what the
   # arguments name. That is UEFI (qemu-try.sh with UEFI=1), started from
@@ -103,11 +106,11 @@ if [ "$bin" = none ]; then
     -drive if=pflash,format=raw,file="$vars" \
     -m 256 -display none -no-reboot \
     -serial "file:$log" -device isa-debug-exit,iobase=0xf4,iosize=0x01 \
-    "$@" -monitor stdio < "$fifo" > "$qlog" 2>&1 &
+    $start "$@" -monitor stdio < "$fifo" > "$qlog" 2>&1 &
 else
   qemu-system-x86_64 -kernel "$bin" -m 256 -display none -no-reboot \
     -serial "file:$log" -device isa-debug-exit,iobase=0xf4,iosize=0x01 \
-    "$@" -monitor stdio < "$fifo" > "$qlog" 2>&1 &
+    $start "$@" -monitor stdio < "$fifo" > "$qlog" 2>&1 &
 fi
 p=$!
 
@@ -247,7 +250,7 @@ type_line() {
       alive && echo "sendkey $mkey"
     }
   fi
-  if prompt; then
+  if [ "${START:-text}" = desktop ] || prompt; then
     # A prompt seen is not a prompt ready (the UEFI shell, for one, counts
     # down before it takes a key): first the screen must go still
     still $((sq * 2))

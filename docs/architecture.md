@@ -318,6 +318,23 @@ kernel threads should only print (as `kt`'s do) until those are guarded.
   of names and descriptions are one source for `help` and for Tab
   completion. `shell_script.fd`: variables, `$name` expansion, the pipe
   input buffer, command chaining.
+- The line of the shell (December 22, 2026; run in QEMU): Left, Right, Home,
+  End and Delete move in it and take out a letter (`console.fd` keeps where
+  the next letter goes); Tab completes what is begun — a command's name,
+  then a file's name in the folder shown — and a second Tab lists the
+  choices; `help COMMAND` gives that command's line, a word that is no
+  command is answered with the names nearest to it, and at boot one line
+  of hint is shown (`help`, `manual`, `home`) where the whole list of
+  commands was. The mouse's wheel, which the drivers (PS/2 in `mouse.fd`,
+  USB in `usbhid.fd`, virtio in `virtio.fd`) parsed and nothing read, now
+  turns a page of the browser, the list of the desktop's Files window (three
+  names a step) and the console's lines that have gone from the screen
+  (`hist_buf` in `console.fd`; a key typed returns to the lines of the
+  moment). The desktop's Settings
+  window has a row for the theme and one for the time zone (the shell's
+  `theme` and `clock zone`, kept in `FIDES.CFG` by `settings save`), its
+  Files window makes a folder (`Alt+N`), and a battery at 20 per cent and at
+  10 is said in the corner of the screen (`power_bat_check` in `power.fd`).
 - Lines of two contexts never interleave (`console.fd`): the shell's
   context writes straight out (a typed key is echoed at once, and a
   prompt is not the end of a line), while each kernel thread — a program
@@ -1003,8 +1020,9 @@ and `weblock.fd`): a cookie is kept, and sent, for the page's own site only
 (`wg_cookies_ok`: the site is the last two names of the host, three under
 `co.uk` and its like); what a page asks of a host on the list of trackers
 and of another site is not asked for at all (`wg_blocked_here`: no name is
-looked up and no connection made; `D` lets a site's be asked for, for the
-session); every request says `Sec-GPC: 1`; no referrer is ever sent; and an
+looked up and no connection made; `D` lets a site's be asked for — for
+the session, and since the afternoon of December 22, 2026 from one session
+to the next, in `ADBLOCK.CFG`, when the volume can be written to); every request says `Sec-GPC: 1`; no referrer is ever sent; and an
 address in plain http on port 80 is tried first the secure way
 (`wg_https_first`: `tls_starttls` on a socket already connected; the plain
 way is gone only where no connection on 443 is accepted, and that host is
@@ -1014,10 +1032,44 @@ forgets the session: every tab but one, the cookies and the fetcher's
 buffers (`wg_forget`), what the pages laid out hold (`wd_forget`), the
 script engine's (`js_reset`), `HISTORY.TXT` (written empty), the addresses
 typed, and the page shown; the start page comes; the bookmarks stay. The
-list of trackers is written by hand (`weblock.fd`: about 190 names, the
-best-known of those that follow people from site to site) — nothing like the
-lists of the common blockers, and no download; `adblock add HOST` adds a
-name for the session.
+list of trackers is written by hand (`weblock.fd`: 362 names since the
+afternoon of December 22, 2026, 199 before — the best-known of those that
+follow people from site to site) — nothing like the lists of the common
+blockers, and no download; `adblock add HOST` adds a name.
+
+The browser's work of the afternoon of December 22, 2026 (run in QEMU, and by
+the suite's cases `bnew` and `bkeep`): a load says what it is doing. The
+fetcher (`webget.fd`) keeps a phase — looking a name up, connecting,
+securing, waiting for the answer, the body coming — and the bytes had and
+looked for, and tells of them through a hook the browser gives
+(`wg_prog_hook`; `ts_idle_hook` in `tcpstream.fd` does the same while a
+socket waits): the bar at the bottom shows the line, drawn again only when
+it changes (`br_prog_tell`). What a fetch brings is kept for going back
+(`wg_memo_*` in `webget.fd`: 40 answers at most, pages and the parts of
+pages, within a bound of two pages' room — 4 MB on the emulator's class
+of machine; the parts are given up before the pages, the oldest first), so
+`br_back`, `br_tab_show` and the load of a page laid out from what was kept
+ask the servers for nothing, and the place on the page is kept with the
+history (`br_hist_place`). A page gone to anew and the answer of a form are
+never taken from there; Fire forgets all of it (`wg_memo_clear`). The words
+of a page are entries of the layout, one a word (`webdoc.fd`), so choosing
+is from one word to another (`br_tx_*`): what is chosen is drawn on the
+theme's own ground, and `Ctrl+C` makes a text of it in `br_q`; `Ctrl+A`
+chooses every word. `L` fills a form for logging in from the password store
+(`pm_accounts` and `pm_fill` in `passmgr.fd`: the site's accounts are listed
+without their words of passage, and the word of passage is given for one
+account; the browser puts them in the fields with `wd_field_set`). `Ctrl+S`
+saves a file on the volume (`br_save`): the file a link goes to, a picture,
+or the page as it came — had from what is kept in memory, else fetched —
+under a name that is asked for (`fs_write_file`). A page's icon is the first
+`link` of its head whose `rel` names an icon (`wd_icon_url`), fetched after
+the layout and made a picture of 16 by 16 (`br_icon_make`: `jpeg_decode`, or
+`png_decode` with `png_want_alpha`, the nearest pixel; the first PNG inside
+an `.ico` is taken for one), kept with the tab and drawn over the ground of
+the tab and of the address field. The sites allowed and the names added
+are in `ADBLOCK.CFG` (`wl_load`, `wl_save` in `weblock.fd`: read when first
+needed, written after each change while the volume can be written to;
+otherwise they last the session, and the listing says which).
 
 The colours of the interface come from one table (`theme.fd`: light, dark,
 high contrast; the console's amber, green and blue are its own three), for
@@ -1305,6 +1357,16 @@ in `fractal-vision.md`.
   quarter for all thirty-nine on an idle machine (the
   emulator's serial port is the limit), more on a busy one; `-l` lists
   the cases, and names run only those.
+- Two cases of December 22, 2026, `bnew` and `bkeep`, are two boots on one
+  volume (as `cutwrite` and `cutboot` are): the first adds a name to the
+  list of trackers, lists two pages with their icons and the line of a
+  load's progress, goes back and forward between two pages and saves a
+  link's file with Ctrl+S (what the servers were asked for is counted after
+  the boot); the second boots the volume as the first left it and finds the
+  name in `ADBLOCK.CFG`, takes it off, and finds the file saved. A case of
+  one boot cannot show what is kept from one session to the next — the
+  first run of the two found a fault no single boot could: the count of
+  names was printed before the file was read.
 - `scripts/stable-check.sh`: what *stable* means, as a script. A tree is
   stable when the whole regression has passed twice in a row on one and
   the same copy of it, with nothing changed in that copy between the two

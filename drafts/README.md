@@ -12,11 +12,35 @@ unfinished, and not part of the build. Nothing here has been run.
   module, which had replaced the tested one in `kernel/` and lacked
   `cmd_printer` and the one-argument `cmd_print` the shell calls. The
   committed `kernel/print.fd` is back in its place.
-- Left in `kernel/` on December 21 without a `use` line, so built into
-  nothing: `backlight`, `bt_audio`, `capability_enforce`, `hda_mic`,
-  `intel_gfx`, `pkg`, `wifi_fw`. The start-up calls that would have reached
-  them were taken out of `shell.fd` on December 22, 2026, when they kept
-  the kernel from building.
+- Left in `kernel/` without a `use` line, so built into nothing: `backlight`,
+  `bt_audio`, `pkg` (since December 21, 2026), and, since the evening of
+  December 22, 2026, when `kernel/` was made to build again with everything
+  that works in it: `capability_enforce`, `cellular`, `gpu`, `hda_mic`,
+  `hdacodec`, `intel_gfx`, `iwlwifi`, `uvc`, `wifi_fw`. Their start-up calls
+  were taken out of `shell.fd`, and `modem` out of `filecmds.fd`. The files
+  there are newer than those of the same name here.
+
+What each of those nine needs first (read from its code; none was run):
+
+- `capability_enforce`: it looks for a program in `LM_PROC_TABLE`, where the
+  programs beside the shell are not, so it refuses all of them every call.
+  What it is for exists: `grant`, a `.CAP` file, and the label (`abilities`).
+- `wifi_fw`: it takes every device of Intel or Realtek for a Wi-Fi card and
+  says firmware is loaded when none is; its `wifi scan` and `wifi connect`
+  only print, and stood in the place of those of `wlan.fd`, which work.
+- `iwlwifi`: its registers are not where Linux's driver has them, and the
+  firmware is written over the DMA registers instead of being loaded.
+- `intel_gfx`: at the start it writes entry 0 of the GPU's address table,
+  which the firmware's own picture may be using, before it knows more.
+- `gpu`: a second reading of the screen `framebuffer.fd` already drives.
+- `hda_mic`: it sends the sample format with the verb that sets the stream's
+  number, which would end `record` (`hda.fd`), which works; its recording
+  writes past the page it took.
+- `hdacodec`: the volume verb is sent without saying which side it is for.
+- `uvc`: its frame lies over other tables (below), and the size it gives is
+  the buffer's, not the picture's.
+- `cellular`: any USB device of several functions is taken for a modem, and
+  its 16 KB receive buffer is in a 4 KB place (`LM_CELLULAR`).
 
 Known faults, to cure before any of it goes back:
 

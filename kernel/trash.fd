@@ -1,0 +1,722 @@
+// kernel/trash.fd — the trash, and undo for what was done to files
+//
+// What is deleted (`rm`, `rmdir /s`, Delete on the desktop and in `files`)
+// is not deleted: it is moved, by a rename, into the folder TRASH at the
+// root of the same volume (a user's: USERS/<NAME>/TRASH, where a user may
+// write), as "<n>-<its name>", and the line "<n> <the
+// path it had>" is added to TRASH/INDEX.TXT. `trash` lists it, `trash
+// restore <n>` puts it back where it was, `trash empty` deletes it all for
+// good; deleting a thing that is in the trash, or `rm --now`, deletes it
+// for good at once. A rename moves nothing: the room it takes is given back
+// when the trash is emptied.
+//
+// Undo: the last 16 deletes, renames and moves of this session, the most
+// recent first (`undo`, and Control+Z on the desktop). A delete is undone
+// by its restore, a rename by the rename back. They are kept for the volume
+// they were done on: another volume mounted, and they are forgotten.
+//
+// FAT32, exFAT and ext4 (the three that rename). NTFS has no trash here:
+// a delete there is for good, and says so.
+
+module trash;
+
+use layout;
+use console;
+use vm;
+use vfs;
+use rofs;
+use ext4;
+use exfat;
+use perm;
+
+const TR_INDEX_MAX: i64 = 65536;     // the index's text, at most
+const TR_UNDO_N: i64 = 16;
+const TR_UNDO_SIZE: i64 = 512;       // an entry: kind, volume, number, then two paths of 240 bytes
+const TR_PATH_MAX: i64 = 239;
+
+var tr_buf: i64 = 0;                 // 32 pages: the index as read (and a cluster of slack)
+var tr_len: i64 = 0;
+var tr_page: i64 = 0;                // 4 pages: paths being made
+var tr_undo: i64 = 0;                // 2 pages: the undo entries
+var tr_undo_n: i64 = 0;
+var tr_n: i64 = 0;                   // the number the last trash_put gave
+
+fn tr_pages() -> i64 {
+    if tr_buf == 0 { tr_buf = vm_alloc_pages(32); }
+    if tr_page == 0 { tr_page = vm_alloc_pages(4); }
+    if tr_undo == 0 { tr_undo = vm_alloc_pages(2); }
+    if tr_buf == 0 || tr_page == 0 || tr_undo == 0 { return -1; }
+    return 0;
+}
+
+// Scratch for paths: four of 1 KB
+fn tr_p(i: i64) -> i64 { return tr_page + i * 1024; }
+
+// Where the trash is: "/TRASH", or a user's own, "/USERS/<NAME>/TRASH" (a
+// user may write nowhere else: perm.fd). Its path at tr_page + 8192 (its
+// length returned), the index's at tr_page + 8704 (tr_idx_len)
+var tr_idx_len: i64 = 0;
+fn tr_root() -> i64 {
+    var r: i64 = tr_page + 8192;
+    var n: i64 = 0;
+    var who: i64 = perm_user_name();
+    if who != 0 {
+        var u: i64 = "/USERS/" as i64;
+        while n < 7 { p_mem_write8(r + n, p_mem_read8(u + n)); n = n + 1; }
+        var i: i64 = 0;
+        while i < 16 && p_mem_read8(who + i) != 0 { p_mem_write8(r + n, p_mem_read8(who + i)); n = n + 1; i = i + 1; }
+    }
+    var t: i64 = "/TRASH" as i64;
+    var k: i64 = 0;
+    while k < 6 { p_mem_write8(r + n + k, p_mem_read8(t + k)); k = k + 1; }
+    n = n + 6;
+    p_mem_write8(r + n, 0);
+    var x: i64 = tr_page + 8704;
+    k = 0;
+    while k < n { p_mem_write8(x + k, p_mem_read8(r + k)); k = k + 1; }
+    var ix: i64 = "/INDEX.TXT" as i64;
+    var j: i64 = 0;
+    while j < 10 { p_mem_write8(x + n + j, p_mem_read8(ix + j)); j = j + 1; }
+    p_mem_write8(x + n + 10, 0);
+    tr_idx_len = n + 10;
+    return n;
+}
+fn tr_root_at() -> i64 { return tr_page + 8192; }
+fn tr_idx_at() -> i64 { return tr_page + 8704; }
+
+// Who the undo entries are kept for: the volume, and the one logged in
+fn tr_key() -> i64 {
+    var who: i64 = 0;
+    if perm_user_name() != 0 { who = perm_me + 1; }
+    return rofs_volume_gen() * 256 + who;
+}
+
+// ─── What the volume mounted is ───────────────────────────────────────────
+
+// 1 FAT32, 2 ext4, 3 exFAT, 4 NTFS; 0 none
+fn tr_kind() -> i64 {
+    if rofs_mounted() == 1 {
+        if rofs_kind == 1 { return 2; }
+        if rofs_kind == 2 { return 3; }
+        return 4;
+    }
+    if p_mem_read8(FAT_INITIALIZED) == 1 { return 1; }
+    return 0;
+}
+
+fn tr_exists(path: i64, len: i64) -> i64 {
+    if tr_kind() == 1 {
+        fat32_find_file(path, len, FAT_SIZE_SCRATCH);
+        if f_e_off >= 0 { return 1; }
+        return 0;
+    }
+    if rofs_lookup(path, len) != 0 { return 1; }
+    if rofs_is_dir(path, len) == 1 { return 1; }
+    return 0;
+}
+
+// Whether the volume is too full for the trash's own writes (its folder,
+// its index, an entry in the folder): under 64 KB free
+fn tr_full() -> i64 {
+    var f: i64 = vfs_free_bytes();
+    if f >= 0 && f < 65536 { return 1; }
+    return 0;
+}
+
+fn tr_mkdir(path: i64, len: i64) -> i64 {
+    if tr_kind() == 1 { return fat32_mkdir(path, len); }
+    return rofs_make_dir(path, len);
+}
+
+// The index read into tr_buf (tr_len bytes; 0 when there is none)
+fn tr_read_index() -> void {
+    tr_len = 0;
+    tr_root();
+    var path: i64 = tr_idx_at();
+    if tr_kind() == 1 {
+        var c: i64 = fat32_find_file(path, tr_idx_len, FAT_SIZE_SCRATCH);
+        if f_e_off < 0 || c < 2 { return; }
+        var size: i64 = p_mem_read32(FAT_SIZE_SCRATCH);
+        if size <= 0 { return; }
+        if size > TR_INDEX_MAX { size = TR_INDEX_MAX; }
+        var got: i64 = fat32_read_file(c, tr_buf, size);
+        if got > size { got = size; }
+        if got > 0 { tr_len = got; }
+        return;
+    }
+    var ref: i64 = rofs_lookup(path, tr_idx_len);
+    if ref == 0 { return; }
+    var size2: i64 = p_mem_read64(LM_FS_SIZE);
+    if size2 > TR_INDEX_MAX { size2 = TR_INDEX_MAX; }
+    var at: i64 = 0;
+    while at < size2 {
+        var want: i64 = size2 - at;
+        if want > 4096 { want = 4096; }
+        var g: i64 = rofs_read_at(ref, at, want, tr_buf + at, want);
+        if g <= 0 { break; }
+        at = at + g;
+    }
+    tr_len = at;
+}
+
+fn tr_write_index() -> i64 {
+    tr_root();
+    var path: i64 = tr_idx_at();
+    if tr_kind() == 1 { return vfs_write_file(path, tr_idx_len, tr_buf, tr_len); }
+    return rofs_write_whole(path, tr_idx_len, tr_buf, tr_len);
+}
+
+// ─── Paths ────────────────────────────────────────────────────────────────
+
+// The current folder of the volume as text, from its root, without the
+// first slash ("" the root)
+fn tr_cwd() -> i64 {
+    if tr_kind() == 1 { return fat32_cwd_text(); }
+    if tr_kind() == 2 { return ext4_cwd_text(); }
+    if tr_kind() == 3 { return exfat_cwd_text(); }
+    return "" as i64;
+}
+
+// The path the `len` bytes at `name` name, from the root of the volume and
+// without its first slash, "." nothing and ".." a folder up: at `out`, and
+// its length (0: the root itself)
+fn tr_abs(name: i64, len: i64, out: i64) -> i64 {
+    var n: i64 = 0;
+    if len > 0 && p_mem_read8(name) != 47 {
+        var base: i64 = tr_cwd();
+        while base != 0 && n < 900 && p_mem_read8(base + n) != 0 {
+            p_mem_write8(out + n, p_mem_read8(base + n));
+            n = n + 1;
+        }
+        // (ext4's text begins with a slash of its own)
+        if n > 0 && p_mem_read8(out) == 47 {
+            var k: i64 = 0;
+            while k < n - 1 { p_mem_write8(out + k, p_mem_read8(out + k + 1)); k = k + 1; }
+            n = n - 1;
+        }
+    }
+    var at: i64 = 0;
+    while at < len {
+        while at < len && p_mem_read8(name + at) == 47 { at = at + 1; }
+        if at >= len { break; }
+        var s: i64 = at;
+        while at < len && p_mem_read8(name + at) != 47 { at = at + 1; }
+        var l: i64 = at - s;
+        var dot: i64 = 0;
+        if l == 1 && p_mem_read8(name + s) == 46 { dot = 1; }
+        if l == 2 && p_mem_read8(name + s) == 46 && p_mem_read8(name + s + 1) == 46 { dot = 2; }
+        if dot == 2 {
+            while n > 0 && p_mem_read8(out + n - 1) != 47 { n = n - 1; }
+            if n > 0 { n = n - 1; }
+        } else if dot == 0 && n + 1 + l < 1000 {
+            if n > 0 { p_mem_write8(out + n, 47); n = n + 1; }
+            var i: i64 = 0;
+            while i < l { p_mem_write8(out + n + i, p_mem_read8(name + s + i)); i = i + 1; }
+            n = n + l;
+        }
+    }
+    p_mem_write8(out + n, 0);
+    return n;
+}
+
+fn tr_upper(c: i64) -> i64 {
+    if c >= 97 && c <= 122 { return c - 32; }
+    return c;
+}
+
+// Whether an absolute path (without its first slash) is the trash or in it
+fn tr_in_trash(p: i64, n: i64) -> i64 {
+    var rl: i64 = tr_root() - 1;
+    var r: i64 = tr_root_at() + 1;
+    if n < rl { return 0; }
+    var i: i64 = 0;
+    while i < rl {
+        if tr_upper(p_mem_read8(p + i)) != tr_upper(p_mem_read8(r + i)) { return 0; }
+        i = i + 1;
+    }
+    if n == rl || p_mem_read8(p + rl) == 47 { return 1; }
+    return 0;
+}
+
+// The last part of a path: its offset in it
+fn tr_last(p: i64, n: i64) -> i64 {
+    var i: i64 = n;
+    while i > 0 && p_mem_read8(p + i - 1) != 47 { i = i - 1; }
+    return i;
+}
+
+// "/" then `n` bytes of `src`, at `out`: the length
+fn tr_rooted(src: i64, n: i64, out: i64) -> i64 {
+    p_mem_write8(out, 47);
+    var i: i64 = 0;
+    while i < n { p_mem_write8(out + 1 + i, p_mem_read8(src + i)); i = i + 1; }
+    p_mem_write8(out + 1 + n, 0);
+    return n + 1;
+}
+
+fn tr_put_dec(out: i64, v: i64) -> i64 {
+    var d: i64 = tr_p(3) + 1000;
+    var k: i64 = 0;
+    if v == 0 { p_mem_write8(d, 48); k = 1; }
+    while v > 0 { p_mem_write8(d + k, 48 + v % 10); v = v / 10; k = k + 1; }
+    var i: i64 = 0;
+    while i < k { p_mem_write8(out + i, p_mem_read8(d + k - 1 - i)); i = i + 1; }
+    return k;
+}
+
+// "<the trash>/<n>-<the last part of p>" at `out`: its length
+fn tr_item(nr: i64, p: i64, plen: i64, out: i64) -> i64 {
+    var rl: i64 = tr_root();
+    var t: i64 = tr_root_at();
+    var i: i64 = 0;
+    while i < rl { p_mem_write8(out + i, p_mem_read8(t + i)); i = i + 1; }
+    p_mem_write8(out + rl, 47);
+    var o: i64 = rl + 1 + tr_put_dec(out + rl + 1, nr);
+    p_mem_write8(out + o, 45);
+    o = o + 1;
+    var s: i64 = tr_last(p, plen);
+    while s < plen && o < 1000 { p_mem_write8(out + o, p_mem_read8(p + s)); o = o + 1; s = s + 1; }
+    p_mem_write8(out + o, 0);
+    return o;
+}
+
+// ─── The index: "<n> <path>\n" a line ─────────────────────────────────────
+
+// The line of number `nr`: its offset in tr_buf, or -1
+fn tr_line_of(nr: i64) -> i64 {
+    var at: i64 = 0;
+    while at < tr_len {
+        var v: i64 = 0;
+        var i: i64 = at;
+        var digits: i64 = 0;
+        while i < tr_len && p_mem_read8(tr_buf + i) >= 48 && p_mem_read8(tr_buf + i) <= 57 {
+            v = v * 10 + p_mem_read8(tr_buf + i) - 48;
+            i = i + 1;
+            digits = digits + 1;
+        }
+        if digits > 0 && v == nr { return at; }
+        while at < tr_len && p_mem_read8(tr_buf + at) != 10 { at = at + 1; }
+        at = at + 1;
+    }
+    return -1;
+}
+
+// The path of the line at `at`: at `out`, its length
+fn tr_line_path(at: i64, out: i64) -> i64 {
+    var i: i64 = at;
+    while i < tr_len && p_mem_read8(tr_buf + i) != 32 && p_mem_read8(tr_buf + i) != 10 { i = i + 1; }
+    if i < tr_len && p_mem_read8(tr_buf + i) == 32 { i = i + 1; }
+    var n: i64 = 0;
+    while i < tr_len && p_mem_read8(tr_buf + i) != 10 && p_mem_read8(tr_buf + i) != 13 && n < 1000 {
+        p_mem_write8(out + n, p_mem_read8(tr_buf + i));
+        n = n + 1;
+        i = i + 1;
+    }
+    p_mem_write8(out + n, 0);
+    return n;
+}
+
+fn tr_line_cut(at: i64) -> void {
+    var e: i64 = at;
+    while e < tr_len && p_mem_read8(tr_buf + e) != 10 { e = e + 1; }
+    if e < tr_len { e = e + 1; }
+    var k: i64 = 0;
+    while e + k < tr_len { p_mem_write8(tr_buf + at + k, p_mem_read8(tr_buf + e + k)); k = k + 1; }
+    tr_len = tr_len - (e - at);
+}
+
+// The lines whose item is not in the trash any more (deleted there by hand,
+// `rm` in TRASH) taken out of the index, and the index written again
+fn tr_prune() -> void {
+    var changed: i64 = 0;
+    var at: i64 = 0;
+    while at < tr_len {
+        var v: i64 = 0;
+        var i: i64 = at;
+        while i < tr_len && p_mem_read8(tr_buf + i) >= 48 && p_mem_read8(tr_buf + i) <= 57 {
+            v = v * 10 + p_mem_read8(tr_buf + i) - 48;
+            i = i + 1;
+        }
+        var pn: i64 = tr_line_path(at, tr_p(2));
+        var gone: i64 = 0;
+        if v > 0 && pn > 0 {
+            var il: i64 = tr_item(v, tr_p(2), pn, tr_p(3));
+            if tr_exists(tr_p(3), il) == 0 { gone = 1; }
+        }
+        if gone == 1 {
+            tr_line_cut(at);
+            changed = 1;
+        } else {
+            while at < tr_len && p_mem_read8(tr_buf + at) != 10 { at = at + 1; }
+            at = at + 1;
+        }
+    }
+    if changed == 1 { tr_write_index(); }
+}
+
+fn tr_next_number() -> i64 {
+    var most: i64 = 0;
+    var at: i64 = 0;
+    while at < tr_len {
+        var v: i64 = 0;
+        while at < tr_len && p_mem_read8(tr_buf + at) >= 48 && p_mem_read8(tr_buf + at) <= 57 {
+            v = v * 10 + p_mem_read8(tr_buf + at) - 48;
+            at = at + 1;
+        }
+        if v > most { most = v; }
+        while at < tr_len && p_mem_read8(tr_buf + at) != 10 { at = at + 1; }
+        at = at + 1;
+    }
+    return most + 1;
+}
+
+// ─── Undo ─────────────────────────────────────────────────────────────────
+
+fn tr_undo_at(i: i64) -> i64 { return tr_undo + i * TR_UNDO_SIZE; }
+
+// kind 1: moved to the trash as number `nr`; kind 2: `from` renamed `to`
+// (paths without their first slash)
+fn tr_undo_push(kind: i64, nr: i64, from: i64, flen: i64, to: i64, tlen: i64) -> void {
+    if flen > TR_PATH_MAX || tlen > TR_PATH_MAX { return; }
+    if tr_undo_n == TR_UNDO_N {
+        var k: i64 = 0;
+        while k < (TR_UNDO_N - 1) * TR_UNDO_SIZE {
+            p_mem_write8(tr_undo + k, p_mem_read8(tr_undo + TR_UNDO_SIZE + k));
+            k = k + 1;
+        }
+        tr_undo_n = TR_UNDO_N - 1;
+    }
+    var e: i64 = tr_undo_at(tr_undo_n);
+    p_mem_write64(e, kind);
+    p_mem_write64(e + 8, tr_key());
+    p_mem_write64(e + 16, nr);
+    var i: i64 = 0;
+    while i < flen { p_mem_write8(e + 32 + i, p_mem_read8(from + i)); i = i + 1; }
+    p_mem_write8(e + 32 + flen, 0);
+    i = 0;
+    while i < tlen { p_mem_write8(e + 272 + i, p_mem_read8(to + i)); i = i + 1; }
+    p_mem_write8(e + 272 + tlen, 0);
+    tr_undo_n = tr_undo_n + 1;
+}
+
+fn tr_zlen(p: i64) -> i64 {
+    var n: i64 = 0;
+    while n < 1000 && p_mem_read8(p + n) != 0 { n = n + 1; }
+    return n;
+}
+
+// A rename or move just done (`src` to `dst`, as the command named them):
+// kept to be undone. Called after vfs_rename gave 0.
+pub fn trash_renamed(src: i64, slen: i64, dst: i64, dlen: i64) -> void {
+    if tr_pages() != 0 { return; }
+    var a: i64 = tr_p(0);
+    var b: i64 = tr_p(1);
+    var an: i64 = tr_abs(src, slen, a);
+    var bn: i64 = tr_abs(dst, dlen, b);
+    if an == 0 || bn == 0 { return; }
+    tr_undo_push(2, 0, a, an, b, bn);
+}
+
+// What the last undo did, for who shows it: its path (the thing put back)
+pub var trash_undo_what: i64 = 0;
+
+// The last thing done to a file undone: 1 a delete (the thing is back
+// where it was), 2 a rename or move (back to its name); 0 nothing to undo;
+// below 0 it could not be (the codes of trash_say_why)
+pub fn trash_undo() -> i64 {
+    if tr_pages() != 0 { return -1; }
+    while tr_undo_n > 0 {
+        var e: i64 = tr_undo_at(tr_undo_n - 1);
+        // One of another volume, or of another user: forgotten
+        if p_mem_read64(e + 8) != tr_key() {
+            tr_undo_n = tr_undo_n - 1;
+            continue;
+        }
+        var kind: i64 = p_mem_read64(e);
+        trash_undo_what = e + 32;
+        if kind == 1 {
+            var r: i64 = trash_restore(p_mem_read64(e + 16));
+            // Not in the trash any more (restored, or the trash emptied):
+            // nothing to undo of it, and the one before is undone
+            if r == -1 {
+                tr_undo_n = tr_undo_n - 1;
+                continue;
+            }
+            if r != 0 { return r; }
+            tr_undo_n = tr_undo_n - 1;
+            return 1;
+        }
+        var a: i64 = tr_p(0);
+        var b: i64 = tr_p(1);
+        var an: i64 = tr_rooted(e + 32, tr_zlen(e + 32), a);
+        var bn: i64 = tr_rooted(e + 272, tr_zlen(e + 272), b);
+        // The thing renamed is not under its new name any more: nothing to undo
+        if tr_exists(b, bn) == 0 {
+            tr_undo_n = tr_undo_n - 1;
+            continue;
+        }
+        if tr_exists(a, an) == 1 { return -5; }
+        var r2: i64 = vfs_rename(b, bn, a, an);
+        if r2 != 0 { return r2; }
+        tr_undo_n = tr_undo_n - 1;
+        return 2;
+    }
+    return 0;
+}
+
+// ─── Into the trash, and out ─────────────────────────────────────────────
+
+// The file or folder `name` moved into the trash: its number (above 0), or
+// -1 there is none such, -2 the volume is read-only, -4 not allowed,
+// -10 this volume has no trash (NTFS), -11 it is the trash or in it,
+// -12 the trash's index is full, -14 the volume is too full to keep it
+pub fn trash_put(name: i64, len: i64) -> i64 {
+    if tr_pages() != 0 { return -1; }
+    var k: i64 = tr_kind();
+    if k == 0 { return -1; }
+    if k == 4 { return -10; }
+    if vfs_writable() != 1 { return -2; }
+    var p: i64 = tr_p(0);
+    var pn: i64 = tr_abs(name, len, p);
+    if pn == 0 { return -11; }
+    if tr_in_trash(p, pn) == 1 { return -11; }
+    if pn > TR_PATH_MAX { return -1; }
+    var src: i64 = tr_p(1);
+    var sn: i64 = tr_rooted(p, pn, src);
+    if tr_exists(src, sn) == 0 { return -1; }
+    // Not one's own to change (users: perm.fd): said before a trash is made
+    if tr_kind() == 1 && perm_write_ok(src, sn) == 0 { return -4; }
+    var rl: i64 = tr_root();
+    if tr_full() == 1 { return -14; }
+    if tr_exists(tr_root_at(), rl) == 0 {
+        var m: i64 = tr_mkdir(tr_root_at(), rl);
+        if m != 0 {
+            if tr_full() == 1 { return -14; }
+            return m;
+        }
+    }
+    tr_read_index();
+    if tr_len + pn + 16 > TR_INDEX_MAX { return -12; }
+    var nr: i64 = tr_next_number();
+    var dst: i64 = tr_p(2);
+    var dn: i64 = tr_item(nr, p, pn, dst);
+    var r: i64 = vfs_rename(src, sn, dst, dn);
+    if r != 0 {
+        if tr_full() == 1 { return -14; }
+        return r;
+    }
+    // "<n> <path>\n" added
+    if tr_len > 0 && p_mem_read8(tr_buf + tr_len - 1) != 10 {
+        p_mem_write8(tr_buf + tr_len, 10);
+        tr_len = tr_len + 1;
+    }
+    tr_len = tr_len + tr_put_dec(tr_buf + tr_len, nr);
+    p_mem_write8(tr_buf + tr_len, 32);
+    tr_len = tr_len + 1;
+    var i: i64 = 0;
+    while i < pn { p_mem_write8(tr_buf + tr_len + i, p_mem_read8(p + i)); i = i + 1; }
+    tr_len = tr_len + pn;
+    p_mem_write8(tr_buf + tr_len, 10);
+    tr_len = tr_len + 1;
+    if tr_write_index() != 0 {
+        // Without its line it could not be put back: it goes back now
+        vfs_rename(dst, dn, src, sn);
+        if tr_full() == 1 { return -14; }
+        return -1;
+    }
+    tr_undo_push(1, nr, p, pn, dst + 1, dn - 1);
+    tr_n = nr;
+    return nr;
+}
+
+pub fn trash_last_number() -> i64 { return tr_n; }
+
+// Number `nr` put back where it was: 0, or -1 there is none such in the
+// trash, -5 something of that name is there now, -13 the folder it was in
+// is gone
+pub fn trash_restore(nr: i64) -> i64 {
+    if tr_pages() != 0 { return -1; }
+    if tr_kind() == 0 || tr_kind() == 4 { return -1; }
+    tr_read_index();
+    var at: i64 = tr_line_of(nr);
+    if at < 0 { return -1; }
+    var p: i64 = tr_p(0);
+    var pn: i64 = tr_line_path(at, p);
+    if pn == 0 { return -1; }
+    var src: i64 = tr_p(2);
+    var sn: i64 = tr_item(nr, p, pn, src);
+    var dst: i64 = tr_p(1);
+    var dn: i64 = tr_rooted(p, pn, dst);
+    if tr_exists(dst, dn) == 1 { return -5; }
+    var last: i64 = tr_last(dst, dn);
+    if last > 1 && tr_exists(dst, last - 1) == 0 { return -13; }
+    var r: i64 = vfs_rename(src, sn, dst, dn);
+    if r != 0 { return r; }
+    tr_line_cut(at);
+    tr_write_index();
+    trash_undo_what = p;
+    return 0;
+}
+
+// Why something could not be done, by its code
+pub fn trash_say_why(code: i64) -> void {
+    if code == -10 { con_puts("This volume (NTFS) has no trash\n"); return; }
+    if code == -11 { con_puts("That is the trash, or in it\n"); return; }
+    if code == -12 { con_puts("The trash's list is full: empty it (trash empty)\n"); return; }
+    if code == -13 { con_puts("The folder it was in is gone: make it again, then restore\n"); return; }
+    if code == -14 { con_puts("The volume is too full to keep it in the trash\n"); return; }
+    if code == -5 { con_puts("Something of that name is there now: rename it first\n"); return; }
+    if rofs_mounted() == 1 { rofs_say_why(code); return; }
+    if code == -1 { con_puts("Not found\n"); return; }
+    vfs_say_why(code);
+}
+
+// Whether the current folder is the trash: 1, or 0
+pub fn trash_here() -> i64 {
+    if tr_pages() != 0 { return 0; }
+    var p: i64 = tr_p(3);
+    var n: i64 = tr_abs("." as i64, 1, p);
+    return tr_in_trash(p, n);
+}
+
+// The number in the name of a thing in the trash ("12-NOTES.TXT": 12), or 0
+pub fn trash_number_of(name: i64, len: i64) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < len && p_mem_read8(name + i) >= 48 && p_mem_read8(name + i) <= 57 {
+        v = v * 10 + p_mem_read8(name + i) - 48;
+        i = i + 1;
+    }
+    if i == 0 || i >= len || p_mem_read8(name + i) != 45 { return 0; }
+    return v;
+}
+
+// Everything in the trash deleted for good: 0, or a code
+pub fn trash_empty() -> i64 {
+    if tr_pages() != 0 { return -1; }
+    if tr_kind() == 0 { return -1; }
+    if tr_kind() == 4 { return -10; }
+    var rl: i64 = tr_root();
+    if tr_exists(tr_root_at(), rl) == 0 { return 0; }
+    var r: i64 = vfs_delete_tree(tr_root_at(), rl);
+    // What undo kept of deletes can no longer be undone
+    var i: i64 = 0;
+    var j: i64 = 0;
+    while i < tr_undo_n {
+        if p_mem_read64(tr_undo_at(i)) != 1 {
+            if i != j {
+                var k: i64 = 0;
+                while k < TR_UNDO_SIZE { p_mem_write8(tr_undo_at(j) + k, p_mem_read8(tr_undo_at(i) + k)); k = k + 1; }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    tr_undo_n = j;
+    return r;
+}
+
+// ─── The commands ─────────────────────────────────────────────────────────
+
+// `rm <file>` and `rmdir /s <folder>`: into the trash. 1 when that is
+// done (or could not be, and said why); 0 when the caller is to delete it
+// for good, as it was before the trash: it is in the trash already, the
+// volume has none (NTFS), or it is too full to keep it (said here)
+pub fn trash_rm(name: i64, len: i64) -> i64 {
+    var nr: i64 = trash_put(name, len);
+    if nr > 0 {
+        con_puts("OK: in the trash as number ");
+        print_dec(nr);
+        con_puts(" (undo, or trash restore ");
+        print_dec(nr);
+        con_puts(", puts it back; trash empty frees its room)\n");
+        return 1;
+    }
+    if nr == -11 { con_puts("(it was in the trash: deleted for good)"); return 0; }
+    if nr == -10 { con_puts("(this volume, NTFS, has no trash: deleted for good)"); return 0; }
+    if nr == -14 { con_puts("(the volume is too full to keep it in the trash: deleted for good)"); return 0; }
+    trash_say_why(nr);
+    return 1;
+}
+
+fn tr_word(at: i64, input_len: i64) -> i64 {
+    while at < input_len && p_mem_read8(INPUT_BUF_ADDR + at) == 32 { at = at + 1; }
+    return at;
+}
+
+// `trash`, `trash restore <n>`, `trash empty`
+pub fn cmd_trash(input_len: i64) -> void {
+    con_putc(10);
+    if tr_pages() != 0 { con_puts("trash: no memory\n"); return; }
+    if tr_kind() == 0 { con_puts("No volume is mounted (disks, mount)\n"); return; }
+    if tr_kind() == 4 { con_puts("This volume (NTFS) has no trash: rm deletes for good\n"); return; }
+    var at: i64 = tr_word(5, input_len);
+    var b: i64 = INPUT_BUF_ADDR + at;
+    if input_len - at >= 7 && p_mem_read8(b) == 114 && p_mem_read8(b + 2) == 115 && p_mem_read8(b + 6) == 101 {
+        // restore <n>
+        var s: i64 = tr_word(at + 7, input_len);
+        var v: i64 = 0;
+        var d: i64 = 0;
+        while s < input_len && p_mem_read8(INPUT_BUF_ADDR + s) >= 48 && p_mem_read8(INPUT_BUF_ADDR + s) <= 57 {
+            v = v * 10 + p_mem_read8(INPUT_BUF_ADDR + s) - 48;
+            s = s + 1;
+            d = d + 1;
+        }
+        if d == 0 { con_puts("trash restore <n>: the number trash lists\n"); return; }
+        var r: i64 = trash_restore(v);
+        if r != 0 { trash_say_why(r); return; }
+        con_puts("OK: /");
+        con_putz(trash_undo_what);
+        con_puts(" is back\n");
+        return;
+    }
+    if input_len - at == 5 && p_mem_read8(b) == 101 && p_mem_read8(b + 1) == 109 && p_mem_read8(b + 4) == 121 {
+        var r2: i64 = trash_empty();
+        if r2 != 0 { trash_say_why(r2); return; }
+        con_puts("OK: the trash is empty, and its room free\n");
+        return;
+    }
+    if at < input_len { con_puts("trash, trash restore <n>, trash empty\n"); return; }
+    tr_read_index();
+    tr_prune();
+    if tr_len == 0 { con_puts("The trash is empty\n"); return; }
+    var at2: i64 = 0;
+    var count: i64 = 0;
+    while at2 < tr_len {
+        var e: i64 = at2;
+        while e < tr_len && p_mem_read8(tr_buf + e) != 10 { e = e + 1; }
+        var sp: i64 = at2;
+        while sp < e && p_mem_read8(tr_buf + sp) != 32 { sp = sp + 1; }
+        if sp < e {
+            con_puts("  ");
+            con_putn(tr_buf + at2, sp - at2);
+            con_puts("  /");
+            var stop: i64 = e;
+            if stop > at2 && p_mem_read8(tr_buf + stop - 1) == 13 { stop = stop - 1; }
+            con_putn(tr_buf + sp + 1, stop - sp - 1);
+            con_putc(10);
+            count = count + 1;
+        }
+        at2 = e + 1;
+    }
+    print_dec(count);
+    con_puts(" in the trash (trash restore <n> puts one back, trash empty deletes them for good)\n");
+}
+
+// `undo`: the last delete, rename or move of this session undone
+pub fn cmd_undo() -> void {
+    con_putc(10);
+    var r: i64 = trash_undo();
+    if r == 0 { con_puts("Nothing to undo\n"); return; }
+    if r < 0 { con_puts("Not undone: "); trash_say_why(r); return; }
+    con_puts("OK: /");
+    if r == 1 {
+        con_putz(trash_undo_what);
+        con_puts(" is back from the trash\n");
+    } else {
+        con_putz(trash_undo_what + 240);
+        con_puts(" is /");
+        con_putz(trash_undo_what);
+        con_puts(" again\n");
+    }
+}

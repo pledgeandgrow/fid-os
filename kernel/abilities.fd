@@ -1,0 +1,555 @@
+// kernel/abilities.fd — a program's label: what it can ask the kernel for,
+// read out of its own code before it runs, and held to.
+//
+// A program asks the kernel for everything it does by a system call:
+// `int 0x80` (the bytes CD 80) with the call's number in rax (user.fd's
+// syscall says what each is). Its file is read before it is started, and
+// every CD 80 in its code is found: in the executable segments of an ELF
+// program, in the whole of a flat binary. The instruction just before one
+// says the number: the move that sets rax before it — `mov eax, N` (B8 +
+// four bytes, which NASM makes of `mov rax, N`), `mov rax, N` (48 C7 C0 +
+// four bytes, or 48 B8 + eight), or `xor eax, eax` (31 C0 or 33 C0: 0) —
+// when every instruction between that move and the call is one that leaves
+// rax alone (a small decoder of moves, lea, arithmetic and compares on
+// other registers, and stores: ab_neutral). Those numbers are the label: a set of calls, told
+// in words by what they do (the screen, the keyboard, files, memory, the
+// network, other programs).
+//
+// The label is held, not only shown: the kernel refuses any call that is
+// not in it (user.fd's syscall asks abil_allows before it serves one). That
+// check is on the number the program really gives, when it gives it, so the
+// label is true whatever the program does: a number made at run time, a
+// jump into the middle of an instruction, code it writes itself. A program
+// is at most what its label says. What it is given besides is still what
+// `grant` and its permission file (NAME.CAP) leave it: the label only takes
+// away.
+//
+// Where the label says less than it could: a CD 80 whose number cannot be
+// read from the instruction before it (a number in another register, made
+// by arithmetic) makes the label "could not be read", and such a program is
+// not held to one: it is given what `grant` gives every program, and the
+// label says so. Bytes CD 80 that are data, not code, in a flat binary,
+// count as such a call: a label that cannot be read is never claimed.
+//
+// Always allowed, and not on the label: exit (0), its own number (3), the
+// clock (4), sleep (7) and a random number (12): none reaches anything
+// outside the program.
+//
+// Not yet: the Fid compiler builds no program for Fides OS's ring 3; when it
+// does, what it knows of a program's effects can be written into the file
+// as its label, and the kernel's reading of the code checks it.
+//
+// What was run: QEMU, December 22, 2026 (the case `abilities`).
+
+module abilities;
+
+use layout;
+use console;
+use vm;
+use fs;
+use ledger;
+
+// The label: a bit for each call (0 to 60), and two more
+pub const ABIL_MADE: i64 = 0x2000000000000000;     // a label was made
+pub const ABIL_UNREAD: i64 = 0x4000000000000000;   // a call whose number could not be read
+// Exit, its number, the clock, sleep, a random number
+const ABIL_FREE: i64 = 0x1099;
+
+// What the last reading found: the calls, and those not read
+pub var abil_sites: i64 = 0;
+pub var abil_unread: i64 = 0;
+
+var ab_buf: i64 = 0;                // 16 pages, for a file read to be labelled
+var ab_text: i64 = 0;               // a page, for the words of a label
+var ab_head: i64 = 0;               // a page, for the headers of a file read in pieces
+
+fn ab_pages() -> i64 {
+    if ab_buf == 0 {
+        ab_buf = vm_alloc_pages(16);
+        if ab_buf == 0 { return -1; }
+    }
+    if ab_text == 0 {
+        ab_text = vm_alloc_page();
+        if ab_text == 0 { return -1; }
+    }
+    if ab_head == 0 {
+        ab_head = vm_alloc_page();
+        if ab_head == 0 { return -1; }
+    }
+    return 0;
+}
+
+fn ab_u16(a: i64) -> i64 { return p_mem_read8(a) | (p_mem_read8(a + 1) << 8); }
+fn ab_u32(a: i64) -> i64 { return ab_u16(a) | (ab_u16(a + 2) << 16); }
+
+// How many bytes a ModRM byte at `a` takes with what follows it (SIB,
+// displacement)
+fn ab_modrm_len(buf: i64, a: i64) -> i64 {
+    var m: i64 = p_mem_read8(buf + a);
+    var mod: i64 = m >> 6;
+    var rm: i64 = m & 7;
+    if mod == 3 { return 1; }
+    var n: i64 = 1;
+    if rm == 4 {
+        n = 2;
+        if mod == 0 && (p_mem_read8(buf + a + 1) & 7) == 5 { n = n + 4; }
+    }
+    if mod == 0 && rm == 5 { n = n + 4; }
+    if mod == 1 { n = n + 1; }
+    if mod == 2 { n = n + 4; }
+    return n;
+}
+
+fn ab_is(op: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+    if op == a || op == b || op == c || op == d || op == e || op == f { return 1; }
+    return 0;
+}
+
+// Whether the bytes from `s` to `e` are, read one instruction after the
+// other, only instructions that leave rax as it was: moves, loads, lea,
+// arithmetic and compares on other registers, stores. 1, or 0 (one that
+// writes rax, or one this reading does not know)
+fn ab_neutral(buf: i64, s: i64, e: i64) -> i64 {
+    var at: i64 = s;
+    var steps: i64 = 0;
+    while at < e && steps < 24 {
+        steps = steps + 1;
+        var rex: i64 = 0;
+        var b: i64 = p_mem_read8(buf + at);
+        if b >= 0x40 && b <= 0x4F { rex = b; at = at + 1; }
+        if at >= e { return 0; }
+        var op: i64 = p_mem_read8(buf + at);
+        var rexr: i64 = (rex >> 2) & 1;
+        var rexb: i64 = rex & 1;
+        var rexw: i64 = (rex >> 3) & 1;
+        if op >= 0xB8 && op <= 0xBF {
+            // mov r, imm
+            if op - 0xB8 + 8 * rexb == 0 { return 0; }
+            if rexw == 1 { at = at + 9; } else { at = at + 5; }
+            continue;
+        }
+        var m: i64 = p_mem_read8(buf + at + 1);
+        var mod: i64 = m >> 6;
+        var reg: i64 = ((m >> 3) & 7) + 8 * rexr;
+        var rm: i64 = (m & 7) + 8 * rexb;
+        var dest: i64 = -1;
+        var imm: i64 = 0;
+        var known: i64 = 0;
+        // reg <- r/m: mov, lea, xor, sub, add, and, or
+        if ab_is(op, 0x8B, 0x8D, 0x33, 0x2B, 0x03, 0x23) == 1 || op == 0x0B { dest = reg; known = 1; }
+        // r/m <- reg: mov, xor, sub, add, and, or (a register only when mod is 3)
+        if ab_is(op, 0x89, 0x31, 0x29, 0x01, 0x21, 0x09) == 1 { if mod == 3 { dest = rm; } known = 1; }
+        // compares and tests: nothing written
+        if ab_is(op, 0x39, 0x3B, 0x85, 0x84, 0x38, 0x3A) == 1 { known = 1; }
+        // mov r/m, imm (C7 /0, C6 /0)
+        if op == 0xC7 || op == 0xC6 {
+            if ((m >> 3) & 7) != 0 { return 0; }
+            if mod == 3 { dest = rm; }
+            if op == 0xC7 { imm = 4; } else { imm = 1; }
+            known = 1;
+        }
+        // add, or, and, sub, xor, cmp with imm8 (83 /n); cmp writes nothing
+        if op == 0x83 {
+            if mod == 3 && ((m >> 3) & 7) != 7 { dest = rm; }
+            imm = 1;
+            known = 1;
+        }
+        if known == 0 { return 0; }
+        if dest == 0 { return 0; }
+        at = at + 1 + ab_modrm_len(buf, at + 1) + imm;
+    }
+    if at == e { return 1; }
+    return 0;
+}
+
+// The number rax holds at the call at `i`: found by the move that sets it
+// (mov eax, N; mov rax, N; xor eax, eax), looked for back from the call,
+// when what lies between leaves rax alone (ab_neutral). -1 when there is
+// none such: then the number comes from where this reading cannot say.
+// Nothing before `from` (the start of the segment) is looked at
+fn ab_number(buf: i64, from: i64, i: i64) -> i64 {
+    var j: i64 = i - 2;
+    var lowest: i64 = i - 64;
+    if lowest < from { lowest = from; }
+    while j >= lowest {
+        var b0: i64 = p_mem_read8(buf + j);
+        var b1: i64 = p_mem_read8(buf + j + 1);
+        var k: i64 = -1;
+        var val: i64 = 0;
+        if b0 == 0xB8 && !(j - 1 >= from && p_mem_read8(buf + j - 1) == 0x48) {
+            // mov eax, N
+            k = j + 5;
+            val = ab_u32(buf + j + 1);
+        } else if b0 == 0x48 && b1 == 0xB8 {
+            // mov rax, N with eight bytes
+            k = j + 10;
+            val = ab_u32(buf + j + 2);
+            if ab_u32(buf + j + 6) != 0 { val = 61; }
+        } else if b0 == 0x48 && b1 == 0xC7 && p_mem_read8(buf + j + 2) == 0xC0 {
+            // mov rax, N with four (a number past 2 GB is negative: no call)
+            k = j + 7;
+            val = ab_u32(buf + j + 3);
+            if val >= 0x80000000 { val = 61; }
+        } else if (b0 == 0x31 || b0 == 0x33) && b1 == 0xC0 {
+            // xor eax, eax
+            k = j + 2;
+            val = 0;
+        }
+        if k > 0 && k <= i {
+            if ab_neutral(buf, k, i) == 1 { return val; }
+        }
+        j = j - 1;
+    }
+    return -1;
+}
+
+// The calls in the bytes from `s` to `e`
+fn ab_range(buf: i64, s: i64, e: i64) -> i64 {
+    return ab_range_from(buf, s, s, e);
+}
+
+// The same for the calls from `s` on, whose numbers are looked for from
+// `from` on (the end of the piece before, when a file is read in pieces)
+fn ab_range_from(buf: i64, from: i64, s: i64, e: i64) -> i64 {
+    var m: i64 = 0;
+    var i: i64 = s;
+    while i + 1 < e {
+        if p_mem_read8(buf + i) == 0xCD && p_mem_read8(buf + i + 1) == 0x80 {
+            abil_sites = abil_sites + 1;
+            var nr: i64 = ab_number(buf, from, i);
+            if nr < 0 {
+                abil_unread = abil_unread + 1;
+            } else if nr <= 60 {
+                m = m | (1 << nr);
+            }
+            // (A number past 60 is no call: the kernel answers it -1)
+        }
+        i = i + 1;
+    }
+    return m;
+}
+
+// The label of a program whose file is the `len` bytes at `buf`
+pub fn abil_scan(buf: i64, len: i64) -> i64 {
+    abil_sites = 0;
+    abil_unread = 0;
+    var m: i64 = ABIL_MADE;
+    var elf: i64 = 0;
+    if len >= 64 && p_mem_read8(buf) == 0x7F && p_mem_read8(buf + 1) == 0x45 &&
+       p_mem_read8(buf + 2) == 0x4C && p_mem_read8(buf + 3) == 0x46 {
+        var phoff: i64 = ab_u32(buf + 32);
+        var phent: i64 = ab_u16(buf + 54);
+        var phnum: i64 = ab_u16(buf + 56);
+        if ab_u32(buf + 36) == 0 && phent == 56 && phnum <= 64 && phoff + phnum * 56 <= len {
+            elf = 1;
+            var k: i64 = 0;
+            while k < phnum {
+                var ph: i64 = buf + phoff + k * 56;
+                // Loaded, and executable
+                if ab_u32(ph) == 1 && (ab_u32(ph + 4) & 1) != 0 {
+                    var off: i64 = ab_u32(ph + 8);
+                    var sz: i64 = ab_u32(ph + 32);
+                    if ab_u32(ph + 12) != 0 || ab_u32(ph + 36) != 0 || off > len { off = len; sz = 0; }
+                    if off + sz > len { sz = len - off; }
+                    m = m | ab_range(buf, off, off + sz);
+                }
+                k = k + 1;
+            }
+        }
+    }
+    // A flat binary, or a file whose headers are not read: all of it
+    if elf == 0 { m = m | ab_range(buf, 0, len); }
+    if abil_unread > 0 { m = m | ABIL_UNREAD; }
+    return m;
+}
+
+// 64 KB to read a program into (0: no room)
+pub fn abil_scratch() -> i64 {
+    if ab_pages() != 0 { return 0; }
+    return ab_buf;
+}
+
+// The label of the program in the file `name`, or 0 when it cannot be read
+pub fn abil_of_file(name: i64, nlen: i64) -> i64 {
+    if ab_pages() != 0 { return 0; }
+    var kind: i64 = fs_lookup(name, nlen);
+    if kind == FS_NONE { return 0; }
+    var size: i64 = p_mem_read64(LM_FS_SIZE);
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    if size > 65536 {
+        var h: i64 = fs_read_at(kind, ref, size, 0, ab_head, 4096);
+        if h <= 0 { return 0; }
+        return abil_scan_file(kind, ref, size, ab_head, h);
+    }
+    var got: i64 = fs_read(name, nlen, ab_buf, 65536);
+    if got <= 0 { return 0; }
+    return abil_scan(ab_buf, got);
+}
+
+// The label of an ELF program too large to be read whole: the first `got`
+// bytes of its file are at `hdr` (its headers), and each segment that is
+// code is read from the file a piece at a time, all of it. The last 128
+// bytes of a piece stay before the next one, so that a call at a piece's
+// start is seen with what sets its number. What cannot be read makes the
+// label one that could not be read, never a shorter one.
+pub fn abil_scan_file(kind: i64, ref: i64, size: i64, hdr: i64, got: i64) -> i64 {
+    abil_sites = 0;
+    abil_unread = 0;
+    if ab_pages() != 0 { return ABIL_MADE | ABIL_UNREAD; }
+    if got < 64 || p_mem_read8(hdr) != 0x7F || p_mem_read8(hdr + 1) != 0x45 ||
+       p_mem_read8(hdr + 2) != 0x4C || p_mem_read8(hdr + 3) != 0x46 {
+        return ABIL_MADE | ABIL_UNREAD;
+    }
+    var phoff: i64 = ab_u32(hdr + 32);
+    var phnum: i64 = ab_u16(hdr + 56);
+    if ab_u32(hdr + 36) != 0 || ab_u16(hdr + 54) != 56 || phnum > 64 || phoff + phnum * 56 > got {
+        return ABIL_MADE | ABIL_UNREAD;
+    }
+    var m: i64 = ABIL_MADE;
+    var k: i64 = 0;
+    while k < phnum {
+        var ph: i64 = hdr + phoff + k * 56;
+        if ab_u32(ph) == 1 && (ab_u32(ph + 4) & 1) != 0 {
+            var pos: i64 = ab_u32(ph + 8);
+            var end: i64 = pos + ab_u32(ph + 32);
+            if ab_u32(ph + 12) != 0 || ab_u32(ph + 36) != 0 || end > size {
+                return ABIL_MADE | ABIL_UNREAD;
+            }
+            var keep: i64 = 0;
+            while pos < end {
+                var want: i64 = end - pos;
+                if want > 65536 - 128 { want = 65536 - 128; }
+                var n: i64 = fs_read_at(kind, ref, size, pos, ab_buf + 128, want);
+                if n <= 0 { return ABIL_MADE | ABIL_UNREAD; }
+                // (From the byte before the piece: a call may lie across the two)
+                var s: i64 = 128;
+                if keep > 0 { s = 127; }
+                m = m | ab_range_from(ab_buf, 128 - keep, s, 128 + n);
+                var i: i64 = 0;
+                while i < 128 {
+                    p_mem_write8(ab_buf + i, p_mem_read8(ab_buf + n + i));
+                    i = i + 1;
+                }
+                keep = keep + n;
+                if keep > 128 { keep = 128; }
+                pos = pos + n;
+            }
+        }
+        k = k + 1;
+    }
+    if abil_unread > 0 { m = m | ABIL_UNREAD; }
+    return m;
+}
+
+// Whether a call of number `nr` is in the label `m` (1), or not (0)
+pub fn abil_allows(m: i64, nr: i64) -> i64 {
+    if (m & ABIL_MADE) == 0 { return 1; }
+    if (m & ABIL_UNREAD) != 0 { return 1; }
+    if nr < 0 || nr > 60 { return 1; }
+    if ((ABIL_FREE >> nr) & 1) != 0 { return 1; }
+    if ((m >> nr) & 1) != 0 { return 1; }
+    return 0;
+}
+
+// Whether the label holds the program to it (1), or says it could not be
+// read (0)
+pub fn abil_held(m: i64) -> i64 {
+    if (m & ABIL_MADE) == 0 { return 0; }
+    if (m & ABIL_UNREAD) != 0 { return 0; }
+    return 1;
+}
+
+// ─── In words ─────────────────────────────────────────────────────────────
+
+// The groups of calls: 1 the screen, 2 the keyboard, 3 files, 4 memory,
+// 5 the network, 6 other programs; each with its words
+fn ab_group_mask(g: i64) -> i64 {
+    if g == 1 { return 1 << 1; }
+    if g == 2 { return 1 << 2; }
+    if g == 3 { return (1 << 8) | (1 << 9); }
+    if g == 4 { return (1 << 5) | (1 << 6); }
+    if g == 5 { return (1 << 10) | (1 << 11) | (0xFF << 16); }
+    if g == 6 { return (1 << 13) | (1 << 14) | (1 << 15); }
+    return 0;
+}
+
+var ab_short: i64 = 0;      // 1: the short words (a question on the desktop)
+fn ab_group_word(g: i64) -> i64 {
+    if ab_short == 1 {
+        if g == 1 { return "screen" as i64; }
+        if g == 2 { return "keyboard" as i64; }
+        if g == 3 { return "files" as i64; }
+        if g == 4 { return "memory" as i64; }
+        if g == 5 { return "network" as i64; }
+        return "programs" as i64;
+    }
+    if g == 1 { return "the screen" as i64; }
+    if g == 2 { return "the keyboard" as i64; }
+    if g == 3 { return "files" as i64; }
+    if g == 4 { return "more memory" as i64; }
+    if g == 5 { return "the network" as i64; }
+    return "other programs" as i64;
+}
+
+fn ab_lit(out: i64, at: i64, lit: i64) -> i64 {
+    var i: i64 = 0;
+    while p_mem_read8(lit + i) != 0 {
+        p_mem_write8(out + at + i, p_mem_read8(lit + i));
+        i = i + 1;
+    }
+    p_mem_write8(out + at + i, 0);
+    return at + i;
+}
+
+// "the screen, the keyboard" (what it can, `can` 1; what it cannot, 0) at
+// `out`, ended by 0: its length ("nothing" when there is none)
+pub fn abil_groups(m: i64, can: i64, out: i64) -> i64 {
+    var n: i64 = 0;
+    var any: i64 = 0;
+    var g: i64 = 1;
+    while g <= 6 {
+        var has: i64 = 0;
+        if (m & ab_group_mask(g)) != 0 { has = 1; }
+        if has == can {
+            if any == 1 { n = ab_lit(out, n, ", " as i64); }
+            n = ab_lit(out, n, ab_group_word(g));
+            any = 1;
+        }
+        g = g + 1;
+    }
+    if any == 0 { n = ab_lit(out, n, "nothing" as i64); }
+    return n;
+}
+
+// The words of a call the label has (one line each, for `abilities`)
+fn ab_say_call(nr: i64) -> void {
+    if nr == 1 { con_puts("    write: text on the screen (or into a file it opened)\n"); }
+    if nr == 2 { con_puts("    read: keys from the keyboard (or a file it opened)\n"); }
+    if nr == 5 { con_puts("    brk: more memory for its heap\n"); }
+    if nr == 6 { con_puts("    mmap: more memory, in pages\n"); }
+    if nr == 8 { con_puts("    open: files, to read or to write\n"); }
+    if nr == 9 { con_puts("    close: a file it opened\n"); }
+    if nr == 10 { con_puts("    mail: e-mail sent over the network\n"); }
+    if nr == 11 { con_puts("    sms: a text message sent over the network\n"); }
+    if nr == 13 { con_puts("    fork: a copy of itself, running beside it\n"); }
+    if nr == 14 { con_puts("    exec: another program, in its place\n"); }
+    if nr == 15 { con_puts("    wait: for a program it started\n"); }
+    if nr == 16 { con_puts("    connect: a connection to another computer\n"); }
+    if nr == 17 { con_puts("    send: data over its connection\n"); }
+    if nr == 18 { con_puts("    receive: data over its connection\n"); }
+    if nr == 19 { con_puts("    close: its connection\n"); }
+    if nr == 20 { con_puts("    listen: for connections from other computers\n"); }
+    if nr == 21 { con_puts("    accept: a connection from another computer\n"); }
+    if nr == 22 { con_puts("    udp send: a datagram to another computer\n"); }
+    if nr == 23 { con_puts("    udp receive: datagrams from other computers\n"); }
+    if nr > 23 {
+        con_puts("    call ");
+        print_dec(nr);
+        con_puts(": no call of this kernel (it answers -1)\n");
+    }
+}
+
+// The label, said in full (`abilities`, and before a program runs with -v)
+pub fn abil_say(name: i64, nlen: i64, m: i64) -> void {
+    if ab_pages() != 0 { return; }
+    con_putn(name, nlen);
+    if (m & ABIL_MADE) == 0 {
+        con_puts(": no label (the file could not be read)\n");
+        return;
+    }
+    if (m & ABIL_UNREAD) != 0 {
+        con_puts(": its label could not be read: ");
+        print_dec(abil_unread);
+        con_puts(" of its ");
+        print_dec(abil_sites);
+        con_puts(" calls to the kernel take their number from where its code cannot say. It is not held to a label: it may ask for whatever grant gives every program.\n");
+        return;
+    }
+    con_puts(" can use: ");
+    abil_groups(m, 1, ab_text);
+    con_putz(ab_text);
+    con_putc(10);
+    con_puts("It cannot use: ");
+    abil_groups(m, 0, ab_text);
+    con_putz(ab_text);
+    con_putc(10);
+    var nr: i64 = 1;
+    while nr <= 60 {
+        if ((m >> nr) & 1) != 0 && ((ABIL_FREE >> nr) & 1) == 0 { ab_say_call(nr); }
+        nr = nr + 1;
+    }
+    con_puts("(Read from its code: ");
+    print_dec(abil_sites);
+    con_puts(" calls to the kernel. The kernel refuses it any other. Ending, the clock, sleep and random numbers are every program's.)\n");
+}
+
+// One line, before a program starts: "label: can use the screen; nothing else"
+pub fn abil_line(m: i64) -> void {
+    if ab_pages() != 0 { return; }
+    if (m & ABIL_MADE) == 0 { return; }
+    if (m & ABIL_UNREAD) != 0 {
+        con_puts("label: could not be read from its code: not held to one\n");
+        return;
+    }
+    con_puts("label: can use ");
+    abil_groups(m, 1, ab_text);
+    con_putz(ab_text);
+    con_puts("; cannot use ");
+    abil_groups(m, 0, ab_text);
+    con_putz(ab_text);
+    con_putc(10);
+}
+
+// A call refused because it is not on the label: the ledger's line,
+// "NAME: call N, not on its label, refused"
+pub fn abil_refused(name: i64, nlen: i64, nr: i64) -> void {
+    if ab_pages() != 0 { return; }
+    var t: i64 = ab_text + 2048;
+    if nlen > 40 { nlen = 40; }
+    var p: i64 = 0;
+    while p < nlen { p_mem_write8(t + p, p_mem_read8(name + p)); p = p + 1; }
+    p = ab_lit(t, p, ": call " as i64);
+    // The number, in decimal
+    var d: i64 = 1;
+    while d * 10 <= nr { d = d * 10; }
+    while d > 0 {
+        p_mem_write8(t + p, 48 + (nr / d) % 10);
+        p = p + 1;
+        d = d / 10;
+    }
+    p = ab_lit(t, p, ", not on its label, refused" as i64);
+    ledger_add(7, t, p);
+}
+
+// `abilities <file>` or `abilities <n>` (a built-in program: user.fd says
+// its bytes): the label, without running it
+pub fn abil_cmd_file(name: i64, nlen: i64) -> void {
+    var m: i64 = abil_of_file(name, nlen);
+    if m == 0 {
+        con_puts("abilities: no such file, or it could not be read: ");
+        con_putn(name, nlen);
+        con_putc(10);
+        return;
+    }
+    abil_say(name, nlen, m);
+}
+
+// The words for a question asked before it runs (the desktop): what it
+// can use and what not, two lines at `out` and `out + 256` ended by 0;
+// 1 when it is held to them, 0 when the label could not be read
+pub fn abil_two_lines(m: i64, out: i64) -> i64 {
+    var n: i64 = 0;
+    if (m & ABIL_MADE) == 0 || (m & ABIL_UNREAD) != 0 {
+        n = ab_lit(out, 0, "Its label could not be read from its code:" as i64);
+        ab_lit(out + 256, 0, "it may use all that grant gives." as i64);
+        return 0;
+    }
+    // (Short words: the question is 45 letters wide)
+    ab_short = 1;
+    n = ab_lit(out, 0, "Can use: " as i64);
+    abil_groups(m, 1, out + n);
+    n = ab_lit(out + 256, 0, "Not: " as i64);
+    abil_groups(m, 0, out + 256 + n);
+    ab_short = 0;
+    return 1;
+}

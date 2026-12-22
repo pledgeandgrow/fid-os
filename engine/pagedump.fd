@@ -1,0 +1,343 @@
+// engine/pagedump.fd — the document tree as lines of text, a line a node,
+// the form tools/chromedom.py writes of Chrome's tree (so that
+// tools/htmldiff.py compares the two, and tests/htmltree_checks.fd holds the
+// reader's tree against Chrome's lines kept in tests/page_golden.fd).
+//
+//   <depth> document CSS1Compat|BackCompat
+//   <depth> doctype <name> <public id as JSON> <system id as JSON>
+//   <depth> comment <text as JSON>
+//   <depth> instruction <target as JSON> <data as JSON>
+//   <depth> text <text as JSON>
+//   <depth> element <name>[ <attribute>=<value as JSON>]...
+// each ending in a new line. A name is the local name in the HTML namespace,
+// `svg|name` or `mathml|name` elsewhere. A template's content is walked where
+// the template stands.
+// In a string of JSON every character beyond ASCII is written \uXXXX, a half
+// of a pair by itself (the reference's probe writes the same): the native
+// runtime of the host's compiler dies on some strings that hold them.
+//
+// No string is made here but by the caller: the lines are bytes in a Vec.
+// A number is written digit by digit (no string of one or two bytes whose
+// length is asked: see put_int).
+
+module pagedump;
+
+use dom;
+use htmlbase;
+
+fn put_word(v: &mut Vec<i64>, s: str) {
+    val p: i64 = s as i64;
+    val n: i64 = str_len(s);
+    var i: i64 = 0;
+    while i < n {
+        var c: i64 = 0;
+        unsafe {
+            c = rd8(p + i);
+        }
+        v.push(c);
+        i = i + 1;
+    }
+}
+
+// A number's digits, written straight into the line. No string is made for
+// them: the host's run time asks a string's length by a read 16 bytes past
+// its pointer (a check for a small Vec), which for a string of at most six
+// bytes is past its block — harmless until the block is the last of a chunk
+// of the heap, then a fault (December 22, 2026: a StringBuilder a line made
+// it on a page of 2,100 elements).
+fn put_int(v: &mut Vec<i64>, x: i64) {
+    var n: i64 = x;
+    if n < 0 {
+        v.push(45);
+        n = 0 - n;
+    }
+    var p: i64 = 1;
+    while p <= 922337203685477580 && n >= p * 10 {
+        p = p * 10;
+    }
+    while p > 0 {
+        val dgt: i64 = n / p;
+        v.push(48 + dgt);
+        n = n - dgt * p;
+        p = p / 10;
+    }
+}
+
+fn put_hex4(v: &mut Vec<i64>, u: i64) {
+    var i: i64 = 12;
+    while i >= 0 {
+        val dgt: i64 = (u >> i) & 0xF;
+        if dgt < 10 {
+            v.push(48 + dgt);
+        } else {
+            v.push(87 + dgt);
+        }
+        i = i - 4;
+    }
+}
+
+// A unit of the text as JSON has it (in quotes already): the two written with
+// a backslash, a control character as an escape, and anything beyond ASCII
+fn put_unit(v: &mut Vec<i64>, u: i64) {
+    if u == 34 || u == 92 {
+        v.push(92);
+        v.push(u);
+    } else if u == 8 {
+        put_word(v, "\\b");
+    } else if u == 9 {
+        put_word(v, "\\t");
+    } else if u == 10 {
+        put_word(v, "\\n");
+    } else if u == 12 {
+        put_word(v, "\\f");
+    } else if u == 13 {
+        put_word(v, "\\r");
+    } else if u < 0x20 || u >= 0x7F {
+        put_word(v, "\\u");
+        put_hex4(v, u);
+    } else {
+        v.push(u);
+    }
+}
+
+// The text of the store (n code units from off) as a string of JSON
+fn put_json(v: &mut Vec<i64>, d: &Dom, off: i64, n: i64) {
+    v.push(34);
+    var i: i64 = 0;
+    while i < n {
+        val u: i64 = d_text_at(d, off + i);
+        put_unit(v, u);
+        i = i + 1;
+    }
+    v.push(34);
+}
+
+// A name (not in quotes), its units as put_unit writes them
+fn put_name(v: &mut Vec<i64>, d: &Dom, name: i64) {
+    val n: i64 = dn_name_len(d, name);
+    var i: i64 = 0;
+    while i < n {
+        val u: i64 = dn_name_at(d, name, i);
+        put_unit(v, u);
+        i = i + 1;
+    }
+}
+
+// The line is ended
+fn line(v: &mut Vec<i64>) {
+    v.push(10);
+}
+
+// Is the comment what Chrome makes a processing instruction of: a construct
+// "<?name ..." (the standard makes a comment of it)? Then `target` is the
+// name and `data` what follows it, without a "?" at the end.
+fn instruction(d: &Dom, off: i64, n: i64) -> bool {
+    if n < 2 {
+        return false;
+    }
+    if d_text_at(d, off) != 63 {
+        return false;
+    }
+    val c: i64 = d_text_at(d, off + 1);
+    val letter: bool = (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+    return letter;
+}
+
+// A processing instruction as Chrome sees a comment that begins with "?":
+// the target (the name after the "?"), then a space, then the data (what
+// follows the white space after the name, without a "?" at its end), as
+// JSON both
+fn put_instruction(v: &mut Vec<i64>, d: &Dom, off: i64, n: i64) {
+    var i: i64 = 1;
+    v.push(34);
+    while i < n {
+        val u: i64 = d_text_at(d, off + i);
+        if u == 9 || u == 10 || u == 12 || u == 32 {
+            break;
+        }
+        put_unit(v, u);
+        i = i + 1;
+    }
+    v.push(34);
+    put_word(v, " ");
+    while i < n {
+        val w: i64 = d_text_at(d, off + i);
+        if w != 9 && w != 10 && w != 12 && w != 32 {
+            break;
+        }
+        i = i + 1;
+    }
+    v.push(34);
+    while i < n && d_text_at(d, off + i) != 63 {
+        put_unit(v, d_text_at(d, off + i));
+        i = i + 1;
+    }
+    v.push(34);
+    line(v);
+}
+
+// The name of a document type (text of the store, not a name of the table)
+fn put_doctype_name(v: &mut Vec<i64>, d: &Dom, node: i64) {
+    val off: i64 = dn_get(d, node, DN_A);
+    val n: i64 = dn_get(d, node, DN_B);
+    var i: i64 = 0;
+    while i < n {
+        val u: i64 = d_text_at(d, off + i);
+        put_unit(v, u);
+        i = i + 1;
+    }
+}
+
+fn walk(v: &mut Vec<i64>, d: &Dom, node: i64, depth: i64) {
+    val k: i64 = dn_kind(d, node);
+    if k == DK_DOCUMENT {
+        put_int(v, depth);
+        put_word(v, " document ");
+        // the quirks mode: CSS1Compat or BackCompat (limited quirks is CSS1Compat)
+        if dn_get(d, node, DN_A) == QM_QUIRKS {
+            put_word(v, "BackCompat");
+        } else {
+            put_word(v, "CSS1Compat");
+        }
+        line(v);
+        val c0: i64 = dn_first(d, node);
+        walk_siblings(v, d, c0, depth + 1);
+        return;
+    }
+    if k == DK_DOCTYPE {
+        put_int(v, depth);
+        put_word(v, " doctype ");
+        put_doctype_name(v, d, node);
+        put_word(v, " ");
+        put_json(v, d, dn_get(d, node, DN_C), dn_get(d, node, DN_OFF));
+        put_word(v, " ");
+        put_json(v, d, dn_get(d, node, DN_LEN), dn_get(d, node, DN_SRC));
+        line(v);
+        return;
+    }
+    if k == DK_COMMENT {
+        val off: i64 = dn_get(d, node, DN_OFF);
+        val n: i64 = dn_get(d, node, DN_LEN);
+        if instruction(d, off, n) {
+            put_int(v, depth);
+            put_word(v, " instruction ");
+            put_instruction(v, d, off, n);
+            return;
+        }
+        put_int(v, depth);
+        put_word(v, " comment ");
+        put_json(v, d, off, n);
+        line(v);
+        return;
+    }
+    if k == DK_TEXT {
+        put_int(v, depth);
+        put_word(v, " text ");
+        put_json(v, d, dn_get(d, node, DN_OFF), dn_get(d, node, DN_LEN));
+        line(v);
+        return;
+    }
+    if k != DK_ELEMENT {
+        // the content of a template: its children stand for it
+        val c0: i64 = dn_first(d, node);
+        walk_siblings(v, d, c0, depth);
+        return;
+    }
+    put_int(v, depth);
+    put_word(v, " element ");
+    val ns: i64 = d_flags(d, node) & DNF_NS_MASK;
+    if ns == DNF_SVG {
+        put_word(v, "svg|");
+    } else if ns == DNF_MATHML {
+        put_word(v, "mathml|");
+    }
+    put_name(v, d, d_tag(d, node));
+    var a: i64 = dn_get(d, node, DN_B);
+    while a != 0 {
+        put_word(v, " ");
+        put_name(v, d, an_name(d, a));
+        put_word(v, "=");
+        put_json(v, d, an_off(d, a), an_len(d, a));
+        a = an_next(d, a);
+    }
+    line(v);
+    val c: i64 = dn_first(d, node);
+    walk_siblings(v, d, c, depth + 1);
+}
+
+fn walk_siblings(v: &mut Vec<i64>, d: &Dom, first: i64, depth: i64) {
+    var c: i64 = first;
+    while c != 0 {
+        val next: i64 = dn_next(d, c);
+        walk(v, d, c, depth);
+        c = next;
+    }
+}
+
+// The tree of the document `doc` of `d`, its lines appended to `v` as bytes
+pub fn page_dump(v: &mut Vec<i64>, d: &Dom, doc: i64) {
+    walk(v, d, doc, 0);
+}
+
+// The byte where two dumps of lines part (where the first line that parts
+// begins, and where in it), or -1 when they are the same. The reader's dump
+// ends with a new line and the kept lines may not: one new line at the end
+// of either is not a difference (a dump of no byte and one new line are
+// both no line).
+pub fn dump_first_diff(a: &Vec<i64>, b: &Vec<i64>) -> i64 {
+    var na: i64 = a.len();
+    var nb: i64 = b.len();
+    if na > 0 && a.get(na - 1) == 10 {
+        na = na - 1;
+    }
+    if nb > 0 && b.get(nb - 1) == 10 {
+        nb = nb - 1;
+    }
+    var i: i64 = 0;
+    while i < na && i < nb {
+        val ua: i64 = a.get(i);
+        val ub: i64 = b.get(i);
+        if ua != ub {
+            return i;
+        }
+        i = i + 1;
+    }
+    if na != nb {
+        return i;
+    }
+    return -1;
+}
+
+// The bytes of the line that holds the byte `at` of the dump (without the
+// new line), from `from`
+pub fn dump_line_of(v: &Vec<i64>, at: i64) -> Vec<i64> {
+    var out: Vec<i64> = Vec::new();
+    var s: i64 = at;
+    while s > 0 && v.get(s - 1) != 10 {
+        s = s - 1;
+    }
+    var e: i64 = at;
+    val n: i64 = v.len();
+    while e < n && v.get(e) != 10 {
+        e = e + 1;
+    }
+    var i: i64 = s;
+    while i < e {
+        out.push(v.get(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+// How many lines stand before the byte `at` of the dump
+pub fn dump_line_no(v: &Vec<i64>, at: i64) -> i64 {
+    var no: i64 = 0;
+    var i: i64 = 0;
+    while i < at {
+        if v.get(i) == 10 {
+            no = no + 1;
+        }
+        i = i + 1;
+    }
+    return no;
+}

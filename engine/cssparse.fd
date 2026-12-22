@@ -1,0 +1,444 @@
+// engine/cssparse.fd — the parser of CSS (CSS Syntax Level 3, "5. Parsing";
+// CSS Nesting 1): the rules of a sheet, and the declarations.
+//
+// The tokens are those of the document's style (engine/cssbase.fd), the
+// records its arrays. The reading is the standard's, token after token:
+// where a block ends is found while its contents are read, never counted
+// before (a string cut off by a new line, or a brace lost, would otherwise
+// make the reader and the standard part company about what is in what).
+// The rules are kept in the order of the source: the rule inside another
+// comes after its parent and before what follows the parent, and a
+// declaration's number is its order.
+//
+// A rule is one of: a style rule (its selector list, read by
+// engine/csssel.fd, its declarations, the rules nested in it); a group rule
+// (@media, @supports, and the others whose block holds rules: @layer,
+// @container, @scope, @starting-style); a block of declarations that is no
+// style rule's (@font-face, @page, @property, @counter-style); @import and
+// the statement of @layer (what they hold is their tokens); a rule whose
+// block is passed over (@keyframes).
+//
+// In the block of a style rule a declaration and a nested rule are told
+// apart as Chrome does (measured on December 22, 2026): a name, then (white
+// space and) a colon, is a declaration; anything else is a rule if a block
+// follows before any semicolon, and otherwise the remnants of a bad
+// declaration, which are dropped up to that semicolon or to the end of the
+// block.
+//
+// Nothing of the core is used (no str, no Vec, no Option): the file builds
+// in a bare image as it does on the host.
+
+module cssparse;
+
+use mem;
+use dom;
+use csstok;
+use cssbase;
+use csssel;
+use csswords;
+
+// ---- the entries ----
+
+// The rules of a sheet whose tokens are [from, to) (a sheet's own, or one
+// imported by it: its rules come in the order they are read).
+pub fn sheet_rules(sh: &mut Sheet, d: &mut Dom, from: i64, to: i64) {
+    cp_rules(sh, d, from, to, -1, false);
+}
+
+// The declarations of a value (an attribute of style): the tokens of `n`
+// code units at `units` are read as the contents of a block of
+// declarations. The rule of no kind that holds them (-1 when there was no
+// memory).
+pub fn sheet_declarations(sh: &mut Sheet, d: &mut Dom, units: i64, n: i64) -> i64 {
+    val r: i64 = rule_new(sh);
+    if r < 0 {
+        return -1;
+    }
+    val first: i64 = sheet_tokens(sh, units, n);
+    val last: i64 = sh.css.ntok;
+    cp_decls(sh, d, first, last, r);
+    return r;
+}
+
+// ---- §5.4.1: a list of rules ----
+
+// The rules from the token `from`, in a block (the reading returns after
+// the brace that closes it) or at the top level (to `limit`). `parent` is
+// the rule they are in (-1: the top level). Where the reading is after.
+fn cp_rules(sh: &mut Sheet, d: &mut Dom, from: i64, limit: i64, parent: i64, in_block: bool) -> i64 {
+    var i: i64 = from;
+    while i < limit {
+        val k: i64 = cb_kind(sh, i);
+        if k == CT_WS || k == CT_CDO || k == CT_CDC || k == CT_EOF {
+            i = i + 1;
+            continue;
+        }
+        if in_block && k == CT_RBRACE {
+            return i + 1;
+        }
+        if k == CT_ATKEYWORD {
+            i = cp_at_rule(sh, d, i, limit, parent, in_block);
+            continue;
+        }
+        val after: i64 = cp_qualified(sh, d, i, limit, parent, false);
+        if after >= 0 {
+            i = after;
+        } else {
+            // a prelude with no block: nothing of a rule, and the rest is passed over
+            i = limit;
+        }
+    }
+    return limit;
+}
+
+// §5.4.6: a qualified rule from the token `i`: its prelude ends at the
+// block, whose contents are read by the style rule. Where the reading is
+// after the block. A negative value says there is no rule: -(where the
+// prelude stopped) - 1.
+// Among declarations (`nested`) a semicolon or the brace that closes the
+// block ends the prelude before any block does.
+fn cp_qualified(sh: &mut Sheet, d: &mut Dom, i: i64, limit: i64, parent: i64, nested: bool) -> i64 {
+    var p: i64 = i;
+    while p < limit {
+        val k: i64 = cb_kind(sh, p);
+        if k == CT_LBRACE {
+            return cp_style_rule(sh, d, i, p, p + 1, limit, parent);
+        }
+        if nested && (k == CT_SEMICOLON || k == CT_RBRACE) {
+            return -p - 1;
+        }
+        if cb_opener(k) {
+            // a simple block is one component value of the prelude
+            p = cb_block_end(sh, p + 1, k, limit) + 1;
+        } else {
+            p = p + 1;
+        }
+    }
+    return -limit - 1;
+}
+
+// The style rule a rule is nested in, for the nesting selector: the rule
+// itself when it is a style rule, else the nearest one around it (-1: none)
+fn cp_nest_parent(sh: &Sheet, parent: i64) -> i64 {
+    var p: i64 = parent;
+    while p >= 0 {
+        if rule_get(sh, p, RU_KIND) == RU_STYLE {
+            return p;
+        }
+        p = rule_get(sh, p, RU_PARENT);
+    }
+    return -1;
+}
+
+// A style rule: its selector list is the tokens [from, prelude_end), its
+// block's contents begin after the prelude. `parent` is the rule it is in
+// (-1: the top level). A selector list that is not valid drops the rule
+// with all that was nested in it (its block is read all the same, as the
+// standard reads it). Where the reading is after the block.
+fn cp_style_rule(sh: &mut Sheet, d: &mut Dom, from: i64, prelude_end: i64, block_from: i64, limit: i64, parent: i64) -> i64 {
+    val decl0: i64 = sh.ndecl;
+    val r: i64 = rule_new(sh);
+    if r < 0 {
+        return cb_block_end(sh, block_from, CT_LBRACE, limit) + 1;
+    }
+    rule_set(sh, r, RU_PARENT, parent);
+    // (its kind is set before its block is read: the rules nested in it look for it)
+    rule_set(sh, r, RU_KIND, RU_STYLE);
+    val sels: List = sl_list(sh, d, from, prelude_end, cp_nest_parent(sh, parent), false);
+    val after: i64 = cp_decls(sh, d, block_from, limit, r);
+    if sels.n <= 0 {
+        // the selector is not valid: the rule is dropped, with its declarations and the rules nested in it
+        sh.nrules = r;
+        sh.ndecl = decl0;
+        return after;
+    }
+    rule_set(sh, r, RU_SEL, sels.first);
+    rule_set(sh, r, RU_NSEL, sels.n);
+    // what the selectors were read from (kept for the dumps and for questions asked of a rule)
+    rule_set(sh, r, RU_COND, from);
+    rule_set(sh, r, RU_NCOND, prelude_end - from);
+    return after;
+}
+
+// The contents of a style rule's block: its declarations and the rules
+// nested in it. `r` holds the declarations and the nested rules.
+// Where the reading is after the block.
+fn cp_decls(sh: &mut Sheet, d: &mut Dom, from: i64, limit: i64, r: i64) -> i64 {
+    val first_child: i64 = sh.nrules;
+    val first_decl: i64 = sh.ndecl;
+    val after: i64 = cp_decl_list(sh, d, from, limit, r);
+    rule_set(sh, r, RU_DECL, first_decl);
+    rule_set(sh, r, RU_NDECL, sh.ndecl - first_decl);
+    rule_set(sh, r, RU_CHILD, first_child);
+    rule_set(sh, r, RU_NCHILD, sh.nrules - first_child);
+    return after;
+}
+
+// ---- the at-rules ----
+
+// §5.4.5: an at-rule from its keyword. Where the reading is after it.
+fn cp_at_rule(sh: &mut Sheet, d: &mut Dom, i: i64, limit: i64, parent: i64, in_block: bool) -> i64 {
+    val name: Span = cb_text(sh, i);
+    var p: i64 = i + 1;
+    while p < limit {
+        val k: i64 = cb_kind(sh, p);
+        if k == CT_LBRACE {
+            return cp_at_block(sh, d, name, i + 1, p, p + 1, limit, parent, in_block);
+        }
+        if k == CT_SEMICOLON {
+            cp_at_statement(sh, name, i + 1, p, parent);
+            return p + 1;
+        }
+        if cb_opener(k) {
+            p = cb_block_end(sh, p + 1, k, limit) + 1;
+        } else {
+            p = p + 1;
+        }
+    }
+    // the end of the input: a statement with no semicolon
+    cp_at_statement(sh, name, i + 1, limit, parent);
+    return limit;
+}
+
+// Is the name of the at-rule the word `s`?
+fn cp_at_is(sh: &Sheet, name: Span, s: str, sn: i64) -> bool {
+    return cb_text_is(sh, name.off, name.n, s, sn);
+}
+
+// Is it one of the group rules whose block holds rules and whose condition is not a media query nor a @supports?
+fn cp_group_other(sh: &Sheet, name: Span) -> bool {
+    return cp_at_is(sh, name, CW_AT_CONTAINER, CW_AT_CONTAINER_LEN) || cp_at_is(sh, name, CW_AT_STARTING_STYLE, CW_AT_STARTING_STYLE_LEN)
+        || cp_at_is(sh, name, CW_AT_SCOPE, CW_AT_SCOPE_LEN) || cp_at_is(sh, name, CW_AT_VIEW_TRANSITION, CW_AT_VIEW_TRANSITION_LEN);
+}
+
+// An at-rule with a block: `prelude` is [prelude_from, prelude_to), the
+// block's contents begin after the prelude. Where the reading is after the block.
+fn cp_at_block(sh: &mut Sheet, d: &mut Dom, name: Span, prelude_from: i64, prelude_to: i64, block_from: i64, limit: i64, parent: i64, in_block: bool) -> i64 {
+    if cp_at_is(sh, name, CW_AT_NEST, CW_AT_NEST_LEN) {
+        // @nest: a style rule whose selector begins with the nesting selector
+        return cp_style_rule(sh, d, prelude_from, prelude_to, block_from, limit, parent);
+    }
+    var kind: i64 = 0;
+    if cp_at_is(sh, name, CW_AT_MEDIA, CW_AT_MEDIA_LEN) {
+        kind = RU_MEDIA;
+    } else if cp_at_is(sh, name, CW_AT_SUPPORTS, CW_AT_SUPPORTS_LEN) {
+        kind = RU_SUPPORTS;
+    } else if cp_at_is(sh, name, CW_AT_LAYER, CW_AT_LAYER_LEN) {
+        kind = RU_LAYER;
+    } else if cp_at_is(sh, name, CW_AT_FONT_FACE, CW_AT_FONT_FACE_LEN) {
+        kind = RU_FONT_FACE;
+    } else if cp_at_is(sh, name, CW_AT_PAGE, CW_AT_PAGE_LEN) || cp_at_is(sh, name, CW_AT_PROPERTY, CW_AT_PROPERTY_LEN)
+            || cp_at_is(sh, name, CW_AT_COUNTER_STYLE, CW_AT_COUNTER_STYLE_LEN)
+            || cp_at_is(sh, name, CW_AT_FONT_PALETTE_VALUES, CW_AT_FONT_PALETTE_VALUES_LEN) {
+        kind = RU_AT;
+    } else if cp_group_other(sh, name) {
+        kind = RU_AT;
+    } else if cp_at_is(sh, name, CW_AT_KEYFRAMES, CW_AT_KEYFRAMES_LEN) || cp_is_maker_keyframes(sh, name) {
+        // @keyframes: its name is kept, its contents are passed over
+        val r: i64 = rule_new(sh);
+        if r >= 0 {
+            rule_set(sh, r, RU_PARENT, parent);
+            rule_set(sh, r, RU_KIND, RU_AT);
+            var q: i64 = prelude_from;
+            while q < prelude_to {
+                val sp: Span = cb_text(sh, q);
+                if sp.n > 0 {
+                    rule_set(sh, r, RU_NAME, sp.off);
+                    rule_set(sh, r, RU_NNAME, sp.n);
+                    q = prelude_to;
+                }
+                q = q + 1;
+            }
+        }
+        return cb_block_end(sh, block_from, CT_LBRACE, limit) + 1;
+    } else {
+        // not known: the block is passed over
+        return cb_block_end(sh, block_from, CT_LBRACE, limit) + 1;
+    }
+    val r: i64 = rule_new(sh);
+    if r < 0 {
+        return cb_block_end(sh, block_from, CT_LBRACE, limit) + 1;
+    }
+    rule_set(sh, r, RU_PARENT, parent);
+    rule_set(sh, r, RU_KIND, kind);
+    rule_set(sh, r, RU_COND, prelude_from);
+    rule_set(sh, r, RU_NCOND, prelude_to - prelude_from);
+    if kind == RU_FONT_FACE || (kind == RU_AT && !cp_group_other(sh, name)) {
+        // a block of declarations
+        val first_decl: i64 = sh.ndecl;
+        val after: i64 = cp_decl_list(sh, d, block_from, limit, r);
+        rule_set(sh, r, RU_DECL, first_decl);
+        rule_set(sh, r, RU_NDECL, sh.ndecl - first_decl);
+        return after;
+    }
+    val first_child: i64 = sh.nrules;
+    val after: i64 = cp_rules(sh, d, block_from, limit, r, true);
+    rule_set(sh, r, RU_CHILD, first_child);
+    rule_set(sh, r, RU_NCHILD, sh.nrules - first_child);
+    return after;
+}
+
+// Is the name `-webkit-keyframes` (a maker's prefix and the word)?
+fn cp_is_maker_keyframes(sh: &Sheet, name: Span) -> bool {
+    if name.n <= CW_P_WEBKIT_LEN || !cb_text_prefix(sh, name.off, name.n, CW_P_WEBKIT, CW_P_WEBKIT_LEN) {
+        return false;
+    }
+    return cb_text_is(sh, name.off + CW_P_WEBKIT_LEN, name.n - CW_P_WEBKIT_LEN, CW_AT_KEYFRAMES, CW_AT_KEYFRAMES_LEN);
+}
+
+// An at-rule with no block: @import and the statement of @layer keep what
+// they hold; @charset and @namespace are nothing here.
+fn cp_at_statement(sh: &mut Sheet, name: Span, prelude_from: i64, prelude_to: i64, parent: i64) {
+    var kind: i64 = 0;
+    if cp_at_is(sh, name, CW_AT_IMPORT, CW_AT_IMPORT_LEN) {
+        kind = RU_IMPORT;
+    } else if cp_at_is(sh, name, CW_AT_LAYER, CW_AT_LAYER_LEN) {
+        kind = RU_LAYER;
+    } else {
+        return;
+    }
+    val r: i64 = rule_new(sh);
+    if r < 0 {
+        return;
+    }
+    rule_set(sh, r, RU_KIND, kind);
+    rule_set(sh, r, RU_PARENT, parent);
+    rule_set(sh, r, RU_COND, prelude_from);
+    rule_set(sh, r, RU_NCOND, prelude_to - prelude_from);
+}
+
+// ---- §5.4.4: the contents of a block of declarations ----
+
+// The declarations from the token `from` to the brace that closes the block
+// (read past) or to `limit`, and the rules nested among them when `rule`
+// is a style rule. `rule` holds the declarations. Where the reading is after.
+fn cp_decl_list(sh: &mut Sheet, d: &mut Dom, from: i64, limit: i64, rule: i64) -> i64 {
+    var i: i64 = from;
+    while i < limit {
+        val k: i64 = cb_kind(sh, i);
+        if k == CT_WS || k == CT_SEMICOLON || k == CT_CDO || k == CT_CDC || k == CT_EOF {
+            i = i + 1;
+            continue;
+        }
+        if k == CT_RBRACE {
+            return i + 1;
+        }
+        if k == CT_ATKEYWORD {
+            i = cp_at_rule(sh, d, i, limit, rule, true);
+            continue;
+        }
+        if k == CT_IDENT {
+            // a name, then (white space and) a colon: a declaration
+            var j: i64 = i + 1;
+            while j < limit && cb_kind(sh, j) == CT_WS {
+                j = j + 1;
+            }
+            if j < limit && cb_kind(sh, j) == CT_COLON {
+                i = cp_declaration(sh, d, i, j, limit, rule);
+                continue;
+            }
+        }
+        // not a declaration: a rule nested here, or the remnants of a bad declaration
+        val after: i64 = cp_qualified(sh, d, i, limit, rule, true);
+        if after >= 0 {
+            i = after;
+            continue;
+        }
+        val stop: i64 = -after - 1;
+        val sk: i64 = cb_kind(sh, stop);
+        if sk == CT_RBRACE {
+            return stop + 1;
+        }
+        // the remnants end at the semicolon (which the loop takes), or at the end
+        i = stop;
+    }
+    return limit;
+}
+
+// §5.4.5: the declaration whose name is the token `i` and whose colon is
+// `colon`. Its value ends at a semicolon, at the brace that closes the
+// block, or at `limit`. Where the reading is: at that token.
+fn cp_declaration(sh: &mut Sheet, d: &mut Dom, i: i64, colon: i64, limit: i64, rule: i64) -> i64 {
+    val text: Span = cb_text(sh, i);
+    var value_from: i64 = colon + 1;
+    while value_from < limit && cb_kind(sh, value_from) == CT_WS {
+        value_from = value_from + 1;
+    }
+    var last: i64 = value_from;
+    var stop: i64 = limit;
+    var p: i64 = value_from;
+    while p < limit {
+        val k: i64 = cb_kind(sh, p);
+        if k == CT_SEMICOLON || k == CT_RBRACE {
+            stop = p;
+            break;
+        }
+        if cb_opener(k) {
+            // a simple block is one component value of the declaration
+            p = cb_block_end(sh, p + 1, k, limit) + 1;
+        } else {
+            p = p + 1;
+        }
+        last = p;
+    }
+    if last > limit {
+        last = limit;
+    }
+    var important: i64 = 0;
+    // the last two tokens that are not white space: `!` and `important`
+    var e: i64 = last;
+    while e > value_from && cb_kind(sh, e - 1) == CT_WS {
+        e = e - 1;
+    }
+    if e - 1 > value_from && cb_kind(sh, e - 1) == CT_IDENT && cb_word(sh, e - 1, CW_IMPORTANT, CW_IMPORTANT_LEN)
+            && cb_delim(sh, e - 2, 33) {
+        important = 1;
+        e = e - 2;
+        while e > value_from && cb_kind(sh, e - 1) == CT_WS {
+            e = e - 1;
+        }
+    }
+    val custom: bool = cp_is_custom(sh, text);
+    if custom && important == 0 && cp_cut_off(sh, value_from, e) {
+        // a custom property whose value has a string or a URL cut off: it is the guaranteed-invalid value
+        important = 2;
+    }
+    val r: i64 = decl_new(sh);
+    if r < 0 {
+        return stop;
+    }
+    if custom {
+        decl_set(sh, r, SD_NAME, -1);
+    } else {
+        decl_set(sh, r, SD_NAME, cb_name(sh, d, i));
+    }
+    decl_set(sh, r, SD_FIRST, value_from);
+    decl_set(sh, r, SD_N, e - value_from);
+    decl_set(sh, r, SD_IMPORTANT, important);
+    decl_set(sh, r, SD_TEXT, text.off);
+    decl_set(sh, r, SD_NTEXT, text.n);
+    val _ = rule;
+    return stop;
+}
+
+// Is the name (a text) that of a custom property: two hyphens, then anything?
+fn cp_is_custom(sh: &Sheet, text: Span) -> bool {
+    return text.n >= 2 && cb_unit(sh, text.off) == 45 && cb_unit(sh, text.off + 1) == 45;
+}
+
+// Is a string or a URL cut off among the tokens [from, to) outside every block?
+fn cp_cut_off(sh: &mut Sheet, from: i64, to: i64) -> bool {
+    var p: i64 = from;
+    while p < to {
+        val k: i64 = cb_kind(sh, p);
+        if k == CT_BAD_STRING || k == CT_BAD_URL {
+            return true;
+        }
+        if cb_opener(k) {
+            p = cb_block_end(sh, p + 1, k, to) + 1;
+        } else {
+            p = p + 1;
+        }
+    }
+    return false;
+}

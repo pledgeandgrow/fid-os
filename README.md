@@ -56,6 +56,15 @@ State on November 29, 2026.
   firmware (OVMF).
 - **Not run on real hardware.** Everything below marked "verified" was
   verified in the emulator only.
+- **December 22, evening: the kernel builds from this tree again,** with
+  everything that works in one place: the browser and its privacy, the one
+  table of colours, the desktop with its bar and dock, the trash and undo,
+  the abilities label, and programs of any size. (Commit 82e56cd had taken in
+  half-written modules and did not compile.) Nine unfinished drivers are left
+  out of the build, their files still in `kernel/`: Intel Wi-Fi, webcam,
+  modem, Intel graphics and five more; `drafts/README.md` says what each
+  needs first. The cases of `scripts/qemu-regress.sh` were run on it in QEMU;
+  nothing was run on real hardware.
 - **December 1: a second batch, built and not run.** 183 command words in
   `kernel/filecmds.fd` (files and volumes, images and sound, security and
   privacy, network, tools), the long names of FAT32, writing on exFAT,
@@ -292,8 +301,12 @@ line in every case now.
 
 ## The shell
 
-102 commands; `help` lists them and Tab completes a name that begins with
-what was typed.
+102 commands; `help` lists them, `help <command>` gives that command's line,
+a word that is no command is answered with the names nearest to it, and Tab
+completes a name that begins with what was typed — a command's, then a
+file's name in the folder shown; a second Tab lists the choices. In the
+line, Left, Right, Home, End and Delete work, and the mouse's wheel brings
+back the lines that have gone from the screen (December 22, 2026).
 
 | Area | Commands |
 |------|----------|

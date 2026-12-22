@@ -63,6 +63,7 @@
 module user;
 
 use ledger;
+use abilities;
 use layout;
 use console;
 use keyboard;
@@ -70,7 +71,6 @@ use ata;
 use vm;
 use fs;
 use capability;
-use capability_enforce;
 use user_programs;
 use smtp;
 use smpp;
@@ -141,6 +141,30 @@ pub var allow_console: i64 = 1;
 pub var allow_files: i64 = 1;
 pub var allow_memory: i64 = 1;
 pub var allow_network: i64 = 1;
+
+// The label of the program in the foreground (run), and the calls refused
+// it as not on it (abilities.fd). 0: none, nothing refused
+var abil_fg: i64 = 0;
+var abil_fg_deny: i64 = 0;
+
+// A call refused because it is not on the program's label: the console and
+// the ledger are told, once for each call
+fn pr_abil_refused(nr: i64) -> void {
+    var bit: i64 = 1 << nr;
+    if proc_cur != 0 {
+        var d: i64 = p_mem_read64(proc_cur + PR_ABILDENY);
+        if (d & bit) != 0 { return; }
+        p_mem_write64(proc_cur + PR_ABILDENY, d | bit);
+        abil_refused(proc_cur + PR_NAME, pr_text_len(proc_cur + PR_NAME, 47), nr);
+    } else {
+        if (abil_fg_deny & bit) != 0 { return; }
+        abil_fg_deny = abil_fg_deny | bit;
+        abil_refused("the program in the foreground" as i64, 29, nr);
+    }
+    con_puts("label: call ");
+    print_dec(nr);
+    con_puts(" is not on the program's label: refused\n");
+}
 
 // ─── What one program may be given: its permission file ──────────────────
 //
@@ -1383,6 +1407,13 @@ fn syscall(nr: i64, a1: i64, a2: i64, a3: i64, hbp: i64) -> i64 {
         con_puts(" a2="); print_hex(a2);
         con_putc(10);
     }
+    // Its label: a call not on it is refused (abilities.fd)
+    var am: i64 = abil_fg;
+    if proc_cur != 0 { am = p_mem_read64(proc_cur + PR_ABIL); }
+    if abil_allows(am, nr) == 0 {
+        pr_abil_refused(nr);
+        return -1;
+    }
     if nr == 1 { return user_write(a1, a2, a3); }
     if nr == 2 { return user_read(a1, a2, a3); }
     if nr == 3 {                                       // getpid
@@ -1510,16 +1541,6 @@ fn syscall(nr: i64, a1: i64, a2: i64, a3: i64, hbp: i64) -> i64 {
         user_return_to_kernel(hbp, a1);
         return;
     }
-    // Capability enforcement: deny the syscall if the process lacks the grant.
-    // proc_cur == 0 means the foreground shell (no process context): allow.
-    if proc_cur != 0 {
-        if capability_enforce.cap_check_proc(proc_cur, nr) != 0 {
-            p_mem_write64(hbp + 112, -1); // -EPERM
-            user_in_call = 0;
-            user_lock = 0;
-            return;
-        }
-    }
     // What the kernel does for the call is not cut through by a switch to
     // another context; a fault in it ends the program, not the kernel
     user_lock = 1;
@@ -1597,17 +1618,6 @@ pub fn user_prepare() -> void {
     grant_cap(CAPS, CAP_MEMORY, CAP_TYPE_MEMORY, CAP_PERM_READ | CAP_PERM_WRITE, pr_given(3));
     // The network: the kernel's own capability for the card's registers
     grant_cap(CAPS, CAP_NETWORK, CAP_TYPE_MMIO, CAP_PERM_READ | CAP_PERM_WRITE, pr_given(4));
-
-    // Set the process capability mask for runtime enforcement (capability_enforce.fd)
-    if proc_cur != 0 {
-        var mask: i64 = 0;
-        if pr_given(1) == 1 { mask = mask | (1 << 1); } // CAP_CONSOLE
-        if pr_given(2) == 1 { mask = mask | (1 << 2); } // CAP_FILES
-        if pr_given(3) == 1 { mask = mask | (1 << 3); } // CAP_MEMORY
-        if pr_given(4) == 1 { mask = mask | (1 << 4); } // CAP_NETWORK
-        if pr_given(1) == 1 { mask = mask | (1 << 7); } // CAP_KEYBOARD (with console)
-        p_mem_write64(proc_cur + 56, mask); // PROC_CAP_OFFSET
-    }
 }
 
 // One hex digit of the built-in programs' bytes
@@ -1643,6 +1653,33 @@ fn user_run_loaded(name: i64, desc: i64) -> void {
     con_puts(" exited with ");
     print_dec(code);
     con_putc(10);
+}
+
+// `abilities <file>` or `abilities <n>` (a built-in program): its label,
+// read from its code, without running it (abilities.fd)
+pub fn cmd_abilities(arg: i64, alen: i64) -> void {
+    con_putc(10);
+    if alen == 0 {
+        con_puts("abilities <file> or abilities <n>: what a program can use, read from its code; the kernel holds it to that\n");
+        return;
+    }
+    var n: i64 = pr_number(arg, alen);
+    if n >= 1 && n <= PROGRAM_COUNT {
+        // Its bytes are kept as hex: made bytes again in the label's scratch
+        var sz: i64 = program_size(n);
+        var buf: i64 = abil_scratch();
+        if buf == 0 || sz > 65536 { con_puts("abilities: no room to read it\n"); return; }
+        var i: i64 = 0;
+        while i < sz {
+            p_mem_write8(buf + i, hex_digit(p_mem_read8(program_bytes(n) + i * 2)) * 16 +
+                                  hex_digit(p_mem_read8(program_bytes(n) + i * 2 + 1)));
+            i = i + 1;
+        }
+        var m: i64 = abil_scan(buf, sz);
+        abil_say(program_name(n), pr_text_len(program_name(n), 47), m);
+        return;
+    }
+    abil_cmd_file(arg, alen);
 }
 
 // List the built-in programs
@@ -1702,7 +1739,12 @@ pub fn cmd_run(input_len: i64) -> void {
             con_puts("run: the program does not fit\n");
             return;
         }
+        // (Its bytes are kept as hex: the label is read once they are loaded)
+        abil_fg = abil_scan(PROGRAM_START, program_size(n));
+        abil_fg_deny = 0;
+        abil_line(abil_fg);
         user_run_loaded(program_name(n), program_desc(n));
+        abil_fg = 0;
         return;
     }
 
@@ -1732,7 +1774,11 @@ pub fn cmd_run(input_len: i64) -> void {
     con_puts(" (");
     print_dec(got);
     con_puts(" bytes, a flat binary at 0x10000)\n");
+    abil_fg = abil_scan(PROGRAM_START, got);
+    abil_fg_deny = 0;
+    abil_line(abil_fg);
     var code: i64 = run_user(PROGRAM_START);
+    abil_fg = 0;
     con_puts("run: ");
     con_putn(arg_addr, arg_len);
     con_puts(" exited with ");
@@ -1824,6 +1870,8 @@ const PR_TCP: i64 = 3320;           // 8 bytes: the socket of the TCP stream it 
 const PR_WANTKEY: i64 = 3328;       // 8 bytes: 1 while it waits for a key (the program the keyboard was given: proc_focus)
 const PR_UDPBUF: i64 = 3336;       // 8 bytes: a page of the pool it takes its datagrams into, 0 until the first
 const PR_PCFILE: i64 = 3120;       // 8 bytes: what its permission file leaves it (pr_pc_pack); 0: it has none
+const PR_ABIL: i64 = 3352;         // 8 bytes: its label, what it may call (abilities.fd); 0: none
+const PR_ABILDENY: i64 = 3360;     // 8 bytes: a bit for each call refused it because it is not on the label (said once)
 const PR_PCDENY: i64 = 3128;       // 8 bytes: a bit for each capability it was refused (the ledger's line is made once)
 
 // Where a program that is not flat has its memory
@@ -2160,6 +2208,16 @@ fn pr_src_copy(off: i64, to: i64, n: i64) -> i64 {
     return 0;
 }
 
+// The label of the program whose source is made (abilities.fd): from memory
+// when all of it is there, else its code read from the file, all of it, a
+// piece at a time (a program may be larger than the buffer of its headers)
+fn pr_src_label() -> i64 {
+    if pr_src_kind == PSRC_FILE && pr_src_got < pr_src_size {
+        return abil_scan_file(pr_src_fk, pr_src_ref, pr_src_size, pr_src_addr, pr_src_got);
+    }
+    return abil_scan(pr_src_addr, pr_src_size);
+}
+
 // A built-in program: `n` bytes at `addr`
 fn pr_src_mem(addr: i64, n: i64) -> void {
     pr_src_kind = PSRC_MEM;
@@ -2483,6 +2541,11 @@ fn pr_build(name: i64, name_len: i64) -> i64 {
     proc_next_pid = proc_next_pid + 1;
     user_app_permissions(name, name_len);
     pr_grant_caps(p);
+    // Its label, read from its file before it runs (abilities.fd)
+    var am: i64 = pr_src_label();
+    p_mem_write64(p + PR_ABIL, am);
+    p_mem_write64(p + PR_ABILDENY, 0);
+    abil_line(am);
     p_mem_write64(p + PR_TID, -1);
     p_mem_write32(p + PR_STATE, 1);
     var tid: i64 = kthread_create(pr_thread_addr, p);
@@ -2974,6 +3037,8 @@ fn pr_fork(hbp: i64) -> i64 {
     pr_pc_unpack(p_mem_read64(parent + PR_PCFILE));
     pr_grant_caps(child);
     pr_pc_unpack(pc_keep);
+    p_mem_write64(child + PR_ABIL, p_mem_read64(parent + PR_ABIL));
+    p_mem_write64(child + PR_ABILDENY, 0);
     p_mem_write64(child + PR_PID, proc_next_pid);
     proc_next_pid = proc_next_pid + 1;
     // The copy's thread. It is not started at an entry: its first switch-in
@@ -3012,7 +3077,8 @@ fn pr_exec(name: i64, name_len: i64) -> i64 {
     // was given to it is given back (pr_building_give_back)
     p_mem_write64(old + PR_BUILDING, fresh);
     var why: i64 = -3;
-    var is_elf: i64 = what == 1;
+    var is_elf: i64 = 0;
+    if what == 1 { is_elf = 1; }
     if pr_tables(fresh) == 0 {
         why = -3;
         if is_elf == 1 { why = pr_load_elf(fresh, pr_src_addr, pr_src_size); }
@@ -3031,6 +3097,8 @@ fn pr_exec(name: i64, name_len: i64) -> i64 {
     pr_copy_bytes(old + PR_FDS, fresh + PR_FDS, UFD_MAX * 64);
     user_app_permissions(name, name_len);
     pr_grant_caps(fresh);
+    p_mem_write64(fresh + PR_ABIL, pr_src_label());
+    p_mem_write64(fresh + PR_ABILDENY, 0);
     var at: i64 = 0;
     while at + 47 < name_len { at = at + 1; }
     var n: i64 = name_len - at;

@@ -17,6 +17,8 @@
 #   NETLAB=1 to start the test servers of scripts/netlab.sh (an HTTP server,
 #   an SMTP sink, an SMPP simulator, HTTPS servers for the TLS client) next to
 #   QEMU and to append what they saw to the log,
+#   START=desktop to let the kernel start in its desktop (the default asks it
+#   for the text console, where the commands are typed),
 #   WRITEBACK=1 to copy each disk image ARGS names back to WORK as the guest
 #   left it (the default drops the guest's writes),
 #   WORK (where the kernel image and the logs go, default build; BIN, default
@@ -75,7 +77,8 @@ for c in "$@"; do
 done
 
 export WRITEBACK="${WRITEBACK:-0}"
-case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) HOST=windows; export WSLENV="${WSLENV:+$WSLENV:}WRITEBACK" ;; *) HOST=other ;; esac
+export START="${START:-text}"
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) HOST=windows; export WSLENV="${WSLENV:+$WSLENV:}WRITEBACK:START" ;; *) HOST=other ;; esac
 QEMU="${QEMU:-qemu-system-x86_64}"
 QPRE=()
 if [ "$HOST" = windows ] && ! command -v "$QEMU" > /dev/null 2>&1; then
@@ -92,8 +95,11 @@ run_once() {
   if [ "${NETLAB:-0}" = 1 ]; then
     # With the test servers of scripts/netlab.sh on the host side of QEMU
     case "$HOST" in
-      windows) LAB=(wsl ${WSL_DISTRO:+-d "$WSL_DISTRO"} -e bash "$(wslp scripts/netlab.sh)") ;;
-      *)       LAB=(bash scripts/netlab.sh) ;;
+      windows) LAB=(wsl ${WSL_DISTRO:+-d "$WSL_DISTRO"} -e bash "$(wslp scripts/netlab.sh)")
+               # (a network of its own: two runs at once do not share the ports)
+               [ "${PRIVNET:-0}" = 1 ] && LAB=(wsl ${WSL_DISTRO:+-d "$WSL_DISTRO"} -e sh "$(wslp scripts/netns.sh)" bash "$(wslp scripts/netlab.sh)") ;;
+      *)       LAB=(bash scripts/netlab.sh)
+               [ "${PRIVNET:-0}" = 1 ] && LAB=(sh scripts/netns.sh bash scripts/netlab.sh) ;;
     esac
     # shellcheck disable=SC2086
     MSYS_NO_PATHCONV=1 "${LAB[@]}" "$(hostp "$BIN")" "$(hostp "$LOG")" "$BOOT_Q" "$SETTLE_Q" \

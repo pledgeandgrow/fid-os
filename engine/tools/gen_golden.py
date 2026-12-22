@@ -1,0 +1,134 @@
+# gen_golden.py — Chrome's lines of the corpus pages kept as a source file of
+# the engine (tests/page_golden.fd), for tests/htmltree_checks.fd to hold the
+# page layer's HTML reader to them without Chrome being there.
+#
+#   python -I -B -X utf8 engine/tools/gen_golden.py
+#
+# The corpus is what tools/pagesuite.py compares (the rule pages of
+# tests/page, the document types, the probe pages). Each set is compared once
+# with tools/htmldiff.py, which leaves Chrome's lines under build/page/ when
+# KEEP is set (and the file is written only when every page is Chrome's).
+# What is written per page: the path of the page, where in its bytes the
+# comparison's two lines (the policy's meta and Chrome's probe: the PROBE
+# constant here) were put, and Chrome's lines.
+#
+# The tests read the page, make the same copy, and compare the dump of their
+# tree with the lines, byte for byte.
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+OUT = os.path.join(ROOT, 'tests', 'page_golden.fd')
+sys.path.insert(0, HERE)
+import htmldiff  # noqa: E402
+
+
+def sets():
+    b = os.path.join(ROOT, 'build')
+    return [
+        # (its name, the directory, the probe at the end)
+        ('the rule pages written by hand', os.path.join(ROOT, 'tests', 'page'), False),
+        ('the document types (tools/gen_doctypes.py)', os.path.join(b, 'page-doctype'), False),
+        ("the probe pages, Chrome's probe in the head (tools/gen_pageprobes.py)", os.path.join(b, 'page-probe'), False),
+        ("the probe pages, Chrome's probe at their end (tools/gen_pageprobes.py)", os.path.join(b, 'page-probe-end'), True),
+    ]
+
+
+def literal(text):
+    """A str constant of Fid. The text is ASCII: the probe writes every character beyond as \\uXXXX."""
+    out = []
+    for ch in text:
+        o = ord(ch)
+        if ch == '"':
+            out.append('\\"')
+        elif ch == '\\':
+            out.append('\\\\')
+        elif ch == '\n':
+            out.append('\\n')
+        elif ch == '\r':
+            out.append('\\r')
+        elif ch == '\t':
+            out.append('\\t')
+        elif o < 0x20 or o > 0x7E:
+            raise ValueError('a character the constant cannot hold: U+%04X' % o)
+        else:
+            out.append(ch)
+    return '"' + ''.join(out) + '"'
+
+
+def table(name, what, rows, empty):
+    """A function of i with a constant for each page: the Fid is one `if` a page."""
+    out = ['// %s\npub fn %s(i: i64) -> %s {\n' % (what, name, 'str' if empty == '""' else 'i64')]
+    for i, value in enumerate(rows):
+        out.append('    if i == %d {\n        return %s;\n    }\n' % (i, value))
+    out.append('    return %s;\n}\n\n' % empty)
+    return out
+
+
+def main():
+    if not os.path.exists(htmldiff.dump_exe()):
+        print('gen_golden: no %s (python -I -B engine/tools/buildtool.py <fid.exe> engine htmldump)' % htmldiff.dump_exe())
+        return 2
+    # the generators of the corpus
+    for g in ('gen_doctypes.py', 'gen_pageprobes.py'):
+        r = subprocess.run([sys.executable, '-I', '-B', '-X', 'utf8', os.path.join(HERE, g)], capture_output=True, text=True)
+        if r.returncode != 0:
+            print('gen_golden: %s failed: %s' % (g, (r.stdout + r.stderr)[-800:]))
+            return 2
+    pages = []      # (the path from the engine's root, where the probe goes, Chrome's lines, the group)
+    for group, (name, where, at_end) in enumerate(sets()):
+        files = sorted(f for f in os.listdir(where) if f.lower().endswith('.html'))
+        env = dict(os.environ)
+        env['KEEP'] = '1'
+        if at_end:
+            env['FIDES_PROBE'] = 'end'
+        else:
+            env.pop('FIDES_PROBE', None)
+        r = subprocess.run([sys.executable, '-I', '-B', '-X', 'utf8', os.path.join(HERE, 'htmldiff.py'), where, '--quiet'],
+                           capture_output=True, text=True, errors='replace', env=env, timeout=3600)
+        bad = [line for line in r.stdout.splitlines() if 'DIFFERS' in line or 'Chrome gave' in line or 'failed' in line]
+        if r.returncode != 0 or bad:
+            print("gen_golden: %s: not every page is Chrome's, nothing is written:" % name)
+            print('\n'.join(bad[:20]))
+            return 1
+        for f in files:
+            page = os.path.join(where, f)
+            raw = open(page, 'rb').read()
+            at = htmldiff.probe_offset(raw, at_end)
+            lines = open(os.path.join(ROOT, 'build', 'page', os.path.splitext(f)[0] + '.chrome'),
+                         encoding='utf-8', newline='').read().replace('\r\n', '\n')
+            if lines.endswith('\n'):
+                lines = lines[:-1]
+            pages.append((os.path.relpath(page, ROOT).replace(os.sep, '/'), at, lines, group))
+        print('%d pages: %s' % (len(files), name))
+    out = [
+        "// engine/tests/page_golden.fd — Chrome's trees of the corpus pages, for\n"
+        "// tests/htmltree_checks.fd to hold the page layer's HTML reader to.\n"
+        "// GENERATED by tools/gen_golden.py: do not edit.\n"
+        "//\n"
+        "// Each page is read as the comparison read it (tools/htmldiff.py): with\n"
+        "// PROBE put in its bytes at page_at(i). page_lines(i) is what Chrome made\n"
+        "// of that copy, a line a node, the form of engine/pagedump.fd.\n"
+        'module page_golden;\n\n',
+        "// The policy's meta (no script of the page runs) and Chrome's probe\n"
+        'pub const PROBE: str = %s;\n\n' % literal((htmldiff.CSP + htmldiff.probe()).decode('ascii')),
+        'pub const GROUPS: i64 = %d;\n' % len(sets()),
+    ]
+    for group, (name, where, at_end) in enumerate(sets()):
+        out.append('// group %d: %s\n' % (group, name))
+    out.append('pub const PAGES: i64 = %d;\n\n' % len(pages))
+    out += table('page_file', "The path of the page i, from the engine's root (the tests run there)",
+                 [literal(p[0]) for p in pages], '""')
+    out += table('page_at', 'Where PROBE was put in the bytes of the page i', [str(p[1]) for p in pages], '-1')
+    out += table('page_group', 'The group of the page i (0..GROUPS - 1)', [str(p[3]) for p in pages], '-1')
+    out += table('page_lines', "Chrome's lines of the page i", [literal(p[2]) for p in pages], '""')
+    with open(OUT, 'w', encoding='utf-8', newline='\n') as h:
+        h.write(''.join(out))
+    print('%s: %d pages, %d lines' % (os.path.relpath(OUT, ROOT), len(pages), sum(p[2].count('\n') + 1 for p in pages)))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

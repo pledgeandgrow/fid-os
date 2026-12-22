@@ -184,6 +184,7 @@ prompt() {
   return 1
 }
 set -- -kernel "$bin" -m 256 -display none -no-reboot -serial "file:$log" \
+  -fw_cfg name=opt/org.fides/start,string=text \
   -device isa-debug-exit,iobase=0xf4,iosize=0x01
 if [ -z "$keys" ]; then
   "$q" "$@" -monitor none < /dev/null > "$log.qemu" 2>&1 &

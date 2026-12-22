@@ -127,39 +127,49 @@ SVG_ATTRS = [
 ]
 
 
-# The public identifiers that made a document of the first days quirky (a
-# prefix of the identifier, whatever the case), and the four of HTML 4.01 and
-# XHTML 1.0 that make it quirky unless the system identifier is
-# about:legacy-compat, and limited then.
+# The public identifiers of document types (a prefix of the identifier is
+# enough, whatever its case) that make a document quirky whatever its system
+# identifier: those of HTML before 4.01 and of the browsers of the first
+# days. The list is what Chrome measured on 2026-12-22 (a page an identifier
+# in the corpus of tools/gen_doctypes.py). Fifteen that are told quirky
+# elsewhere are not in Chrome and are left out: "-//W3C//DTD HTML 2.0//EN",
+# "-//W3C//DTD HTML 3.2 S//EN", "-//IETF//DTD HTML 2.1//EN",
+# "-//Microsoft//DTD Internet Explorer 3.0 Strict//EN", "-//SQ//DTD HTML 2.0
+# HoTMac + BD//EN", "-//W3C//DTD HTML Experimental 19960512//EN", and every
+# identifier with one slash but the last (-/W3C/DTD ...).
 LEGACY_PUBLIC = [
-    '-/W3C/DTD HTML 4.0 Transitional/EN', '+//Silmaril//dtd HTML Pro v2r4 19970101//',
-    '+//Silmaril//dtd HTML Web Collection 19970101//', '-//AS//DTD HTML 3.0 as//19950930//',
-    '-//AS//DTD HTML 3.0 as//19960515//', '-//AdvaSoft Ltd//DTD HTML 3.0 as//19960130//',
-    '-//IETF//DTD HTML 2.0 Level 1//', '-//IETF//DTD HTML 2.0 Level 2//',
-    '-//IETF//DTD HTML 2.0 Strict Level 1//', '-//IETF//DTD HTML 2.0 Strict Level 2//',
-    '-//IETF//DTD HTML 2.0 Strict//', '-//IETF//DTD HTML 2.0//', '-//IETF//DTD HTML 2.1E//',
-    '-//IETF//DTD HTML 2.1//', '-//IETF//DTD HTML 3//', '-//IETF//DTD HTML 3.0//',
-    '-//IETF//DTD HTML 3.0//EN//', '-//IETF//DTD HTML 3.2//', '-//IETF//DTD HTML 3.2 Final//',
-    '-//IETF//DTD HTML Level 0//', '-//IETF//DTD HTML Level 0//EN//2.0', '-//IETF//DTD HTML Level 1//',
-    '-//IETF//DTD HTML Level 1//EN//2.0', '-//IETF//DTD HTML Level 2//', '-//IETF//DTD HTML Level 2//EN//2.0',
-    '-//IETF//DTD HTML Level 3//', '-//IETF//DTD HTML Level 3//EN//3.0', '-//IETF//DTD HTML Level 3//3.0//EN',
-    '-//IETF//DTD HTML Table//', '-//Novell//DTD HTML//', '-//Internet RFC//DTD HTML//',
-    '-//NetScape Comm. Corp.//DTD HTML//', '-//NetScape Comm. Corp.//DTD Strict HTML//',
-    "-//O'Reilly and Associates//DTD HTML//", "-//O'Reilly and Associates//DTD HTML 2.0//",
-    "-//O'Reilly and Associates//DTD HTML Internet 1995//", "-//O'Reilly and Associates//DTD HTML Pro 2.0//",
-    '-//Spyglass//DTD HTML//', '-//SQ//DTD HTML 2.0 HoTMetaL + extensions//',
-    '-//Sun Microsystems Corp.//DTD HotJava HTML//', '-//Sun Microsystems Corp.//DTD HotJava Strict HTML//',
-    '-//W3C//DTD HTML 2.0//EN//', '-//W3C//DTD HTML 3 1995-03-24//', '-//W3C//DTD HTML 3.2 Draft//',
-    '-//W3C//DTD HTML 3.2 Final//', '-//W3C//DTD HTML 3.2//', '-//W3C//DTD HTML 3.2S Draft//',
-    '-//W3C//DTD HTML 4.0 Frameset//', '-//W3C//DTD HTML 4.0 Transitional//',
-    '-//W3C//DTD HTML Experimental 19960512//', '-//W3C//DTD HTML Experimental 970421//',
-    '-//W3C//DTD W3 HTML//', '-//W3O//DTD W3 HTML 3.0//', '-//WebTechs//DTD Mozilla HTML//',
-    '-//WebTechs//DTD Mozilla HTML 2.0//', '-//WebTechs//DTD Mozilla HTML 3.0 WebWriter 2.0//', 'HTML',
+    '-//W3C//DTD HTML 3.2 Draft//EN', '-//W3C//DTD HTML 3.2 Final//EN',
+    '-//W3C//DTD HTML 3.2//EN', '-//W3C//DTD HTML 4.0 Frameset//EN',
+    '-//W3C//DTD HTML 4.0 Transitional//EN', '-//IETF//DTD HTML 2.0 Level 1//EN',
+    '-//IETF//DTD HTML 2.0 Level 2//EN', '-//IETF//DTD HTML 2.0 Strict//EN', '-//IETF//DTD HTML 2.0//EN',
+    '-//IETF//DTD HTML 3.0//EN', '-//IETF//DTD HTML 3.2//EN', '-//IETF//DTD HTML 3//EN',
+    '-//IETF//DTD HTML Level 0//EN', '-//IETF//DTD HTML Level 1//EN', '-//IETF//DTD HTML Level 2//EN',
+    '-//IETF//DTD HTML Level 3//EN', '-//IETF//DTD HTML Strict Level 0//EN', '-//IETF//DTD HTML Strict Level 1//EN',
+    '-//IETF//DTD HTML Strict Level 2//EN', '-//IETF//DTD HTML Strict Level 3//EN', '-//IETF//DTD HTML Strict//EN',
+    '-//IETF//DTD HTML//EN', '-//Metrius//DTD Metrius Presentational//EN',
+    '-//Microsoft//DTD Internet Explorer 2.0 HTML Strict//EN', '-//Microsoft//DTD Internet Explorer 2.0 HTML//EN',
+    '-//Microsoft//DTD Internet Explorer 2.0 Tables//EN', '-//Microsoft//DTD Internet Explorer 3.0 HTML//EN',
+    '-//Microsoft//DTD Internet Explorer 3.0 Tables//EN',
+    '-//Netscape Comm. Corp.//DTD HTML//EN', '-//Netscape Comm. Corp.//DTD Strict HTML//EN',
+    "-//O'Reilly and Associates//DTD HTML 2.0//EN", "-//O'Reilly and Associates//DTD HTML Extended 1.0//EN",
+    "-//O'Reilly and Associates//DTD HTML Extended Relaxed 1.0//EN",
+    '-//SoftQuad Software//DTD HoTMetaL PRO 6.0::19990601::extensions to HTML 4.0//EN',
+    '-//SoftQuad//DTD HoTMetaL PRO 4.0::19971010::extensions to HTML 4.0//EN', '-//Spyglass//DTD HTML 2.0 Extended//EN',
+    '-//Sun Microsystems Corp.//DTD HotJava HTML//EN', '-//Sun Microsystems Corp.//DTD HotJava Strict HTML//EN',
+    '-//W3C//DTD HTML 3 1995-03-24//EN',
+    '-//W3C//DTD HTML Experimental 970421//EN', '-//W3C//DTD W3 HTML//EN', '-//W3O//DTD W3 HTML 3.0//EN',
+    '-//WebTechs//DTD Mozilla HTML 2.0//EN', '-//WebTechs//DTD Mozilla HTML//EN',
+    '-/W3C/DTD HTML 4.0 Transitional/EN',
 ]
-TRANSITIONAL_PUBLIC = [
-    '-//W3C//DTD HTML 4.01 Frameset//', '-//W3C//DTD HTML 4.01 Transitional//',
-    '-//W3C//DTD XHTML 1.0 Frameset//', '-//W3C//DTD XHTML 1.0 Transitional//',
-]
+# Those of HTML 4.01 that make it quirky when the system identifier is missing,
+# and of limited quirks when there is one
+QUIRKS_NO_SYSTEM_PUBLIC = ['-//W3C//DTD HTML 4.01 Frameset//', '-//W3C//DTD HTML 4.01 Transitional//']
+# Those of XHTML 1.0 that make it of limited quirks when the system identifier is not missing
+LIMITED_SYSTEM_PUBLIC = ['-//W3C//DTD XHTML 1.0 Frameset//', '-//W3C//DTD XHTML 1.0 Transitional//']
+# Those of HTML 4.01 and XHTML 1.0 strict that make it of limited quirks when the system identifier is missing
+LIMITED_NO_SYSTEM_PUBLIC = ['-//W3C//DTD HTML 4.01//', '-//W3C//DTD XHTML 1.0//']
+# The one system identifier that makes a document quirky
+IBM_SYSTEM = 'http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd'
 
 
 def main():
@@ -181,7 +191,9 @@ def main():
         bit <<= 1
     table = ' '.join('%s=%d' % (w, ((i + 1) << 12) | props[w]) for i, w in enumerate(WORDS))
     legacy = '|'.join(LEGACY_PUBLIC) + '|'
-    transitional = '|'.join(TRANSITIONAL_PUBLIC) + '|'
+    q_nosys = '|'.join(QUIRKS_NO_SYSTEM_PUBLIC) + '|'
+    l_sys = '|'.join(LIMITED_SYSTEM_PUBLIC) + '|'
+    l_nosys = '|'.join(LIMITED_NO_SYSTEM_PUBLIC) + '|'
     text = '''// engine/kwords.fd — the words the tree builder of HTML knows by name.
 
 // Generated by engine/tools/gen_kwords.py: do not edit here. The reader is
@@ -211,20 +223,26 @@ pub const SVG_ATTR_TRUE: str = "%s"
 pub const SVG_ATTR_TRUE_LEN: i64 = %d
 
 // The public identifiers of document types, each ending with "|" (the last
-// too): those of the first days, which make a document quirky; and the four of
-// HTML 4.01 and XHTML 1.0 that make it quirky unless the system identifier is
-// about:legacy-compat, and limited then. A prefix of the identifier is enough,
-// whatever its case.
+// too); a prefix of the identifier is enough, whatever its case. Those of the
+// first days make a document quirky; the two others are read by
+// engine/htmlmodes.fd (ht_doctype_mode) with the system identifier.
 pub const LEGACY_PUBLIC: str = "%s"
 pub const LEGACY_PUBLIC_LEN: i64 = %d
-pub const TRANSITIONAL_PUBLIC: str = "%s"
-pub const TRANSITIONAL_PUBLIC_LEN: i64 = %d
+pub const QUIRKS_NO_SYSTEM_PUBLIC: str = "%s"
+pub const QUIRKS_NO_SYSTEM_PUBLIC_LEN: i64 = %d
+pub const LIMITED_SYSTEM_PUBLIC: str = "%s"
+pub const LIMITED_SYSTEM_PUBLIC_LEN: i64 = %d
+pub const LIMITED_NO_SYSTEM_PUBLIC: str = "%s"
+pub const LIMITED_NO_SYSTEM_PUBLIC_LEN: i64 = %d
+pub const IBM_SYSTEM: str = "%s"
+pub const IBM_SYSTEM_LEN: i64 = %d
 ''' % (len(WORDS), table, len(table),
        len(SVG_TAGS), ' '.join(p[0] for p in SVG_TAGS), len(' '.join(p[0] for p in SVG_TAGS)),
        ' '.join(p[1] for p in SVG_TAGS), len(' '.join(p[1] for p in SVG_TAGS)),
        len(SVG_ATTRS), ' '.join(p[0] for p in SVG_ATTRS), len(' '.join(p[0] for p in SVG_ATTRS)),
        ' '.join(p[1] for p in SVG_ATTRS), len(' '.join(p[1] for p in SVG_ATTRS)),
-       legacy, len(legacy), transitional, len(transitional))
+       legacy, len(legacy), q_nosys, len(q_nosys), l_sys, len(l_sys), l_nosys, len(l_nosys),
+       IBM_SYSTEM, len(IBM_SYSTEM))
     path = os.path.join(where, 'kwords.fd')
     with open(path, 'w', encoding='utf-8', newline='\n') as h:
         h.write(text)

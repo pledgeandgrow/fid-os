@@ -75,15 +75,17 @@ entry:
 	inc rsi
 	dec rcx
 	jnz .sum
+	mov r12, rax			; (print_dec and the calls use rax)
+	mov r13, r11
 	mov rdi, DATA_BYTES
 	call print_dec
 	mov rdi, where1
 	call print_str
-	mov rdi, rax
+	mov rdi, r12
 	call print_dec
 	mov rdi, where2
 	call print_str
-	mov rdi, r11
+	mov rdi, r13
 	call print_dec
 	mov rdi, where3
 	call print_str
@@ -113,7 +115,7 @@ print_str:
 
 ; print_dec(rdi): unsigned, in decimal
 print_dec:
-	lea rsi, [rel numbuf + 31]
+	mov rsi, numbuf + 31
 	mov byte [rsi], 0
 	mov rax, rdi
 	mov rcx, 10
@@ -125,11 +127,10 @@ print_dec:
 	mov [rsi], dl
 	test rax, rax
 	jnz .loop
-	; what ends at numbuf + 31 and starts at rsi
+	; what ends at numbuf + 31 and starts at rsi: write(console, rsi, rdx)
 	mov rdx, numbuf + 31
 	sub rdx, rsi
-	mov rdi, rsi
-	mov rsi, rdx
+	mov rdi, 1
 	mov rax, 1
 	int 0x80
 	ret

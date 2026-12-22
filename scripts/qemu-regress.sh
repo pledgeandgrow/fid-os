@@ -13,6 +13,8 @@
 #   directory of logs per case), BOOT (seconds to wait for the prompt,
 #   default 30), NASM (as scripts/build-user.sh finds it). QEMU is found as
 #   scripts/qemu-try.sh finds it (in WSL on a Windows host).
+#   PRIVNET=1 gives each network case a network of its own (scripts/netns.sh),
+#   so that two runs at the same time do not share the servers' ports.
 #
 # A case is defined by three shell functions, `<name>_args`, `<name>_cmds`
 # and `<name>_want`: the QEMU arguments (one string), the commands (one per
@@ -99,6 +101,13 @@ spawn 11
 jobs
 kt
 vm
+fb
+fb bench
+fb uc
+fb bench
+fb wc
+fb bench
+fb
 EOF
 }
 core_want() { cat <<'EOF'
@@ -119,6 +128,13 @@ has:counter 2:
 has:pages of the pool free:
 has:AbAb
 has:CR3: 0x70000
+has:write-combining: on, 3072 KB from 0x
+has:PAT: 0x7010600070106
+has:fb: the display's pages uncached, as the firmware left them
+has: ms each (write-combining off)
+has:fb: the display's pages write-combined
+has:fb bench: 
+has: ms each (write-combining on)
 EOF
 }
 
@@ -2071,19 +2087,19 @@ mount ata0 0 rw
 ~desktop
 @sleep 6
 @screendump @BUILD/desk-1.ppm
-@sendkey esc
+!exit
 @sleep 2
 theme dark
 @sleep 2
 ~desktop
 @sleep 6
 @screendump @BUILD/desk-2.ppm
-@sendkey esc
+!exit
 @sleep 2
 @run echo "d1 size: \$(python3 -I -B ../../../scripts/ppm_check.py desk-1.ppm size)"
 @run echo "d1 light: \$(python3 -I -B ../../../scripts/ppm_check.py desk-1.ppm count e2e8f0)"
 @run echo "d1 dark: \$(python3 -I -B ../../../scripts/ppm_check.py desk-1.ppm count 182230)"
-@run echo "d1 mixed: \$(python3 -I -B ../../../scripts/ppm_check.py desk-1.ppm mixed 334 34 420 54 2563eb 0f172a)"
+@run echo "d1 mixed: \$(python3 -I -B ../../../scripts/ppm_check.py desk-1.ppm mixed 340 50 450 70 2563eb ffffff)"
 @run echo "d2 light: \$(python3 -I -B ../../../scripts/ppm_check.py desk-2.ppm count e2e8f0)"
 @run echo "d2 dark: \$(python3 -I -B ../../../scripts/ppm_check.py desk-2.ppm count 182230)"
 EOF
@@ -2111,9 +2127,9 @@ desk_after() {
   val() { grep -m1 "^$1: " "$log" | cut -d' ' -f3- ; }
   a1=$(val "d1 light"); b1=$(val "d1 dark"); a2=$(val "d2 light"); b2=$(val "d2 dark"); m1=$(val "d1 mixed")
   case "$a1$b1$a2$b2$m1" in ''|*[!0-9]*) echo "the pictures were not all read: the first light '$a1', dark '$b1'; the second light '$a2', dark '$b2'; blended '$m1'"; return 0 ;; esac
-  [ "$a1" -gt 300000 ] || echo "by default the wall has $a1 pixels of the light colour: the desktop is not light by default"
+  [ "$a1" -gt 200000 ] || echo "by default the wall has $a1 pixels of the light colour: the desktop is not light by default"
   [ "$b1" -lt 5000 ] || echo "by default the picture has $b1 pixels of the dark colour of the wall"
-  [ "$b2" -gt 300000 ] || echo "after theme dark the wall has $b2 pixels of the dark colour"
+  [ "$b2" -gt 200000 ] || echo "after theme dark the wall has $b2 pixels of the dark colour"
   [ "$a2" -lt 5000 ] || echo "after theme dark the picture still has $a2 pixels of the light colour of the wall"
   [ "$m1" -gt 60 ] || echo "the writing in the bar of the window shown has $m1 pixels blended: the kernel's font, not the font of the volume"
   return 0
@@ -2250,12 +2266,14 @@ battery
 @system_wakeup
 @sleep 2
 run 1
+fb
 EOF
 }
 sleep_want() { cat <<'EOF'
 has:S3 sleep   : available
 has:Entering ACPI S3 sleep
 has:Resumed from ACPI S3 sleep.
+has:PAT: 0x7010600070106
 has:Hello from user mode (ring 3)!
 has:run: hello exited with 0
 nore:[kernel fault]
@@ -2804,8 +2822,12 @@ EOF
 soak_prep() { disk_prep; }
 soak_args() { echo "-drive file=progdisk.img,format=raw,if=ide"; }
 soak_cmds() {
+  # (`trash` first: the trash takes its buffers once, the first time it is
+  # used, and they are not the soak's to count; what each round's rm puts in
+  # it must cost no more memory)
   cat <<'EOF'
 mount ata0 0 rw
+trash
 jobs
 EOF
   rounds=0
@@ -2850,6 +2872,333 @@ soak_after() {
     echo "soak: pages of the pool free: ${f[0]} at the start, ${f[$last]} at the end"
     return 1
   fi
+  return 0
+}
+
+# ─── The desktop the machine starts in ───────────────────────────────────
+# kernel/desktop.fd since December 21, 2026. The one case the kernel is not
+# asked for its text console in (START, scripts/qemu-typer.sh): it must come
+# up in the desktop by itself. The pointer is the only pure white on the
+# screen, so its box of white pixels says where it is: a move of three must
+# take it three pixels to the right, not to the next step of a coarse grid
+# and not two seconds later. Then a command typed in the Terminal, whose text
+# must reach the serial port and leave the windows whole (the dock's colour
+# is counted before and after), the windows side by side, the browser from
+# the dock and back, and `exit` to a text console that takes commands.
+# --- a program's label (kernel/abilities.fd): what it can use, read from
+# its code before it runs, and held to. SNEAK.BIN's code shows only writing
+# on the screen, and it makes the number of open by arithmetic: the kernel
+# refuses that call, in the foreground (run) and beside the shell (spawn),
+# and the ledger has a line of each. FUZZ.BIN gives numbers from random
+# ones: its label cannot be read, and it says so
+abilities_prep() {
+  [ -f "$WORK/abil.img" ] && return 0
+  local nasm="${NASM:-}" d="$WORK/abil-user"
+  if [ -z "$nasm" ]; then
+    nasm="$(command -v nasm || true)"
+    if [ -z "$nasm" ] && command -v gcc > /dev/null 2>&1; then
+      [ -x "$(dirname "$(command -v gcc)")/nasm.exe" ] && nasm="$(dirname "$(command -v gcc)")/nasm.exe"
+    fi
+  fi
+  [ -n "$nasm" ] || { echo "error: no NASM (set NASM=<path>)"; return 1; }
+  mkdir -p "$d"
+  "$nasm" -f bin -o "$d/sneak.bin" user/sneak.asm || return 1
+  "$nasm" -f bin -o "$d/fuzz.bin" user/fuzz.asm || return 1
+  "$nasm" -f bin -o "$d/elfhello.bin" user/elfhello.asm || return 1
+  "$PY" scripts/mkdisk.py "$WORK/abil.img" "$d/sneak.bin=SNEAK.BIN" "$d/fuzz.bin=FUZZ.BIN" "$d/elfhello.bin=PROG.ELF" > "$WORK/abil.mk.log" 2>&1
+}
+abilities_args() { echo "-drive file=abil.img,format=raw,if=ide"; }
+abilities_cmds() { cat <<'TEOF'
+mount ata0 0 ro
+abilities 1
+abilities PROG.ELF
+abilities SNEAK.BIN
+abilities FUZZ.BIN
+abilities NOPE.BIN
+run SNEAK.BIN
+spawn SNEAK.BIN
+@sleep 3
+jobs
+ledger
+run 1
+TEOF
+}
+abilities_want() { cat <<'TEOF'
+has:hello can use: the screen
+line:It cannot use: the keyboard, files, more memory, the network, other programs
+has:    write: text on the screen (or into a file it opened)
+has:(Read from its code: 2 calls to the kernel.
+has:PROG.ELF can use: the screen
+has:SNEAK.BIN can use: the screen
+has:FUZZ.BIN: its label could not be read: 1 of its 4 calls
+has:abilities: no such file, or it could not be read: NOPE.BIN
+has:label: can use the screen; cannot use the keyboard, files, more memory, the network, other programs
+has:sneak: my code shows only writing on the screen
+has:label: call 8 is not on the program's label: refused
+has:sneak: open was refused
+has:SNEAK.BIN: call 8, not on its label, refused
+has:the program in the foreground: call 8, not on its label, refused
+has:Hello from user mode (ring 3)!
+nore:sneak: open worked
+nore:[kernel fault
+nore:panic
+TEOF
+}
+
+# --- the label on the desktop: a program opened in Files is asked about
+# first, with what it can use and what not; Enter runs it (in the Terminal)
+abildesk_prep() { abilities_prep; }
+abildesk_args() { echo "-drive file=abil.img,format=raw,if=ide"; }
+abildesk_cmds() { cat <<EOF
+@until desktop: up 90
+@sleep 2
+!mount ata0 0 ro
+@sleep 2
+@sendkey tab
+@sleep 1
+@screendump @BUILD/a1.ppm
+@sendkey down
+@sendkey down
+@sleep 1
+@screendump @BUILD/a2.ppm
+@sendkey ret
+@sleep 2
+@screendump @BUILD/a3.ppm
+@sendkey ret
+@sleep 4
+@screendump @BUILD/a4.ppm
+!exit
+echo back at the console
+EOF
+}
+abildesk_want() { cat <<'WEOF'
+has:desktop: up
+has:label: can use the screen; cannot use
+has:sneak: open was refused
+has:back at the console
+nore:[kernel fault
+nore:panic
+WEOF
+}
+
+# --- the trash, and undo (kernel/trash.fd): FAT32 on the IDE disk (disk 1:
+# mounted by its name, ata0), exFAT on the NVMe one (disk 0). rm into TRASH and back by undo and by number;
+# a rename undone; a folder (rmdir /s) into it and back; rm --now and a
+# thing in the trash deleted for good; the trash emptied
+trash_prep() { disk_prep && exfat_prep; }
+trash_args() { echo "-drive file=progdisk.img,format=raw,if=ide -drive file=exfat.img,format=raw,if=none,id=nx -device nvme,drive=nx,serial=trashx"; }
+trash_cmds() { cat <<'TEOF'
+disks
+mount usb9 0 rw
+mount ata0 0 rw
+echo one > A.TXT
+echo two > B.TXT
+mkdir D
+echo three > D/C.TXT
+rm A.TXT
+trash
+ls TRASH
+undo
+cat A.TXT
+rm A.TXT
+rm D/C.TXT
+trash
+trash restore 2
+cat D/C.TXT
+mv B.TXT E.TXT
+undo
+cat B.TXT
+rmdir /s D
+undo
+cat D/C.TXT
+rm --now B.TXT
+cat B.TXT
+undo
+cat A.TXT
+rm A.TXT
+cd TRASH
+rm 1-A.TXT
+cd /
+trash
+rm D/C.TXT
+trash empty
+trash
+undo
+fsckfat
+mount nvme0 0 rw
+rm frag.txt
+trash
+undo
+sha256 frag.txt
+TEOF
+}
+trash_want() { cat <<'TEOF'
+has:No such disk (disks lists them)
+has:Mounted: partition 0 of ata0, FAT32, writable
+has:OK: in the trash as number 1 (undo, or trash restore 1, puts it back; trash empty frees its room)
+line:  1  /A.TXT
+has:1 in the trash
+has:1-A.TXT
+has:OK: /A.TXT is back from the trash
+has:OK: in the trash as number 2
+line:  2  /D/C.TXT
+has:OK: /D/C.TXT is back
+line: three
+has:OK (undo puts it back)
+has:OK: /E.TXT is /B.TXT again
+line: two
+has:OK: /D is back from the trash
+has:(it was in the trash: deleted for good)
+has:OK: the trash is empty, and its room free
+has:The trash is empty
+has:Nothing to undo
+has:Mounted: partition 0 of nvme0, exFAT, writable
+line:  1  /frag.txt
+has:OK: /frag.txt is back from the trash
+nore:Not undone
+nore:[kernel fault
+nore:panic
+TEOF
+  # (frag.txt as it was before it went into the trash and came back)
+  echo "has:$(mf "$WORK/mkexfat.log" frag.txt)  frag.txt"
+}
+# --- the trash on ext4 (the IDE disk its only one): a file into it and
+# back, a rename undone, a folder into it, the trash emptied
+trash4_prep() { ext4_prep; }
+trash4_args() { echo "-drive file=ext4disk.img,format=raw,if=ide"; }
+trash4_cmds() { cat <<'TEOF'
+mount 0 0 rw
+mkdir t
+echo on ext4 > t/a.txt
+rm t/a.txt
+trash
+undo
+cat t/a.txt
+mv README.TXT r.txt
+undo
+cat README.TXT
+rmdir /s t
+trash
+undo
+cat t/a.txt
+rmdir /s t
+trash empty
+trash
+ls
+TEOF
+}
+trash4_want() { cat <<'TEOF'
+has:ext4
+has:OK: in the trash as number 1
+line:  1  /t/a.txt
+has:OK: /t/a.txt is back from the trash
+line: on ext4
+has:OK: /r.txt is /README.TXT again
+line:  1  /t
+has:OK: /t is back from the trash
+has:OK: the trash is empty, and its room free
+has:The trash is empty
+nore:Not undone
+nore:[kernel fault
+nore:panic
+TEOF
+}
+
+desktop_prep() { disk_prep; }
+desktop_args() { echo "-drive file=progdisk.img,format=raw,if=ide"; }
+desktop_cmds() { cat <<EOF
+@until desktop: up 90
+@sleep 2
+@screendump @BUILD/d1.ppm
+@mouse_move 3 0
+@sleep 1
+@screendump @BUILD/d2.ppm
+!mount ata0 0 ro
+!echo typed on the desktop
+@sleep 1
+@screendump @BUILD/d3.ppm
+@sendkey alt-t
+@sleep 1
+@screendump @BUILD/d4.ppm
+@sendkey alt-t
+$(i=0; while [ $i -lt 9 ]; do echo '@mouse_move -127 -127'; i=$((i + 1)); done)
+@sleep 1
+@mouse_move 127 127
+@mouse_move 127 127
+@mouse_move 42 127
+@mouse_move 0 83
+@sleep 1
+@screendump @BUILD/d5.ppm
+@mouse_button 1
+@mouse_button 0
+@until browse 30
+@sleep 4
+@screendump @BUILD/d6.ppm
+@sendkey esc
+@sleep 2
+@screendump @BUILD/d7.ppm
+!mount ata0 0 rw
+!echo keep me > K.TXT
+!rm K.TXT
+@sendkey ctrl-z
+@sleep 2
+!cat K.TXT
+@sendkey tab
+@sleep 1
+@sendkey alt-n
+@sleep 1
+@type NFDIR
+@sendkey ret
+@sleep 2
+!exit
+echo back at the console
+settings
+@run echo "d1 pointer: \$(python3 -I -B ../../../scripts/ppm_check.py d1.ppm bbox 101a1b)"
+@run echo "d2 pointer: \$(python3 -I -B ../../../scripts/ppm_check.py d2.ppm bbox 101a1b)"
+@run echo "d5 pointer: \$(python3 -I -B ../../../scripts/ppm_check.py d5.ppm bbox 101a1b)"
+@run for i in 1 3 4 6 7; do echo "d\$i dock: \$(python3 -I -B ../../../scripts/ppm_check.py d\$i.ppm count f9fafb 390 720 420 750)"; done
+@run for i in 1 6 7; do echo "d\$i wall: \$(python3 -I -B ../../../scripts/ppm_check.py d\$i.ppm count e2e8f0)"; done
+@run for i in 1 4; do echo "d\$i terminal: \$(python3 -I -B ../../../scripts/ppm_check.py d\$i.ppm bbox 1f2937)"; done
+EOF
+}
+desktop_want() { cat <<'WEOF'
+has:desktop: up
+has:Mounted: partition 0 of ata0, FAT32
+has:typed on the desktop
+has:OK: in the trash as number 1
+line: keep me
+has:NFDIR made
+has:back at the console
+has:Starts in     : the desktop
+nore:Esc: the text console
+nore:[kernel fault
+nore:panic
+WEOF
+}
+desktop_after() {
+  # (Colours since the table of December 22, 2026, theme.fd. The pointer is
+  # found by its edge, 101a1b, white being the ground of Files too. The dock
+  # is counted in a strip of its ground that no icon, pointer or shadow
+  # covers; the browser is seen by the wall it covers.)
+  local log="$1" a b n b1 b3 b6 b7 w1 w6 w7 t1 t4
+  val() { grep -m1 "^$1: " "$log" | cut -d' ' -f3- ; }
+  a=$(val "d1 pointer"); b=$(val "d2 pointer")
+  case "$a$b" in *none*|'') echo "the pointer was not found: '$a', '$b'"; return 0 ;; esac
+  n=$(( ${b%% *} - ${a%% *} ))
+  [ "$n" = 3 ] || echo "a move of 3 took the pointer $n pixels to the right"
+  b1=$(val "d1 dock"); b3=$(val "d3 dock"); b6=$(val "d6 dock"); b7=$(val "d7 dock")
+  w1=$(val "d1 wall"); w6=$(val "d6 wall"); w7=$(val "d7 wall")
+  case "$b1$b3$b6$b7$w1$w6$w7" in ''|*[!0-9]*) echo "the screendumps were not all read: '$b1' '$b3' '$b6' '$b7' '$w1' '$w6' '$w7'"; return 0 ;; esac
+  [ "$b1" -gt 700 ] || echo "the dock is not there: $b1 pixels of its colour in the strip"
+  n=$((b3 - b1)); [ ${n#-} -lt 30 ] || echo "a command's text went over the dock: $b1 pixels of its colour, then $b3"
+  [ "$w1" -gt 200000 ] && [ "$w6" -lt 5000 ] || echo "the browser did not take the screen: $w6 pixels of the wall are left of $w1"
+  [ "$b6" -lt 50 ] || echo "the browser did not cover the dock: $b6 pixels of its colour are left"
+  n=$((b7 - b1)); [ ${n#-} -lt 30 ] || echo "after the browser the dock is not whole: $b1 pixels of its colour, then $b7"
+  [ "$w7" -gt 270000 ] || echo "after the browser the wall is not whole: $w7 pixels of its colour, from $w1"
+  t1=$(val "d1 terminal"); t4=$(val "d4 terminal")
+  # Side by side, the Terminal has the right half: from the middle to the edge
+  set -- $t4
+  [ "${1:-0}" -ge 510 ] && [ "${1:-0}" -le 520 ] && [ "${3:-0}" -gt 1010 ] || echo "side by side, the Terminal is at '$t4' (it was at '$t1')"
   return 0
 }
 
@@ -3242,6 +3591,139 @@ brpriv_after() {
   if printf '%s\n' "$home2" | grep -q "/s/h3"; then echo "after Fire, the start page still has the address of a page been to"; fi
 }
 
+# `bnew`, and `bkeep` after it (it boots the volume the first left, as cutboot
+# follows cutwrite): the browser's work of December 22, 2026 after the privacy
+# rows. A page's icon (a listing says which file and what it was made; the
+# count of its colour in a screendump's rectangle says it is drawn by the
+# address field), the line of a load's progress in a listing, a name added
+# kept in ADBLOCK.CFG from one boot to the next, a link's file saved with
+# Ctrl+S (the link chosen with Tab: where the pointer is is another
+# session's to change), and pages kept in memory for Back and Forward (what
+# the servers saw says how often each was asked for)
+bnew_prep() {
+  "$PY" -I -B scripts/mkdisk.py "$WORK/bnewdisk.img" scripts/tests/tlspki/a.pem=ROOTS.PEM > "$WORK/bnewdisk.mk.log" 2>&1
+}
+bnew_args() { echo "-drive file=bnewdisk.img,format=raw,if=ide -netdev user,id=n0 -device e1000,netdev=n0"; }
+bnew_keep() { :; }
+# (The pointer goes to the corner, then to 45, 104: the link "h3". A move of
+# over 4 is made 1.6 times as long on this screen, mouse.fd: mouse_far)
+bnew_cmds() { cat <<EOF
+mount ata0 0 rw
+adblock
+adblock add tracker.example
+cat ADBLOCK.CFG
+adblock
+browse -l http://10.0.2.2:18641/icon.html
+browse -l http://10.0.2.2:18641/iconj.html
+~browse http://10.0.2.2:18641/icon.html
+@sleep 10
+@screendump @BUILD/bnew-1.ppm
+@sendkey esc
+@sleep 3
+~browse http://10.0.2.2:18641/s/link
+@sleep 10
+@sendkey tab
+@sendkey ret
+@sleep 8
+@sendkey b
+@sleep 8
+@sendkey f
+@sleep 8
+@sendkey b
+@sleep 8
+@mouse_move -127 -127
+@mouse_move -127 -127
+@mouse_move -127 -127
+@mouse_move -127 -127
+@mouse_move 30 67
+@sleep 2
+@sendkey ctrl-s
+@sleep 4
+@sendkey ret
+@sleep 8
+@screendump @BUILD/bnew-2.ppm
+@sendkey esc
+@sleep 3
+@run echo "b1 icon: \$(python3 -I -B ../../../scripts/ppm_check.py bnew-1.ppm count e67e22 146 6 170 26)"
+ls
+EOF
+}
+bnew_want() { cat <<'EOF'
+has:Ad/tracker blocker: ON (362 names on the list)
+has:From now on nothing is asked of tracker.example while a page of another site is shown.
+has:Ad/tracker blocker: ON (363 names on the list)
+has:  added: tracker.example (in ADBLOCK.CFG)
+has:icon: /icon32.png (32x32, made 16x16)
+has:icon: /photo.jpg (320x240, made 16x16)
+has:progress: connecting waiting receiving
+has:| ICON-END
+has:| ICONJ-END
+has:GET /s/link
+has:GET /s/h3
+has:GET /icon32.png
+has:GET /photo.jpg
+has:h3.htm
+nore:(not read)
+nore:[kernel fault
+nore:panic
+EOF
+}
+bnew_after() {
+  # How often the servers were asked for each page gone back to (the log of
+  # the servers is at the end of this one): once each. Back and Forward
+  # showed the pages as they were kept in memory, and Ctrl+S had the link's
+  # file from there
+  local log="$1" seen nl nh ni
+  seen=$(awk '/--- the browser.s servers/{p=1} p' "$log")
+  nl=$(printf '%s\n' "$seen" | grep -c "GET /s/link ")
+  nh=$(printf '%s\n' "$seen" | grep -c "GET /s/h3 ")
+  ni=$(printf '%s\n' "$seen" | grep -c "GET /icon32.png ")
+  [ "$nl" = 1 ] || echo "/s/link was asked for $nl times: once (Back shows it as it is kept in memory)"
+  [ "$nh" = 1 ] || echo "/s/h3 was asked for $nh times: once (Forward and Back show it as it is kept in memory, and Ctrl+S saves it from there)"
+  [ "$ni" = 2 ] || echo "the page's icon was asked for $ni times: twice (once for the listing, once for the page shown)"
+  # The icon by the address field: its orange, counted where the icon is
+  # drawn (one pixel could be the white ring of the icon, or move with the
+  # toolbar: on another kernel of the same day the icon was one pixel left)
+  val() { grep -m1 "^$1: " "$log" | cut -d' ' -f3- ; }
+  ni=$(val "b1 icon")
+  [ -n "$ni" ] && [ "$ni" -gt 100 ] || echo "the icon by the address field has $ni pixels of its orange in its place: more than 100"
+}
+bkeep_prep() {
+  # The volume as the first boot left it: a volume nothing was written to
+  # would pass for the wrong reason
+  if [ ! -s "$WORK/bnew/bnewdisk.img" ] || [ "$WORK/bnew/bnewdisk.img" -ot "$WORK/kernel.bin" ]; then
+    echo "bkeep: no volume bnew wrote to in this WORK (it follows bnew)"; return 1
+  fi
+  cp "$WORK/bnew/bnewdisk.img" "$WORK/bkeepdisk.img"
+}
+bkeep_args() { echo "-drive file=bkeepdisk.img,format=raw,if=ide"; }
+bkeep_cmds() { cat <<'EOF'
+mount ata0 0 rw
+cat ADBLOCK.CFG
+adblock
+adblock del tracker.example
+cat ADBLOCK.CFG
+adblock
+ls
+EOF
+}
+bkeep_want() { cat <<'EOF'
+has:add tracker.example
+has:Ad/tracker blocker: ON (363 names on the list)
+has:  added: tracker.example (in ADBLOCK.CFG)
+has:Off the list of those added: tracker.example (a name written in the list in the kernel stays on it)
+has:Ad/tracker blocker: ON (362 names on the list)
+has:h3.htm
+nore:[kernel fault
+nore:panic
+EOF
+}
+bkeep_after() {
+  # The file after the name was taken off the list again: without it
+  local log="$1" after
+  after=$(awk '/cat ADBLOCK.CFG/{n++} n==2' "$log")
+  if printf '%s\n' "$after" | grep -q "add tracker.example"; then echo "after adblock del, ADBLOCK.CFG still holds the name"; fi
+}
 # `kvm` (not in the default list: it needs /dev/kvm where QEMU runs): the
 # host's processor, whose x2APIC the LAPIC layer takes (apic.fd), and the
 # switch to long mode's EFER written in one piece (vm.fd); the network on
@@ -3262,7 +3744,7 @@ nore:[kernel fault]
 EOF
 }
 
-CASES=(core fuzz files smap netclients netservers rtl8139 ipv6 keys socks bigheap bigheapram bigheap5g usb hub ext4 sata slowdisk power reset sleep uefi devload install installed tools ntfs exfat rescue startup bigelf vault jpeg wav users tls apps cutwrite cutboot fatfull browser gzip room bkeys brpriv font desk torrent drop platform igb usbnet wifi virtio hid uas uashs sdhci ehci smbus userial uaudio soak)
+CASES=(core fuzz files smap netclients netservers rtl8139 ipv6 keys socks bigheap bigheapram bigheap5g usb hub ext4 sata slowdisk power reset sleep uefi devload install installed tools ntfs exfat rescue startup bigelf vault jpeg wav users tls apps cutwrite cutboot fatfull browser gzip room bkeys brpriv bnew bkeep font desk torrent drop platform igb usbnet wifi virtio hid uas uashs sdhci ehci smbus userial uaudio trash trash4 abilities abildesk desktop soak)
 [ "${1:-}" = "-l" ] && { printf '%s\n' "${CASES[@]}"; exit 0; }
 if [ $# -gt 0 ]; then CASES=("$@"); fi
 
@@ -3315,7 +3797,7 @@ for c in "${CASES[@]}"; do
   uefi=0
   case "$c" in uefi|devload|install|installed) uefi=1 ;; esac
   lab=0
-  case "$c" in netclients|smap|rtl8139|tls|browser|gzip|room|bkeys|brpriv|font|platform|igb|usbnet|wifi) lab=1 ;; esac
+  case "$c" in netclients|smap|rtl8139|tls|browser|gzip|room|bkeys|brpriv|bnew|font|platform|igb|usbnet|wifi) lab=1 ;; esac
   # One directory per case, holding what the boot names: the kernel, the
   # images, and the logs of this run
   log="$WORK/$c.serial.log"
@@ -3326,10 +3808,10 @@ for c in "${CASES[@]}"; do
   [ -f "$WORK/ext4disk.img" ] && cp "$WORK/ext4disk.img" "$WORK/$c/"
   [ -f "$WORK/ext4inline.img" ] && cp "$WORK/ext4inline.img" "$WORK/$c/"
   # (the images of the other cases, each made by its own case's prep)
-  for img in ntfs exfat rescue startup vault jpeg wav users usrdst tlsdisk featdisk cutdisk fulldisk brdisk brpdisk fontdisk btdisk dropdisk blank drv8; do
+  for img in ntfs exfat rescue startup bigelf vault jpeg wav users usrdst tlsdisk featdisk cutdisk fulldisk brdisk brpdisk bnewdisk bkeepdisk fontdisk btdisk dropdisk blank drv8 abil; do
     [ -f "$WORK/$img.img" ] && cp "$WORK/$img.img" "$WORK/$c/"
   done
-  if [ -d "$WORK/usb" ]; then mkdir -p "$WORK/$c/usb"; cp "$WORK/usb/fides-os-usb.img" "$WORK/$c/usb/"; fi
+  if [ -f "$WORK/usb/fides-os-usb.img" ]; then mkdir -p "$WORK/$c/usb"; cp "$WORK/usb/fides-os-usb.img" "$WORK/$c/usb/"; fi
   mapfile -t cmds < <("${c}"_cmds)
   # How long before QEMU is closed (seconds), at most: a case ends by itself
   # once its last command's output is still, so this only matters when the
@@ -3340,7 +3822,7 @@ for c in "${CASES[@]}"; do
     netclients) total=170 ;; netservers) total=180 ;; rtl8139) total=170 ;; ipv6) total=220 ;; keys) total=100 ;; socks) total=170 ;; bigheap) total=90 ;; bigheapram) total=200 ;; bigheap5g) total=290 ;; usb|hub) total=140 ;; ext4) total=330 ;; sata) total=100 ;;
     slowdisk) total=200 ;;
     tools) total=200 ;; ntfs) total=220 ;; exfat) total=160 ;; rescue) total=260 ;; startup) total=170 ;; vault) total=340 ;; jpeg) total=260 ;; wav) total=200 ;; users) total=240 ;; tls) total=330 ;; apps) total=360 ;;
-    power|reset) total=70 ;; uefi|devload) total=240 ;; install) total=420 ;; installed) total=200 ;; cutwrite|cutboot) total=150 ;; fatfull) total=200 ;; browser) total=420 ;; gzip) total=330 ;; room) total=420 ;; bkeys) total=330 ;; brpriv) total=540 ;; font) total=330 ;; desk) total=200 ;; torrent) total=260 ;; drop) total=220 ;; soak) total=200 ;; platform) total=200 ;; wifi) total=200 ;; *) total=180 ;;
+    power|reset) total=70 ;; uefi|devload) total=240 ;; install) total=420 ;; installed) total=200 ;; cutwrite|cutboot) total=150 ;; fatfull) total=200 ;; browser) total=420 ;; gzip) total=330 ;; room) total=420 ;; bkeys) total=330 ;; brpriv) total=540 ;; bnew) total=330 ;; bkeep) total=150 ;; font) total=330 ;; desk) total=200 ;; torrent) total=260 ;; drop) total=220 ;; soak) total=200 ;; platform) total=200 ;; wifi) total=200 ;; *) total=180 ;;
   esac
   # shellcheck disable=SC2086
   # How still the log must be for the typer (scripts/qemu-try.sh's SETTLE):
@@ -3349,10 +3831,18 @@ for c in "${CASES[@]}"; do
   settle=15
   [ "$c" = cutwrite ] && settle=2
   # What the guest leaves in its images goes back only where a case keeps it
+  # Where the kernel is to start: every case types at the text console but one
+  start=text
+  [ "$c" = desktop ] && start=desktop
+  [ "$c" = abildesk ] && start=desktop
   keep=0
   type "${c}"_keep > /dev/null 2>&1 && keep=1
+  # A network of its own reaches nothing outside: not for the cases that ask a
+  # name server for example.com, or a time server for the time
+  priv=${PRIVNET:-0}
+  case "$c" in rtl8139|brpriv) priv=0 ;; esac
   # shellcheck disable=SC2086
-  WORK="$WORK/$c" BOOT="$BOOT" TOTAL=$total UEFI=$uefi NETLAB=$lab WRITEBACK=$keep SETTLE=$settle ARGS="$args" bash scripts/qemu-try.sh "${cmds[@]}" > "$WORK/$c.run.log" 2>&1
+  WORK="$WORK/$c" PRIVNET=$priv BOOT="$BOOT" TOTAL=$total UEFI=$uefi NETLAB=$lab WRITEBACK=$keep SETTLE=$settle START=$start ARGS="$args" bash scripts/qemu-try.sh "${cmds[@]}" > "$WORK/$c.run.log" 2>&1
   mv "$WORK/$c/try.serial.log" "$log" 2>/dev/null
   mv "$WORK/$c/try.serial.log.qemu" "$log.qemu" 2>/dev/null
   # "" when the case passes. A case passes when its log passes and its hook

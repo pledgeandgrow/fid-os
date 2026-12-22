@@ -1,0 +1,949 @@
+// engine/csstok.fd — the tokenizer of CSS (CSS Syntax Level 3, "4. Tokenizing").
+//
+// The input is a style sheet or a declaration's value as UTF-16 code units
+// (the text of a style element in the document's store, a style attribute's
+// value, or a linked sheet read and decoded). The whole input is read at
+// once: the output is an array of tokens, a token four words, in the order
+// of the source, with an end-of-input token at the end. A token is read
+// again as often as the parser likes (the rules of a sheet are small next
+// to a page).
+//
+// The text of a token (the value of an identifier, a string, a URL, the
+// name of a function, an at-keyword, the unit of a dimension) is the
+// source's with its escapes read: it is written, as UTF-16 code units, at
+// the end of the tokenizer's text arena, and the token says where. The
+// value of a number is the bits of a double (rounded once, as
+// engine/number.fd rounds). A delimiter is one code point.
+//
+// Nothing of the core is used (no str, no Vec, no Option): the file builds
+// in a bare image as it does on the host.
+
+module csstok;
+
+use mem;
+use number;
+
+// ---- a token: four words ----
+
+pub const CT_SIZE: i64 = 32;
+pub const CT_KIND: i64 = 0;
+pub const CT_A: i64 = 8;
+pub const CT_B: i64 = 16;
+pub const CT_C: i64 = 24;
+
+// The kinds of token. The single signs have a kind each: a parser reads
+// them without looking at the code point.
+pub const CT_NONE: i64 = 0;
+pub const CT_WS: i64 = 1;
+pub const CT_IDENT: i64 = 2;
+pub const CT_FUNCTION: i64 = 3;
+pub const CT_ATKEYWORD: i64 = 4;
+pub const CT_HASH: i64 = 5;
+pub const CT_STRING: i64 = 6;
+pub const CT_BAD_STRING: i64 = 7;
+pub const CT_URL: i64 = 8;
+pub const CT_BAD_URL: i64 = 9;
+pub const CT_DELIM: i64 = 10;
+pub const CT_NUMBER: i64 = 11;
+pub const CT_PERCENTAGE: i64 = 12;
+pub const CT_DIMENSION: i64 = 13;
+pub const CT_CDO: i64 = 14;
+pub const CT_CDC: i64 = 15;
+pub const CT_COLON: i64 = 16;
+pub const CT_SEMICOLON: i64 = 17;
+pub const CT_COMMA: i64 = 18;
+pub const CT_LBRACKET: i64 = 19;
+pub const CT_RBRACKET: i64 = 20;
+pub const CT_LPAREN: i64 = 21;
+pub const CT_RPAREN: i64 = 22;
+pub const CT_LBRACE: i64 = 23;
+pub const CT_RBRACE: i64 = 24;
+pub const CT_EOF: i64 = 25;
+pub const CT_COUNT: i64 = 26;
+
+// Flags of a token, in the word of its kind, above bit 8
+pub const CT_FLAG_INTEGER: i64 = 256;   // a number, a dimension, a percentage: written with no point and no exponent
+pub const CT_FLAG_NAME: i64 = 512;      // a hash: what follows it would start an identifier
+
+pub const CT_TEXT_KINDS: i64 = 0x3EC;   // the kinds whose text is in the arena: ident, function, at-keyword, hash, string, bad string, url
+
+// Where a text is in the arena: its offset and how many code units
+pub struct Span {
+    pub off: i64,
+    pub n: i64,
+}
+
+// A number as it was read: the bits of its double, and 1 when it was written as an integer
+pub struct Num {
+    pub bits: i64,
+    pub is_int: i64,
+}
+
+pub struct Css {
+    pub src: i64,       // the code units, as the preprocessor leaves them (the tokenizer's own block)
+    pub len: i64,
+    pub pos: i64,
+    pub toks: i64,      // the tokens
+    pub ntok: i64,
+    pub tokcap: i64,
+    pub text: i64,      // the values of tokens (UTF-16 code units)
+    pub tn: i64,
+    pub tcap: i64,
+    pub digits: i64,    // the text of a number being read (bytes)
+    pub dn: i64,
+    pub dcap: i64,
+    pub oom: i64,
+}
+
+// ---- kinds of code points ----
+
+fn ws(c: i64) -> bool {
+    return c == 9 || c == 10 || c == 12 || c == 32;
+}
+
+fn digit(c: i64) -> bool {
+    return c >= 48 && c <= 57;
+}
+
+fn hexval(c: i64) -> i64 {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    return -1;
+}
+
+fn name_start(c: i64) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 128;
+}
+
+fn name_char(c: i64) -> bool {
+    return name_start(c) || digit(c) || c == 45;
+}
+
+fn non_printable(c: i64) -> bool {
+    return (c >= 0 && c <= 8) || c == 11 || (c >= 14 && c <= 31) || c == 127;
+}
+
+fn sign_bit() -> i64 {
+    return -9223372036854775807 - 1;
+}
+
+// ---- the arena of text ----
+
+// Room for `n` more code units; where they go (the arena may have moved).
+// When no room was to be had, what there is (and c.oom is set: nothing is written then).
+fn room(c: &mut Css, n: i64) -> i64 {
+    if c.oom != 0 {
+        return c.tn;
+    }
+    if c.tn + n > c.tcap {
+        var cap: i64 = c.tcap;
+        while c.tn + n > cap {
+            cap = cap * 2;
+        }
+        var p: i64 = 0;
+        unsafe {
+            p = mem_grow(c.text, c.tcap * 2, cap * 2);
+        }
+        if p == 0 {
+            c.oom = 1;
+            return c.tn;
+        }
+        c.text = p;
+        c.tcap = cap;
+    }
+    return c.tn;
+}
+
+// A code point at the end of the arena
+fn put_cp(c: &mut Css, cp: i64) {
+    val at: i64 = room(c, 2);
+    unsafe {
+        if cp > 0xFFFF {
+            wr16(c.text + (at) * 2, 0xD800 + ((cp - 0x10000) >> 10));
+            wr16(c.text + (at + 1) * 2, 0xDC00 + ((cp - 0x10000) & 0x3FF));
+            c.tn = at + 2;
+        } else {
+            wr16(c.text + at * 2, cp);
+            c.tn = at + 1;
+        }
+    }
+}
+
+fn put_unit(c: &mut Css, u: i64) {
+    val at: i64 = room(c, 1);
+    if c.oom != 0 {
+        return;
+    }
+    unsafe {
+        wr16(c.text + at * 2, u);
+    }
+    c.tn = at + 1;
+}
+
+// ---- reading ----
+
+// The code unit at `p`; -1 from the end
+fn at(c: &Css, p: i64) -> i64 {
+    if p >= c.len || p < 0 {
+        return -1;
+    }
+    unsafe {
+        return rd16(c.src + p * 2);
+    }
+}
+
+// §4.3.8: is the U+005C at `p` the start of an escape (a second code point that is not a new line)?
+fn valid_escape(c: &Css, p: i64) -> bool {
+    if at(c, p) != 92 {
+        return false;
+    }
+    val second: i64 = at(c, p + 1);
+    return second != -1 && second != 10;
+}
+
+// §4.3.9: would an identifier start at `p`?
+fn would_start_ident(c: &Css, p: i64) -> bool {
+    val first: i64 = at(c, p);
+    if name_start(first) {
+        return true;
+    }
+    if first == 92 {
+        return valid_escape(c, p);
+    }
+    if first == 45 {
+        val second: i64 = at(c, p + 1);
+        if name_start(second) || second == 45 {
+            return true;
+        }
+        return valid_escape(c, p + 1);
+    }
+    return false;
+}
+
+// §4.3.7: an escaped code point. The U+005C is at the reading point and is
+// one of a valid escape. The code point (U+FFFD for a zero, a surrogate or
+// nothing); the reading point is after the escape.
+fn escaped(c: &mut Css) -> i64 {
+    c.pos = c.pos + 1;
+    var h: i64 = hexval(at(c, c.pos));
+    if h < 0 {
+        val cp: i64 = at(c, c.pos);
+        c.pos = c.pos + 1;
+        if cp < 0 {
+            return 0xFFFD;
+        }
+        return cp;
+    }
+    var v: i64 = 0;
+    var n: i64 = 0;
+    while n < 6 {
+        h = hexval(at(c, c.pos));
+        if h < 0 {
+            break;
+        }
+        v = v * 16 + h;
+        c.pos = c.pos + 1;
+        n = n + 1;
+    }
+    if ws(at(c, c.pos)) {
+        c.pos = c.pos + 1;
+    }
+    if v == 0 || v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF) {
+        return 0xFFFD;
+    }
+    return v;
+}
+
+// §4.3.10: a name from the reading point, its code units at the end of
+// the arena. Where it begins; how long it is.
+fn read_name(c: &mut Css) -> Span {
+    val off: i64 = room(c, 1);
+    loop {
+        val ch: i64 = at(c, c.pos);
+        if name_char(ch) {
+            put_unit(c, ch);
+            c.pos = c.pos + 1;
+        } else if valid_escape(c, c.pos) {
+            put_cp(c, escaped(c));
+        } else {
+            return Span { off: off, n: c.tn - off };
+        }
+    }
+}
+
+// §4.3.13: a number from the reading point. Its bits (the sign is taken
+// off first and put back on the bits: the reader of numbers takes no sign);
+// 1 when it was written as an integer.
+fn read_number(c: &mut Css) -> Num {
+    c.dn = 0;
+    var neg: bool = false;
+    var is_int: i64 = 1;
+    val first: i64 = at(c, c.pos);
+    if first == 43 || first == 45 {
+        if first == 45 {
+            neg = true;
+        }
+        c.pos = c.pos + 1;
+    }
+    while digit(at(c, c.pos)) {
+        push_digit(c, at(c, c.pos));
+        c.pos = c.pos + 1;
+    }
+    if at(c, c.pos) == 46 && digit(at(c, c.pos + 1)) {
+        push_digit(c, 46);
+        c.pos = c.pos + 1;
+        is_int = 0;
+        while digit(at(c, c.pos)) {
+            push_digit(c, at(c, c.pos));
+            c.pos = c.pos + 1;
+        }
+    }
+    val e: i64 = at(c, c.pos);
+    if e == 101 || e == 69 {
+        val s: i64 = at(c, c.pos + 1);
+        if digit(s) || ((s == 43 || s == 45) && digit(at(c, c.pos + 2))) {
+            push_digit(c, 101);
+            c.pos = c.pos + 1;
+            is_int = 0;
+            if s == 43 || s == 45 {
+                push_digit(c, s);
+                c.pos = c.pos + 1;
+            }
+            while digit(at(c, c.pos)) {
+                push_digit(c, at(c, c.pos));
+                c.pos = c.pos + 1;
+            }
+        }
+    }
+    var b: i64 = num_parse_decimal(c.digits, 0, c.dn);
+    if neg {
+        b = b ^ sign_bit();
+    }
+    return Num { bits: b, is_int: is_int };
+}
+
+fn push_digit(c: &mut Css, d: i64) {
+    if c.dn >= c.dcap {
+        val cap: i64 = c.dcap * 2;
+        var p: i64 = 0;
+        unsafe {
+            p = mem_grow(c.digits, c.dcap, cap);
+        }
+        if p == 0 {
+            c.oom = 1;
+            return;
+        }
+        c.digits = p;
+        c.dcap = cap;
+    }
+    unsafe {
+        wr8(c.digits + c.dn, d);
+    }
+    c.dn = c.dn + 1;
+}
+
+// ---- writing a token ----
+
+fn emit(c: &mut Css, kind: i64, a: i64, b: i64, d: i64) {
+    if c.oom != 0 {
+        return;
+    }
+    if c.ntok >= c.tokcap {
+        val cap: i64 = c.tokcap * 2;
+        var p: i64 = 0;
+        unsafe {
+            p = mem_grow(c.toks, c.tokcap * CT_SIZE, cap * CT_SIZE);
+        }
+        if p == 0 {
+            c.oom = 1;
+            return;
+        }
+        c.toks = p;
+        c.tokcap = cap;
+    }
+    unsafe {
+        wr64(c.toks + c.ntok * CT_SIZE + CT_KIND, kind);
+        wr64(c.toks + c.ntok * CT_SIZE + CT_A, a);
+        wr64(c.toks + c.ntok * CT_SIZE + CT_B, b);
+        wr64(c.toks + c.ntok * CT_SIZE + CT_C, d);
+    }
+    c.ntok = c.ntok + 1;
+}
+
+// ---- strings and URLs ----
+
+// §4.3.5 "consume a string token": the quote is at the reading point
+fn read_string(c: &mut Css) {
+    val quote: i64 = at(c, c.pos);
+    c.pos = c.pos + 1;
+    val off: i64 = room(c, 1);
+    loop {
+        val ch: i64 = at(c, c.pos);
+        if ch < 0 || ch == quote {
+            if ch == quote {
+                c.pos = c.pos + 1;
+            }
+            emit(c, CT_STRING, off, c.tn - off, 0);
+            return;
+        }
+        if ch == 10 {
+            emit(c, CT_BAD_STRING, off, c.tn - off, 0);
+            return;
+        }
+        if ch == 92 {
+            if valid_escape(c, c.pos) {
+                put_cp(c, escaped(c));
+            } else if at(c, c.pos + 1) < 0 {
+                // a U+005C at the end: nothing
+                c.pos = c.pos + 1;
+            } else {
+                // an escaped new line: nothing
+                c.pos = c.pos + 2;
+            }
+        } else {
+            put_unit(c, ch);
+            c.pos = c.pos + 1;
+        }
+    }
+}
+
+// §4.3.6 "consume a url token": the U+0028 after `url` is at the reading point.
+// What was read for a bad URL stays in the arena (it is not looked at).
+fn read_url(c: &mut Css) {
+    c.pos = c.pos + 1;
+    val off: i64 = room(c, 1);
+    while ws(at(c, c.pos)) {
+        c.pos = c.pos + 1;
+    }
+    val first: i64 = at(c, c.pos);
+    if first == 34 || first == 39 {
+        read_string(c);
+        // the string that was read is a bad URL
+        c.ntok = c.ntok - 1;
+        emit(c, CT_BAD_URL, 0, 0, 0);
+        return;
+    }
+    loop {
+        val ch: i64 = at(c, c.pos);
+        if ch == 41 || ch < 0 {
+            if ch == 41 {
+                c.pos = c.pos + 1;
+            }
+            emit(c, CT_URL, off, c.tn - off, 0);
+            return;
+        }
+        if ws(ch) {
+            while ws(at(c, c.pos)) {
+                c.pos = c.pos + 1;
+            }
+            val after: i64 = at(c, c.pos);
+            if after == 41 || after < 0 {
+                if after == 41 {
+                    c.pos = c.pos + 1;
+                }
+                emit(c, CT_URL, off, c.tn - off, 0);
+                return;
+            }
+            bad_url(c);
+            return;
+        }
+        if ch == 34 || ch == 39 || ch == 40 || non_printable(ch) {
+            bad_url(c);
+            return;
+        }
+        if ch == 92 {
+            if !valid_escape(c, c.pos) {
+                bad_url(c);
+                return;
+            }
+            put_cp(c, escaped(c));
+        } else {
+            put_unit(c, ch);
+            c.pos = c.pos + 1;
+        }
+    }
+}
+
+// §4.3.6: the rest of a bad URL, to its U+0029
+fn bad_url(c: &mut Css) {
+    loop {
+        val ch: i64 = at(c, c.pos);
+        if ch == 41 {
+            c.pos = c.pos + 1;
+            break;
+        }
+        if ch < 0 {
+            break;
+        }
+        if valid_escape(c, c.pos) {
+            c.pos = c.pos + 2;
+        } else {
+            c.pos = c.pos + 1;
+        }
+    }
+    emit(c, CT_BAD_URL, 0, 0, 0);
+}
+
+// ---- identifiers ----
+
+// §4.3.4 "consume an ident-like token": the reading point is at the start
+// of a name (a caller that has looked says so)
+fn read_ident_like(c: &mut Css) {
+    val name: Span = read_name(c);
+    val off: i64 = name.off;
+    val n: i64 = name.n;
+    if at(c, c.pos) != 40 {
+        emit(c, CT_IDENT, off, n, 0);
+        return;
+    }
+    if n == 3 && is_url(c, off) {
+        // `url(`: a quote, or one white space and a quote, makes it a function; else a URL
+        var q: i64 = c.pos + 1;
+        if ws(at(c, q)) {
+            q = q + 1;
+        }
+        val quoted: i64 = at(c, q);
+        if quoted != 34 && quoted != 39 {
+            read_url(c);
+            return;
+        }
+    }
+    // a function: the U+0028 is part of its token (there is no parenthesis token after it)
+    c.pos = c.pos + 1;
+    emit(c, CT_FUNCTION, off, n, 0);
+}
+
+// Is the name of three code units at `off` `url`, whatever its case?
+fn is_url(c: &Css, off: i64) -> bool {
+    var k: i64 = 0;
+    while k < 3 {
+        var u: i64 = 0;
+        var v: i64 = 0;
+        unsafe {
+            u = rd16(c.text + (off + k) * 2);
+            v = rd8("url" as i64 + k);
+        }
+        if u >= 65 && u <= 90 {
+            u = u + 32;
+        }
+        if u != v {
+            return false;
+        }
+        k = k + 1;
+    }
+    return true;
+}
+
+// ---- the numeric token ----
+
+// §4.3.11 "consume a numeric token"
+fn read_numeric(c: &mut Css) {
+    val num: Num = read_number(c);
+    val flag: i64 = CT_FLAG_INTEGER * num.is_int;
+    if would_start_ident(c, c.pos) {
+        val unit: Span = read_name(c);
+        emit(c, CT_DIMENSION | flag, num.bits, unit.off, unit.n);
+        return;
+    }
+    if at(c, c.pos) == 37 {
+        c.pos = c.pos + 1;
+        emit(c, CT_PERCENTAGE | flag, num.bits, 0, 0);
+        return;
+    }
+    emit(c, CT_NUMBER | flag, num.bits, 0, 0);
+}
+
+// ---- the preprocessor ----
+
+// §4.3 "The input preprocessor": a block of the code units with CR LF and
+// CR and FF one LF, U+0000 and a lone surrogate U+FFFD (the units are
+// copied one at a time otherwise). How many there are; 0 when no block was to be had.
+fn preprocess(src: i64, len: i64) -> Span {
+    var buf: i64 = 0;
+    unsafe {
+        buf = mem_alloc(len * 2 + 2);
+    }
+    if buf == 0 {
+        return Span { off: 0, n: 0 };
+    }
+    var i: i64 = 0;
+    var n: i64 = 0;
+    while i < len {
+        var u: i64 = 0;
+        var v: i64 = 0;
+        var pair: bool = false;
+        unsafe {
+            u = rd16(src + i * 2);
+        }
+        if u == 13 {
+            v = 10;
+            if i + 1 < len {
+                unsafe {
+                    if rd16(src + (i + 1) * 2) == 10 {
+                        i = i + 1;
+                    }
+                }
+            }
+        } else if u == 12 {
+            v = 10;
+        } else if u == 0 {
+            v = 0xFFFD;
+        } else if u >= 0xD800 && u <= 0xDBFF && i + 1 < len {
+            var w: i64 = 0;
+            unsafe {
+                w = rd16(src + (i + 1) * 2);
+            }
+            if w >= 0xDC00 && w <= 0xDFFF {
+                v = u;
+                pair = true;
+            } else {
+                v = 0xFFFD;
+            }
+        } else if u >= 0xD800 && u <= 0xDFFF {
+            v = 0xFFFD;
+        } else {
+            v = u;
+        }
+        unsafe {
+            wr16(buf + n * 2, v);
+        }
+        n = n + 1;
+        if pair {
+            unsafe {
+                wr16(buf + n * 2, rd16(src + (i + 1) * 2));
+            }
+            n = n + 1;
+            i = i + 1;
+        }
+        i = i + 1;
+    }
+    return Span { off: buf, n: n };
+}
+
+// ---- the entry ----
+
+// The kind of token of a single sign
+fn single_kind(ch: i64) -> i64 {
+    if ch == 40 {
+        return CT_LPAREN;
+    }
+    if ch == 41 {
+        return CT_RPAREN;
+    }
+    if ch == 44 {
+        return CT_COMMA;
+    }
+    if ch == 58 {
+        return CT_COLON;
+    }
+    if ch == 59 {
+        return CT_SEMICOLON;
+    }
+    if ch == 91 {
+        return CT_LBRACKET;
+    }
+    if ch == 93 {
+        return CT_RBRACKET;
+    }
+    if ch == 123 {
+        return CT_LBRACE;
+    }
+    return CT_RBRACE;
+}
+
+// §4.3.1, token after token, of `len` code units at `src` (the last token
+// is the end of input). The caller's units are not kept.
+pub fn css_run(src: i64, len: i64) -> Css {
+    val units: Span = preprocess(src, len);
+    var toks: i64 = 0;
+    var text: i64 = 0;
+    var digits: i64 = 0;
+    unsafe {
+        toks = mem_alloc(256 * CT_SIZE);
+        text = mem_alloc(1024 * 2);
+        digits = mem_alloc(128);
+    }
+    var c: Css = Css { src: units.off, len: units.n, pos: 0, toks: toks, ntok: 0, tokcap: 256,
+                       text: text, tn: 0, tcap: 1024, digits: digits, dn: 0, dcap: 128, oom: 0 };
+    if units.off == 0 || toks == 0 || text == 0 || digits == 0 {
+        c.oom = 1;
+        if toks != 0 {
+            emit(&mut c, CT_EOF, 0, 0, 0);
+        }
+        return c;
+    }
+    loop {
+        val ch: i64 = at(&c, c.pos);
+        if ch < 0 {
+            break;
+        }
+        if ch == 47 && at(&c, c.pos + 1) == 42 {
+            // a comment
+            c.pos = c.pos + 2;
+            loop {
+                val k: i64 = at(&c, c.pos);
+                if k < 0 {
+                    break;
+                }
+                if k == 42 && at(&c, c.pos + 1) == 47 {
+                    c.pos = c.pos + 2;
+                    break;
+                }
+                c.pos = c.pos + 1;
+            }
+            continue;
+        }
+        if ws(ch) {
+            while ws(at(&c, c.pos)) {
+                c.pos = c.pos + 1;
+            }
+            emit(&mut c, CT_WS, 0, 0, 0);
+            continue;
+        }
+        if ch == 34 || ch == 39 {
+            read_string(&mut c);
+            continue;
+        }
+        if ch == 35 {
+            if name_char(at(&c, c.pos + 1)) || valid_escape(&c, c.pos + 1) {
+                c.pos = c.pos + 1;
+                var flag: i64 = 0;
+                if would_start_ident(&c, c.pos) {
+                    flag = CT_FLAG_NAME;
+                }
+                val name: Span = read_name(&mut c);
+                emit(&mut c, CT_HASH | flag, name.off, name.n, 0);
+            } else {
+                c.pos = c.pos + 1;
+                emit(&mut c, CT_DELIM, ch, 0, 0);
+            }
+            continue;
+        }
+        if ch == 40 || ch == 41 || ch == 44 || ch == 58 || ch == 59 || ch == 91 || ch == 93 || ch == 123 || ch == 125 {
+            c.pos = c.pos + 1;
+            emit(&mut c, single_kind(ch), 0, 0, 0);
+            continue;
+        }
+        if ch == 64 {
+            if would_start_ident(&c, c.pos + 1) {
+                c.pos = c.pos + 1;
+                val name: Span = read_name(&mut c);
+                emit(&mut c, CT_ATKEYWORD, name.off, name.n, 0);
+            } else {
+                c.pos = c.pos + 1;
+                emit(&mut c, CT_DELIM, ch, 0, 0);
+            }
+            continue;
+        }
+        if ch == 126 || ch == 124 || ch == 94 || ch == 36 || ch == 42 {
+            // a U+003D after one of them is part of the same delimiter
+            c.pos = c.pos + 1;
+            if at(&c, c.pos) == 61 {
+                c.pos = c.pos + 1;
+            }
+            emit(&mut c, CT_DELIM, ch, 0, 0);
+            continue;
+        }
+        if ch == 45 {
+            if at(&c, c.pos + 1) == 45 && at(&c, c.pos + 2) == 62 {
+                c.pos = c.pos + 3;
+                emit(&mut c, CT_CDC, 0, 0, 0);
+            } else if would_start_ident(&c, c.pos) {
+                read_ident_like(&mut c);
+            } else {
+                c.pos = c.pos + 1;
+                emit(&mut c, CT_DELIM, ch, 0, 0);
+            }
+            continue;
+        }
+        if digit(ch) {
+            read_numeric(&mut c);
+            continue;
+        }
+        if ch == 46 {
+            if digit(at(&c, c.pos + 1)) {
+                read_numeric(&mut c);
+            } else {
+                c.pos = c.pos + 1;
+                emit(&mut c, CT_DELIM, ch, 0, 0);
+            }
+            continue;
+        }
+        if ch == 60 && at(&c, c.pos + 1) == 33 && at(&c, c.pos + 2) == 45 && at(&c, c.pos + 3) == 45 {
+            c.pos = c.pos + 4;
+            emit(&mut c, CT_CDO, 0, 0, 0);
+            continue;
+        }
+        if name_start(ch) || (ch == 92 && valid_escape(&c, c.pos)) {
+            read_ident_like(&mut c);
+            continue;
+        }
+        c.pos = c.pos + 1;
+        emit(&mut c, CT_DELIM, ch, 0, 0);
+        continue;
+    }
+    emit(&mut c, CT_EOF, 0, 0, 0);
+    return c;
+}
+
+pub fn css_free(c: &mut Css) {
+    unsafe {
+        mem_free(c.src);
+        mem_free(c.toks);
+        mem_free(c.text);
+        mem_free(c.digits);
+    }
+    c.src = 0;
+    c.toks = 0;
+    c.text = 0;
+    c.digits = 0;
+}
+
+pub fn css_ok(c: &Css) -> bool {
+    return c.toks != 0 && c.text != 0 && c.oom == 0;
+}
+
+// ---- reading a token ----
+
+// Room for `n` more code units of text in the arena: where they go (the
+// arena may have moved; c.oom is set when there was no room to be had).
+pub fn css_text_room(c: &mut Css, n: i64) -> i64 {
+    return room(c, n);
+}
+
+// The kind of the token `i` (the end of input from the last)
+pub fn ct_kind(c: &Css, i: i64) -> i64 {
+    if i < 0 || i >= c.ntok {
+        return CT_EOF;
+    }
+    unsafe {
+        return rd64(c.toks + i * CT_SIZE + CT_KIND) & 255;
+    }
+}
+
+// Its flags
+pub fn ct_flags(c: &Css, i: i64) -> i64 {
+    if i < 0 || i >= c.ntok {
+        return 0;
+    }
+    unsafe {
+        return rd64(c.toks + i * CT_SIZE + CT_KIND) & -256;
+    }
+}
+
+// The three words of the token `i` (0 beyond the last)
+pub fn ct_a(c: &Css, i: i64) -> i64 {
+    if i < 0 || i >= c.ntok {
+        return 0;
+    }
+    unsafe {
+        return rd64(c.toks + i * CT_SIZE + CT_A);
+    }
+}
+
+pub fn ct_b(c: &Css, i: i64) -> i64 {
+    if i < 0 || i >= c.ntok {
+        return 0;
+    }
+    unsafe {
+        return rd64(c.toks + i * CT_SIZE + CT_B);
+    }
+}
+
+pub fn ct_c(c: &Css, i: i64) -> i64 {
+    if i < 0 || i >= c.ntok {
+        return 0;
+    }
+    unsafe {
+        return rd64(c.toks + i * CT_SIZE + CT_C);
+    }
+}
+
+// A code unit of the arena
+pub fn ct_unit_at(c: &Css, at: i64) -> i64 {
+    if at < 0 || at >= c.tn {
+        return 0;
+    }
+    unsafe {
+        return rd16(c.text + at * 2);
+    }
+}
+
+// The text of the token `i`: where its code units are and how many (for a
+// token that has none: 0 and 0). `kind` is the kind looked at (a caller
+// may know it without asking again).
+pub fn ct_text(c: &Css, kind: i64, i: i64) -> Span {
+    if kind != CT_IDENT && kind != CT_FUNCTION && kind != CT_ATKEYWORD && kind != CT_HASH && kind != CT_STRING && kind != CT_BAD_STRING && kind != CT_URL {
+        return Span { off: 0, n: 0 };
+    }
+    return Span { off: ct_a(c, i), n: ct_b(c, i) };
+}
+
+// The unit of a dimension: where and how long
+pub fn ct_unit(c: &Css, i: i64) -> Span {
+    return Span { off: ct_b(c, i), n: ct_c(c, i) };
+}
+
+// The value of a number, a dimension or a percentage
+pub fn ct_num(c: &Css, i: i64) -> f64 {
+    return p_f64_from_bits(ct_a(c, i));
+}
+
+// Is the text of the token `i` the word `w` (`wn` bytes of a constant),
+// whatever the case of its ASCII letters?
+pub fn ct_is_word(c: &Css, i: i64, w: i64, wn: i64) -> bool {
+    if ct_kind(c, i) != CT_IDENT || ct_b(c, i) != wn {
+        return false;
+    }
+    var k: i64 = 0;
+    while k < wn {
+        var u: i64 = ct_unit_at(c, ct_a(c, i) + k);
+        var v: i64 = 0;
+        unsafe {
+            v = rd8(w + k);
+        }
+        if u >= 65 && u <= 90 {
+            u = u + 32;
+        }
+        if v >= 65 && v <= 90 {
+            v = v + 32;
+        }
+        if u != v {
+            return false;
+        }
+        k = k + 1;
+    }
+    return true;
+}
+
+// Is the text of the token `i` the code point `cp` and nothing else?
+pub fn ct_text_is(c: &Css, i: i64, cp: i64) -> bool {
+    return ct_b(c, i) == 1 && ct_unit_at(c, ct_a(c, i)) == cp;
+}
+
+// Are the texts of the tokens `i` and `j` the same?
+pub fn ct_same_text(c: &Css, i: i64, j: i64) -> bool {
+    if ct_b(c, i) != ct_b(c, j) {
+        return false;
+    }
+    var k: i64 = 0;
+    while k < ct_b(c, i) {
+        if ct_unit_at(c, ct_a(c, i) + k) != ct_unit_at(c, ct_a(c, j) + k) {
+            return false;
+        }
+        k = k + 1;
+    }
+    return true;
+}
+
+// Is the token `i` a delimiter of the code point `cp`?
+pub fn ct_is_delim(c: &Css, i: i64, cp: i64) -> bool {
+    return ct_kind(c, i) == CT_DELIM && ct_a(c, i) == cp;
+}

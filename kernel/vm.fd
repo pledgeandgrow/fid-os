@@ -1208,3 +1208,142 @@ pub fn vm_enable_nx() -> void {
     var hi: i64 = (v >> 32) & 0xFFFFFFFF;
     unsafe { asm!("wrmsr", in("rax") lo, in("rdx") hi, in("rcx") c); }
 }
+
+// ─── The display's pages, write-combined ────────────────────────────────
+// The firmware's ranges (the MTRRs) leave a card's memory uncached: each
+// store to it is a bus write of its own, and on a real card a frame copied
+// pixel by pixel takes tens of milliseconds. Write-combined, the processor
+// gathers the stores in its buffers and sends them in lines of 64 bytes.
+// (Under KVM the emulator's display is memory of the host: there the type
+// changes nothing, on a real machine it is most of a frame's time.)
+//
+// The page attribute table (PAT, MSR 0x277) gives the bits PWT and PCD of
+// an entry (and its PAT bit) one of eight types. Entry 1, PWT alone, is
+// write-through at reset, and no page here has PWT set: made
+// write-combining (as Linux makes it), a page with PWT alone is
+// write-combined, and every other page keeps its type. Entries 5 likewise;
+// 0 and 4 write-back, 2 and 6 UC-, 3 and 7 uncached, as at reset.
+pub const VM_PAT: i64 = 0x0007010600070106;
+pub const PTE_PWT: i64 = 0x08;
+pub var vm_pat_ok: i64 = 0;        // the table is set on the processor that started
+pub var vm_wc_at: i64 = 0;         // the display's range that is write-combined
+pub var vm_wc_bytes: i64 = 0;
+pub var vm_wc_now: i64 = 0;        // 1 while those pages are write-combined (`fb uc` makes it 0)
+
+// Leaf 1 of CPUID, the edx word (bit 16: the processor has a PAT)
+fn vm_cpu_leaf1_edx() -> i64 {
+    var r: i64 = 0;
+    var leaf: i64 = 1;
+    unsafe { r = asm!("push rbx; push rdx; mov rax, rcx; cpuid; mov rax, rdx; pop rdx; pop rbx", in("rcx") leaf, out("rax") r); }
+    return r & 0xFFFFFFFF;
+}
+
+pub fn vm_pat_read() -> i64 {
+    var c: i64 = 0x277;
+    var v: i64 = 0;
+    unsafe { v = asm!("push rdx; rdmsr; shl rdx, 32; shl rax, 32; shr rax, 32; or rax, rdx; pop rdx", in("rcx") c, out("rax") v); }
+    return v;
+}
+
+// This processor's table: the one that starts (vm_wc_display) and each of
+// the others as it comes up (smp.fd: ap_main), the same on all of them, as
+// the processor's manual asks. 0, or -1 when the processor has no PAT.
+pub fn vm_pat_set() -> i64 {
+    if (vm_cpu_leaf1_edx() & (1 << 16)) == 0 { return -1; }
+    var c: i64 = 0x277;
+    var lo: i64 = VM_PAT & 0xFFFFFFFF;
+    var hi: i64 = (VM_PAT >> 32) & 0xFFFFFFFF;
+    unsafe { asm!("wrmsr", in("rax") lo, in("rdx") hi, in("rcx") c); }
+    // What the caches hold, written back, and the TLB emptied: nothing is
+    // kept under the type it had
+    unsafe { asm!("wbinvd"); }
+    unsafe { asm!("push rax; mov rax, cr3; mov cr3, rax; pop rax"); }
+    return 0;
+}
+
+// [addr, addr + len) write-combined in the kernel's tables: a 2 MB page
+// wholly inside it is marked as it is; one it only partly covers is split
+// in 512 pages of 4 KB, and only those inside are marked, so that nothing
+// beside the display (another device's registers in the same 2 MB) is.
+// Above the first gigabyte only: that one's directory is copied into the
+// programs' tables (vm_setup_user_space), and no display is there. Marking
+// again what was marked changes nothing. Returns the bytes marked, 0 when
+// none were.
+pub fn vm_wc(addr: i64, len: i64) -> i64 {
+    return vm_wc_mark(addr, len, PTE_PWT);
+}
+
+// The same pages given `mark`: PTE_PWT write-combines them, 0 makes them
+// what they were at the start (the firmware's type, uncached). `fb wc` and
+// `fb uc` (framebuffer.fd), to compare the two on a machine.
+pub fn vm_wc_mark(addr: i64, len: i64, mark: i64) -> i64 {
+    if vm_pat_ok == 0 || addr < 0x40000000 || len <= 0 { return 0; }
+    var start: i64 = addr - (addr & 0xFFF);
+    var end: i64 = addr + len;
+    end = end + ((0x1000 - (end & 0xFFF)) & 0xFFF);
+    var at: i64 = start - (start & 0x1FFFFF);
+    var done: i64 = 0;
+    while at < end {
+        var slot: i64 = pd_entry_addr(KERNEL_PML4, at);
+        if slot == 0 { break; }
+        var e: i64 = p_mem_read64(slot);
+        if (e & PTE_PRESENT) == 0 { break; }
+        if (e & PTE_HUGE) != 0 && at >= start && at + 0x200000 <= end {
+            // PCD and PWT cleared, PWT set: entry 1
+            p_mem_write64(slot, (e & 0xFFFFFFFFFFFFFFE7) | mark);
+        } else {
+            var pt: i64 = 0;
+            if (e & PTE_HUGE) != 0 {
+                // In pages of 4 KB, each as the 2 MB page was: present,
+                // writable, user, PWT, PCD, global, no-execute (a 2 MB
+                // page's PAT bit, its bit 12, is never set here)
+                pt = pt_alloc();
+                if pt == 0 { break; }
+                var base: i64 = e & 0x000FFFFFFFE00000;
+                var keep: i64 = (e & 0x11F) | (e & (1 << 63));
+                var k: i64 = 0;
+                while k < 512 {
+                    p_mem_write64(pt + k * 8, (base + k * 0x1000) | keep);
+                    k = k + 1;
+                }
+                p_mem_write64(slot, pt | (e & 0x7) | (e & (1 << 63)));
+            } else {
+                pt = e & PTE_ADDR;
+            }
+            var i: i64 = 0;
+            while i < 512 {
+                var p: i64 = at + i * 0x1000;
+                if p >= start && p < end {
+                    var q: i64 = p_mem_read64(pt + i * 8);
+                    // PCD, PWT and the PAT bit (7) cleared, PWT set
+                    if (q & PTE_PRESENT) != 0 { p_mem_write64(pt + i * 8, (q & 0xFFFFFFFFFFFFFF67) | mark); }
+                }
+                i = i + 1;
+            }
+        }
+        done = 1;
+        at = at + 0x200000;
+    }
+    if done == 0 { return 0; }
+    unsafe { asm!("sfence"); }
+    unsafe { asm!("wbinvd"); }
+    unsafe { asm!("push rax; mov rax, cr3; mov cr3, rax; pop rax"); }
+    vm_wc_at = start;
+    vm_wc_bytes = end - start;
+    vm_wc_now = 0;
+    if mark != 0 { vm_wc_now = 1; }
+    return vm_wc_bytes;
+}
+
+// At the start, once the display is mapped where it is: the table on this
+// processor, then the display's pages
+pub fn vm_wc_display() -> i64 {
+    if vm_pat_set() != 0 { return 0; }
+    vm_pat_ok = 1;
+    return vm_wc(p_mem_read64(LM_FB_INFO), p_mem_read64(LM_FB_INFO + 32) * p_mem_read64(LM_FB_INFO + 16));
+}
+
+// After a frame is copied: what the write-combining buffers still hold, sent
+pub fn vm_wc_flush() -> void {
+    unsafe { asm!("sfence"); }
+}

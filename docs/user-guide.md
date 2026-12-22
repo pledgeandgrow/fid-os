@@ -33,10 +33,12 @@ Run `firstrun` (or `welcome`) to step through:
    or `DE` (QWERTZ with UTF-8 accents `ü ö ä ß`).
 2. **Display & Accessibility**: `1x` or `2x` HiDPI scaling, normal or
    **High-Contrast** theme, and optional audio confirmation cues.
-3. **Volume & Brightness defaults**.
-4. **Saving `FIDES.CFG`**: on a writable volume, settings are saved to
+3. **Time zone** (December 22, 2026): `+01:00`, `-05:00`, `+05:30` — Enter keeps
+   what is shown (UTC until it is told); the clock is shown in it from then.
+4. **Volume & Brightness defaults**.
+5. **Saving `FIDES.CFG`**: on a writable volume, settings are saved to
    `FIDES.CFG` and restored automatically on future boots (`settings load` /
-   `settings save`).
+   `settings save`); the time zone is kept in it too (`zone=`).
 
 ---
 
@@ -70,21 +72,51 @@ To run entirely from memory and leave no trace on the USB stick or internal disk
 
 ## 3. Graphical Desktop, Settings & Accessibility
 
-Start the desktop with `desktop [idle-lock-minutes]` (`desktop 0` disables idle
-auto-lock; press `Esc` to return to the shell).
+The machine starts in its desktop. The **bar** at the top has the Fides menu
+(this computer, settings, lock, text console, restart, power off), the window in
+front, and at the right how the windows lie, how open the network is (`Open`,
+`Firewall`, `Offline`), the network card, the volume (a click mutes it), the
+battery and the clock; the pointer on one of them says more. The **dock** at the
+bottom opens Files, the browser, notes, the Terminal and the settings. The
+browser and the notes take the whole screen; `Esc` ends them.
+
+Rather have the text console? `Alt+Q`, the word `exit` in the Terminal, or *Text
+console* in the Fides menu goes there, and `desktop [idle-lock-minutes]` comes
+back (`desktop 0` never locks by itself; the lock needs a passphrase set once
+with `Alt+L`). `settings start text`, then `settings save`, makes the machine
+start there. `Esc` pressed while it starts does so once.
 
 ### Windows & Shortcuts
 | Shortcut / Control | Action |
 |---|---|
-| `Tab` | Switch active window (`Files`, `Terminal`, `Keys`, `Info`, `Settings`) |
-| `Alt+S` or taskbar **Set** | Open the interactive **Settings** window |
-| `Alt+H` | Toggle **1x / 2x** HiDPI logical-canvas scaling (scales all windows cleanly) |
-| `Alt+C` | Toggle **High-Contrast** accessibility palette (black/white/yellow + large cursor) |
-| `Alt+K` | Toggle on-screen Virtual Keyboard |
-| `Alt+W` | Cycle wallpaper (4 solid themes or a JPEG/PNG via right-click menu) |
-| `Alt+L` | Lock screen (sets a salted PBKDF2 passphrase on first use) |
-| `Ctrl+C` / `Ctrl+V` | Copy / paste using the global clipboard (`clip`) |
-| `Esc` | Close menu/prompt, or leave desktop back to the text shell |
+| `Tab` | Next window |
+| `Alt+T` | Windows side by side, or free again |
+| `Alt+arrows`, `Alt+1` to `Alt+4` | Window to a half or a quarter of the screen, or all of it |
+| `Alt+S` | Settings |
+| `Alt+H` | Everything twice as large, or normal |
+| `Alt+C` | High contrast (black, white and yellow, a larger pointer) |
+| `Alt+K` | On-screen keyboard |
+| `Alt+W` | Next colour (a JPEG or PNG by the right button's menu) |
+| `Alt+L` | Lock (a passphrase is chosen the first time) |
+| `Alt+N` | New folder in the Files window, when the volume is writable; the window's menu has it too |
+| `Alt+Q` | Leave for the text console |
+| The mouse's wheel | Scrolls the list of the Files window, three names a step |
+| `Ctrl+C` / `Ctrl+V` | Copy / paste (`clip`) |
+| `Ctrl+Z` | Undo the last delete, rename or move |
+| `Esc` | Close a menu or a question; it never leaves the desktop |
+
+**Deleting in Files**: *Move to trash* (the right button's menu) moves the
+file or folder into the trash at once, with no question; `Ctrl+Z` puts it
+back. Open the `TRASH` folder to see what is there: its menu has *Put back*,
+*Delete for good...* and *Empty trash...*, and those two ask first. On NTFS,
+which has no trash, *Move to trash* asks before it deletes for good.
+
+A command typed in the Terminal runs behind the windows and its text comes out
+there. One that takes longer and reads keys has the whole screen until it ends.
+
+A battery at 20 % or at 10 % while it discharges brings a warning, once at
+each, until the adapter is plugged in: a toast on the desktop, a line in the
+shell (December 22, 2026).
 
 The colours of the desktop, of the browser and of the console come from one
 table since December 22, 2026 (`kernel/theme.fd`): **light by default**, with
@@ -100,18 +132,33 @@ or `Enter`/`Space` to change):
 - **Brightness** (`-`, `+`) — sends ACPI `_BCM` when a laptop backlight device
   is present (`bright`).
 - **Keyboard** (`US`, `FR`, `DE`) — immediate layout switch (`keymap`).
-- **Text Scale** (`1x`, `2x`) — switches the desktop between native resolution
+- **Size** (`Normal`, `Large`) — switches the desktop between native resolution
   and a 2× magnified logical canvas.
 - **Contrast** (`Normal`, `High Contrast`) — switches both desktop and console
   to high-contrast colors (`theme hc`).
-- **Audio Cues** (`Off`, `On`) — short PC speaker confirmation tones on window
+- **Theme** (December 22, 2026) — `Light`, `Dark`, `High contrast`, `Amber`,
+  `Green`, `Blue`, one click each: one table for the desktop, the console and
+  the browser.
+- **Time zone** (December 22, 2026) — `<` and `>` an hour at a time; a click
+  elsewhere in the row (or `Enter`) adds or takes the half hour.
+**Sounds** (`Off`, `On`) — short PC speaker confirmation tones on window
   switches and setting changes.
-- **Save** — writes `FIDES.CFG` when a writable volume is mounted.
+- **Colour** — the desktop's (`settings wall 0..3`).
+- **Starts in** (`Desktop`, `Text console`) — what comes after the start
+  (`settings start desktop|text`).
+- **Time zone** — an hour back or on, with the half hour by Enter or a click.
+- **Keep these** — writes `FIDES.CFG` when a writable volume is mounted: plain
+  lines of `name=value`, among them `start`, `wall`, `tile`, `theme` and `zone`.
 
 ---
 
 ## 4. Disks, Partitions & Filesystems
 
+- **The trash and undo**: `rm` and `rmdir /s` move what they delete into
+  the folder `TRASH` of the volume (a user's own `USERS/<NAME>/TRASH`).
+  `trash` lists it, `trash restore <n>` puts one back, `trash empty` deletes
+  it all for good. `undo` takes back the last delete, rename or move.
+  `rm --now` and `rmdir /s --now` delete for good at once. NTFS has no trash.
 - **Inspect disks**: `disks` lists ATA, SATA (AHCI), NVMe, USB, RAM, and LUKS
   mapped (`cryptN`) disks.
 - **Mount**: `mount <disk> <part> ro` (or `rw`). Supported: **FAT32** (read/write,
@@ -207,6 +254,12 @@ AFsplit/AFmerge), interoperable with Linux `cryptsetup`:
 - `pass list [master]` — lists sites and usernames only (**never** prints passwords).
 - `pass get <site> [master]` — reveals one password and copies it to the clipboard.
 - `pass del <site> [master]`, `pass passwd [old] [new]`, `pass lock`.
+- In the browser (December 22, 2026), `L` fills the page's form for logging in
+  from the store: the word of passage of the account kept for the page's site,
+  and its name in the field before it. Nothing is sent until you send it. When
+  no master phrase is kept for the session, it is typed at the browser's bar
+  (shown as stars) and kept for the session as `pass` keeps it, until
+  `pass lock`.
 
 ### A Second Factor at Login (`passwd totp`)
 On a stick with users, a user may have a second factor: the code of an
@@ -234,6 +287,25 @@ enrolled, two wrong codes refused, the right one let in, then taken off.)
 hidden for the session passphrase:
 - `contacts add <phone> <email> <name...>`, `contacts list`, `contacts find <text>`,
   `contacts edit <n> <phone> <email> <name...>`, `contacts del <n>`, `contacts lock`.
+
+### What a Program Can Do: its Label (`abilities`)
+Before a program runs, Fides OS reads its code and lists every request it
+can make of the kernel: the screen, the keyboard, files, more memory, the
+network, other programs. That list is its label, and the kernel holds the
+program to it: a request that is not on the label is refused, even one the
+program builds while it runs.
+- `abilities PROG.ELF` (or `abilities 1` for a built-in program) shows the
+  label without running it.
+- `run`, `spawn` and `elf` print it as one line before the program starts:
+  `label: can use the screen; cannot use the keyboard, files, ...`
+- On the desktop, opening a program in Files asks *Run NAME?* and shows what
+  it can and cannot use.
+- A refused request is said once and kept in `ledger`.
+
+A program whose requests the label cannot read (it computes them) says so
+and is not held to a label; `grant` and its `.CAP` file still apply. The
+label is the most a program can do: a request in its code that it never
+makes still shows.
 
 ### TPM 2.0 (`tpm`) & Signed Updates (`update`)
 - `tpm` — queries TPM 2.0 TIS registers at `0xFED40000` (family, manufacturer,
@@ -292,7 +364,11 @@ hidden for the session passphrase:
     referrer is ever sent. A site's cookies are kept for that site's own pages
     only. What a page asks of a host on the list of trackers (`adblock`) is not
     asked for at all (`D`, or a click on the lock, lets them be asked for on
-    one site; the bar at the bottom counts them). Every request says
+    one site; the bar at the bottom counts them). That choice and the names
+    added with `adblock add HOST` are kept in `ADBLOCK.CFG` on the volume
+    from one session to the next, when the volume can be written to
+    (`adblock del HOST` takes a name off); the list in the kernel holds 362
+    names (December 22, 2026). Every request says
     `Sec-GPC: 1`. An address in plain http is tried first the secure way; the
     plain way is gone only where the host takes no secure connection, and a
     certificate that is not trusted is an error, never a reason to go plain.
@@ -319,6 +395,34 @@ hidden for the session passphrase:
     (`PAGE.FPG` by default), to read again with no network: `browse
     offline:PAGE` opens it and asks nothing of a network while it is open,
     and `g` loads the page from the network instead.
+  - **While a page comes, and going back** (December 22, 2026; run in QEMU):
+    the bar at the bottom says what a load is doing: looking a name up,
+    connecting, securing the line, waiting for the answer, and then how many
+    bytes have come of how many (`Receiving 65,536 of 400,000 bytes 16%`).
+    Pages you have been to are kept in memory, as much as the machine has
+    room for (4 MB in all on the emulator's class of machine; a picture
+    larger than the room a page is fetched into is not kept), so `Backspace`
+    and `F` show a page again at once, where you left it on it, without
+    asking its server again. A page gone to anew is fetched. The mouse's
+    wheel scrolls the page. (`browse -l` ends with a `progress:` line.)
+  - **Choosing and copying text** (December 22, 2026; run in QEMU): drag
+    over the page's words with the mouse, or press `Ctrl+A` for all of them
+    (what is chosen is shown on a coloured ground); `Ctrl+C` copies what is
+    chosen to the clipboard, and the bar says how many letters (`clip` shows
+    it on the console). A click on a word of a link follows the link.
+  - **Logging in from the password store** (December 22, 2026; run in QEMU):
+    `L` fills the page's form for logging in from `pass`: the word of passage
+    of the account kept for this site, and its name in the field before it.
+    Nothing is sent until you send the form. When no master phrase is kept
+    for the session, it is typed at the bar, shown as stars, and kept for the
+    session (`pass lock` ends that).
+  - **Saving a file** (December 22, 2026; run in QEMU): `Ctrl+S` saves on the
+    volume the file a link goes to (the link chosen with `Tab`, or the one
+    under the pointer), the picture under the pointer, or else the page as it
+    came. The name is asked for, and nothing is run.
+  - **A site's icon** (December 22, 2026; run in QEMU): when a page names an
+    icon in its head (a JPEG or a PNG, also the first one inside an `.ico`),
+    it is shown at the left of the address field and of the page's tab.
   - **What a page may ask for**: a page of the Web is given no file of the
     machine, and a page of the disk (opened as `browse PAGE.HTM`) is
     answered by no network. A script's numbers are whole numbers of 64 bits: one
