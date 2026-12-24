@@ -28,6 +28,7 @@ use intr;
 use netfilter;
 use pcapture;
 use wireguard;
+use rng;
 
 // ─── 16-bit memory access helpers (bare-metal has no p_mem_write16) ─────
 fn mem_write16(addr: i64, val: i64) {
@@ -49,6 +50,13 @@ const PKT_BUF: i64 = LM_NET_PKT_BUF;
 const DHCP_BUF: i64 = LM_DHCP_BUF;
 // The destination MAC of the frame being sent
 const DST_MAC: i64 = LM_NET_DST_MAC;
+
+// Above 0 while a frame is taken in, or a packet is built in the buffers above
+// and sent: the timer switches to no other thread meanwhile (isr.fd). A
+// program's own calls run with user_lock, which does the same; the shell's
+// polls and commands do not, and until December 24, 2026 a program could send
+// over a packet the shell was in the middle of building
+pub var net_hold: i64 = 0;
 
 // The broadcast MAC and IP
 const BCAST_IP: i64 = 0xFFFFFFFF;
@@ -338,6 +346,14 @@ pub fn e1000_init() -> i64 {
 // Copies frame data to a TX buffer and signals the NIC.
 
 pub fn e1000_send_frame(dst_mac: i64, ethertype: i64, data: i64, data_len: i64) -> i64 {
+    var held: i64 = net_hold;
+    net_hold = 1;
+    var r: i64 = e1000_send_frame_(dst_mac, ethertype, data, data_len);
+    net_hold = held;
+    return r;
+}
+
+fn e1000_send_frame_(dst_mac: i64, ethertype: i64, data: i64, data_len: i64) -> i64 {
     if e1000_initialized == 0 { return -1; }
     // The firewall and the kill-switch (netfilter.fd): asked of every frame,
     // whichever card sends it
@@ -537,6 +553,14 @@ pub fn arp_cache_add(ip: i64, mac_addr: i64) {
 
 // Send ARP request for an IP address
 pub fn arp_request(ip: i64) -> i64 {
+    var held: i64 = net_hold;
+    net_hold = 1;
+    var r: i64 = arp_request_(ip);
+    net_hold = held;
+    return r;
+}
+
+fn arp_request_(ip: i64) -> i64 {
     // With a proxy set to carry everything, no other address is asked for on
     // the wire (netfilter.fd): the frame is not made
     if nf_arp_ok(ip, net_next_hop(nf_only_ip)) == 0 { return -1; }
@@ -680,6 +704,14 @@ pub fn ipv4_send(dst_ip: i64, proto: i64, data: i64, data_len: i64) -> i64 {
 // The same with the source address given (a DHCP exchange starts from
 // no address at all)
 pub fn ipv4_send_from(src_ip: i64, dst_ip: i64, proto: i64, data: i64, data_len: i64) -> i64 {
+    var held: i64 = net_hold;
+    net_hold = 1;
+    var r: i64 = ipv4_send_from_(src_ip, dst_ip, proto, data, data_len);
+    net_hold = held;
+    return r;
+}
+
+fn ipv4_send_from_(src_ip: i64, dst_ip: i64, proto: i64, data: i64, data_len: i64) -> i64 {
     // The firewall and the kill-switch (netfilter.fd): asked before anything
     // goes on the wire for this packet, an ARP request included
     if nf_ipv4_ok(proto, data, dst_ip) == 0 { return -1; }
@@ -761,6 +793,14 @@ pub fn ipv4_send_from(src_ip: i64, dst_ip: i64, proto: i64, data: i64, data_len:
 pub var ip_ttl_out: i64 = 64;
 
 pub fn icmp_send_echo(dst_ip: i64, seq: i64) -> i64 {
+    var held: i64 = net_hold;
+    net_hold = 1;
+    var r: i64 = icmp_send_echo_(dst_ip, seq);
+    net_hold = held;
+    return r;
+}
+
+fn icmp_send_echo_(dst_ip: i64, seq: i64) -> i64 {
     // Build ICMP packet (8 bytes header + 32 bytes data)
     var pkt: i64 = PKT_BUF;
     p_mem_write8(pkt, 8);  // type = Echo Request
@@ -869,6 +909,14 @@ pub fn udp_send(dst_ip: i64, dst_port: i64, src_port: i64, data: i64, data_len: 
 
 // The same with the source address given
 pub fn udp_send_from(src_ip: i64, dst_ip: i64, dst_port: i64, src_port: i64, data: i64, data_len: i64) -> i64 {
+    var held: i64 = net_hold;
+    net_hold = 1;
+    var r: i64 = udp_send_from_(src_ip, dst_ip, dst_port, src_port, data, data_len);
+    net_hold = held;
+    return r;
+}
+
+fn udp_send_from_(src_ip: i64, dst_ip: i64, dst_port: i64, src_port: i64, data: i64, data_len: i64) -> i64 {
     var pkt: i64 = PKT_BUF;
     p_mem_write8(pkt, (src_port >> 8) & 0xFF);  // src port (big-endian)
     p_mem_write8(pkt + 1, src_port & 0xFF);
@@ -1089,8 +1137,17 @@ pub fn eth_handle_frame(buf: i64, len: i64) -> i64 {
             // ICMP
             return icmp_handle(buf, len);
         }
+        // Where it goes to, for the programs' own sockets; a packet of 127.x
+        // is never on a wire, and one in pieces is not put together here
+        var dst_ip: i64 = nc_be32(buf + 30);
+        var ours: i64 = 1;
+        if (dst_ip >> 24) == 127 || (src_ip >> 24) == 127 || (nc_be16(buf + 20) & 0x3FFF) != 0 { ours = 0; }
+        if tcp_len > len - 14 - ihl || ihl < 20 { ours = 0; }
         if proto == 6 {
-            // TCP
+            // TCP: a connection of a Linux program's, or the kernel's own
+            if ours == 1 {
+                if nc_input(src_ip, dst_ip, tcp_buf, tcp_len) == 1 { return 0; }
+            }
             return tcp_handle(tcp_buf, tcp_len, src_ip);
         }
         if proto == 17 {
@@ -1104,6 +1161,9 @@ pub fn eth_handle_frame(buf: i64, len: i64) -> i64 {
             // The tunnel's port: its datagrams are dealt with at once (wireguard.fd)
             if wgq_ours((p_mem_read8(udp + 2) << 8) | p_mem_read8(udp + 3)) == 1 && udp_len >= 8 {
                 return wgq_input(udp + 8, udp_len - 8);
+            }
+            if ours == 1 {
+                if nu_input(src_ip, dst_ip, udp, udp_len) == 1 { return 0; }
             }
             udp_keep(udp, udp_len, src_ip);
             var dst_port: i64 = (p_mem_read8(udp + 2) << 8) | p_mem_read8(udp + 3);
@@ -1135,10 +1195,12 @@ pub fn net_init() {
 
 pub fn net_poll() -> i64 {
     if e1000_initialized == 0 { return -1; }
-    if e1000_poll_rx() == 0 {
-        return eth_handle_frame(rx_frame_buf, rx_frame_len);
-    }
-    return -1;
+    var held: i64 = net_hold;
+    net_hold = 1;
+    var r: i64 = -1;
+    if e1000_poll_rx() == 0 { r = eth_handle_frame(rx_frame_buf, rx_frame_len); }
+    net_hold = held;
+    return r;
 }
 
 // Called while the shell waits for a key: the card is asked for what it
@@ -1147,6 +1209,9 @@ pub fn net_poll() -> i64 {
 // has (said back with a reset). Nothing is brought up here: the network
 // starts with its first command.
 pub fn net_idle_poll() -> void {
+    // The clocks of the Linux programs' connections: one that a program let
+    // go of still has its end to send
+    nc_poll();
     if e1000_initialized == 0 { return; }
     var n: i64 = 0;
     var more: i64 = 1;
@@ -1638,6 +1703,14 @@ pub fn tcp_window_update(sid: i64) -> i64 {
 
 // Send a TCP packet with proper checksum
 pub fn tcp_send_checked(dst_ip: i64, src_port: i64, dst_port: i64, seq: i64, ack: i64, flags: i64, data: i64, data_len: i64) -> i64 {
+    var held: i64 = net_hold;
+    net_hold = 1;
+    var r: i64 = tcp_send_checked_(dst_ip, src_port, dst_port, seq, ack, flags, data, data_len);
+    net_hold = held;
+    return r;
+}
+
+fn tcp_send_checked_(dst_ip: i64, src_port: i64, dst_port: i64, seq: i64, ack: i64, flags: i64, data: i64, data_len: i64) -> i64 {
     var pkt: i64 = PKT_BUF;
     p_mem_write8(pkt, (src_port >> 8) & 0xFF);
     p_mem_write8(pkt + 1, src_port & 0xFF);
@@ -2002,6 +2075,1299 @@ pub fn tcp_handle(buf: i64, len: i64, src_ip: i64) -> i64 {
         tcp_send_checked(src_ip, dst_port, src_port, rseq, rack, rflags, 0, 0);
     }
     return 0;
+}
+
+// ─── Connections of the Linux programs ───────────────────────────────────
+//
+// (December 24, 2026.) The sockets above are the kernel's own clients': four,
+// one spoken for at a time, a block sent and waited for. A program built for
+// Linux opens dozens at once and expects of each what a network gives today.
+// So its connections are kept here (kernel/linux.fd asks for them): a record
+// each (NC_*), a ring of 128 KB for what comes and one of 64 KB for what
+// goes, taken from the page pool when the connection opens.
+//
+//   coming    in order into the ring; what comes before its turn is kept at
+//             its place and the gaps are remembered (8); the window said is
+//             the room left, scaled
+//   going     as much as the other side's window and the network allow (a slow
+//             start, halved at a loss); sent again when three answers in a row
+//             ask for it, or when the clock (from the time measured) runs out
+//   numbers   the first one of each connection is random, and so is its port
+//
+// A record belongs to a program until nc_close; what is left of the
+// connection then (the bytes to be sent, the end) goes on without it.
+//
+// Packets for this machine itself (127.0.0.1, and its own address) never go
+// to the card: they wait in a queue of 64 (nc_loop_*). One of 127.x that
+// comes from the wire is dropped.
+//
+// Nothing here waits. nc_poll takes what the card and the queue have and runs
+// the clocks; whoever waits calls it again. net_hold (above 0) keeps the timer
+// from switching to another thread while a packet is taken in or sent.
+
+pub const NC_MAX: i64 = 128;
+const NC_SIZE: i64 = 512;
+const NC_RX: i64 = 131072;
+const NC_TX: i64 = 65536;
+const NC_SCALE: i64 = 2;            // the window is said in units of 4 bytes
+
+pub const NC_STATE: i64 = 0;        // NCS_*; 0: a free record
+const NC_LIP: i64 = 8;
+pub const NC_LPORT: i64 = 16;
+pub const NC_RIP: i64 = 24;
+pub const NC_RPORT: i64 = 32;
+const NC_SUNA: i64 = 40;            // the first byte not acknowledged
+const NC_SNXT: i64 = 48;            // the next to be sent
+const NC_SEND: i64 = 56;            // the end of what the ring holds
+const NC_SMAX: i64 = 64;            // the furthest ever sent
+const NC_SWND: i64 = 72;            // the window of the other side, in bytes
+const NC_SWL: i64 = 80;             // the segment that said it last
+const NC_SSHIFT: i64 = 88;
+const NC_RNXT: i64 = 96;            // the next byte expected
+const NC_RADV: i64 = 104;           // as far as the window said reaches
+const NC_RXB: i64 = 112;
+const NC_RXN: i64 = 120;            // the bytes in order not read yet
+const NC_RXAT: i64 = 128;
+const NC_TXB: i64 = 136;
+const NC_TXAT: i64 = 144;           // where in the ring NC_SUNA is
+const NC_MSS: i64 = 152;
+const NC_CWND: i64 = 160;
+const NC_SSTH: i64 = 168;
+const NC_DUP: i64 = 176;
+const NC_RECOVER: i64 = 184;
+const NC_RTO: i64 = 192;
+const NC_TMR: i64 = 200;            // 1: the clock runs, until NC_TAT2
+const NC_TAT2: i64 = 208;
+const NC_TRIES: i64 = 216;
+const NC_TON: i64 = 224;            // 1: a segment is being timed
+const NC_TSEQ: i64 = 232;
+const NC_TAT: i64 = 240;
+const NC_SRTT: i64 = 248;           // in eighths of a millisecond; 0: none yet
+const NC_RVAR: i64 = 256;           // in quarters
+const NC_FLAGS: i64 = 264;          // NCF_*
+pub const NC_ERR: i64 = 272;        // why it ended (Linux's number), 0: well
+pub const NC_ARR: i64 = 280;        // changes at each arrival (a byte, the end, a connection)
+pub const NC_FREED: i64 = 288;      // changes when there is room to send again
+const NC_LISTENER: i64 = 296;       // the listening record a new one is of, until it is accepted
+const NC_BACKLOG: i64 = 304;
+const NC_RSHIFT: i64 = 312;
+const NC_GAPS: i64 = 320;           // 8 × [from][to), of what came before its turn
+const NC_GAP_MAX: i64 = 8;
+
+const NCF_FIN: i64 = 1;             // our end is to be sent after what the ring holds
+const NCF_ORPHAN: i64 = 2;          // no program has it any more
+const NCF_THEIRS: i64 = 4;          // the other side has ended
+const NCF_DEAF: i64 = 8;            // the program reads no more (shutdown)
+
+pub const NCS_IDLE: i64 = 1;        // a program's, not connected (or no more)
+pub const NCS_LISTEN: i64 = 2;
+pub const NCS_SYN_SENT: i64 = 3;
+pub const NCS_SYN_RCVD: i64 = 4;
+pub const NCS_OPEN: i64 = 5;
+pub const NCS_FIN1: i64 = 6;        // our end sent, not acknowledged
+pub const NCS_FIN2: i64 = 7;        // acknowledged; theirs awaited
+pub const NCS_CLOSING: i64 = 8;
+pub const NCS_TIME: i64 = 9;        // both ended: kept a moment for a late packet
+pub const NCS_CLOSE_WAIT: i64 = 10; // theirs came, ours not sent
+pub const NCS_LAST: i64 = 11;
+
+// What an answer of Linux's says
+const NCE_ACCES: i64 = 13;
+const NCE_UNREACH: i64 = 113;
+const NCE_REFUSED: i64 = 111;
+const NCE_RESET: i64 = 104;
+const NCE_TIMEOUT: i64 = 110;
+const NCE_NOBUFS: i64 = 105;
+
+var nc_tab: i64 = 0;                // the records
+var nc_pkt: i64 = 0;                // a segment being built (a page)
+var nc_loop: i64 = 0;               // the queue of what this machine sends to itself
+var nc_loop_at: i64 = 0;
+var nc_loop_n: i64 = 0;
+var nc_loop_busy: i64 = 0;
+const NC_LOOP_MAX: i64 = 64;
+const NC_LOOP_BYTES: i64 = 2048;    // [length][protocol][from][to], then the segment at 32
+pub var nc_sent: i64 = 0;           // segments sent, sent again, dropped at the door
+pub var nc_again: i64 = 0;
+pub var nc_bad: i64 = 0;
+// For the tests: one packet of every so many is lost on the way in (0: none)
+pub var nc_lose: i64 = 0;
+var nc_lose_n: i64 = 0;
+
+fn n64(a: i64) -> i64 { return p_mem_read64(a); }
+fn s64(a: i64, v: i64) -> void { p_mem_write64(a, v); }
+fn nc_now() -> i64 { return p_mem_read32(LM_SCHED_STATE + 20) & 0xFFFFFFFF; }
+fn nc_be16(a: i64) -> i64 { return (p_mem_read8(a) << 8) | p_mem_read8(a + 1); }
+fn nc_be32(a: i64) -> i64 { return (nc_be16(a) << 16) | nc_be16(a + 2); }
+fn nc_put16(a: i64, v: i64) -> void {
+    p_mem_write8(a, (v >> 8) & 0xFF);
+    p_mem_write8(a + 1, v & 0xFF);
+}
+fn nc_put32(a: i64, v: i64) -> void {
+    nc_put16(a, (v >> 16) & 0xFFFF);
+    nc_put16(a + 2, v & 0xFFFF);
+}
+
+// Numbers of a stream go round at 2^32: how far b is after a, as if within half of it
+fn nc_after(b: i64, a: i64) -> i64 {
+    var d: i64 = (b - a) & 0xFFFFFFFF;
+    if d >= 0x80000000 { return d - 0x100000000; }
+    return d;
+}
+
+fn nc_copy(from: i64, to: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i + 8 <= n { p_mem_write64(to + i, p_mem_read64(from + i)); i = i + 8; }
+    while i < n { p_mem_write8(to + i, p_mem_read8(from + i)); i = i + 1; }
+}
+
+// The checksum of a segment of TCP or UDP with the addresses it goes between:
+// 0 for one received whole. (Four bytes at a time as the processor reads
+// them: the sum does not mind the order, only its two bytes at the end do.)
+fn nc_sum(src: i64, dst: i64, proto: i64, seg: i64, len: i64) -> i64 {
+    var s: i64 = 0;
+    var i: i64 = 0;
+    while i + 4 <= len { s = s + (p_mem_read32(seg + i) & 0xFFFFFFFF); i = i + 4; }
+    var k: i64 = 0;
+    while i < len { s = s + (p_mem_read8(seg + i) << (k * 8)); i = i + 1; k = k + 1; }
+    while (s >> 16) != 0 { s = (s & 0xFFFF) + (s >> 16); }
+    s = ((s & 0xFF) << 8) | (s >> 8);
+    s = s + ((src >> 16) & 0xFFFF) + (src & 0xFFFF) + ((dst >> 16) & 0xFFFF) + (dst & 0xFFFF) + proto + len;
+    while (s >> 16) != 0 { s = (s & 0xFFFF) + (s >> 16); }
+    return (~s) & 0xFFFF;
+}
+
+// The memory of the connections, at the first use: 1, or 0 when there is none
+pub fn nc_init() -> i64 {
+    if nc_tab != 0 { return 1; }
+    var l: i64 = vm_alloc_pages(NC_LOOP_MAX * NC_LOOP_BYTES / 4096);
+    var p: i64 = vm_alloc_page();
+    var t: i64 = vm_alloc_pages(NC_MAX * NC_SIZE / 4096);
+    var u: i64 = vm_alloc_pages(NU_MAX * NU_SIZE / 4096);
+    if l == 0 || p == 0 || t == 0 || u == 0 {
+        nc_pages_free(l, NC_LOOP_MAX * NC_LOOP_BYTES / 4096);
+        nc_pages_free(p, 1);
+        nc_pages_free(t, NC_MAX * NC_SIZE / 4096);
+        nc_pages_free(u, NU_MAX * NU_SIZE / 4096);
+        return 0;
+    }
+    nc_loop = l;
+    nc_pkt = p;
+    nu_tab = u;
+    nc_tab = t;
+    return 1;
+}
+
+fn nc_pages_free(a: i64, n: i64) -> void {
+    if a == 0 { return; }
+    var i: i64 = 0;
+    while i < n { vm_free_page(a + i * 4096); i = i + 1; }
+}
+
+// Whether an address is this machine
+fn nc_is_us(ip: i64) -> i64 {
+    if (ip >> 24) == 127 || ip == OUR_IP { return 1; }
+    return 0;
+}
+
+// A segment on its way: into the queue of this machine's own, or to the card.
+// 0, or -1: it did not go (the address of the next hop is asked for)
+fn nc_ip(src: i64, dst: i64, proto: i64, seg: i64, len: i64) -> i64 {
+    if nc_is_us(dst) == 1 {
+        if nc_loop_n >= NC_LOOP_MAX || len > NC_LOOP_BYTES - 32 { return -1; }
+        var e: i64 = nc_loop + ((nc_loop_at + nc_loop_n) & (NC_LOOP_MAX - 1)) * NC_LOOP_BYTES;
+        s64(e, len);
+        s64(e + 8, proto);
+        s64(e + 16, src);
+        s64(e + 24, dst);
+        nc_copy(seg, e + 32, len);
+        nc_loop_n = nc_loop_n + 1;
+        return 0;
+    }
+    if ipv4_send_from(src, dst, proto, seg, len) >= 0 { return 0; }
+    if wgq_captures(dst) == 0 {
+        if arp_cache_find(net_next_hop(dst)) == 0 { arp_request(net_next_hop(dst)); }
+    }
+    return -1;
+}
+
+// Whether a segment of TCP is lost now, for the tests (a datagram is nobody's
+// to send again: what is lost of those is lost)
+fn nc_lost() -> i64 {
+    if nc_lose == 0 { return 0; }
+    nc_lose_n = nc_lose_n + 1;
+    if nc_lose_n >= nc_lose { nc_lose_n = 0; return 1; }
+    return 0;
+}
+
+// What waits in the queue is taken in: what comes of it may be added behind,
+// and is taken too (at most four times the queue)
+fn nc_loop_run() -> void {
+    if nc_loop_busy == 1 { return; }
+    nc_loop_busy = 1;
+    var n: i64 = 0;
+    while nc_loop_n > 0 && n < NC_LOOP_MAX * 4 {
+        var e: i64 = nc_loop + nc_loop_at * NC_LOOP_BYTES;
+        if n64(e + 8) == 6 {
+            if nc_input(n64(e + 16), n64(e + 24), e + 32, n64(e)) == 0 {
+                nc_refuse(n64(e + 16), n64(e + 24), e + 32, n64(e));
+            }
+        } else {
+            nu_input(n64(e + 16), n64(e + 24), e + 32, n64(e));
+        }
+        nc_loop_at = (nc_loop_at + 1) & (NC_LOOP_MAX - 1);
+        nc_loop_n = nc_loop_n - 1;
+        n = n + 1;
+    }
+    nc_loop_busy = 0;
+}
+
+// A reset in answer to a segment nobody here expects
+fn nc_refuse(src: i64, dst: i64, seg: i64, len: i64) -> void {
+    if len < 20 { return; }
+    var flags: i64 = p_mem_read8(seg + 13);
+    if (flags & TCP_RST) != 0 { return; }
+    if (flags & TCP_ACK) != 0 {
+        nc_segment(dst, nc_be16(seg + 2), src, nc_be16(seg), nc_be32(seg + 8), 0, TCP_RST, 0, 0, 0, 0, 0, 0);
+        return;
+    }
+    var n: i64 = len - (p_mem_read8(seg + 12) >> 4) * 4;
+    if n < 0 { n = 0; }
+    if (flags & TCP_SYN) != 0 { n = n + 1; }
+    if (flags & TCP_FIN) != 0 { n = n + 1; }
+    nc_segment(dst, nc_be16(seg + 2), src, nc_be16(seg), 0, (nc_be32(seg + 4) + n) & 0xFFFFFFFF, TCP_RST | TCP_ACK, 0, 0, 0, 0, 0, 0);
+}
+
+// One segment built and sent. Its data is the `n` bytes at `at` of the ring
+// `ring` (none: 0). `mss` not 0: a first segment, with what we can take in it
+// (`shift` 1: the window's scale too)
+fn nc_segment(lip: i64, lport: i64, rip: i64, rport: i64, seq: i64, ack: i64, flags: i64, win: i64,
+              mss: i64, shift: i64, ring: i64, at: i64, n: i64) -> i64 {
+    var p: i64 = nc_pkt;
+    var h: i64 = 20;
+    nc_put16(p, lport);
+    nc_put16(p + 2, rport);
+    nc_put32(p + 4, seq);
+    nc_put32(p + 8, ack);
+    nc_put16(p + 14, win);
+    nc_put32(p + 16, 0);
+    if mss != 0 {
+        nc_put32(p + 20, 0x02040000 | mss);
+        h = 24;
+        if shift == 1 { nc_put32(p + 24, 0x01030300 | NC_SCALE); h = 28; }
+    }
+    p_mem_write8(p + 12, h * 4);
+    p_mem_write8(p + 13, flags);
+    if n > 0 {
+        var c: i64 = NC_TX - at;
+        if c > n { c = n; }
+        nc_copy(ring + at, p + h, c);
+        if c < n { nc_copy(ring, p + h + c, n - c); }
+    }
+    nc_put16(p + 16, nc_sum(lip, rip, 6, p, h + n));
+    nc_sent = nc_sent + 1;
+    return nc_ip(lip, rip, 6, p, h + n);
+}
+
+// The window to be said: the room of the ring, in the units agreed; it is not
+// said open by less than a segment
+fn nc_window(c: i64) -> i64 {
+    var room: i64 = NC_RX - n64(c + NC_RXN);
+    if room < 1460 { room = 0; }
+    var w: i64 = room >> n64(c + NC_RSHIFT);
+    if w > 65535 { w = 65535; }
+    s64(c + NC_RADV, (n64(c + NC_RNXT) + (w << n64(c + NC_RSHIFT))) & 0xFFFFFFFF);
+    return w;
+}
+
+// A segment of the connection's, from its numbers of now
+fn nc_emit(c: i64, seq: i64, flags: i64, n: i64) -> i64 {
+    var at: i64 = 0;
+    if n > 0 { at = (n64(c + NC_TXAT) + nc_after(seq, n64(c + NC_SUNA))) & (NC_TX - 1); }
+    return nc_segment(n64(c + NC_LIP), n64(c + NC_LPORT), n64(c + NC_RIP), n64(c + NC_RPORT), seq,
+                      n64(c + NC_RNXT), flags | TCP_ACK, nc_window(c), 0, 0, n64(c + NC_TXB), at, n);
+}
+
+fn nc_ack(c: i64) -> void { nc_emit(c, n64(c + NC_SNXT), 0, 0); }
+
+fn nc_clock(c: i64, ms: i64) -> void {
+    s64(c + NC_TMR, 1);
+    s64(c + NC_TAT2, (nc_now() + ms) & 0xFFFFFFFF);
+}
+
+// Our first segment (or its answer), sent and sent again. When it did not
+// even go (the next hop's address is not known yet), again very soon
+fn nc_hello(c: i64) -> void {
+    var flags: i64 = TCP_SYN;
+    var shift: i64 = 1;
+    if n64(c + NC_STATE) == NCS_SYN_RCVD {
+        flags = TCP_SYN | TCP_ACK;
+        if n64(c + NC_RSHIFT) == 0 { shift = 0; }
+    }
+    var r: i64 = nc_segment(n64(c + NC_LIP), n64(c + NC_LPORT), n64(c + NC_RIP), n64(c + NC_RPORT),
+                            n64(c + NC_SUNA), n64(c + NC_RNXT), flags, 65535, 1460, shift, 0, 0, 0);
+    if r < 0 { nc_clock(c, 50); return; }
+    if n64(c + NC_TRIES) == 0 { s64(c + NC_TON, 1); s64(c + NC_TAT, nc_now()); s64(c + NC_TSEQ, n64(c + NC_SNXT)); }
+    else { s64(c + NC_TON, 0); }
+    nc_clock(c, n64(c + NC_RTO));
+}
+
+// As much as the windows let go
+fn nc_output(c: i64) -> void {
+    var st: i64 = n64(c + NC_STATE);
+    if st != NCS_OPEN && st != NCS_CLOSE_WAIT && st != NCS_FIN1 && st != NCS_CLOSING && st != NCS_LAST { return; }
+    var more: i64 = 1;
+    while more == 1 {
+        var nxt: i64 = n64(c + NC_SNXT);
+        var out: i64 = nc_after(nxt, n64(c + NC_SUNA));
+        var left: i64 = nc_after(n64(c + NC_SEND), nxt);
+        var wnd: i64 = n64(c + NC_SWND);
+        if n64(c + NC_CWND) < wnd { wnd = n64(c + NC_CWND); }
+        var n: i64 = left;
+        if n > n64(c + NC_MSS) { n = n64(c + NC_MSS); }
+        if n > wnd - out { n = wnd - out; }
+        // (A piece smaller than a segment waits for the window, not for more data)
+        if n > 0 && (n == left || n == n64(c + NC_MSS) || out == 0) {
+            var fl: i64 = 0;
+            if n == left { fl = TCP_PSH; }
+            if n64(c + NC_TON) == 0 && nxt == n64(c + NC_SMAX) {
+                s64(c + NC_TON, 1);
+                s64(c + NC_TAT, nc_now());
+                s64(c + NC_TSEQ, (nxt + n) & 0xFFFFFFFF);
+            }
+            nc_emit(c, nxt, fl, n);
+            nxt = (nxt + n) & 0xFFFFFFFF;
+        } else if left == 0 && (n64(c + NC_FLAGS) & NCF_FIN) != 0 {
+            nc_emit(c, nxt, TCP_FIN, 0);
+            nxt = (nxt + 1) & 0xFFFFFFFF;
+            more = 0;
+        } else {
+            more = 0;
+        }
+        s64(c + NC_SNXT, nxt);
+        if nc_after(nxt, n64(c + NC_SMAX)) > 0 { s64(c + NC_SMAX, nxt); }
+    }
+    // The clock: for what is on its way, or to ask a shut window again
+    if n64(c + NC_TMR) == 0 && n64(c + NC_SUNA) != ((n64(c + NC_SEND) + ((n64(c + NC_FLAGS) & NCF_FIN))) & 0xFFFFFFFF) {
+        nc_clock(c, n64(c + NC_RTO));
+    }
+}
+
+// Both ends are done and its program let go of it: only its numbers are kept
+// for a late packet, not its 192 KB
+fn nc_thin(c: i64) -> void {
+    if n64(c) != NCS_TIME || (n64(c + NC_FLAGS) & NCF_ORPHAN) == 0 { return; }
+    nc_pages_free(n64(c + NC_RXB), NC_RX / 4096);
+    nc_pages_free(n64(c + NC_TXB), NC_TX / 4096);
+    s64(c + NC_RXB, 0);
+    s64(c + NC_TXB, 0);
+}
+
+// The record is no one's any more
+fn nc_free(c: i64) -> void {
+    nc_pages_free(n64(c + NC_RXB), NC_RX / 4096);
+    nc_pages_free(n64(c + NC_TXB), NC_TX / 4096);
+    var i: i64 = 0;
+    while i < NC_SIZE { s64(c + i, 0); i = i + 8; }
+}
+
+// The connection is over, for `err` (0: as it should). Its program can still
+// read what came; one without a program is free
+fn nc_over(c: i64, err: i64) -> void {
+    s64(c + NC_TMR, 0);
+    if err != 0 { s64(c + NC_ERR, err); }
+    s64(c + NC_STATE, NCS_IDLE);
+    s64(c + NC_FLAGS, n64(c + NC_FLAGS) | NCF_THEIRS);
+    s64(c + NC_ARR, n64(c + NC_ARR) + 1);
+    s64(c + NC_FREED, n64(c + NC_FREED) + 1);
+    if (n64(c + NC_FLAGS) & NCF_ORPHAN) != 0 || n64(c + NC_LISTENER) != 0 { nc_free(c); }
+}
+
+fn nc_rings(c: i64) -> i64 {
+    if n64(c + NC_RXB) != 0 { return 1; }
+    var r: i64 = vm_alloc_pages(NC_RX / 4096);
+    if r == 0 { return 0; }
+    var t: i64 = vm_alloc_pages(NC_TX / 4096);
+    if t == 0 { nc_pages_free(r, NC_RX / 4096); return 0; }
+    s64(c + NC_RXB, r);
+    s64(c + NC_TXB, t);
+    return 1;
+}
+
+pub fn nc_new() -> i64 {
+    if nc_init() == 0 { return 0; }
+    var i: i64 = 0;
+    while i < NC_MAX {
+        var c: i64 = nc_tab + i * NC_SIZE;
+        if n64(c) == 0 {
+            s64(c, NCS_IDLE);
+            s64(c + NC_RTO, 1000);
+            s64(c + NC_MSS, 536);
+            s64(c + NC_SSTH, 0x7FFFFFFF);
+            return c;
+        }
+        i = i + 1;
+    }
+    // All taken: one that only waits for a late packet makes room
+    i = 0;
+    while i < NC_MAX {
+        var c: i64 = nc_tab + i * NC_SIZE;
+        if n64(c) == NCS_TIME && (n64(c + NC_FLAGS) & NCF_ORPHAN) != 0 { nc_free(c); return nc_new(); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// A port of this machine's for a connection or a socket of `proto` (6, 17),
+// that nobody has: a random one from 49152 up. 0 when there is none
+fn nc_port_new(proto: i64) -> i64 {
+    var tries: i64 = 0;
+    while tries < 64 {
+        var p: i64 = 49152 + (random64() & 0x3FFF);
+        if nc_port_taken(proto, p, 0) == 0 { return p; }
+        tries = tries + 1;
+    }
+    return 0;
+}
+
+// Whether a port is taken: by a socket of a program's, or (TCP) of the kernel's
+// own. `listen`: only one that waits for connections counts among the programs'
+fn nc_port_taken(proto: i64, port: i64, listen: i64) -> i64 {
+    var i: i64 = 0;
+    if proto == 17 {
+        while i < NU_MAX {
+            if n64(nu_tab + i * NU_SIZE) != 0 && n64(nu_tab + i * NU_SIZE + NU_LPORT) == port { return 1; }
+            i = i + 1;
+        }
+        return 0;
+    }
+    while i < NC_MAX {
+        var c: i64 = nc_tab + i * NC_SIZE;
+        if n64(c) != 0 && n64(c + NC_LPORT) == port {
+            if listen == 0 || n64(c) == NCS_LISTEN { return 1; }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < TCP_SOCKET_MAX {
+        var b: i64 = TCP_SOCKET_TABLE + i * TCP_SOCKET_SIZE;
+        if p_mem_read32(b) == 1 && p_mem_read32(b + 4) == port { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The local side of a socket not connected yet. 0, or -98: the port is taken
+pub fn nc_bind(c: i64, ip: i64, port: i64) -> i64 {
+    var p: i64 = port;
+    if p == 0 { p = nc_port_new(6); } else if nc_port_taken(6, p, 1) == 1 { return -98; }
+    if p == 0 { return -98; }
+    s64(c + NC_LIP, ip);
+    s64(c + NC_LPORT, p);
+    return 0;
+}
+
+pub fn nc_listen(c: i64, backlog: i64) -> i64 {
+    if n64(c) == NCS_IDLE {
+        if n64(c + NC_LPORT) == 0 { if nc_bind(c, 0, 0) != 0 { return -98; } }
+        if nc_port_taken(6, n64(c + NC_LPORT), 1) == 1 { return -98; }
+        s64(c, NCS_LISTEN);
+    }
+    var b: i64 = backlog;
+    if b < 1 { b = 1; }
+    if b > 32 { b = 32; }
+    s64(c + NC_BACKLOG, b);
+    return 0;
+}
+
+// The connection begun; how it goes is in its state and its error. 0, or an
+// error of Linux's
+pub fn nc_connect(c: i64, ip: i64, port: i64) -> i64 {
+    var held: i64 = net_hold;
+    net_hold = 1;
+    var r: i64 = nc_connect_(c, ip, port);
+    net_hold = held;
+    return r;
+}
+
+fn nc_connect_(c: i64, ip_: i64, port: i64) -> i64 {
+    var ip: i64 = ip_;
+    if ip == 0 { ip = 0x7F000001; }
+    var us: i64 = nc_is_us(ip);
+    if us == 0 {
+        if net_ready() != 0 { return -101; }
+        // The firewall, asked first: what it refuses is said at once
+        nc_put16(nc_pkt + 2, port);
+        p_mem_write8(nc_pkt + 13, TCP_SYN);
+        if nf_ipv4_ok(6, nc_pkt, ip) == 0 { return 0 - NCE_ACCES; }
+    }
+    if nc_rings(c) == 0 { return 0 - NCE_NOBUFS; }
+    if n64(c + NC_LPORT) == 0 {
+        var p: i64 = nc_port_new(6);
+        if p == 0 { return -99; }
+        s64(c + NC_LPORT, p);
+    }
+    if us == 1 { s64(c + NC_LIP, ip); } else { s64(c + NC_LIP, OUR_IP); }
+    s64(c + NC_RIP, ip);
+    s64(c + NC_RPORT, port);
+    nc_number(c);
+    s64(c + NC_RNXT, 0);
+    s64(c + NC_RSHIFT, 0);
+    s64(c + NC_ERR, 0);
+    s64(c + NC_FLAGS, 0);
+    s64(c + NC_TRIES, 0);
+    s64(c, NCS_SYN_SENT);
+    nc_hello(c);
+    if us == 1 { nc_loop_run(); }
+    return 0;
+}
+
+// The first number of our side: random
+fn nc_number(c: i64) -> void {
+    var iss: i64 = random64() & 0xFFFFFFFF;
+    s64(c + NC_SUNA, iss);
+    s64(c + NC_SNXT, (iss + 1) & 0xFFFFFFFF);
+    s64(c + NC_SEND, (iss + 1) & 0xFFFFFFFF);
+    s64(c + NC_SMAX, (iss + 1) & 0xFFFFFFFF);
+}
+
+// A connection that came to the listening record: its own, or 0
+pub fn nc_accept(l: i64) -> i64 {
+    var i: i64 = 0;
+    while i < NC_MAX {
+        var c: i64 = nc_tab + i * NC_SIZE;
+        if n64(c + NC_LISTENER) == l && n64(c) > NCS_SYN_RCVD {
+            s64(c + NC_LISTENER, 0);
+            return c;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Whether one waits
+pub fn nc_accept_ready(l: i64) -> i64 {
+    var i: i64 = 0;
+    while i < NC_MAX {
+        var c: i64 = nc_tab + i * NC_SIZE;
+        if n64(c + NC_LISTENER) == l && n64(c) > NCS_SYN_RCVD { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The bytes that can be read now, in one piece: how many, from nc_read_at
+pub fn nc_read_n(c: i64, skip: i64) -> i64 {
+    var n: i64 = n64(c + NC_RXN) - skip;
+    if n <= 0 { return 0; }
+    var at: i64 = (n64(c + NC_RXAT) + skip) & (NC_RX - 1);
+    if n > NC_RX - at { n = NC_RX - at; }
+    return n;
+}
+pub fn nc_read_at(c: i64, skip: i64) -> i64 {
+    return n64(c + NC_RXB) + ((n64(c + NC_RXAT) + skip) & (NC_RX - 1));
+}
+pub fn nc_unread(c: i64) -> i64 { return n64(c + NC_RXN); }
+
+// Whether the other side has ended (or the connection has)
+pub fn nc_ended(c: i64) -> i64 {
+    if (n64(c + NC_FLAGS) & (NCF_THEIRS | NCF_DEAF)) != 0 { return 1; }
+    return 0;
+}
+
+// n bytes were read: the room is said, when it is worth a packet
+pub fn nc_read_done(c: i64, n: i64) -> void {
+    var held: i64 = net_hold;
+    net_hold = 1;
+    s64(c + NC_RXAT, (n64(c + NC_RXAT) + n) & (NC_RX - 1));
+    s64(c + NC_RXN, n64(c + NC_RXN) - n);
+    var st: i64 = n64(c);
+    if st == NCS_OPEN || st == NCS_FIN1 || st == NCS_FIN2 {
+        var room: i64 = NC_RX - n64(c + NC_RXN);
+        var said: i64 = nc_after(n64(c + NC_RADV), n64(c + NC_RNXT));
+        if room - said >= NC_RX / 4 || (said < 1460 && room >= 1460) { nc_ack(c); nc_loop_run(); }
+    }
+    net_hold = held;
+}
+
+// The room to write now, in one piece: how many bytes, at nc_write_at
+pub fn nc_write_n(c: i64) -> i64 {
+    var st: i64 = n64(c);
+    if st != NCS_OPEN && st != NCS_CLOSE_WAIT { return 0; }
+    if (n64(c + NC_FLAGS) & NCF_FIN) != 0 { return 0; }
+    var used: i64 = nc_after(n64(c + NC_SEND), n64(c + NC_SUNA));
+    var at: i64 = (n64(c + NC_TXAT) + used) & (NC_TX - 1);
+    var n: i64 = NC_TX - used;
+    if n > NC_TX - at { n = NC_TX - at; }
+    return n;
+}
+pub fn nc_write_at(c: i64) -> i64 {
+    return n64(c + NC_TXB) + ((n64(c + NC_TXAT) + nc_after(n64(c + NC_SEND), n64(c + NC_SUNA))) & (NC_TX - 1));
+}
+
+// n bytes were put there: they go
+pub fn nc_write_done(c: i64, n: i64) -> void {
+    var held: i64 = net_hold;
+    net_hold = 1;
+    s64(c + NC_SEND, (n64(c + NC_SEND) + n) & 0xFFFFFFFF);
+    nc_output(c);
+    nc_loop_run();
+    net_hold = held;
+}
+
+// Our side ends after what was written (shutdown); how & 1: no more is read
+pub fn nc_shut(c: i64, how: i64) -> void {
+    var held: i64 = net_hold;
+    net_hold = 1;
+    if (how & 1) != 0 {
+        s64(c + NC_FLAGS, n64(c + NC_FLAGS) | NCF_DEAF);
+        s64(c + NC_ARR, n64(c + NC_ARR) + 1);
+    }
+    if (how & 2) != 0 && (n64(c + NC_FLAGS) & NCF_FIN) == 0 {
+        var st: i64 = n64(c);
+        if st == NCS_OPEN || st == NCS_CLOSE_WAIT {
+            s64(c + NC_FLAGS, n64(c + NC_FLAGS) | NCF_FIN);
+            if st == NCS_OPEN { s64(c, NCS_FIN1); } else { s64(c, NCS_LAST); }
+            nc_output(c);
+            nc_loop_run();
+        }
+    }
+    net_hold = held;
+}
+
+// The program lets go of it
+pub fn nc_close(c: i64) -> void {
+    var held: i64 = net_hold;
+    net_hold = 1;
+    nc_close_(c);
+    nc_loop_run();
+    net_hold = held;
+}
+
+fn nc_close_(c: i64) -> void {
+    var st: i64 = n64(c);
+    if st == NCS_LISTEN {
+        // Those that came and were not taken are refused
+        var i: i64 = 0;
+        while i < NC_MAX {
+            var k: i64 = nc_tab + i * NC_SIZE;
+            if n64(k) != 0 && n64(k + NC_LISTENER) == c {
+                nc_emit(k, n64(k + NC_SNXT), TCP_RST, 0);
+                nc_free(k);
+            }
+            i = i + 1;
+        }
+        nc_free(c);
+        return;
+    }
+    if st == NCS_IDLE || st == NCS_SYN_SENT { nc_free(c); return; }
+    s64(c + NC_FLAGS, n64(c + NC_FLAGS) | NCF_ORPHAN);
+    if n64(c + NC_RXN) > 0 {
+        // What came and was never read: the other side is told, as Linux does
+        nc_emit(c, n64(c + NC_SNXT), TCP_RST, 0);
+        nc_free(c);
+        return;
+    }
+    if st == NCS_OPEN || st == NCS_CLOSE_WAIT { nc_shut(c, 2); }
+    // (Nothing more is kept for it than a minute: nc_tick)
+    if n64(c) == NCS_FIN2 { nc_clock(c, 30000); }
+    nc_thin(c);
+}
+
+// ─── What comes ──────────────────────────────────────────────────────────
+
+// What a first segment says it can take: the size of a segment, the scale
+fn nc_options(c: i64, seg: i64, h: i64) -> void {
+    var i: i64 = 20;
+    var scale: i64 = -1;
+    while i < h {
+        var k: i64 = p_mem_read8(seg + i);
+        if k == 0 { break; }
+        if k == 1 {
+            i = i + 1;
+        } else {
+            if i + 1 >= h { break; }
+            var n: i64 = p_mem_read8(seg + i + 1);
+            if n < 2 || i + n > h { break; }
+            if k == 2 && n == 4 {
+                var m: i64 = nc_be16(seg + i + 2);
+                if m < 64 { m = 64; }
+                if m > 1460 { m = 1460; }
+                s64(c + NC_MSS, m);
+            }
+            if k == 3 && n == 3 { scale = p_mem_read8(seg + i + 2); }
+            i = i + n;
+        }
+    }
+    if scale >= 0 {
+        if scale > 14 { scale = 14; }
+        s64(c + NC_SSHIFT, scale);
+        s64(c + NC_RSHIFT, NC_SCALE);
+    } else {
+        s64(c + NC_SSHIFT, 0);
+        s64(c + NC_RSHIFT, 0);
+    }
+    s64(c + NC_CWND, n64(c + NC_MSS) * 10);
+}
+
+// The connection is open
+fn nc_opened(c: i64) -> void {
+    s64(c, NCS_OPEN);
+    s64(c + NC_TMR, 0);
+    s64(c + NC_TRIES, 0);
+    s64(c + NC_DUP, 0);
+    s64(c + NC_ARR, n64(c + NC_ARR) + 1);
+    s64(c + NC_FREED, n64(c + NC_FREED) + 1);
+}
+
+// The time a segment took there and back, into the clock (RFC 6298)
+fn nc_timed(c: i64) -> void {
+    s64(c + NC_TON, 0);
+    var m: i64 = (nc_now() - n64(c + NC_TAT)) & 0xFFFFFFFF;
+    if m > 60000 { return; }
+    var srtt: i64 = n64(c + NC_SRTT);
+    if srtt == 0 {
+        s64(c + NC_SRTT, m * 8 + 1);
+        s64(c + NC_RVAR, m * 2);
+    } else {
+        var d: i64 = m - (srtt >> 3);
+        s64(c + NC_SRTT, srtt + d);
+        if d < 0 { d = 0 - d; }
+        s64(c + NC_RVAR, n64(c + NC_RVAR) + d - (n64(c + NC_RVAR) >> 2));
+    }
+    var rto: i64 = (n64(c + NC_SRTT) >> 3) + n64(c + NC_RVAR);
+    if rto < 200 { rto = 200; }
+    if rto > 60000 { rto = 60000; }
+    s64(c + NC_RTO, rto);
+}
+
+// What the other side has taken
+fn nc_acked(c: i64, ack: i64, win: i64, n: i64) -> void {
+    var una: i64 = n64(c + NC_SUNA);
+    var mss: i64 = n64(c + NC_MSS);
+    var d: i64 = nc_after(ack, una);
+    if d > 0 {
+        var data: i64 = nc_after(n64(c + NC_SEND), una);
+        if data > d { data = d; }
+        s64(c + NC_TXAT, (n64(c + NC_TXAT) + data) & (NC_TX - 1));
+        s64(c + NC_SUNA, ack);
+        if nc_after(ack, n64(c + NC_SNXT)) > 0 { s64(c + NC_SNXT, ack); }
+        if n64(c + NC_TON) == 1 && nc_after(ack, n64(c + NC_TSEQ)) >= 0 { nc_timed(c); }
+        s64(c + NC_TRIES, 0);
+        s64(c + NC_TMR, 0);
+        s64(c + NC_FREED, n64(c + NC_FREED) + 1);
+        if n64(c + NC_DUP) >= 3 {
+            if nc_after(ack, n64(c + NC_RECOVER)) >= 0 {
+                s64(c + NC_DUP, 0);
+                s64(c + NC_CWND, n64(c + NC_SSTH));
+            } else {
+                nc_resend(c);                 // the next one that was lost
+            }
+        } else {
+            s64(c + NC_DUP, 0);
+            var w: i64 = n64(c + NC_CWND);
+            if w < n64(c + NC_SSTH) { w = w + mss; } else { w = w + mss * mss / w + 1; }
+            if w > 0x100000 { w = 0x100000; }
+            s64(c + NC_CWND, w);
+        }
+    } else if d == 0 && n == 0 && win == n64(c + NC_SWND) && nc_after(n64(c + NC_SMAX), una) > 0 {
+        var dup: i64 = n64(c + NC_DUP) + 1;
+        s64(c + NC_DUP, dup);
+        if dup == 3 {
+            var half: i64 = nc_after(n64(c + NC_SMAX), una) / 2;
+            if half < mss * 2 { half = mss * 2; }
+            s64(c + NC_SSTH, half);
+            s64(c + NC_CWND, half + mss * 3);
+            s64(c + NC_RECOVER, n64(c + NC_SMAX));
+            nc_resend(c);
+        } else if dup > 3 {
+            s64(c + NC_CWND, n64(c + NC_CWND) + mss);
+        }
+    }
+}
+
+// The first segment not acknowledged, again
+fn nc_resend(c: i64) -> void {
+    var una: i64 = n64(c + NC_SUNA);
+    var n: i64 = nc_after(n64(c + NC_SEND), una);
+    s64(c + NC_TON, 0);
+    nc_again = nc_again + 1;
+    if n > n64(c + NC_MSS) { n = n64(c + NC_MSS); }
+    if n > 0 { nc_emit(c, una, TCP_PSH, n); }
+    else if (n64(c + NC_FLAGS) & NCF_FIN) != 0 { nc_emit(c, una, TCP_FIN, 0); }
+    s64(c + NC_TMR, 0);
+}
+
+// `n` bytes at `from` into the ring, `off` after the last one in order
+fn nc_store(c: i64, from: i64, off: i64, n: i64) -> void {
+    var at: i64 = (n64(c + NC_RXAT) + n64(c + NC_RXN) + off) & (NC_RX - 1);
+    var k: i64 = NC_RX - at;
+    if k > n { k = n; }
+    nc_copy(from, n64(c + NC_RXB) + at, k);
+    if k < n { nc_copy(from + k, n64(c + NC_RXB), n - k); }
+}
+
+// What came before its turn, from `a` to `b`, remembered: 1, or 0 when there
+// is no place for one more gap
+fn nc_gap_add(c: i64, a_: i64, b_: i64) -> i64 {
+    var a: i64 = a_;
+    var b: i64 = b_;
+    var i: i64 = 0;
+    var place: i64 = 0;
+    // Those it touches become one with it
+    while i < NC_GAP_MAX {
+        var g: i64 = c + NC_GAPS + i * 16;
+        var x: i64 = n64(g);
+        var y: i64 = n64(g + 8);
+        if x != y {
+            if nc_after(b, x) >= 0 && nc_after(y, a) >= 0 {
+                if nc_after(a, x) > 0 { a = x; }
+                if nc_after(y, b) > 0 { b = y; }
+                s64(g, 0);
+                s64(g + 8, 0);
+                x = 0;
+                y = 0;
+            }
+        }
+        if x == y && place == 0 { place = g; }
+        i = i + 1;
+    }
+    if place == 0 { return 0; }
+    s64(place, a);
+    s64(place + 8, b);
+    return 1;
+}
+
+// What was kept and is in order now
+fn nc_gap_take(c: i64) -> void {
+    var i: i64 = 0;
+    while i < NC_GAP_MAX {
+        var g: i64 = c + NC_GAPS + i * 16;
+        if n64(g) != n64(g + 8) {
+            var nxt: i64 = n64(c + NC_RNXT);
+            if nc_after(nxt, n64(g)) >= 0 {
+                var d: i64 = nc_after(n64(g + 8), nxt);
+                if d > 0 {
+                    s64(c + NC_RNXT, n64(g + 8));
+                    s64(c + NC_RXN, n64(c + NC_RXN) + d);
+                    i = -1;                   // (another may follow it)
+                }
+                s64(g, 0);
+                s64(g + 8, 0);
+            }
+        }
+        i = i + 1;
+    }
+}
+
+// A segment of TCP that came: 1 it was one of ours, 0 it was not (tcp_handle
+// has it then)
+fn nc_input(src: i64, dst: i64, seg: i64, len: i64) -> i64 {
+    if nc_tab == 0 || len < 20 { return 0; }
+    var sport: i64 = nc_be16(seg);
+    var dport: i64 = nc_be16(seg + 2);
+    var c: i64 = 0;
+    var l: i64 = 0;
+    var i: i64 = 0;
+    while i < NC_MAX && c == 0 {
+        var k: i64 = nc_tab + i * NC_SIZE;
+        if n64(k) != 0 && n64(k + NC_LPORT) == dport {
+            if n64(k) == NCS_LISTEN {
+                if n64(k + NC_LIP) == 0 || n64(k + NC_LIP) == dst { l = k; }
+            } else if n64(k) != NCS_IDLE && n64(k + NC_RPORT) == sport && n64(k + NC_RIP) == src && n64(k + NC_LIP) == dst {
+                c = k;
+            }
+        }
+        i = i + 1;
+    }
+    if c == 0 && l == 0 { return 0; }
+    var h: i64 = (p_mem_read8(seg + 12) >> 4) * 4;
+    if h < 20 || h > len || nc_sum(src, dst, 6, seg, len) != 0 || nc_lost() == 1 {
+        nc_bad = nc_bad + 1;
+        return 1;
+    }
+    var seq: i64 = nc_be32(seg + 4);
+    var ack: i64 = nc_be32(seg + 8);
+    var flags: i64 = p_mem_read8(seg + 13);
+    var win: i64 = nc_be16(seg + 14);
+    var at: i64 = seg + h;
+    var n: i64 = len - h;
+    if c == 0 {
+        // A connection asked for
+        if (flags & TCP_RST) != 0 { return 1; }
+        if (flags & TCP_SYN) == 0 || (flags & TCP_ACK) != 0 { nc_refuse(src, dst, seg, len); return 1; }
+        var waits: i64 = 0;
+        i = 0;
+        while i < NC_MAX {
+            if n64(nc_tab + i * NC_SIZE) != 0 && n64(nc_tab + i * NC_SIZE + NC_LISTENER) == l { waits = waits + 1; }
+            i = i + 1;
+        }
+        if waits >= n64(l + NC_BACKLOG) { return 1; }
+        c = nc_new();
+        if c == 0 { return 1; }
+        s64(c, NCS_SYN_RCVD);
+        s64(c + NC_LISTENER, l);
+        s64(c + NC_LIP, dst);
+        s64(c + NC_LPORT, dport);
+        s64(c + NC_RIP, src);
+        s64(c + NC_RPORT, sport);
+        s64(c + NC_RNXT, (seq + 1) & 0xFFFFFFFF);
+        nc_number(c);
+        nc_options(c, seg, h);
+        s64(c + NC_SWND, win);
+        s64(c + NC_SWL, seq);
+        nc_hello(c);
+        return 1;
+    }
+    var st: i64 = n64(c);
+    if st == NCS_SYN_SENT {
+        if (flags & TCP_ACK) != 0 && ack != n64(c + NC_SNXT) {
+            nc_refuse(src, dst, seg, len);
+            return 1;
+        }
+        if (flags & TCP_RST) != 0 {
+            if (flags & TCP_ACK) != 0 { nc_over(c, NCE_REFUSED); }
+            return 1;
+        }
+        if (flags & (TCP_SYN | TCP_ACK)) != (TCP_SYN | TCP_ACK) { return 1; }
+        s64(c + NC_RNXT, (seq + 1) & 0xFFFFFFFF);
+        nc_options(c, seg, h);
+        s64(c + NC_SWND, win);
+        s64(c + NC_SWL, seq);
+        s64(c + NC_SUNA, ack);
+        if n64(c + NC_TON) == 1 { nc_timed(c); }
+        nc_opened(c);
+        nc_ack(c);
+        return 1;
+    }
+    var early: i64 = nc_after(seq, n64(c + NC_RNXT));
+    if (flags & TCP_RST) != 0 {
+        // Only one that is exactly next is believed; another is asked again
+        if early == 0 { nc_over(c, NCE_RESET); }
+        else if early > 0 && early < NC_RX { nc_ack(c); }
+        return 1;
+    }
+    if (flags & TCP_SYN) != 0 {
+        if st == NCS_SYN_RCVD && early == -1 { nc_hello(c); } else { nc_ack(c); }
+        return 1;
+    }
+    if (flags & TCP_ACK) == 0 { return 1; }
+    if nc_after(ack, n64(c + NC_SMAX)) > 0 { nc_ack(c); return 1; }
+    if st == NCS_SYN_RCVD {
+        if ack != n64(c + NC_SNXT) { nc_refuse(src, dst, seg, len); return 1; }
+        // (Its rings only now: a flood of first segments takes no memory)
+        if nc_rings(c) == 0 {
+            nc_refuse(src, dst, seg, len);
+            nc_free(c);
+            return 1;
+        }
+        s64(c + NC_SUNA, ack);
+        if n64(c + NC_TON) == 1 { nc_timed(c); }
+        nc_opened(c);
+        s64(n64(c + NC_LISTENER) + NC_ARR, n64(n64(c + NC_LISTENER) + NC_ARR) + 1);
+        st = NCS_OPEN;
+    }
+    // What it says of what we sent (an old segment says nothing new)
+    if nc_after(ack, n64(c + NC_SUNA)) >= 0 {
+        var w: i64 = win << n64(c + NC_SSHIFT);
+        nc_acked(c, ack, w, n + (flags & TCP_FIN));
+        if nc_after(seq, n64(c + NC_SWL)) >= 0 {
+            if n64(c + NC_SWND) == 0 && w > 0 { s64(c + NC_TMR, 0); }
+            s64(c + NC_SWND, w);
+            s64(c + NC_SWL, seq);
+        }
+    }
+    // Our end was taken
+    if (n64(c + NC_FLAGS) & NCF_FIN) != 0 && n64(c + NC_SUNA) == ((n64(c + NC_SEND) + 1) & 0xFFFFFFFF) {
+        if st == NCS_LAST { nc_over(c, 0); return 1; }
+        if st == NCS_FIN1 {
+            st = NCS_FIN2;
+            s64(c, st);
+            if (n64(c + NC_FLAGS) & NCF_ORPHAN) != 0 { nc_clock(c, 30000); }
+        }
+        if st == NCS_CLOSING { st = NCS_TIME; s64(c, st); nc_clock(c, 2000); }
+    }
+    // What it brought
+    if n > 0 || (flags & TCP_FIN) != 0 {
+        var end: i64 = (seq + n) & 0xFFFFFFFF;
+        if st == NCS_OPEN || st == NCS_FIN1 || st == NCS_FIN2 {
+            if n > 0 && (n64(c + NC_FLAGS) & NCF_ORPHAN) != 0 && early + n > 0 {
+                // Nobody reads it any more
+                nc_emit(c, n64(c + NC_SNXT), TCP_RST, 0);
+                nc_free(c);
+                return 1;
+            }
+            // Without what we have, and without what there is no room for
+            if early < 0 {
+                if n + early <= 0 { n = 0; } else { at = at - early; n = n + early; early = 0; }
+            }
+            var room: i64 = NC_RX - n64(c + NC_RXN);
+            if n > 0 && early + n > room { n = room - early; }
+            if n > 0 {
+                if early == 0 {
+                    nc_store(c, at, 0, n);
+                    s64(c + NC_RNXT, (n64(c + NC_RNXT) + n) & 0xFFFFFFFF);
+                    s64(c + NC_RXN, n64(c + NC_RXN) + n);
+                    nc_gap_take(c);
+                    s64(c + NC_ARR, n64(c + NC_ARR) + 1);
+                } else {
+                    var from: i64 = (n64(c + NC_RNXT) + early) & 0xFFFFFFFF;
+                    if nc_gap_add(c, from, (from + n) & 0xFFFFFFFF) == 1 { nc_store(c, at, early, n); }
+                }
+            }
+            // Its end, when all before it is here
+            if (flags & TCP_FIN) != 0 && end == n64(c + NC_RNXT) {
+                s64(c + NC_RNXT, (end + 1) & 0xFFFFFFFF);
+                s64(c + NC_FLAGS, n64(c + NC_FLAGS) | NCF_THEIRS);
+                s64(c + NC_ARR, n64(c + NC_ARR) + 1);
+                if st == NCS_OPEN { s64(c, NCS_CLOSE_WAIT); }
+                if st == NCS_FIN1 { s64(c, NCS_CLOSING); }
+                if st == NCS_FIN2 { s64(c, NCS_TIME); nc_clock(c, 2000); }
+            }
+        }
+        nc_ack(c);
+    }
+    if n64(c) == NCS_TIME { nc_thin(c); return 1; }
+    nc_output(c);
+    return 1;
+}
+
+// The clocks that ran out
+fn nc_tick() -> void {
+    var i: i64 = 0;
+    var now: i64 = nc_now();
+    while i < NC_MAX {
+        var c: i64 = nc_tab + i * NC_SIZE;
+        if n64(c) != 0 && n64(c + NC_TMR) == 1 && nc_after(now, n64(c + NC_TAT2)) >= 0 { nc_rang(c); }
+        i = i + 1;
+    }
+}
+
+fn nc_rang(c: i64) -> void {
+    s64(c + NC_TMR, 0);
+    var st: i64 = n64(c);
+    if st == NCS_TIME || st == NCS_FIN2 { nc_over(c, 0); return; }
+    var tries: i64 = n64(c + NC_TRIES) + 1;
+    s64(c + NC_TRIES, tries);
+    if st == NCS_SYN_SENT || st == NCS_SYN_RCVD {
+        // The next hop did not say its address in three seconds, or no answer
+        // came to six tries (a minute)
+        if wgq_captures(n64(c + NC_RIP)) == 0 && nc_is_us(n64(c + NC_RIP)) == 0 {
+            if arp_cache_find(net_next_hop(n64(c + NC_RIP))) == 0 {
+                if tries > 60 { nc_over(c, NCE_UNREACH); return; }
+                nc_hello(c);
+                return;
+            }
+        }
+        if n64(c + NC_TON) == 0 && tries <= 60 && n64(c + NC_RTO) == 1000 && n64(c + NC_SRTT) == 0 && n64(c + NC_DUP) == 0 {
+            // (The address has come: the first one that goes counts as the first)
+            s64(c + NC_DUP, 1);
+            s64(c + NC_TRIES, 0);
+            nc_hello(c);
+            return;
+        }
+        if tries > 6 { nc_over(c, NCE_TIMEOUT); return; }
+        s64(c + NC_RTO, n64(c + NC_RTO) * 2);
+        nc_again = nc_again + 1;
+        nc_hello(c);
+        return;
+    }
+    if tries > 12 { nc_over(c, NCE_TIMEOUT); return; }
+    var rto: i64 = n64(c + NC_RTO) * 2;
+    if rto > 60000 { rto = 60000; }
+    s64(c + NC_RTO, rto);
+    var una: i64 = n64(c + NC_SUNA);
+    var out: i64 = nc_after(n64(c + NC_SMAX), una);
+    if out > 0 {
+        // All that is not acknowledged goes again, slowly at first
+        var half: i64 = out / 2;
+        if half < n64(c + NC_MSS) * 2 { half = n64(c + NC_MSS) * 2; }
+        s64(c + NC_SSTH, half);
+        s64(c + NC_CWND, n64(c + NC_MSS));
+        s64(c + NC_DUP, 0);
+        s64(c + NC_TON, 0);
+        s64(c + NC_SNXT, una);
+        nc_again = nc_again + 1;
+    }
+    if n64(c + NC_SWND) == 0 && nc_after(n64(c + NC_SEND), una) > 0 {
+        // The window is shut: one byte asks whether it still is
+        nc_emit(c, una, TCP_PSH, 1);
+        s64(c + NC_SNXT, (una + 1) & 0xFFFFFFFF);
+        if out == 0 { s64(c + NC_SMAX, (una + 1) & 0xFFFFFFFF); }
+        s64(c + NC_TRIES, 1);
+        nc_clock(c, rto);
+        return;
+    }
+    nc_output(c);
+}
+
+// What the card and the queue have is taken in, and the clocks are looked at
+pub fn nc_poll() -> void {
+    if nc_tab == 0 { return; }
+    var held: i64 = net_hold;
+    net_hold = 1;
+    var n: i64 = 0;
+    while n < 32 {
+        if net_poll() == 0 { n = n + 1; } else { n = 32; }
+    }
+    nc_loop_run();
+    nc_tick();
+    nc_loop_run();
+    net_hold = held;
+}
+
+// ─── Datagrams of the Linux programs ─────────────────────────────────────
+
+pub const NU_MAX: i64 = 64;
+const NU_SIZE: i64 = 128;
+const NU_RING: i64 = 65536;         // datagrams: [length][from][its port], then the bytes, by 8
+const NU_USED: i64 = 0;
+const NU_LIP: i64 = 8;
+pub const NU_LPORT: i64 = 16;
+pub const NU_RIP: i64 = 24;         // who it is connected to; 0: anyone
+pub const NU_RPORT: i64 = 32;
+const NU_BUF: i64 = 40;
+const NU_N: i64 = 48;               // bytes of the ring used
+const NU_AT: i64 = 56;
+pub const NU_ARR: i64 = 64;
+var nu_tab: i64 = 0;
+
+pub fn nu_new() -> i64 {
+    if nc_init() == 0 { return 0; }
+    var i: i64 = 0;
+    while i < NU_MAX {
+        var u: i64 = nu_tab + i * NU_SIZE;
+        if n64(u) == 0 { s64(u, 1); return u; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+pub fn nu_close(u: i64) -> void {
+    nc_pages_free(n64(u + NU_BUF), NU_RING / 4096);
+    var i: i64 = 0;
+    while i < NU_SIZE { s64(u + i, 0); i = i + 8; }
+}
+
+pub fn nu_bind(u: i64, ip: i64, port: i64) -> i64 {
+    var p: i64 = port;
+    if p == 0 { p = nc_port_new(17); } else if nc_port_taken(17, p, 0) == 1 { return -98; }
+    if p == 0 { return -98; }
+    if n64(u + NU_BUF) == 0 { s64(u + NU_BUF, vm_alloc_pages(NU_RING / 4096)); }
+    if n64(u + NU_BUF) == 0 { return -105; }
+    s64(u + NU_LIP, ip);
+    s64(u + NU_LPORT, p);
+    return 0;
+}
+
+// Whether the next hop to `ip` is known; asked for when it is not
+pub fn nu_way(ip: i64) -> i64 {
+    if nc_is_us(ip) == 1 { return 1; }
+    if net_ready() != 0 { return -1; }
+    if wgq_captures(ip) == 1 { return 1; }
+    if arp_cache_find(net_next_hop(ip)) != 0 { return 1; }
+    arp_request(net_next_hop(ip));
+    return 0;
+}
+
+// A datagram sent: 0, or -1 when it was refused or could not go
+pub fn nu_send(u: i64, ip: i64, port: i64, data: i64, n: i64) -> i64 {
+    var held: i64 = net_hold;
+    net_hold = 1;
+    var src: i64 = OUR_IP;
+    if (ip >> 24) == 127 { src = 0x7F000001; }
+    var p: i64 = nc_pkt;
+    nc_put16(p, n64(u + NU_LPORT));
+    nc_put16(p + 2, port);
+    nc_put16(p + 4, 8 + n);
+    nc_put16(p + 6, 0);
+    nc_copy(data, p + 8, n);
+    var s: i64 = nc_sum(src, ip, 17, p, 8 + n);
+    if s == 0 { s = 0xFFFF; }
+    nc_put16(p + 6, s);
+    var r: i64 = nc_ip(src, ip, 17, p, 8 + n);
+    nc_loop_run();
+    net_hold = held;
+    return r;
+}
+
+fn nu_store(u: i64, at_: i64, from: i64, n: i64) -> void {
+    var at: i64 = at_ & (NU_RING - 1);
+    var k: i64 = NU_RING - at;
+    if k > n { k = n; }
+    nc_copy(from, n64(u + NU_BUF) + at, k);
+    if k < n { nc_copy(from + k, n64(u + NU_BUF), n - k); }
+}
+
+// One that came: 1 when a program has its port
+fn nu_input(src: i64, dst: i64, udp: i64, len: i64) -> i64 {
+    if nu_tab == 0 || len < 8 { return 0; }
+    var port: i64 = nc_be16(udp + 2);
+    var sport: i64 = nc_be16(udp);
+    var u: i64 = 0;
+    var i: i64 = 0;
+    while i < NU_MAX && u == 0 {
+        var k: i64 = nu_tab + i * NU_SIZE;
+        if n64(k) != 0 && n64(k + NU_LPORT) == port && port != 0 {
+            if n64(k + NU_LIP) == 0 || n64(k + NU_LIP) == dst {
+                if n64(k + NU_RPORT) == 0 || (n64(k + NU_RPORT) == sport && n64(k + NU_RIP) == src) { u = k; }
+            }
+        }
+        i = i + 1;
+    }
+    if u == 0 { return 0; }
+    var n: i64 = nc_be16(udp + 4);
+    if n < 8 || n > len { nc_bad = nc_bad + 1; return 1; }
+    if nc_be16(udp + 6) != 0 {
+        if nc_sum(src, dst, 17, udp, n) != 0 { nc_bad = nc_bad + 1; return 1; }
+    }
+    // (So that the answer to it may go out: netfilter.fd)
+    nf_udp_in(port, src, sport, 0);
+    n = n - 8;
+    var whole: i64 = 24 + ((n + 7) & (0 - 8));
+    if n64(u + NU_N) + whole > NU_RING { return 1; }
+    var at: i64 = (n64(u + NU_AT) + n64(u + NU_N)) & (NU_RING - 1);
+    var b: i64 = n64(u + NU_BUF);
+    s64(b + at, n);
+    s64(b + ((at + 8) & (NU_RING - 1)), src);
+    s64(b + ((at + 16) & (NU_RING - 1)), sport);
+    nu_store(u, at + 24, udp + 8, n);
+    s64(u + NU_N, n64(u + NU_N) + whole);
+    s64(u + NU_ARR, n64(u + NU_ARR) + 1);
+    return 1;
+}
+
+// The first one that waits: its length (-1: none), its bytes into `out` (at
+// most `max`); from whom is in nu_from and nu_port. `keep` 1: it stays
+pub var nu_from: i64 = 0;
+pub var nu_port: i64 = 0;
+pub fn nu_waits(u: i64) -> i64 {
+    if n64(u + NU_N) > 0 { return 1; }
+    return 0;
+}
+pub fn nu_take(u: i64, out: i64, max: i64, keep: i64) -> i64 {
+    if n64(u + NU_N) == 0 { return -1; }
+    var held: i64 = net_hold;
+    net_hold = 1;
+    var b: i64 = n64(u + NU_BUF);
+    var at: i64 = n64(u + NU_AT);
+    var n: i64 = n64(b + at);
+    nu_from = n64(b + ((at + 8) & (NU_RING - 1)));
+    nu_port = n64(b + ((at + 16) & (NU_RING - 1)));
+    var c: i64 = n;
+    if c > max { c = max; }
+    var from: i64 = (at + 24) & (NU_RING - 1);
+    var k: i64 = NU_RING - from;
+    if k > c { k = c; }
+    nc_copy(b + from, out, k);
+    if k < c { nc_copy(b, out + k, c - k); }
+    if keep == 0 {
+        var whole: i64 = 24 + ((n + 7) & (0 - 8));
+        s64(u + NU_AT, (at + whole) & (NU_RING - 1));
+        s64(u + NU_N, n64(u + NU_N) - whole);
+    }
+    net_hold = held;
+    return n;
 }
 
 // ─── Capability-gated network (fractal kernel) ──────────────────────────

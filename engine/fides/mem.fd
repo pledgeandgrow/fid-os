@@ -1,0 +1,388 @@
+// engine/fides/mem.fd — the engine's memory in Fides OS: the form of
+// engine/mem.fd for a program in ring 3, with the same names (the engine's
+// core asks a block of the platform by them, and by nothing else).
+//
+// The blocks are the kernel's: the room is taken from the break, by brk, a
+// megabyte at a time at least. (Only a program beside the shell has a break
+// that goes far: `spawn`, not `elf`; the foreground layout's heap is 48 KB.)
+//
+// A block is a word that says its size and whether it is taken (the size is
+// all of it, a multiple of 16; the lowest bit says taken), two spare words,
+// that the bytes asked for begin 16 bytes in, those bytes, and the word
+// again at the block's end. A block that is free keeps in its first word of
+// bytes the address of the next free one: all the free ones are on one
+// list, and the first that fits is taken, cut when what would be left could
+// be a block of its own. A block given back is joined with a free one before
+// it (the word at its end says so) and a free one after it, and put on the
+// list. The room the break gives is a block like any other, given back as it
+// comes. (The allocator of The C Programming Language, with a word at the
+// end in place of the ring.)
+//
+// mem_failed is 1 once a block was not to be had (the kernel's brk refused:
+// the end of the heap, or no page left): the engine's Dom says oom then.
+//
+// Nothing of the core is used: the file builds in a bare image, and on the
+// host with an os whose os_brk answers from a block of its own
+// (test/memtest.py tries it there).
+
+module mem;
+
+use os;
+
+pub var mem_failed: i64 = 0;      // 1 once a block was not to be had
+
+const HEAD: i64 = 16;             // a block's head: its word and a spare
+const FOOT: i64 = 16;             // its word again, at its end
+const LEAST: i64 = 48;            // the smallest block: head, foot and a word for the list
+const MORE: i64 = 1048576;        // the break is moved by at least a megabyte
+
+var heap0: i64 = 0;               // where the first block begins: 0 until the first is asked for
+var heap1: i64 = 0;               // where the last block ends: the break
+var free0: i64 = 0;               // the first free block on the list
+
+@unsafe
+fn size_of(b: i64) -> i64 {
+    return rd64(b) & -16;
+}
+
+@unsafe
+fn taken(b: i64) -> i64 {
+    return rd64(b) & 1;
+}
+
+// The block's word, at its head and at its end
+@unsafe
+fn set_word(b: i64, size: i64, busy: i64) -> void {
+    wr64(b, size | busy);
+    wr64(b + size - FOOT, size | busy);
+}
+
+@unsafe
+fn next_free(b: i64) -> i64 {
+    return rd64(b + HEAD);
+}
+
+// Off the list
+@unsafe
+fn unlink(b: i64) -> void {
+    var prev: i64 = 0;
+    var c: i64 = free0;
+    while c != 0 {
+        if c == b {
+            if prev == 0 {
+                free0 = next_free(c);
+            } else {
+                wr64(prev + HEAD, next_free(c));
+            }
+            return;
+        }
+        prev = c;
+        c = next_free(c);
+    }
+}
+
+// On the list, first
+@unsafe
+fn link(b: i64) -> void {
+    wr64(b + HEAD, free0);
+    free0 = b;
+}
+
+// The free block `b`, off the list, is joined with a free one before it and
+// a free one after it, and put on the list
+@unsafe
+fn release(b: i64) -> void {
+    var start: i64 = b;
+    var size: i64 = size_of(b);
+    if b > heap0 {
+        var pw: i64 = rd64(b - FOOT);             // the word at the end of the block before
+        if (pw & 1) == 0 {
+            unlink(b - (pw & -16));
+            start = b - (pw & -16);
+            size = size + (pw & -16);
+        }
+    }
+    var after: i64 = b + size_of(b);
+    if after < heap1 {
+        if taken(after) == 0 {
+            unlink(after);
+            size = size + size_of(after);
+        }
+    }
+    set_word(start, size, 0);
+    link(start);
+}
+
+// The break moved by `n` bytes at least, 16 at a time: the room is a free
+// block. 0 when the kernel would not move it.
+@unsafe
+fn more(n: i64) -> i64 {
+    if n < MORE {
+        n = MORE;
+    }
+    n = (n + 15) & -16;
+    var start: i64 = os_brk(0);
+    if start < 0 {
+        return 0;
+    }
+    if heap0 == 0 {
+        heap0 = start;
+    }
+    // The break is not where this left it: nothing is done (another took room)
+    if heap1 != 0 && start != heap1 {
+        return 0;
+    }
+    if os_brk(n) < 0 {
+        return 0;
+    }
+    heap1 = start + n;
+    set_word(start, n, 0);
+    release(start);
+    return start;
+}
+
+// The first block of the list that holds `need` bytes is taken, cut when
+// what would be left could be a block of its own. Its address, or 0.
+@unsafe
+fn take(need: i64) -> i64 {
+    var prev: i64 = 0;
+    var b: i64 = free0;
+    while b != 0 {
+        var size: i64 = size_of(b);
+        if size >= need {
+            var after: i64 = next_free(b);
+            if size - need >= LEAST {
+                // What is left is a free block, where this one was on the list
+                var rest: i64 = b + need;
+                set_word(rest, size - need, 0);
+                wr64(rest + HEAD, after);
+                if prev == 0 {
+                    free0 = rest;
+                } else {
+                    wr64(prev + HEAD, rest);
+                }
+                set_word(b, need, 1);
+            } else {
+                if prev == 0 {
+                    free0 = after;
+                } else {
+                    wr64(prev + HEAD, after);
+                }
+                set_word(b, size, 1);
+            }
+            return b;
+        }
+        prev = b;
+        b = next_free(b);
+    }
+    return 0;
+}
+
+// A block with room for `n` bytes (16 at a time, 16 at least): where its
+// bytes begin, or 0
+@unsafe
+fn block(n: i64) -> i64 {
+    if n < 16 {
+        n = 16;
+    }
+    n = (n + 15) & -16;
+    val need: i64 = n + HEAD + FOOT;
+    var b: i64 = take(need);
+    if b == 0 {
+        if more(need) == 0 {
+            return 0;
+        }
+        b = take(need);
+    }
+    if b == 0 {
+        return 0;
+    }
+    return b + HEAD;
+}
+
+// `size` bytes, zeroed, 16-byte aligned; 0 when there was none
+@unsafe
+pub fn mem_alloc(size: i64) -> i64 {
+    if size <= 0 {
+        size = 16;
+    }
+    val p: i64 = block(size);
+    if p == 0 {
+        mem_failed = 1;
+        return 0;
+    }
+    var i: i64 = 0;
+    while i + 8 <= size {
+        wr64(p + i, 0);
+        i = i + 8;
+    }
+    while i < size {
+        wr8(p + i, 0);
+        i = i + 1;
+    }
+    return p;
+}
+
+// A block given back
+@unsafe
+pub fn mem_free(p: i64) {
+    if p != 0 {
+        release(p - HEAD);
+    }
+}
+
+// 1 when the blocks are as they should be: each whole from the first to the
+// break, its word the same at its head and at its end, each free one on the
+// list once and none on it taken, no two free ones next to each other. For a
+// test on the host (test/memtest.py).
+@unsafe
+pub fn mem_whole() -> i64 {
+    if heap0 == 0 {
+        return 1;
+    }
+    var b: i64 = heap0;
+    var loose: i64 = 0;
+    while b < heap1 {
+        var size: i64 = size_of(b);
+        if size < LEAST || (size & 15) != 0 {
+            return 0;
+        }
+        if rd64(b) != rd64(b + size - FOOT) {
+            return 0;
+        }
+        if taken(b) == 0 {
+            loose = loose + 1;
+            var after: i64 = b + size;
+            if after < heap1 && taken(after) == 0 {
+                return 0;
+            }
+        }
+        b = b + size;
+    }
+    if b != heap1 {
+        return 0;
+    }
+    var c: i64 = free0;
+    var on_list: i64 = 0;
+    while c != 0 {
+        if c < heap0 || c >= heap1 || taken(c) != 0 {
+            return 0;
+        }
+        on_list = on_list + 1;
+        if on_list > loose {
+            return 0;
+        }
+        c = next_free(c);
+    }
+    if on_list != loose {
+        return 0;
+    }
+    return 1;
+}
+
+// 1 when the heap is one free block: all given back (a test asks it)
+@unsafe
+pub fn mem_one_free() -> i64 {
+    if heap0 == 0 {
+        return 1;
+    }
+    if free0 == 0 || next_free(free0) != 0 {
+        return 0;
+    }
+    if free0 != heap0 || size_of(free0) != heap1 - heap0 {
+        return 0;
+    }
+    return 1;
+}
+
+// A block of `old` bytes made one of `new` bytes: the same bytes, the rest
+// zeroed; 0 when there was none (the old block then stays)
+@unsafe
+pub fn mem_grow(p: i64, old: i64, new: i64) -> i64 {
+    if p == 0 {
+        return mem_alloc(new);
+    }
+    val q: i64 = mem_alloc(new);
+    if q == 0 {
+        return 0;
+    }
+    var i: i64 = 0;
+    while i + 8 <= old && i + 8 <= new {
+        wr64(q + i, rd64(p + i));
+        i = i + 8;
+    }
+    while i < old && i < new {
+        wr8(q + i, rd8(p + i));
+        i = i + 1;
+    }
+    mem_free(p);
+    return q;
+}
+
+// ---- reads and writes ----
+
+@unsafe
+pub fn rd8(p: i64) -> i64 {
+    val q: *mut u8 = p as *mut u8;
+    return (*q) as i64;
+}
+
+@unsafe
+pub fn rd16(p: i64) -> i64 {
+    val q: *mut u16 = p as *mut u16;
+    return (*q) as i64;
+}
+
+@unsafe
+pub fn rd32(p: i64) -> i64 {
+    val q: *mut u32 = p as *mut u32;
+    return (*q) as i64;
+}
+
+@unsafe
+pub fn rd64(p: i64) -> i64 {
+    val q: *mut i64 = p as *mut i64;
+    return *q;
+}
+
+@unsafe
+pub fn wr8(p: i64, v: i64) {
+    val q: *mut u8 = p as *mut u8;
+    *q = v as u8;
+}
+
+@unsafe
+pub fn wr16(p: i64, v: i64) {
+    val q: *mut u16 = p as *mut u16;
+    *q = v as u16;
+}
+
+@unsafe
+pub fn wr32(p: i64, v: i64) {
+    val q: *mut u32 = p as *mut u32;
+    *q = v as u32;
+}
+
+@unsafe
+pub fn wr64(p: i64, v: i64) {
+    val q: *mut i64 = p as *mut i64;
+    *q = v;
+}
+
+@unsafe
+pub fn mem_copy(dst: i64, src: i64, n: i64) {
+    var i: i64 = 0;
+    while i < n {
+        *((dst + i) as *mut u8) = *((src + i) as *mut u8);
+        i = i + 1;
+    }
+}
+
+@unsafe
+pub fn mem_zero(p: i64, n: i64) {
+    var i: i64 = 0;
+    while i < n {
+        *((p + i) as *mut u8) = 0;
+        i = i + 1;
+    }
+}

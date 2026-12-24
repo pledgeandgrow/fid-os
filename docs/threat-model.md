@@ -72,6 +72,18 @@ confined after.
   file of the machine (`file://`), and a page of the disk, opened by its file
   name, is answered by no network. The server saw no request for what the
   disk page's script and picture asked of it.
+- **The connection kept, and the cache of a page's parts** (`webget.fd`,
+  December 23, 2026; run in QEMU by the case `kept`), each with its rule:
+  the connection is kept only for the next file of *the same place* (scheme,
+  port and host), is closed before any other connection is made, by `kept
+  off` and by Fire, carries no POST, and is given up at its first failure;
+  the cache answers a page's parts only (never a page), only with what the
+  server says is fresh (`max-age`, `Expires`), never `no-store`, `no-cache` or
+  an answer varying by another field than `Accept-Encoding`, lives in memory
+  for as long as the browser is open, is forgotten by Fire, and never answers
+  a script's asking of another origin. The server of the test saw three
+  fetches over one connection, and a page loaded again ask only for what it
+  was not answered from memory.
 
 **Not there, and known:**
 
@@ -91,6 +103,15 @@ confined after.
   Still so: that GET is sent (with no cookie), so the local network and the
   machine's own ports can be asked by a page's script, as by any browser's,
   though nothing of what they answer is read.
+- **Programs built for Linux have the network** (December 24, 2026), when
+  `grant` and their permission file leave it to them. What they send goes
+  through the same gate, and to port 53 nothing goes while `doh` is on. **A
+  program that listens is reached from the network**: nothing asks the user
+  first. Their TCP starts at random numbers and ports, takes a reset only at
+  the exact next number, and keeps no memory for a connection that is only
+  half open. Their calls were given some 210,000 hostile ones
+  (`scripts/tests/linux/hostile.c`), and the kernel stood; the packets that
+  come to this TCP were not fuzzed.
 - Inbound packets are not filtered: the stack answers what it knows (ARP,
   ICMP echo, a TCP connection) and refuses the rest.
 - A TCP packet that is not a new connection leaves whatever its port.
@@ -140,17 +161,27 @@ use); read back from the emulator's monitor that day.
 **What stands:** the hardware grant checked by the compiler
 (`compiler-patch/`): a module cannot use a port, physical memory, paging or
 interrupt instructions it was not granted at the entry module's `use` line.
+Since December 23, 2026 the hole also only shrinks: `scripts/physmem-grants.txt`
+names every module that takes memory by a raw address, and no kernel is built
+(`make`, the suite, `qemu-try.sh`, `mkusb.sh`) while a module holds the grant
+that is not named there (`python3 scripts/capability-audit.py --check`); a
+name is struck when a module loses the grant. And a **service that is a
+program** (`kernel/service.fd`; December 16 and 23, 2026) runs in ring 3 in an
+address space of its own, its code read-only to it: each way it can die was
+made to happen in QEMU, and after each the kernel answered and the service
+came back (the suite's case `service`). It is the road by which hostile input
+is to leave ring 0; nothing that reads a page or a packet is on it yet.
 
-**What does not stand:** anything between modules that still share one address space and call each other directly. Measured on December 18, 2026 (`python -I -B scripts/capability-audit.py`):
+**What does not stand:** anything between modules that still share one address space and call each other directly. Measured on December 23, 2026 (`python -I -B scripts/capability-audit.py`):
 
 | | |
 |---|---|
-| Modules with zero hardware capabilities (`nothing`) | 20 (including 13 pure/utility modules stripped of `PhysMem` on December 8, 2026, `bigstack.fd`, and `dma` and `wait`, given an interface on December 18, 2026) |
-| Modules holding a hardware grant | 151 of the kernel's modules |
-| Of these, modules that take memory by a raw address (`PhysMem`) | 150 (152 on December 17) |
-| Modules granted what they never call | 0 |
+| Modules with zero hardware capabilities (`nothing`) | 37 (20 on December 18, 2026) |
+| Modules holding a hardware grant | 178 of the kernel's modules |
+| Of these, modules that take memory by a raw address (`PhysMem`) | 177: the 150 of December 18, the modules of the days after them, and `service.fd` (it reads the page a service shares, as numbers only) |
+| Modules granted what they never call | 3 (`perm`: `IO` and `FS`; `sndout`: `PhysMem`) |
 
-Most remaining kernel subsystems still require `PhysMem` because shared buffers and drivers operate on physical addresses in one ring-0 address space. The count falls when a module is given an interface by the module that owns the memory (`dma` asks `pci.fd` for the table of PCI devices, `wait` asks `isr.fd` for the uptime): the compiler refuses a raw access in a module that holds no grant, so the count cannot go down by a line removed. It is a rule kept when the kernel is built, not a wall while the kernel runs. Moving drivers into isolated domains reached by messages remains future work (`docs/fractal-vision.md`).
+Most remaining kernel subsystems still require `PhysMem` because shared buffers and drivers operate on physical addresses in one ring-0 address space. The count falls when a module is given an interface by the module that owns the memory (`dma` asks `pci.fd` for the table of PCI devices, `wait` asks `isr.fd` for the uptime): the compiler refuses a raw access in a module that holds no grant, so the count cannot go down by a line removed. It is a rule kept when the kernel is built, not a wall while the kernel runs. Drivers that have a device are not services yet (the design was run on December 16, 2026 with the RTL8139 as a program, and is to be rebuilt on `service.fd`); the pages and packets the kernel reads are not either (`docs/fractal-vision.md`).
 
 **Kernel stack headroom** (measured December 8, 2026 via timer-tick RSP sampling): the boot stub places the kernel stack at `0x85000..0x90000` (44 KB), with shell buffers (`LM_REDIR_NAME_BUF` at `0x84000`, `LM_CHAIN_BUF` at `0x83000`, `LM_VAR_EXPAND_BUF` at `0x81000`, `LM_INPUT_BUF` at `0x80000`) immediately below `0x85000`. Because Fid compiler frames can be large (up to ~4.6 KB per function), a shell command enters with only ~4.4 KB free above `0x85000`. `browse`, `browse -l`, `ws`, and `js` now switch onto a shared 512 KB pool stack (`kernel/bigstack.fd`, verified with 0 dips below `0x85000`); however, other deep shell commands (such as `fetch` / TLS paths) still run on the 44 KB kernel stack and can dip below `0x85000` into shell buffers until the whole shell is moved to a larger stack.
 
@@ -173,12 +204,16 @@ ended with the kernel up. Not yet: the other processors' stacks.
 
 **Devices and memory above 4 GB** (found December 8, 2026, with `toram`): the USB storage driver gave the device 32-bit addresses, so a page of the pool above 4 GB was written at its low half, in the kernel's own tables. It is repaired, and so are the ring bases AHCI, the sound controller and the RTL8168 were given with their upper half as 0; those repairs have not been exercised above 4 GB.
 
-**Drivers as files** (December 8, 2026; `docs/drivers.md`): a driver built on its own and signed with the kernel's own key (the key that signs updates) is loaded by `devload`, after its signature, its trailer and the place it goes to are checked; run in QEMU on December 8. The signature says who made the file, and nothing more: a loaded driver runs in the kernel's ring with the kernel's whole memory in its reach, the interface (`kv.fd`) being what it is given and not a fence around it, and its fault is the machine's. Three modules more hold `PhysMem` for this (`devtab`, `kv`, `devload`, each used; the audit counted 141 modules with a grant at 18:20 that day). Not there: a key of drivers' own, a list of revoked files, a version check, and a driver as a program of its own.
+**Drivers as files** (December 8, 2026; `docs/drivers.md`): a driver built on its own and signed with the kernel's own key (the key that signs updates) is loaded by `devload`, after its signature, its trailer and the place it goes to are checked; run in QEMU on December 8. The signature says who made the file, and nothing more: a loaded driver runs in the kernel's ring with the kernel's whole memory in its reach, the interface (`kv.fd`) being what it is given and not a fence around it, and its fault is the machine's. Three modules more hold `PhysMem` for this (`devtab`, `kv`, `devload`, each used; the audit counted 141 modules with a grant at 18:20 that day). Not there: a key of drivers' own, a list of revoked files, a version check.
+
+**A service that is a program** (December 16, 2026, as a driver; December 23, 2026; `kernel/service.fd`, `kernel/user.fd`, `services/`, `scripts/mkprog.py`; `docs/architecture.md`, "Services"): a program built by the compiler runs in ring 3, in an address space of its own, its image read from a file of the volume (`NAME.FSP`: a header the kernel looks at, and a sum of its bytes; signed by nobody). What such a program can reach is its own memory: a write into the kernel's, a division by zero, an overflow, a port it was not given, a recursion past its stack, a read of an address nothing maps, a jump into its heap and a write into its own code each ended only it, in QEMU, and the kernel went on and started it again; three deaths in a row leave it stopped. It has none of a program's calls (a program that made all forty of the service calls got -1 each time), and what it shares with the kernel is read by the kernel as numbers only. What it does not give yet: no reader of pages or of packets runs there, so a hostile page or packet is still a kernel fault; a service's file is not signed; a request is trusted to come from the kernel's own commands (no program can make one); the device's interrupt and its memory are not mapped for a service yet (they come with the first driver that is one).
 
 **What would change it** (`docs/fractal-vision.md`): interfaces that hand a
 module what it asked for instead of its address, so that `PhysMem` can be
-taken back module by module; drivers in a domain of their own reached by
-messages; then a fault in one ends that one.
+taken back module by module; the readers of hostile input — the engine of the
+browser first — as services, and drivers in a domain of their own reached by
+messages; then a fault in one ends that one. The first is begun (the kept
+list), the second has its road (a service, the suite's case `service`).
 
 ### E. Before boot
 
@@ -211,7 +246,7 @@ frozen. What runs on a machine still cannot be tied to what was reviewed.
 ## Weaknesses, in the order of what they expose
 
 1. The network stack, browser readers, and bounded JS interpreter run in kernel space: under changed bytes since December 7, 2026 (`http`, `wav`, `tlsrec` added December 8), three faults found and repaired; JS/WebSocket/MP3/AVI parsers and full TLS handshakes are not yet deeply fuzzed, and other deep shell commands outside `bigstack.fd` still share the 44 KB kernel stack (B, D).
-2. Most kernel modules still share one ring-0 address space with `PhysMem` (20 modules hold no grant; 150 of the 151 with one take memory by a raw address) (D).
+2. Most kernel modules still share one ring-0 address space with `PhysMem` (37 modules hold no grant; 177 of the 178 with one take memory by a raw address; the list of them is kept and may only shrink since December 23, 2026); a program can run outside it as a service, but no reader of pages or packets does yet (D).
 3. Boot security and TPM measurement have been verified in QEMU only, never on real hardware; `STARTUP.TXT` is not signed or measured (E).
 4. The RAM wipe is partial; LUKS1 and `toram crypt` exist, but there is no LUKS2/BitLocker decryption or automated encrypted system-disk installer (C).
 5. Remaining stubs and limits: the desktop's lock is the desktop's (a restart is not stopped); `usbnet` is a stub; `wifi` finds its device and no more; USB Bluetooth and USB printer drivers have not been tested on real hardware; the browser's same-origin rule is young (since December 12, 2026, run in QEMU by the case `browser`: a page's script asks of the network its own origin only; until then it read what any site answered, and reached the local network) and it has a unique handmade fingerprint; nothing has had an outside security audit. Each is in `docs/command-reference.md`.

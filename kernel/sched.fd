@@ -13,6 +13,7 @@ use layout;
 use console;
 use syscall;
 use kstack;
+use vm;
 
 pub const SIGKILL: i64 = 9;
 
@@ -21,6 +22,7 @@ pub const SCHED_QUANTUM_ADDR: i64 = LM_SCHED_STATE;         // 1 byte: ticks use
 pub const SCHED_CURRENT_ADDR: i64 = LM_SCHED_STATE + 4;     // 4 bytes: running context, -1 = the shell
 pub const MAIN_CTX_RBP: i64 = LM_SCHED_STATE + 8;           // 8 bytes: the shell context's saved rbp
 pub const IRQ0_IN_HANDLER: i64 = LM_SCHED_STATE + 16;       // 1 byte: irq0 reentrancy flag
+pub const SCHED_RAISED: i64 = LM_SCHED_STATE + 17;          // 1 byte: 1 while the timer's vector is raised by hand (sched_raise)
 pub const TICKS32: i64 = LM_SCHED_STATE + 20;               // 4 bytes: uptime in irq0 ticks
 pub const KTHREAD_QUANTUM: i64 = 3;        // timer ticks per slice: 3 ms at the timer's 1000 Hz (isr.fd: pit_init; a tick that falls inside the kernel's side of a program's call is not counted)
 
@@ -30,6 +32,7 @@ pub fn sched_init() -> void {
     p_mem_write32(SCHED_CURRENT_ADDR, 0xFFFFFFFF);
     p_mem_write64(MAIN_CTX_RBP, 0);
     p_mem_write8(IRQ0_IN_HANDLER, 0);
+    p_mem_write8(SCHED_RAISED, 0);
     p_mem_write32(TICKS32, 0);
     // From here on the console tells the shell's context from a thread's
     // (console.fd)
@@ -103,7 +106,10 @@ pub fn spinlock_release(lock_addr: i64) -> void {
 // kthread_create builds a new thread's stack so that the interrupt
 // epilogue's `mov rsp, rbp; pop rbp; pop regs; iretq` starts it.
 pub const KTHREAD_TABLE: i64 = LM_KTHREAD_TABLE;
-pub const KTHREAD_MAX: i64 = 16;
+// (16 until December 24, 2026: a Linux program's threads are threads of the
+// kernel, linux.fd. At most 63: a bit each in sched_fp_ready, and the shell's)
+pub const KTHREAD_MAX: i64 = 62;
+const KTHREAD_FIXED: i64 = 16;       // the first ones have a fixed stack when the pool has none
 pub const KTHREAD_ENTRY_SIZE: i64 = 128;
 pub const KTHREAD_OFF_STATE: i64 = 0;
 pub const KTHREAD_OFF_ENTRY: i64 = 4;
@@ -131,13 +137,25 @@ pub const KTHREAD_STACK_SIZE: i64 = 4096;
 // Set by who rewrites that frame before the frame is made to come to
 // kthread_exit_on_own.
 pub var kthread_exit_top: i64 = 0;
+var kthread_exit_code: i64 = 0;
+var kthread_own_code: i64 = 0;
+
+// The address of kthread_exit_on_own, for such a frame
+pub fn kthread_exit_on_own_at() -> i64 {
+    if kthread_own_code == 0 { kthread_own_code = p_mem_read64(kthread_exit_on_own as i64); }
+    return kthread_own_code;
+}
 
 // The frame of a thread that ended is made to come here (user.fd): a page
 // fault is taken on a stack of its own (kstack.fd), so the thread's stack
 // is put back first; kthread_exit never returns. After `mov rsp` nothing
 // of the frame changed over from is read.
 pub fn kthread_exit_on_own() -> void {
-    unsafe { asm!("mov rsp, rcx", in("rcx") kthread_exit_top); }
+    // (Its own, asked for by its number: between the frame's making and this,
+    // another thread may have ended and left its own at kthread_exit_top)
+    var top: i64 = kthread_stack_top(sched_fp_current());
+    if top == 0 { top = kthread_exit_top; }
+    unsafe { asm!("mov rsp, rcx", in("rcx") top); }
     kthread_exit();
 }
 
@@ -153,6 +171,202 @@ pub fn kthread_init() -> void {
         p_mem_write32(KTHREAD_TABLE + i * KTHREAD_ENTRY_SIZE, KTHREAD_FREE);
         i = i + 1;
     }
+}
+
+// ─── The floating-point state ────────────────────────────────────────────
+// A context's floating-point state (the eight x87 registers, the sixteen SSE
+// registers and their control words) is the processor's: left alone at a
+// switch, it is whatever the context before kept there. So each context has
+// a place of 512 bytes (-1 the shell's, 0..15 the threads'), and pr_switch
+// (user.fd), the only place a context changes, keeps the state of the one
+// that leaves in its place (FXSAVE) and gives the one that comes back from
+// its (FXRSTOR). Until December 23, 2026 the kernel kept none of it: a value
+// a program held in one of these registers across a sleep was another's when
+// it ran again, as soon as two programs beside the shell used them (the
+// built-in program fpsse, user/fpsse.asm, and the suite's case of that name).
+//
+// A context that has not run yet, and a program that begins anew (user.fd:
+// exec, and one begun in the foreground), are given the first state: the
+// processor's after FINIT, every exception masked. A copy of a program begins
+// with its parent's (sched_fp_copy).
+//
+// Every context has a place, the kernel's own threads too. Their code does
+// not touch these registers today: the kernel's image built on December 23,
+// 2026 has none of the instructions (the bytes of XORPS and of the
+// conversions between integers and doubles appear nowhere in it). But the
+// compiler has a routine that zeroes a block with one of them through a loop
+// of stores, and a record of the right size would bring it in without a
+// sign; the places of the threads cost one page and a few hundred processor
+// cycles a switch.
+//
+// The language's assembler knows no floating-point instruction, so the three
+// needed here are machine code on a page of the kernel's, written once and
+// called as crypt.fd calls its RDRAND.
+
+pub const SCHED_FP_BYTES: i64 = 512;                // as FXSAVE keeps the state
+pub const SCHED_FP_PLACES: i64 = KTHREAD_MAX + 1;   // -1, and 0..KTHREAD_MAX-1
+
+// The page of machine code, from its start: each is its instruction on
+// [rdx] (or on nothing), then RET
+const SFP_FXSAVE: i64 = 0;          // 0F AE 02: FXSAVE [RDX]
+const SFP_FXRSTOR: i64 = 8;         // 0F AE 0A: FXRSTOR [RDX]
+const SFP_FINIT: i64 = 16;          // DB E3: FINIT
+const SFP_LDMXCSR: i64 = 24;        // 0F AE 12: LDMXCSR [RDX]
+
+var sched_fp_tab: i64 = 0;          // the places: 0 until the first is asked for
+var sched_fp_ready: i64 = 0;        // a bit for each place, 1 << (idx + 1): it holds a state
+var sched_fp_first: i64 = 0;        // SCHED_FP_BYTES: the first state, as FXSAVE writes it
+var sched_fp_code: i64 = 0;         // the page of machine code
+
+// The context that runs: -1 the shell's, else its thread
+pub fn sched_fp_current() -> i64 {
+    var idx: i64 = p_mem_read32(SCHED_CURRENT_ADDR);
+    if idx == 0xFFFFFFFF { idx = -1; }
+    return idx;
+}
+
+// The page of machine code, made once; 0 when there was no page for it
+fn sfp_code_page() -> i64 {
+    if sched_fp_code != 0 { return sched_fp_code; }
+    var pg: i64 = vm_alloc_page();
+    if pg == 0 { return 0; }
+    p_mem_write8(pg + 0, 0x0F); p_mem_write8(pg + 1, 0xAE); p_mem_write8(pg + 2, 0x02); p_mem_write8(pg + 3, 0xC3);    // FXSAVE [rdx]; RET
+    p_mem_write8(pg + 8, 0x0F); p_mem_write8(pg + 9, 0xAE); p_mem_write8(pg + 10, 0x0A); p_mem_write8(pg + 11, 0xC3);  // FXRSTOR [rdx]; RET
+    p_mem_write8(pg + 16, 0xDB); p_mem_write8(pg + 17, 0xE3); p_mem_write8(pg + 18, 0xC3);                            // FINIT; RET
+    p_mem_write8(pg + 24, 0x0F); p_mem_write8(pg + 25, 0xAE); p_mem_write8(pg + 26, 0x12); p_mem_write8(pg + 27, 0xC3); // LDMXCSR [rdx]; RET
+    // What the kernel keeps, the processor is told once, whoever started the
+    // machine: that the state of SSE is kept with the rest, that nothing is
+    // emulated and none is put off (vm_enable_fxsr). Until now what the
+    // firmware left stood.
+    vm_enable_fxsr();
+    sched_fp_code = pg;
+    return pg;
+}
+
+// What is at `at` in the page of machine code, with `arg` in rdx. The code
+// there touches no general register and no flag.
+fn sfp_call(at: i64, arg: i64) -> void {
+    unsafe { asm!("call rcx", in("rcx") at, in("rdx") arg); }
+}
+
+// The place of context `idx`; 0 when there was none
+fn sfp_place(idx: i64) -> i64 {
+    if sched_fp_tab == 0 {
+        sched_fp_tab = vm_alloc_pages((SCHED_FP_PLACES * SCHED_FP_BYTES + 4095) / 4096);
+        if sched_fp_tab == 0 { return 0; }
+    }
+    return sched_fp_tab + (idx + 1) * SCHED_FP_BYTES;
+}
+
+// The first state, asked of the processor once: the address of its 512 bytes,
+// or 0. The processor's state is changed here (FINIT), so this is called
+// only where that is of no account: after the state of the context that
+// leaves was kept, or for a program that begins.
+fn sfp_first() -> i64 {
+    if sched_fp_first != 0 { return sched_fp_first; }
+    var code: i64 = sfp_code_page();
+    if code == 0 { return 0; }
+    var pg: i64 = vm_alloc_page();
+    if pg == 0 { return 0; }
+    sched_fp_first = pg;
+    sfp_call(code + SFP_FINIT, 0);
+    p_mem_write32(pg, 0x1F80);            // MXCSR: every exception masked, rounding to nearest
+    sfp_call(code + SFP_LDMXCSR, pg);
+    sfp_call(code + SFP_FXSAVE, pg);
+    return pg;
+}
+
+fn sfp_copy(from: i64, to: i64) -> void {
+    var i: i64 = 0;
+    while i < SCHED_FP_BYTES {
+        p_mem_write64(to + i, p_mem_read64(from + i));
+        i = i + 8;
+    }
+}
+
+fn sfp_bit(idx: i64) -> i64 {
+    return 1 << (idx + 1);
+}
+
+// The state of the processor now is context `idx`'s: kept in its place. The
+// context that runs is the one asked for.
+pub fn sched_fp_keep(idx: i64) -> void {
+    if idx < -1 || idx >= KTHREAD_MAX { return; }
+    if sfp_code_page() == 0 { return; }
+    var at: i64 = sfp_place(idx);
+    if at == 0 { return; }
+    sfp_call(sched_fp_code + SFP_FXSAVE, at);
+    sched_fp_ready = sched_fp_ready | sfp_bit(idx);
+}
+
+// The state in context `idx`'s place is the processor's again: the last
+// thing its caller does before that context runs. A context whose place
+// holds nothing yet (a new thread; a program that begins anew) is given the
+// first state.
+pub fn sched_fp_give(idx: i64) -> void {
+    if idx < -1 || idx >= KTHREAD_MAX { return; }
+    if sfp_code_page() == 0 { return; }
+    var at: i64 = sfp_place(idx);
+    if at == 0 { return; }
+    if (sched_fp_ready & sfp_bit(idx)) == 0 {
+        var f: i64 = sfp_first();
+        if f == 0 { return; }
+        sfp_copy(f, at);
+        sched_fp_ready = sched_fp_ready | sfp_bit(idx);
+    }
+    sfp_call(sched_fp_code + SFP_FXRSTOR, at);
+}
+
+// Where the state of context `idx` is kept (512 bytes; 0: there is no place),
+// for a signal's frame (linux.fd)
+pub fn sched_fp_place(idx: i64) -> i64 {
+    return sfp_place(idx);
+}
+
+// The state at `from` is the running context's from now on
+pub fn sched_fp_set(idx: i64, from: i64) -> void {
+    var at: i64 = sfp_place(idx);
+    if at == 0 || sfp_code_page() == 0 { return; }
+    sfp_copy(from, at);
+    sched_fp_ready = sched_fp_ready | sfp_bit(idx);
+    sfp_call(sched_fp_code + SFP_FXRSTOR, at);
+}
+
+// The state of context `from` as the processor has it now becomes context
+// `to`'s: a copy of a program begins where its parent is (user.fd, fork).
+// `from` is the context that runs.
+pub fn sched_fp_copy(from: i64, to: i64) -> void {
+    if from < -1 || from >= KTHREAD_MAX || to < 0 || to >= KTHREAD_MAX { return; }
+    sched_fp_keep(from);
+    if (sched_fp_ready & sfp_bit(from)) == 0 { return; }
+    var a: i64 = sfp_place(from);
+    var b: i64 = sfp_place(to);
+    if a == 0 || b == 0 { return; }
+    sfp_copy(a, b);
+    sched_fp_ready = sched_fp_ready | sfp_bit(to);
+}
+
+// Context `idx`'s place is made the first state again, and the processor's
+// with it: a program that begins on this thread (user.fd: exec; one begun in
+// the foreground)
+pub fn sched_fp_reset(idx: i64) -> void {
+    if idx < -1 || idx >= KTHREAD_MAX { return; }
+    if sfp_code_page() == 0 { return; }
+    var at: i64 = sfp_place(idx);
+    if at == 0 { return; }
+    var f: i64 = sfp_first();
+    if f == 0 { return; }
+    sfp_copy(f, at);
+    sched_fp_ready = sched_fp_ready | sfp_bit(idx);
+    sfp_call(sched_fp_code + SFP_FXRSTOR, at);
+}
+
+// The thread of slot `idx` is a new one (kthread_create): what the thread
+// before it in the slot left in its place is not its. The place is given the
+// first state when the thread first runs.
+pub fn sched_fp_forget(idx: i64) -> void {
+    if idx < 0 || idx >= KTHREAD_MAX { return; }
+    sched_fp_ready = sched_fp_ready & (-1 - sfp_bit(idx));
 }
 
 // Create a kernel thread. Returns thread ID or -1 if table is full.
@@ -182,6 +396,10 @@ pub fn kthread_create(entry: i64, arg: i64) -> i64 {
             // fixed one when the pool had no run of pages for one (what the
             // thread before it in this slot left is given back in there)
             var stack_top: i64 = kstack_take(i + 1, KSTACK_THREAD_PAGES, KSTACK_LEAST_PAGES);
+            if stack_top == 0 && i >= KTHREAD_FIXED {
+                p_mem_write32(base, KTHREAD_FREE);
+                return -1;
+            }
             if stack_top == 0 {
                 stack_top = KTHREAD_STACKS + i * KTHREAD_STACK_SIZE + KTHREAD_STACK_SIZE;
             }
@@ -189,7 +407,9 @@ pub fn kthread_create(entry: i64, arg: i64) -> i64 {
             // is the first word above the thread's initial rsp, which its
             // epilogue's `ret` pops. `f as i64` is a boxed fn record; its
             // first qword is the real code address.
-            p_mem_write64(stack_top, p_mem_read64(kthread_exit as i64));
+            // (Asked for once: each time takes 16 bytes that never come back)
+            if kthread_exit_code == 0 { kthread_exit_code = p_mem_read64(kthread_exit as i64); }
+            p_mem_write64(stack_top, kthread_exit_code);
             var sp: i64 = stack_top;
             // iret frame (5 x 8 bytes = 40 bytes)
             sp = sp - 8;  p_mem_write32(sp, 0x10); p_mem_write32(sp + 4, 0);       // SS = 0x10
@@ -223,6 +443,9 @@ pub fn kthread_create(entry: i64, arg: i64) -> i64 {
             p_mem_write32(base + KTHREAD_OFF_STACK_TOP + 4, (stack_top >> 32) & 0xFFFFFFFF);
             p_mem_write32(base + KTHREAD_OFF_SP, sp & 0xFFFFFFFF);
             p_mem_write32(base + KTHREAD_OFF_SP + 4, (sp >> 32) & 0xFFFFFFFF);
+            // The thread's floating-point state begins with the first one, not
+            // with what the thread before it in this slot left
+            sched_fp_forget(i);
             p_mem_write32(base, KTHREAD_READY);
             return i;
         }
@@ -231,10 +454,24 @@ pub fn kthread_create(entry: i64, arg: i64) -> i64 {
     return -1;
 }
 
+// The timer's vector raised by hand, to have the next context picked now. It
+// is no millisecond that went by, and irq0_handler is told so: until December
+// 24, 2026 each of these counted as one, and the count that says it is a
+// thousand a second made two and three thousand while threads slept and woke.
+// (Interrupts off between the two, for a real tick not to take the mark; the
+// handler takes it first of all)
+fn sched_raise() -> void {
+    var was: i64 = 0;
+    unsafe { was = asm!("pushfq; pop rax; cli", out("rax") was); }
+    p_mem_write8(SCHED_RAISED, 1);
+    unsafe { asm!("int 0x20"); }
+    if (was & 0x200) != 0 { unsafe { asm!("sti"); } }
+}
+
 // Yield CPU to the next ready context immediately: int 0x20 raises the
 // timer vector, irq0 reschedules, and this thread resumes READY later.
 pub fn kthread_yield() -> void {
-    unsafe { asm!("int 0x20"); }
+    sched_raise();
 }
 
 // Sleep the current kernel thread for `ticks` irq0 ticks. The thread goes
@@ -251,7 +488,18 @@ pub fn kthread_sleep(ticks: i64) -> void {
     var wake: i64 = (p_mem_read32(TICKS32) + ticks) & 0xFFFFFFFF;
     p_mem_write64(base + KTHREAD_OFF_WAKE, wake);
     p_mem_write32(base + KTHREAD_OFF_STATE, KTHREAD_BLOCKED);
-    unsafe { asm!("int 0x20"); }
+    sched_raise();
+}
+
+// Wake a thread that sleeps (kthread_sleep): ready now, whatever its wake
+// tick. From anywhere — an interrupt's handler, another thread. A thread
+// that is not blocked is left as it is. (December 16, 2026: the drivers
+// that are programs wait asleep, and are woken by what comes to them.)
+pub fn kthread_wake(tid: i64) -> void {
+    if tid < 0 || tid >= KTHREAD_MAX { return; }
+    if p_mem_read32(KTHREAD_TABLE + tid * KTHREAD_ENTRY_SIZE) == KTHREAD_BLOCKED {
+        p_mem_write32(KTHREAD_TABLE + tid * KTHREAD_ENTRY_SIZE, KTHREAD_READY);
+    }
 }
 
 // Get thread state
@@ -301,7 +549,7 @@ pub fn kthread_exit() -> void {
         p_mem_write32(KTHREAD_TABLE + current * KTHREAD_ENTRY_SIZE + KTHREAD_OFF_STATE, KTHREAD_DONE);
     }
     p_mem_write8(SCHED_QUANTUM_ADDR, KTHREAD_QUANTUM);
-    unsafe { asm!("int 0x20"); }
+    sched_raise();
     // Never reached: the interrupt's epilogue resumes another context.
     while true {
         p_hlt();

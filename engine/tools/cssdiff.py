@@ -63,7 +63,7 @@ def compare(page, show, quiet):
     name, ext = os.path.splitext(page)
     copy = name + '.fides-copy' + ext
     with open(copy, 'wb') as h:
-        h.write(raw[:at] + htmldiff.CSP + htmldiff.probe(rules=True) + raw[at:])
+        h.write(htmldiff.copy_bytes(raw, rules=True, at=at))
     base = os.path.join(ROOT, 'build', 'page')
     os.makedirs(base, exist_ok=True)
     ref = os.path.join(base, os.path.basename(name) + '.chrome-rules')

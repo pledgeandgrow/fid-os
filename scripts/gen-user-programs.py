@@ -24,6 +24,8 @@ programs = [
     ('bigheap', 'grows its heap 2 MB at a time until the memory is gone, every page checked; a copy checks its own (spawn it)'),
     ('keyecho', 'asks for the keyboard and echoes it until Enter: a program beside the shell needs `focus N` first (spawn it)'),
     ('socktest', 'a page fetched over TCP, a datagram answered, a connection served: sockets for a program beside the shell (spawn it, with the host side listening)'),
+    ('fpsse', 'holds sixteen SSE registers through four thousand sleeps (spawn it twice, one after the other: the copies have different patterns)'),
+    ('svccall', "a program makes a service's calls and reads a port: every call answers -1, the read is a fault (run, spawn)"),
 ]
 
 # Two hex digits per byte. A Fid string is UTF-8, so writing a byte of 128 or

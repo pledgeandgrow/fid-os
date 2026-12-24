@@ -1,7 +1,10 @@
-; user/test/elfbig.asm — an ELF executable of 3 MB: its code at 0x600000 and
-; a segment of 3 MB of data at 0x700000, all of it in the file (the bytes 0
+; user/test/elfbig.asm — an ELF executable of 3 MB: its code at 0x5100000 and
+; a segment of 3 MB of data at 0x5200000, all of it in the file (the bytes 0
 ; to 255 again and again: 12288 times). The headers are written by hand, as
-; in user/elfhigh.asm.
+; in user/elfhigh.asm. It is linked where nothing is the kernel's (kernel/
+; boot.fd): the loader refuses a segment over the kernel's own memory since
+; December 23, 2026 (until then this one was at 0x600000, over the buddy
+; allocator's and the tools' memory).
 ;
 ; It is a test of the loader, not a program of the system: scripts/build-
 ; user.sh builds user/*.asm into the kernel's image, and this one is kept
@@ -16,9 +19,9 @@
 ; On a disk as BIG.ELF: `elf BIG.ELF` runs it in the foreground, `spawn
 ; BIG.ELF` beside the shell.
 	bits 64
-	org 0x600000
+	org 0x5100000
 
-DATA	equ 0x700000				; the data segment
+DATA	equ 0x5200000				; the data segment
 DATA_BYTES	equ 3 * 1024 * 1024
 DATA_OFF	equ 0x1000				; where it is in the file
 numbuf	equ DATA + DATA_BYTES + 0x100		; print_dec's digits: beyond what the file holds

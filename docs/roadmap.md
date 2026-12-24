@@ -8,7 +8,8 @@
 > `command-reference.md`. Some of what "Not in the kernel" lists below now
 > exists at that level (sleep states, the battery, a touchpad probe, long
 > names on FAT32, a volume control, writing on exFAT, an MP3 decoder). The
-> direction of the project is in `editions.md`; `python3
+> direction of the project is in `editions.md`, and the plan of 2027 for a
+> first product in `product-plan.md`; `python3
 > scripts/command-list.py --check docs/command-reference.md` checks that
 > document against the source.
 >
@@ -55,7 +56,7 @@ Three levels, and every line below says which:
 | A heap as long as the memory allows | `user.fd`, `user/bigheap.asm` | run | `spawn 16`: 578 MB on an emulator machine of 2.6 GB, every page written and read back, in pages of 4 KB then of 2 MB; a forked copy checks the copy of it; all of it given back at the end (`bigheap`, `bigheapram`) |
 | Programs beside the shell | `user.fd`, `sched.fd`, `isr.fd` | run | `spawn`, `jobs`, `end`: up to four at once, each in an address space of its own, pre-empted; two seen taking turns |
 | `fork`, `exec`, `wait` | `user.fd` | run | a program beside the shell copies itself, is replaced by a file's program and keeps its number, waits for another's end; with SMEP and SMAP on too |
-| ELF anywhere, code not writable, data not executable | `user.fd`, `elf.fd`, `vm.fd` | run | a program linked at 0x400000; `nxtest` and a write into code refused; a fault ends the program only |
+| ELF anywhere, code not writable, data not executable | `user.fd`, `elf.fd`, `vm.fd` | run | a program linked at 0x5000000; `nxtest` and a write into code refused; a segment over the kernel's own memory refused (`elfover`); a fault ends the program only |
 | Hardening | `vm.fd`, `rng.fd`, `isr.fd`, `user.fd` | run | SMEP and SMAP under `-cpu max`; the stack, heap and `mmap` pages of an ELF program placed anew on every run; a kernel fault ends a thread or a shell command, not the machine |
 | The gate under hostile calls | `user/fuzz.asm` | run | 150,000 calls in each memory layout, none answered by a fault in the kernel |
 | Memory filesystem, `/proc`, a name space | `tmpfs.fd`, `fs.fd` | run | 64 files of up to 48 KB |

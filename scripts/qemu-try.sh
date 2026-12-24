@@ -45,6 +45,9 @@ if [ "$BUILD" = 1 ]; then
   mkdir -p "$WORK"
   # (scripts/fid-env.sh: what the compiler is told for the kernel)
   . scripts/fid-env.sh
+  # The hole only shrinks: no module gains the memory grant (scripts/physmem-grants.txt)
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) PY="${PYTHON:-python}" ;; *) PY="${PYTHON:-python3}" ;; esac
+  "$PY" -B scripts/capability-audit.py --check || { echo "error: the kernel was not built (the memory grant: scripts/physmem-grants.txt)"; exit 1; }
   "$FID" emit kernel/shell.fd --boot --load 0x1000000 -o "$WORK/kernel.bin" > "$WORK/shell.build.log" 2>&1 \
     || { grep -v '^\[' "$WORK/shell.build.log" | head -20; exit 1; }
   # The image fits where it goes (scripts/kernel-size.sh)

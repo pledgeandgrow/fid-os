@@ -48,6 +48,9 @@ if [ -z "$KERNEL" ]; then
   mkdir -p "$OUT"
   KERNEL="$OUT/kernel.bin"
   . scripts/fid-env.sh
+  # The hole only shrinks: no module gains the memory grant (scripts/physmem-grants.txt)
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) PY="${PYTHON:-python}" ;; *) PY="${PYTHON:-python3}" ;; esac
+  "$PY" -B scripts/capability-audit.py --check || { echo "[usb] the kernel was not built (the memory grant: scripts/physmem-grants.txt)"; exit 1; }
   "$FID" emit kernel/shell.fd --boot --load 0x1000000 -o "$KERNEL" > "$OUT/shell.build.log" 2>&1 \
     || { grep -v '^\[' "$OUT/shell.build.log" | head -20; exit 1; }
   echo "[usb] kernel.bin: $(wc -c < "$KERNEL") bytes"

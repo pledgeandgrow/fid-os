@@ -1,0 +1,1143 @@
+// service.fd — the services that are programs, kept running (December 16,
+// 2026, as the drivers that were programs; December 23, 2026: a service, and
+// its image from a file).
+//
+// A service that is a program (kernel/user.fd, "A service that is a program")
+// runs in ring 3, in an address space of its own: a fault, a stray write or a
+// port it was not given ends that service, and nothing else. This is what
+// makes that worth having. The manager here keeps each service's image (a
+// file of the volume, read once into pages of the pool: `service load`), is
+// told when the process of a service ended (user.fd, from pr_exit), stops the
+// device the service has left as it was, starts the service again after a
+// pause — from the pages it kept, without reading the file again — and leaves
+// it stopped after deaths in a row. While a service is down, what it did is
+// not done; everything else goes on.
+//
+// What it never does is wait for a service with no end in sight. A request
+// is words in a page the service and the kernel share; who asks waits a
+// stated time (SV_ANSWER_IN), and a service that has not answered by then is
+// taken for hung and ended. What a service writes there is its word: it is
+// read as numbers, never as an address or a length the kernel follows.
+//
+// user.fd cannot use this module (this one uses user.fd): what user.fd has
+// to tell goes through the address of a function (pr_on_service_end).
+//
+// The table is kernel/layout.fd's LM_SERVICES: SV_MAX places of SV_ENTRY
+// bytes, then as many names of 24 bytes, read and written as words.
+module service;
+
+use layout;
+use console;
+use sched;
+use user;
+use fs;
+use vm;
+
+pub const SV_MAX: i64 = 4;
+const SV_ENTRY: i64 = 256;
+const SV_NAMES: i64 = SV_MAX * SV_ENTRY;     // where the names begin
+const SV_NAME_MAX: i64 = 24;
+const SV_HEADER: i64 = 64;                   // the file's header (scripts/mkprog.py)
+const SV_LIST: i64 = 512;                    // the addresses of pages a list page holds
+
+const SV_USED: i64 = 0;            // 1: a service is kept here
+const SV_NAME: i64 = 8;            // the address of its name (in the table)
+const SV_NAME_LEN: i64 = 16;
+const SV_LIST0: i64 = 24;          // the page of the addresses of its image's first 512 pages (0: none)
+const SV_LIST1: i64 = 32;          // the page of the rest
+const SV_PAGES: i64 = 40;          // how many pages its image is
+const SV_LEN: i64 = 48;            // how many bytes
+const SV_CODE: i64 = 56;           // how many of them are code (whole pages; user.fd maps them read-only)
+const SV_ENTRY_PT: i64 = 64;       // its entry, bytes into the image
+const SV_TABLE: i64 = 72;          // what its main is given
+const SV_PORT0: i64 = 80;          // the ports it may open: the first, and how many
+const SV_PORTN: i64 = 88;
+const SV_STATE: i64 = 96;          // SV_NONE, SV_RUN, SV_AGAIN, SV_STOP
+const SV_PID: i64 = 104;           // the number of its last process
+const SV_STARTS: i64 = 112;        // how many times it was started
+const SV_DEATHS: i64 = 120;        // how many times it ended
+const SV_ROW: i64 = 128;           // how many times in a row it ended soon after its start
+const SV_DIED_AT: i64 = 136;       // ticks
+const SV_STARTED_AT: i64 = 144;    // ticks
+const SV_WHY: i64 = 152;           // how it ended the last time: 0 by itself, 1 by a fault, 2 the kernel ended it
+const SV_EXIT: i64 = 160;          // what it exited with
+const SV_QUIESCE: i64 = 168;       // a function of ring 0 that stops its device (0: none): given its process
+const SV_SEQ: i64 = 176;           // the number of the last request put into its page
+const SV_REQ_AT: i64 = 184;        // when; 0: no request waits for its answer
+const SV_FAILS: i64 = 192;         // starts in a row that could not be made
+const SV_LIFE: i64 = 200;          // ticks: how long its last process ran
+const SV_DIE_NEXT: i64 = 208;      // asked to die at once at each of its next so many starts (`service crash NAME row`)
+const SV_FILE: i64 = 216;          // the address in the table of the name of its file, as typed (0: none)
+const SV_KIND: i64 = 224;          // 0 an image as the kernel keeps one (scripts/mkprog.py); 1 an ELF program of Fid (scripts/mkfidprog.py): loaded as a program's is at each start, and held to the calls its file says (user.fd, pr_start_service_elf)
+const SV_FILE_LEN: i64 = 232;      // how long that name is
+
+// Where the names of the files are, in the table's page: SV_MAX of SV_NAME_MAX bytes (above the services' names)
+const SV_FILENAMES: i64 = 0x480;
+
+const SV_NONE: i64 = 0;
+const SV_RUN: i64 = 1;
+const SV_AGAIN: i64 = 2;
+const SV_STOP: i64 = 3;
+
+const SV_PAUSE: i64 = 200;         // ticks: after an end, before the service is started again
+const SV_STEADY: i64 = 2000;       // ticks: it ran this long, so its end was not one of a row
+const SV_ROW_MAX: i64 = 3;         // ends in a row before it is left stopped
+const SV_FAIL_MAX: i64 = 20;       // starts in a row that could not be made before it is left stopped
+const SV_SLEEP: i64 = 1000;        // ticks: the manager's sleep when nothing is due (it is woken when something is)
+const SV_SLEEP_BUSY: i64 = 5;      // while a service is down and its pause not over
+const SV_ANSWER_IN: i64 = 500;     // ticks: what a request may take; then the service is taken for hung
+
+// The page a service shares with the kernel: words (services/svc.fd: SH_...)
+const PAGE_SEQ: i64 = 0;           // the kernel writes: the request's number (written last)
+const PAGE_OP: i64 = 8;            // … what is asked, and two numbers with it
+const PAGE_A: i64 = 16;
+const PAGE_B: i64 = 24;
+const PAGE_RSEQ: i64 = 32;         // the service writes: the number of the request it answers (written last)
+const PAGE_RES: i64 = 40;          // … and its answer
+
+// The manager's thread (-1: none was free), and the tick of the clock
+pub var sv_tid: i64 = -1;
+
+fn sv_ticks() -> i64 { return p_mem_read32(TICKS32); }
+
+// Ticks since `t` (the counter turns round after 49 days)
+fn sv_since(t: i64) -> i64 { return (sv_ticks() - t) & 0xFFFFFFFF; }
+
+fn sv_r(i: i64, off: i64) -> i64 { return p_mem_read64(LM_SERVICES + i * SV_ENTRY + off); }
+
+fn sv_w(i: i64, off: i64, v: i64) -> void { p_mem_write64(LM_SERVICES + i * SV_ENTRY + off, v); }
+
+fn sv_name_at(i: i64) -> i64 { return LM_SERVICES + SV_NAMES + i * SV_NAME_MAX; }
+
+fn sv_file_at(i: i64) -> i64 { return LM_SERVICES + SV_FILENAMES + i * SV_NAME_MAX; }
+
+fn sv_say_file(i: i64) -> void { con_putn(sv_r(i, SV_FILE), sv_r(i, SV_FILE_LEN)); }
+
+fn sv_wake() -> void {
+    if sv_tid >= 0 { kthread_wake(sv_tid); }
+}
+
+fn sv_say_name(i: i64) -> void { con_putn(sv_r(i, SV_NAME), sv_r(i, SV_NAME_LEN)); }
+
+// How it ended the last time
+fn sv_say_why(i: i64) -> void {
+    var why: i64 = sv_r(i, SV_WHY);
+    if why == 1 {
+        con_puts("ended by a fault of its own");
+    } else if why == 2 {
+        con_puts("ended by the kernel");
+    } else {
+        con_puts("exited with ");
+        print_dec(sv_r(i, SV_EXIT));
+    }
+}
+
+// The address of page `n` of the image of the place `i`
+fn sv_frame(i: i64, n: i64) -> i64 {
+    var list: i64 = sv_r(i, SV_LIST0);
+    if n >= SV_LIST {
+        list = sv_r(i, SV_LIST1);
+        n = n - SV_LIST;
+    }
+    return p_mem_read64(list + n * 8);
+}
+
+// ─── Kept from a file, let go ───────────────────────────────────────────
+
+// What the place `i` keeps: the pages of its image and of their lists
+fn sv_let_go(i: i64) -> void {
+    var n: i64 = 0;
+    while n < sv_r(i, SV_PAGES) {
+        vm_free_page(sv_frame(i, n));
+        n = n + 1;
+    }
+    if sv_r(i, SV_LIST0) != 0 { vm_free_page(sv_r(i, SV_LIST0)); }
+    if sv_r(i, SV_LIST1) != 0 { vm_free_page(sv_r(i, SV_LIST1)); }
+    var b: i64 = 0;
+    while b < SV_ENTRY {
+        p_mem_write8(LM_SERVICES + i * SV_ENTRY + b, 0);
+        b = b + 1;
+    }
+    b = 0;
+    while b < SV_NAME_MAX {
+        p_mem_write8(sv_name_at(i) + b, 0);
+        b = b + 1;
+    }
+    b = 0;
+    while b < SV_NAME_MAX {
+        p_mem_write8(sv_file_at(i) + b, 0);
+        b = b + 1;
+    }
+}
+
+// What is wrong with the header of a service's file (at `h`): said, and -1;
+// 0 when there is nothing. The kernel's own places (user.fd: SVC_...) are
+// looked for in it: an image built for anywhere else is not started.
+fn sv_check_header(h: i64, size: i64) -> i64 {
+    if p_mem_read8(h) != 70 || p_mem_read8(h + 1) != 83 || p_mem_read8(h + 2) != 80 || p_mem_read8(h + 3) != 1 {
+        con_puts("service load: not the file of a service (it does not begin as one: scripts/mkprog.py)\n");
+        return -1;
+    }
+    // (the length of the header is four bytes: the next four are the entry's)
+    var hlen: i64 = p_mem_read32(h + 4);
+    var entry: i64 = p_mem_read64(h + 8);
+    var heap: i64 = p_mem_read64(h + 16);
+    var len: i64 = p_mem_read64(h + 24);
+    var code: i64 = p_mem_read64(h + 32);
+    var calls: i64 = p_mem_read64(h + 40);
+    if hlen != SV_HEADER {
+        con_puts("service load: a header of another length than this kernel reads\n");
+        return -1;
+    }
+    if len <= 0 || len > SVC_IMAGE_MAX {
+        con_puts("service load: the image does not fit the room a service has (");
+        print_hex(SVC_IMAGE_MAX);
+        con_puts(" bytes)\n");
+        return -1;
+    }
+    // (each bounded before they are added: a sum past what a word holds is a fault of the kernel's)
+    if hlen + len != size {
+        con_puts("service load: the file is not as long as its header says\n");
+        return -1;
+    }
+    if entry < 0x1010 || entry >= len {
+        con_puts("service load: the entry is outside the image\n");
+        return -1;
+    }
+    if heap != SVC_HEAP {
+        con_puts("service load: the image was built for another place than this kernel puts a service's records (");
+        print_hex(SVC_HEAP);
+        con_puts(")\n");
+        return -1;
+    }
+    if code < 0 || code > len || (code & 0xFFF) != 0 {
+        con_puts("service load: the length of the code is not whole pages\n");
+        return -1;
+    }
+    if calls != SVC_CALLS_VERSION {
+        con_puts("service load: the service was built for version ");
+        print_dec(calls);
+        con_puts(" of the calls, and this kernel has ");
+        print_dec(SVC_CALLS_VERSION);
+        con_puts("\n");
+        return -1;
+    }
+    return 0;
+}
+
+// Load a service from a file of the volume and keep it: `name` (as typed: copied
+// into the table), the file, the ports it may open (`port0`, `portn`: none
+// for a service without a device), and a function of ring 0 that stops its
+// device once the service is gone (0: none), given its process. It is not
+// started here (sv_start, or `service start`). A service of that name that
+// is kept already and not running is let go first. Returns its place (0
+// first), or -1 (said why; nothing is kept then).
+pub fn sv_load(name: i64, name_len: i64, file: i64, file_len: i64, port0: i64, portn: i64, quiesce: i64) -> i64 {
+    if name_len <= 0 || name_len >= SV_NAME_MAX {
+        con_puts("service load: a name of 1 to 23 characters\n");
+        return -1;
+    }
+    var i: i64 = sv_find(name, name_len);
+    if i >= 0 {
+        var st: i64 = sv_r(i, SV_STATE);
+        if st == SV_RUN || st == SV_AGAIN || sv_alive(i) == 1 {
+            con_puts("service ");
+            con_putn(name, name_len);
+            con_puts(" is running: `service stop ");
+            con_putn(name, name_len);
+            con_puts("` ends it, then it may be loaded again\n");
+            return -1;
+        }
+    } else {
+        i = 0;
+        while i < SV_MAX {
+            if sv_r(i, SV_USED) == 1 {
+                i = i + 1;
+            } else {
+                break;
+            }
+        }
+        if i >= SV_MAX {
+            con_puts("service load: no place (four services at a time; `services` lists them)\n");
+            return -1;
+        }
+    }
+    var kind: i64 = fs_lookup(file, file_len);
+    if kind == FS_NONE {
+        con_puts("service load: no file ");
+        con_putn(file, file_len);
+        con_putc(10);
+        return -1;
+    }
+    var size: i64 = p_mem_read64(LM_FS_SIZE);
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    var list0: i64 = vm_alloc_page();
+    if list0 == 0 {
+        con_puts("service load: no page left\n");
+        return -1;
+    }
+    // The header into the top of the list page, looked at before anything is taken
+    var h: i64 = list0 + 0xFC0;
+    var got: i64 = fs_read_at(kind, ref, size, 0, h, SV_HEADER);
+    if got != SV_HEADER {
+        con_puts("service load: the file cannot be read\n");
+        vm_free_page(list0);
+        return -1;
+    }
+    // An ELF program of Fid (scripts/mkfidprog.py) is kept as it is, the whole
+    // file: at each start it is loaded as a program's is (user.fd,
+    // pr_start_service_elf), and held to the calls its file says
+    var is_elf: i64 = 0;
+    if p_mem_read8(h) == 0x7F && p_mem_read8(h + 1) == 0x45 && p_mem_read8(h + 2) == 0x4C && p_mem_read8(h + 3) == 0x46 {
+        if size <= 0 || size > SVC_IMAGE_MAX {
+            con_puts("service load: the file does not fit the room a service has (");
+            print_hex(SVC_IMAGE_MAX);
+            con_puts(" bytes)\n");
+            vm_free_page(list0);
+            return -1;
+        }
+        is_elf = 1;
+    } else {
+        var wrong: i64 = sv_check_header(h, size);
+        if wrong != 0 {
+            vm_free_page(list0);
+            return -1;
+        }
+    }
+    var len: i64 = size;
+    var at0: i64 = 0;
+    if is_elf == 0 {
+        len = p_mem_read64(h + 24);
+        at0 = SV_HEADER;
+    }
+    var pages: i64 = (len + 0xFFF) / 0x1000;
+    var list1: i64 = 0;
+    if pages > SV_LIST {
+        list1 = vm_alloc_page();
+        if list1 == 0 {
+            con_puts("service load: no page left\n");
+            vm_free_page(list0);
+            return -1;
+        }
+    }
+    // The image: each of its pages read straight into a page of the pool
+    var n: i64 = 0;
+    var bad: i64 = 0;
+    while n < pages && bad == 0 {
+        var frame: i64 = vm_alloc_page();
+        if frame == 0 {
+            bad = 1;
+        } else {
+            var want: i64 = len - n * 0x1000;
+            if want > 0x1000 { want = 0x1000; }
+            got = fs_read_at(kind, ref, size, at0 + n * 0x1000, frame, want);
+            if got != want {
+                vm_free_page(frame);
+                bad = 1;
+            } else {
+                var list: i64 = list0;
+                var k: i64 = n;
+                if n >= SV_LIST {
+                    list = list1;
+                    k = n - SV_LIST;
+                }
+                p_mem_write64(list + k * 8, frame);
+            }
+        }
+        n = n + 1;
+    }
+    // The image's sum, as its header says it: a file not whole is not started
+    // (an ELF program has no such header: its segments are checked as any program's are)
+    if bad == 0 && is_elf == 0 {
+        var want_sum: i64 = p_mem_read32(h + 48);
+        var sum: i64 = 0;
+        n = 0;
+        while n < pages {
+            var frame: i64 = sv_frame_at(list0, list1, n);
+            var count: i64 = len - n * 0x1000;
+            if count > 0x1000 { count = 0x1000; }
+            var j: i64 = 0;
+            while j + 4 <= count {
+                sum = (sum + p_mem_read32(frame + j)) & 0xFFFFFFFF;
+                j = j + 4;
+            }
+            n = n + 1;
+        }
+        if sum != want_sum {
+            con_puts("service load: the file is not whole (its sum is not what its header says)\n");
+            bad = 1;
+        }
+    }
+    if bad != 0 {
+        if bad == 1 { con_puts("service load: no page left for the image, or the file cannot be read\n"); }
+        n = 0;
+        while n < pages {
+            var k: i64 = n;
+            var list: i64 = list0;
+            if n >= SV_LIST {
+                list = list1;
+                k = n - SV_LIST;
+            }
+            var frame: i64 = p_mem_read64(list + k * 8);
+            if frame != 0 { vm_free_page(frame); }
+            n = n + 1;
+        }
+        if list1 != 0 { vm_free_page(list1); }
+        vm_free_page(list0);
+        return -1;
+    }
+    if sv_r(i, SV_USED) == 1 { sv_let_go(i); }
+    sv_w(i, SV_USED, 1);
+    var b: i64 = 0;
+    while b < name_len {
+        p_mem_write8(sv_name_at(i) + b, p_mem_read8(name + b));
+        b = b + 1;
+    }
+    p_mem_write8(sv_name_at(i) + name_len, 0);
+    sv_w(i, SV_NAME, sv_name_at(i));
+    sv_w(i, SV_NAME_LEN, name_len);
+    sv_w(i, SV_LIST0, list0);
+    sv_w(i, SV_LIST1, list1);
+    sv_w(i, SV_PAGES, pages);
+    sv_w(i, SV_LEN, len);
+    sv_w(i, SV_KIND, is_elf);
+    sv_w(i, SV_FILE, sv_file_at(i));
+    b = 0;
+    while b < file_len && b < SV_NAME_MAX - 1 {
+        p_mem_write8(sv_file_at(i) + b, p_mem_read8(file + b));
+        b = b + 1;
+    }
+    sv_w(i, SV_FILE_LEN, b);
+    p_mem_write8(sv_file_at(i) + b, 0);
+    if is_elf == 1 {
+        // (Its code and its entry are its file's, read at each start: user.fd's loader)
+        sv_w(i, SV_CODE, 0);
+        sv_w(i, SV_ENTRY_PT, 0);
+    } else {
+        sv_w(i, SV_CODE, p_mem_read64(h + 32));
+        sv_w(i, SV_ENTRY_PT, p_mem_read64(h + 8));
+    }
+    sv_w(i, SV_TABLE, 0);
+    sv_w(i, SV_PORT0, port0);
+    sv_w(i, SV_PORTN, portn);
+    sv_w(i, SV_QUIESCE, quiesce);
+    sv_w(i, SV_STATE, SV_NONE);
+    con_puts("service ");
+    sv_say_name(i);
+    con_puts(": loaded from ");
+    con_putn(file, file_len);
+    if is_elf == 1 {
+        con_puts(" (an ELF program of Fid, ");
+        print_dec(len);
+        con_puts(" bytes in ");
+        print_dec(pages);
+        con_puts(" pages; at each start it is held to the calls its file says; not started: `service start ");
+    } else {
+        con_puts(" (its image ");
+        print_dec(len);
+        con_puts(" bytes in ");
+        print_dec(pages);
+        con_puts(" pages, its code ");
+        print_dec(sv_r(i, SV_CODE));
+        con_puts("; not started: `service start ");
+    }
+    sv_say_name(i);
+    con_puts("`)\n");
+    sv_wake();
+    return i;
+}
+
+// The address of page `n` in the lists `list0` and `list1`
+fn sv_frame_at(list0: i64, list1: i64, n: i64) -> i64 {
+    if n >= SV_LIST { return p_mem_read64(list1 + (n - SV_LIST) * 8); }
+    return p_mem_read64(list0 + n * 8);
+}
+
+// Whether the last process of the service of place `i` still runs (asked to
+// end, perhaps, and not gone yet): its image's pages are then code in use
+fn sv_alive(i: i64) -> i64 {
+    var p: i64 = pr_service_by_pid(sv_r(i, SV_PID));
+    if p == 0 { return 0; }
+    if pr_state_of(p) == 1 { return 1; }
+    return 0;
+}
+
+// `service unload NAME`: a service that is kept and not running is let go:
+// the pages of its image go back to the pool. Returns 0, or -1 (said why).
+pub fn sv_unload(name: i64, name_len: i64) -> i64 {
+    var i: i64 = sv_find(name, name_len);
+    if i < 0 {
+        con_puts("service unload: no service of that name is kept (services lists them)\n");
+        return -1;
+    }
+    var st: i64 = sv_r(i, SV_STATE);
+    if st == SV_RUN || st == SV_AGAIN {
+        con_puts("service unload: it is running: `service stop ");
+        sv_say_name(i);
+        con_puts("` first\n");
+        return -1;
+    }
+    if sv_alive(i) == 1 {
+        // Its pages are still the code a process runs: not the pool's yet
+        con_puts("service unload: ");
+        sv_say_name(i);
+        con_puts(" is still ending (a moment)\n");
+        return -1;
+    }
+    var pages: i64 = sv_r(i, SV_PAGES);
+    var lists: i64 = 1;
+    if sv_r(i, SV_LIST1) != 0 { lists = 2; }
+    sv_let_go(i);
+    con_puts("service ");
+    con_putn(name, name_len);
+    con_puts(": let go (");
+    print_dec(pages + lists);
+    con_puts(" pages back to the pool)\n");
+    return 0;
+}
+
+// Where a path is made for a moment (`service start NAME`: NAME.FSP): in the
+// table's page, above the names
+fn sv_path() -> i64 { return LM_SERVICES + 0xE00; }
+
+// ─── Started, ended ─────────────────────────────────────────────────────
+
+// Start the service of place `i`: a process, in the places the table of
+// processes keeps for services (user.fd): its code mapped from the pages
+// kept here, its data a copy. Returns its number, or -1 (said by user.fd).
+fn sv_start(i: i64) -> i64 {
+    var pid: i64 = 0;
+    if sv_r(i, SV_KIND) == 1 {
+        // An ELF program of Fid: loaded as a program's is, from the pages kept here
+        pid = pr_start_service_elf(sv_r(i, SV_NAME), sv_r(i, SV_NAME_LEN), sv_r(i, SV_LIST0), sv_r(i, SV_LIST1), sv_r(i, SV_PAGES), sv_r(i, SV_LEN));
+    } else {
+        pid = pr_start_service(sv_r(i, SV_NAME), sv_r(i, SV_NAME_LEN), sv_r(i, SV_LIST0), sv_r(i, SV_LIST1), sv_r(i, SV_PAGES), sv_r(i, SV_LEN), sv_r(i, SV_CODE), sv_r(i, SV_ENTRY_PT), sv_r(i, SV_TABLE), sv_r(i, SV_PORT0), sv_r(i, SV_PORTN));
+    }
+    if pid < 0 {
+        sv_w(i, SV_FAILS, sv_r(i, SV_FAILS) + 1);
+        return -1;
+    }
+    sv_w(i, SV_PID, pid);
+    sv_w(i, SV_STATE, SV_RUN);
+    sv_w(i, SV_STARTS, sv_r(i, SV_STARTS) + 1);
+    sv_w(i, SV_STARTED_AT, sv_ticks());
+    sv_w(i, SV_REQ_AT, 0);
+    sv_w(i, SV_FAILS, 0);
+    return pid;
+}
+
+// Said by user.fd when the process `p` of a service ended (from pr_exit, on
+// the thread that ended): `why` (0 by itself, 1 by a fault, 2 the kernel
+// ended it), `code`. Its device is stopped here and now — after a stop by
+// hand too (`service stop` ended it; until December 23, 2026 that end was
+// not found here, and the device was left as it was); whether it is started
+// again is the manager's thread's (sv_thread). Returns 0.
+pub fn sv_ended(p: i64, why: i64, code: i64) -> i64 {
+    var i: i64 = 0;
+    var place: i64 = -1;
+    while i < SV_MAX {
+        if sv_r(i, SV_USED) == 1 {
+            // Running, or stopped by hand: its last process may still be the one that ends
+            var st: i64 = sv_r(i, SV_STATE);
+            if st == SV_RUN || st == SV_STOP {
+                if sv_r(i, SV_PID) == pr_pid_of(p) { place = i; }
+            }
+        }
+        i = i + 1;
+    }
+    if place < 0 { return 0; }
+    sv_w(place, SV_WHY, why);
+    sv_w(place, SV_EXIT, code);
+    sv_w(place, SV_DIED_AT, sv_ticks());
+    sv_w(place, SV_DEATHS, sv_r(place, SV_DEATHS) + 1);
+    var life: i64 = sv_since(sv_r(place, SV_STARTED_AT));
+    sv_w(place, SV_LIFE, life);
+    var row: i64 = sv_r(place, SV_ROW);
+    if life < SV_STEADY {
+        row = row + 1;
+    } else {
+        row = 0;
+    }
+    sv_w(place, SV_ROW, row);
+    // Started again, unless it was stopped by hand meanwhile (`service stop`):
+    // that is not undone by its ending
+    if sv_r(place, SV_STATE) == SV_RUN {
+        sv_w(place, SV_STATE, SV_AGAIN);
+    }
+    var q: i64 = sv_r(place, SV_QUIESCE);
+    if q != 0 {
+        unsafe {
+            var f: fn(i64, i64) -> i64 = q as fn(i64, i64) -> i64;
+            f(0, p);
+        }
+    }
+    sv_wake();
+    return 0;
+}
+
+// A service that ended, and is to be started again: left stopped if its
+// ends are a row, or if it could not be started too many times; started
+// once its pause is over. Returns 1 when it was started.
+fn sv_step(i: i64) -> i64 {
+    // What was asked of it while it was down has no answer coming
+    sv_w(i, SV_REQ_AT, 0);
+    if sv_r(i, SV_ROW) >= SV_ROW_MAX {
+        sv_w(i, SV_STATE, SV_STOP);
+        con_puts("service ");
+        sv_say_name(i);
+        con_puts(": ");
+        sv_say_why(i);
+        con_puts(", ");
+        print_dec(sv_r(i, SV_ROW));
+        con_puts(" times in a row (each within ");
+        print_dec(SV_STEADY);
+        con_puts(" ms of its start): left stopped (`service start ");
+        sv_say_name(i);
+        con_puts("` starts it again)\n");
+        con_flush();
+        return 0;
+    }
+    if sv_r(i, SV_FAILS) >= SV_FAIL_MAX {
+        sv_w(i, SV_STATE, SV_STOP);
+        con_puts("service ");
+        sv_say_name(i);
+        con_puts(": it could not be started ");
+        print_dec(sv_r(i, SV_FAILS));
+        con_puts(" times in a row: left stopped\n");
+        con_flush();
+        return 0;
+    }
+    if sv_since(sv_r(i, SV_DIED_AT)) < SV_PAUSE { return 0; }
+    if sv_start(i) < 0 { return 0; }
+    con_puts("service ");
+    sv_say_name(i);
+    con_puts(": started again (its ");
+    print_dec(sv_r(i, SV_STARTS));
+    con_puts(". start), after it ");
+    sv_say_why(i);
+    con_puts(", ");
+    print_dec(sv_r(i, SV_LIFE));
+    con_puts(" ms after it was started");
+    con_putc(10);
+    con_flush();
+    if sv_r(i, SV_DIE_NEXT) > 0 {
+        // Asked to die at once at each of its starts: the test of a row
+        sv_w(i, SV_DIE_NEXT, sv_r(i, SV_DIE_NEXT) - 1);
+        sv_request(i, 106, 0, 0);
+    }
+    return 1;
+}
+
+// The manager's thread: looks at the table, sleeps, is woken when a service
+// ends or is asked for, and looks again.
+fn sv_thread(arg: i64) -> void {
+    while true {
+        var i: i64 = 0;
+        while i < SV_MAX {
+            if sv_r(i, SV_USED) == 1 {
+                if sv_r(i, SV_STATE) == SV_AGAIN {
+                    sv_step(i);
+                }
+            }
+            i = i + 1;
+        }
+        // How long to sleep: looked at again here, after the table was
+        // gone through (a service may have ended meanwhile)
+        var sleep: i64 = SV_SLEEP;
+        i = 0;
+        while i < SV_MAX {
+            if sv_r(i, SV_USED) == 1 {
+                if sv_r(i, SV_STATE) == SV_AGAIN { sleep = SV_SLEEP_BUSY; }
+            }
+            i = i + 1;
+        }
+        kthread_sleep(sleep);
+    }
+}
+
+// Once, at the shell's start: the table cleared (the memory is the boot
+// check's before it), the manager's thread made, and user.fd told where to
+// say that a service ended. Returns the thread's number, or -1.
+pub fn sv_init() -> i64 {
+    var b: i64 = 0;
+    while b < SV_FILENAMES + SV_MAX * SV_NAME_MAX {
+        p_mem_write8(LM_SERVICES + b, 0);
+        b = b + 1;
+    }
+    sv_tid = kthread_create(p_mem_read64(sv_thread as i64), 0);
+    pr_on_service_end = p_mem_read64(sv_ended as i64);
+    return sv_tid;
+}
+
+// ─── A request ──────────────────────────────────────────────────────────
+
+// Ask the service of place `i`: `op` with `a` and `b` go into the page it
+// shares with the kernel, and the answer is waited for at most
+// SV_ANSWER_IN ticks. A service that has not answered by then is taken for
+// hung: it is ended (from its next interrupt), and the manager does the
+// rest. Returns the answer, or -1 (said here: it is not running, it has
+// said no page, it ended meanwhile, it did not answer). The answer is the
+// service's word: a number, and nothing more is made of it.
+// (Said in SV_ANSWER_IN ticks; sv_request_in says the time: a page is not a sum, kernel/engine.fd)
+pub fn sv_request(i: i64, op: i64, a: i64, b: i64) -> i64 {
+    return sv_request_in(i, op, a, b, SV_ANSWER_IN);
+}
+
+// The place of the service whose name is `len` bytes at `at`, or -1
+pub fn sv_place(at: i64, len: i64) -> i64 { return sv_find(at, len); }
+
+// Whether the service of place `i` runs (1), and its process (user.fd: 0 if
+// none runs)
+pub fn sv_running(i: i64) -> i64 {
+    if i < 0 || i >= SV_MAX { return 0; }
+    if sv_r(i, SV_USED) != 1 { return 0; }
+    if sv_r(i, SV_STATE) != SV_RUN { return 0; }
+    if sv_alive(i) != 1 { return 0; }
+    return 1;
+}
+pub fn sv_process(i: i64) -> i64 {
+    if sv_running(i) != 1 { return 0; }
+    return pr_service_by_pid(sv_r(i, SV_PID));
+}
+
+// The number of the last process of the service of place `i`
+pub fn sv_pid(i: i64) -> i64 {
+    if i < 0 || i >= SV_MAX { return 0; }
+    return sv_r(i, SV_PID);
+}
+
+pub fn sv_request_in(i: i64, op: i64, a: i64, b: i64, answer_in: i64) -> i64 {
+    if answer_in <= 0 { answer_in = SV_ANSWER_IN; }
+    if i < 0 || i >= SV_MAX || sv_r(i, SV_USED) != 1 { return -1; }
+    if sv_r(i, SV_STATE) != SV_RUN {
+        // (after what was asked, which has no end of line of its own yet)
+        con_putc(10);
+        con_puts("service ");
+        sv_say_name(i);
+        con_puts(" (it is not running: services says how it is)\n");
+        return -1;
+    }
+    var p: i64 = pr_service_by_pid(sv_r(i, SV_PID));
+    if p == 0 { return -1; }
+    // Just started, it may not have said its page yet: waited for, as an
+    // answer is, and as little
+    var t0: i64 = sv_ticks();
+    var page: i64 = pr_page_of(p);
+    while page == 0 {
+        if pr_state_of(p) != 1 { return -1; }
+        if sv_since(t0) >= answer_in {
+            con_putc(10);
+            con_puts("service ");
+            sv_say_name(i);
+            con_puts(" (it has said no page it shares with the kernel)\n");
+            return -1;
+        }
+        p_hlt();
+        page = pr_page_of(p);
+    }
+    var seq: i64 = sv_r(i, SV_SEQ) + 1;
+    sv_w(i, SV_SEQ, seq);
+    sv_w(i, SV_REQ_AT, sv_ticks());
+    p_mem_write64(page + PAGE_OP, op);
+    p_mem_write64(page + PAGE_A, a);
+    p_mem_write64(page + PAGE_B, b);
+    // Last: from here the request is there
+    p_mem_write64(page + PAGE_SEQ, seq);
+    // It may be waiting for a request: woken
+    pr_wake(p, 1);
+    var got: i64 = 0;
+    var answer: i64 = 0;
+    t0 = sv_ticks();
+    while got == 0 {
+        if p_mem_read64(page + PAGE_RSEQ) == seq {
+            answer = p_mem_read64(page + PAGE_RES);
+            got = 1;
+        } else {
+            if pr_state_of(p) != 1 { break; }
+            if sv_since(t0) >= answer_in {
+                pr_kill(p);
+                con_putc(10);
+                con_puts("service ");
+                sv_say_name(i);
+                con_puts(": no answer in ");
+                print_dec(answer_in);
+                con_puts(" ms: ended (it is started again, as after any end)\n");
+                break;
+            }
+            p_hlt();
+        }
+    }
+    sv_w(i, SV_REQ_AT, 0);
+    if got == 0 { return -1; }
+    return answer;
+}
+
+// ─── The commands ───────────────────────────────────────────────────────
+
+// `services`: the services that are kept, and how each is
+pub fn sv_cmd_services() -> void {
+    con_putc(10);
+    con_puts("Services (programs in ring 3, kept running):\n");
+    var i: i64 = 0;
+    var any: i64 = 0;
+    while i < SV_MAX {
+        if sv_r(i, SV_USED) == 1 {
+            any = 1;
+            con_puts("  ");
+            sv_say_name(i);
+            con_puts("  ");
+            var st: i64 = sv_r(i, SV_STATE);
+            if st == SV_RUN {
+                con_puts("running (its process ");
+                print_dec(sv_r(i, SV_PID));
+                con_puts(", its thread ");
+                var p: i64 = pr_service_by_pid(sv_r(i, SV_PID));
+                if p == 0 {
+                    con_puts("gone");
+                } else {
+                    print_dec(kthread_state(pr_tid_of(p)));
+                }
+                con_puts(": 1 ready, 2 running, 3 done, 4 asleep)");
+            } else if st == SV_AGAIN {
+                con_puts("ended: ");
+                sv_say_why(i);
+                con_puts(", ");
+                print_dec(sv_since(sv_r(i, SV_DIED_AT)));
+                con_puts(" ms ago; started again in ");
+                var left: i64 = SV_PAUSE - sv_since(sv_r(i, SV_DIED_AT));
+                if left < 0 { left = 0; }
+                print_dec(left);
+                con_puts(" ms");
+            } else if st == SV_NONE {
+                con_puts("loaded, not started");
+            } else {
+                con_puts("stopped: ");
+                sv_say_why(i);
+                con_puts(" the last time");
+            }
+            con_puts("; started ");
+            print_dec(sv_r(i, SV_STARTS));
+            con_puts(" times, ended ");
+            print_dec(sv_r(i, SV_DEATHS));
+            if sv_r(i, SV_KIND) == 1 {
+                con_puts("; an ELF program of Fid, ");
+                print_dec(sv_r(i, SV_LEN));
+                con_puts(" bytes, held to the calls its file says\n");
+            } else {
+                con_puts("; its image ");
+                print_dec(sv_r(i, SV_LEN));
+                con_puts(" bytes, its code ");
+                print_dec(sv_r(i, SV_CODE));
+                con_putc(10);
+            }
+        }
+        i = i + 1;
+    }
+    if any == 0 {
+        con_puts("  none (service load NAME FILE keeps one)\n");
+    }
+}
+
+// Where the next word of the input begins from `at` (after the spaces), and where it ends
+fn sv_word_start(at: i64, input_len: i64) -> i64 {
+    while at < input_len && input_get(at) == 32 {
+        at = at + 1;
+    }
+    return at;
+}
+
+fn sv_word_end(at: i64, input_len: i64) -> i64 {
+    while at < input_len && input_get(at) != 32 {
+        at = at + 1;
+    }
+    return at;
+}
+
+// Whether the input from `s` to `e` is the word at `text` (ended by 0)
+fn sv_word_is(s: i64, e: i64, text: i64) -> i64 {
+    var i: i64 = 0;
+    while s + i < e {
+        if p_mem_read8(text + i) == 0 { return 0; }
+        if input_get(s + i) != p_mem_read8(text + i) { return 0; }
+        i = i + 1;
+    }
+    if p_mem_read8(text + i) != 0 { return 0; }
+    return 1;
+}
+
+// The number the word from `s` to `e` names (at most nine digits), or -1
+fn sv_word_number(s: i64, e: i64) -> i64 {
+    if s >= e || e - s > 9 { return -1; }
+    var n: i64 = 0;
+    var i: i64 = s;
+    while i < e {
+        var c: i64 = input_get(i);
+        if c < 48 || c > 57 { return -1; }
+        n = n * 10 + (c - 48);
+        i = i + 1;
+    }
+    return n;
+}
+
+// Whether `len` bytes at `at` are the text at `text` (ended by 0)
+fn sv_bytes_are(at: i64, len: i64, text: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len {
+        if p_mem_read8(text + i) == 0 { return 0; }
+        if p_mem_read8(at + i) != p_mem_read8(text + i) { return 0; }
+        i = i + 1;
+    }
+    if p_mem_read8(text + i) != 0 { return 0; }
+    return 1;
+}
+
+// The place of the service whose name is `len` bytes at `at` (as typed in the
+// input, or as kept), or -1
+fn sv_find(at: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < SV_MAX {
+        if sv_r(i, SV_USED) == 1 {
+            if len == sv_r(i, SV_NAME_LEN) {
+                if sv_bytes_are(at, len, sv_r(i, SV_NAME)) == 1 { return i; }
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// A way for the toy service to die, as a word says it, or -1: the request
+// the toy is asked (services/toy/main.fd)
+fn sv_kind(s: i64, e: i64) -> i64 {
+    if sv_word_is(s, e, "write" as i64) == 1 { return 101; }
+    if sv_word_is(s, e, "div" as i64) == 1 { return 102; }
+    if sv_word_is(s, e, "overflow" as i64) == 1 { return 103; }
+    if sv_word_is(s, e, "port" as i64) == 1 { return 104; }
+    if sv_word_is(s, e, "loop" as i64) == 1 { return 105; }
+    if sv_word_is(s, e, "exit" as i64) == 1 { return 106; }
+    if sv_word_is(s, e, "stack" as i64) == 1 { return 107; }
+    if sv_word_is(s, e, "read" as i64) == 1 { return 108; }
+    if sv_word_is(s, e, "nx" as i64) == 1 { return 110; }
+    if sv_word_is(s, e, "wx" as i64) == 1 { return 111; }
+    if sv_word_is(s, e, "row" as i64) == 1 { return 7; }
+    return -1;
+}
+
+fn sv_say_usage() -> void {
+    con_puts("service load NAME FILE | service start NAME | service stop NAME | service unload NAME\n");
+    con_puts("service crash NAME KIND | service req NAME OP A B | service waits NAME | services\n");
+    con_puts("  KIND, for the toy service (services/toy): write (into the kernel's memory), div (by zero),\n");
+    con_puts("  overflow, port (one it was not given), loop (for ever: ended when it does not answer), exit,\n");
+    con_puts("  stack (a recursion without an end), read (an address nothing maps), nx (a jump into its heap),\n");
+    con_puts("  wx (a write into its own code), row (at once at each of its next starts: left stopped after three in a row)\n");
+}
+
+// `service load NAME FILE`: kept from now on, not started;
+// `service start NAME`: started, and kept running from now on;
+// `service stop NAME`: ended if it runs, and not started again;
+// `service unload NAME`: let go (not running): the pages of its image back to the pool;
+// `service crash NAME KIND`: it is asked to die as KIND says — the kernel
+//   must go on, and the service come back;
+// `service req NAME OP A B`: it is asked for OP with A and B (the toy's: 1 a
+//   sum): what it answered;
+// `service waits NAME`: the toy's: how many waits it has made since it was started.
+pub fn sv_cmd_service(input_len: i64) -> void {
+    con_putc(10);
+    // "service" is the first word
+    var s: i64 = sv_word_start(7, input_len);
+    var e: i64 = sv_word_end(s, input_len);
+    var s2: i64 = sv_word_start(e, input_len);
+    var e2: i64 = sv_word_end(s2, input_len);
+    var s3: i64 = sv_word_start(e2, input_len);
+    var e3: i64 = sv_word_end(s3, input_len);
+    var s4: i64 = sv_word_start(e3, input_len);
+    var e4: i64 = sv_word_end(s4, input_len);
+    var s5: i64 = sv_word_start(e4, input_len);
+    var e5: i64 = sv_word_end(s5, input_len);
+    if s >= e || s2 >= e2 {
+        sv_say_usage();
+        return;
+    }
+    if sv_word_is(s, e, "load" as i64) == 1 {
+        if s3 >= e3 {
+            sv_say_usage();
+            return;
+        }
+        var port0: i64 = 0;
+        var portn: i64 = 0;
+        if s4 < e4 && s5 < e5 {
+            port0 = sv_word_number(s4, e4);
+            portn = sv_word_number(s5, e5);
+            if port0 < 0 || portn < 0 {
+                con_puts("service load: the ports are two numbers (the first, and how many)\n");
+                return;
+            }
+        }
+        sv_load(INPUT_BUF_ADDR + s2, e2 - s2, INPUT_BUF_ADDR + s3, e3 - s3, port0, portn, 0);
+        return;
+    }
+    if sv_word_is(s, e, "start" as i64) == 1 {
+        // By its name alone: a service of that name is looked for in /NAME.FSP
+        // when none is kept (the toy's: TOY.FSP)
+        var i: i64 = sv_find(INPUT_BUF_ADDR + s2, e2 - s2);
+        if i < 0 {
+            // By its name alone: NAME.FSP on the volume that is mounted, as a
+            // program is named to `spawn` (the toy's: TOY.FSP)
+            if e2 - s2 <= 0 || e2 - s2 >= SV_NAME_MAX {
+                con_puts("service start: no service of that name is kept (services lists them)\n");
+                return;
+            }
+            var path: i64 = sv_path();
+            var k: i64 = 0;
+            while k < e2 - s2 {
+                var c: i64 = input_get(s2 + k);
+                if c >= 97 && c <= 122 { c = c - 32; }
+                p_mem_write8(path + k, c);
+                k = k + 1;
+            }
+            p_mem_write8(path + k, 46);
+            p_mem_write8(path + 1 + k, 70);
+            p_mem_write8(path + 2 + k, 83);
+            p_mem_write8(path + 3 + k, 80);
+            p_mem_write8(path + 4 + k, 0);
+            // (Or NAME.ELF: a program of Fid, scripts/mkfidprog.py — since
+            // December 23, 2026: the same length as NAME.FSP)
+            if fs_lookup(path, 4 + (e2 - s2)) == FS_NONE {
+                p_mem_write8(path + 1 + k, 69);
+                p_mem_write8(path + 2 + k, 76);
+                p_mem_write8(path + 3 + k, 70);
+            }
+            con_puts("service start: none is kept by that name: loading ");
+            con_putn(path, 4 + (e2 - s2));
+            con_putc(10);
+            con_flush();
+            i = sv_load(INPUT_BUF_ADDR + s2, e2 - s2, path, 4 + (e2 - s2), 0, 0, 0);
+            if i < 0 { return; }
+        }
+        if sv_r(i, SV_STATE) == SV_RUN {
+            con_puts("service ");
+            sv_say_name(i);
+            con_puts(" is running (its process ");
+            print_dec(sv_r(i, SV_PID));
+            con_puts(")\n");
+            return;
+        }
+        sv_w(i, SV_ROW, 0);
+        sv_w(i, SV_FAILS, 0);
+        var pid: i64 = sv_start(i);
+        if pid >= 0 {
+            con_puts("service ");
+            sv_say_name(i);
+            con_puts(": started (its process ");
+            print_dec(pid);
+            con_puts(")\n");
+        }
+        return;
+    }
+    if sv_word_is(s, e, "stop" as i64) == 1 {
+        var i: i64 = sv_find(INPUT_BUF_ADDR + s2, e2 - s2);
+        if i < 0 {
+            con_puts("service stop: no service of that name is kept (services lists them)\n");
+            return;
+        }
+        sv_w(i, SV_STATE, SV_STOP);
+        var p: i64 = pr_service_by_pid(sv_r(i, SV_PID));
+        if p != 0 {
+            if pr_state_of(p) == 1 {
+                pr_kill(p);
+                con_puts("service ");
+                sv_say_name(i);
+                con_puts(": its process is ended, and it is not started again\n");
+                return;
+            }
+        }
+        con_puts("service ");
+        sv_say_name(i);
+        con_puts(": not to be started again\n");
+        return;
+    }
+    if sv_word_is(s, e, "unload" as i64) == 1 {
+        sv_unload(INPUT_BUF_ADDR + s2, e2 - s2);
+        return;
+    }
+    var i: i64 = sv_find(INPUT_BUF_ADDR + s2, e2 - s2);
+    if i < 0 {
+        con_puts("service: no service of that name is kept (service load NAME FILE keeps one; services lists them)\n");
+        return;
+    }
+    if sv_word_is(s, e, "crash" as i64) == 1 {
+        var kind: i64 = sv_kind(s3, e3);
+        if kind < 0 {
+            sv_say_usage();
+            return;
+        }
+        if kind == 7 {
+            // One more than a row: the first of these deaths begins it
+            sv_w(i, SV_DIE_NEXT, SV_ROW_MAX + 1);
+            con_puts("service ");
+            sv_say_name(i);
+            con_puts(": asked to die at once at each of its next ");
+            print_dec(SV_ROW_MAX);
+            con_puts(" starts\n");
+            // And now, if it runs
+            sv_request(i, 106, 0, 0);
+            return;
+        }
+        con_puts("service ");
+        sv_say_name(i);
+        con_puts(": asked to die by ");
+        con_putn(INPUT_BUF_ADDR + s3, e3 - s3);
+        con_putc(10);
+        con_flush();
+        sv_request(i, kind, 0, 0);
+        return;
+    }
+    if sv_word_is(s, e, "req" as i64) == 1 {
+        var op: i64 = sv_word_number(s3, e3);
+        var a: i64 = sv_word_number(s4, e4);
+        var b: i64 = sv_word_number(s5, e5);
+        if op < 0 || a < 0 || b < 0 {
+            sv_say_usage();
+            return;
+        }
+        con_puts("service ");
+        sv_say_name(i);
+        con_puts(": asked ");
+        print_dec(op);
+        con_puts(" with ");
+        print_dec(a);
+        con_puts(" and ");
+        print_dec(b);
+        con_flush();
+        var t0: i64 = sv_ticks();
+        var answer: i64 = sv_request(i, op, a, b);
+        if answer < 0 {
+            con_putc(10);
+            return;
+        }
+        con_puts(": it answered ");
+        print_dec(answer);
+        con_puts(" (");
+        print_hex(answer);
+        con_puts("), in ");
+        print_dec(sv_since(t0));
+        con_puts(" ms\n");
+        return;
+    }
+    if sv_word_is(s, e, "waits" as i64) == 1 {
+        con_puts("service ");
+        sv_say_name(i);
+        con_puts(": asked how many waits it has made");
+        con_flush();
+        var w: i64 = sv_request(i, 2, 0, 0);
+        if w < 0 {
+            con_putc(10);
+            return;
+        }
+        con_puts(": ");
+        print_dec(w);
+        con_putc(10);
+        return;
+    }
+    sv_say_usage();
+}

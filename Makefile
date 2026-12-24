@@ -46,6 +46,10 @@ QEMU      = qemu-system-x86_64
 GRUB_MKRESCUE = grub-mkrescue
 NODE      = node
 SCRIPTS   = scripts
+# Python, for the scripts of the build (on a Windows host the Store's python3
+# is a stub that only opens the shop: `python` is the one that was installed)
+UNAME_S := $(shell uname -s)
+PYTHON  ?= $(if $(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findstring CYGWIN,$(UNAME_S)),python,python3)
 
 # ─── Paths ────────────────────────────────────────────────────────────────
 # (No inline comments after a value: the spaces before `#` stay in it.)
@@ -89,7 +93,9 @@ $(ISO): $(BASE_ISO) $(KERNEL)
 
 # GRUB's multiboot2 and QEMU's -kernel load it as it is (its Multiboot
 # headers give the load address)
-$(KERNEL): $(KERNEL_SRCS) | $(BUILD_DIR)
+$(KERNEL): $(KERNEL_SRCS) $(SCRIPTS)/physmem-grants.txt | $(BUILD_DIR)
+	@# The hole only shrinks: no module gains the memory grant (scripts/physmem-grants.txt)
+	@$(PYTHON) $(SCRIPTS)/capability-audit.py --check || { echo "[build] stopped: a module holds the memory grant that the kept list does not name, or a name in it is to be struck"; exit 1; }
 	@echo "[build] Compiling kernel (fid emit --boot)..."
 	@$(FIDES) emit $(KERNEL_DIR)/shell.fd --boot --load $(LOAD) -o $(KERNEL)
 	@# The image fits where it goes: between its load address and the screen's back buffer

@@ -1,0 +1,323 @@
+// engine/fides/dumpbuf.fd — the document tree as lines of text, a line a
+// node, in the form of engine/pagedump.fd (the form tools/chromedom.py
+// writes of Chrome's tree, which tests/page_golden.fd keeps): here into a
+// block of bytes that grows as it is wanted, for a program in a bare image,
+// where there is no Vec and the run time's str_len is not. The walk is
+// pagedump's, line for line; the words it writes are here with their lengths
+// beside them, as the engine's generated tables have theirs.
+//
+//   <depth> document CSS1Compat|BackCompat
+//   <depth> doctype <name> <public id as JSON> <system id as JSON>
+//   <depth> comment <text as JSON>
+//   <depth> instruction <target as JSON> <data as JSON>
+//   <depth> text <text as JSON>
+//   <depth> element <name>[ <attribute>=<value as JSON>]...
+// each ending in a new line; a character beyond ASCII is written \uXXXX.
+//
+// Nothing of the core is used: the file builds in a bare image.
+
+module dumpbuf;
+
+use mem;
+use dom;
+use htmlbase;
+
+pub const CHUNK: i64 = 4096;
+
+pub struct Buf {
+    pub p: i64,        // the bytes
+    pub n: i64,        // how many there are
+    pub cap: i64,      // how many there is room for
+    pub oom: i64,      // 1 when room was not to be had: what came after is not written
+}
+
+impl Buf {
+    pub fn new() -> Buf {
+        var p: i64 = 0;
+        unsafe {
+            p = mem_alloc(CHUNK);
+        }
+        var oom: i64 = 0;
+        if p == 0 {
+            oom = 1;
+        }
+        return Buf { p: p, n: 0, cap: CHUNK, oom: oom };
+    }
+
+    pub fn free(&mut self) {
+        unsafe {
+            mem_free(self.p);
+        }
+        self.p = 0;
+        self.n = 0;
+        self.cap = 0;
+    }
+
+    pub fn put(&mut self, u: i64) {
+        if self.oom != 0 {
+            return;
+        }
+        if self.n >= self.cap {
+            var q: i64 = 0;
+            unsafe {
+                q = mem_grow(self.p, self.cap, self.cap * 2);
+            }
+            if q == 0 {
+                self.oom = 1;
+                return;
+            }
+            self.p = q;
+            self.cap = self.cap * 2;
+        }
+        unsafe {
+            wr8(self.p + self.n, u);
+        }
+        self.n = self.n + 1;
+    }
+}
+
+// A literal's bytes (`n` is its length)
+fn put_word(v: &mut Buf, s: str, n: i64) {
+    val p: i64 = s as i64;
+    var i: i64 = 0;
+    while i < n {
+        var c: i64 = 0;
+        unsafe {
+            c = rd8(p + i);
+        }
+        v.put(c);
+        i = i + 1;
+    }
+}
+
+// A number's digits, written one by one
+fn put_int(v: &mut Buf, x: i64) {
+    var n: i64 = x;
+    if n < 0 {
+        v.put(45);
+        n = 0 - n;
+    }
+    var p: i64 = 1;
+    while p <= 922337203685477580 && n >= p * 10 {
+        p = p * 10;
+    }
+    while p > 0 {
+        val dgt: i64 = n / p;
+        v.put(48 + dgt);
+        n = n - dgt * p;
+        p = p / 10;
+    }
+}
+
+fn put_hex4(v: &mut Buf, u: i64) {
+    var i: i64 = 12;
+    while i >= 0 {
+        val dgt: i64 = (u >> i) & 0xF;
+        if dgt < 10 {
+            v.put(48 + dgt);
+        } else {
+            v.put(87 + dgt);
+        }
+        i = i - 4;
+    }
+}
+
+// A unit of the text as JSON has it (in quotes already): the two written with
+// a backslash, a control character as an escape, and anything beyond ASCII
+fn put_unit(v: &mut Buf, u: i64) {
+    if u == 34 || u == 92 {
+        v.put(92);
+        v.put(u);
+    } else if u == 8 {
+        put_word(v, "\\b", 2);
+    } else if u == 9 {
+        put_word(v, "\\t", 2);
+    } else if u == 10 {
+        put_word(v, "\\n", 2);
+    } else if u == 12 {
+        put_word(v, "\\f", 2);
+    } else if u == 13 {
+        put_word(v, "\\r", 2);
+    } else if u < 0x20 || u >= 0x7F {
+        put_word(v, "\\u", 2);
+        put_hex4(v, u);
+    } else {
+        v.put(u);
+    }
+}
+
+// The text of the store (n code units from off) as a string of JSON
+fn put_json(v: &mut Buf, d: &Dom, off: i64, n: i64) {
+    v.put(34);
+    var i: i64 = 0;
+    while i < n {
+        val u: i64 = d_text_at(d, off + i);
+        put_unit(v, u);
+        i = i + 1;
+    }
+    v.put(34);
+}
+
+// A name (not in quotes), its units as put_unit writes them
+fn put_name(v: &mut Buf, d: &Dom, name: i64) {
+    val n: i64 = dn_name_len(d, name);
+    var i: i64 = 0;
+    while i < n {
+        val u: i64 = dn_name_at(d, name, i);
+        put_unit(v, u);
+        i = i + 1;
+    }
+}
+
+// The line is ended
+fn line(v: &mut Buf) {
+    v.put(10);
+}
+
+// Is the comment what Chrome makes a processing instruction of: a construct
+// "<?name ..." (the standard makes a comment of it)?
+fn instruction(d: &Dom, off: i64, n: i64) -> bool {
+    if n < 2 {
+        return false;
+    }
+    if d_text_at(d, off) != 63 {
+        return false;
+    }
+    val c: i64 = d_text_at(d, off + 1);
+    val letter: bool = (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+    return letter;
+}
+
+// A processing instruction as Chrome sees a comment that begins with "?":
+// the target, then a space, then the data, as JSON both
+fn put_instruction(v: &mut Buf, d: &Dom, off: i64, n: i64) {
+    var i: i64 = 1;
+    v.put(34);
+    while i < n {
+        val u: i64 = d_text_at(d, off + i);
+        if u == 9 || u == 10 || u == 12 || u == 32 {
+            break;
+        }
+        put_unit(v, u);
+        i = i + 1;
+    }
+    v.put(34);
+    put_word(v, " ", 1);
+    while i < n {
+        val w: i64 = d_text_at(d, off + i);
+        if w != 9 && w != 10 && w != 12 && w != 32 {
+            break;
+        }
+        i = i + 1;
+    }
+    v.put(34);
+    while i < n && d_text_at(d, off + i) != 63 {
+        put_unit(v, d_text_at(d, off + i));
+        i = i + 1;
+    }
+    v.put(34);
+    line(v);
+}
+
+// The name of a document type (text of the store, not a name of the table)
+fn put_doctype_name(v: &mut Buf, d: &Dom, node: i64) {
+    val off: i64 = dn_get(d, node, DN_A);
+    val n: i64 = dn_get(d, node, DN_B);
+    var i: i64 = 0;
+    while i < n {
+        val u: i64 = d_text_at(d, off + i);
+        put_unit(v, u);
+        i = i + 1;
+    }
+}
+
+fn walk(v: &mut Buf, d: &Dom, node: i64, depth: i64) {
+    val k: i64 = dn_kind(d, node);
+    if k == DK_DOCUMENT {
+        put_int(v, depth);
+        put_word(v, " document ", 10);
+        // the quirks mode: CSS1Compat or BackCompat (limited quirks is CSS1Compat)
+        if dn_get(d, node, DN_A) == QM_QUIRKS {
+            put_word(v, "BackCompat", 10);
+        } else {
+            put_word(v, "CSS1Compat", 10);
+        }
+        line(v);
+        val c0: i64 = dn_first(d, node);
+        walk_siblings(v, d, c0, depth + 1);
+        return;
+    }
+    if k == DK_DOCTYPE {
+        put_int(v, depth);
+        put_word(v, " doctype ", 9);
+        put_doctype_name(v, d, node);
+        put_word(v, " ", 1);
+        put_json(v, d, dn_get(d, node, DN_C), dn_get(d, node, DN_OFF));
+        put_word(v, " ", 1);
+        put_json(v, d, dn_get(d, node, DN_LEN), dn_get(d, node, DN_SRC));
+        line(v);
+        return;
+    }
+    if k == DK_COMMENT {
+        val off: i64 = dn_get(d, node, DN_OFF);
+        val n: i64 = dn_get(d, node, DN_LEN);
+        if instruction(d, off, n) {
+            put_int(v, depth);
+            put_word(v, " instruction ", 13);
+            put_instruction(v, d, off, n);
+            return;
+        }
+        put_int(v, depth);
+        put_word(v, " comment ", 9);
+        put_json(v, d, off, n);
+        line(v);
+        return;
+    }
+    if k == DK_TEXT {
+        put_int(v, depth);
+        put_word(v, " text ", 6);
+        put_json(v, d, dn_get(d, node, DN_OFF), dn_get(d, node, DN_LEN));
+        line(v);
+        return;
+    }
+    if k != DK_ELEMENT {
+        // the content of a template: its children stand for it
+        val c0: i64 = dn_first(d, node);
+        walk_siblings(v, d, c0, depth);
+        return;
+    }
+    put_int(v, depth);
+    put_word(v, " element ", 9);
+    val ns: i64 = d_flags(d, node) & DNF_NS_MASK;
+    if ns == DNF_SVG {
+        put_word(v, "svg|", 4);
+    } else if ns == DNF_MATHML {
+        put_word(v, "mathml|", 7);
+    }
+    put_name(v, d, d_tag(d, node));
+    var a: i64 = dn_get(d, node, DN_B);
+    while a != 0 {
+        put_word(v, " ", 1);
+        put_name(v, d, an_name(d, a));
+        put_word(v, "=", 1);
+        put_json(v, d, an_off(d, a), an_len(d, a));
+        a = an_next(d, a);
+    }
+    line(v);
+    val c: i64 = dn_first(d, node);
+    walk_siblings(v, d, c, depth + 1);
+}
+
+fn walk_siblings(v: &mut Buf, d: &Dom, first: i64, depth: i64) {
+    var c: i64 = first;
+    while c != 0 {
+        val next: i64 = dn_next(d, c);
+        walk(v, d, c, depth);
+        c = next;
+    }
+}
+
+// The tree of the document `doc` of `d`, its lines appended to `v`
+pub fn page_dump(v: &mut Buf, d: &Dom, doc: i64) {
+    walk(v, d, doc, 0);
+}

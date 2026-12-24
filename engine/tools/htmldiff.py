@@ -23,6 +23,7 @@
 # For each page: "ok" when every line is the same, else how many lines differ
 # and the first of them (both sides, with the lines before). Exit 0 when
 # every page is ok.
+import json
 import os
 import re
 import subprocess
@@ -40,12 +41,44 @@ def dump_exe():
 CSP = b'<meta http-equiv="Content-Security-Policy" content="script-src \'nonce-fides-probe\'">'
 
 
-def probe(rules=False):
-    """The reference's probe (chromedom.py's script, without boxes; with the rules when asked): it is in the copy both sides read."""
+def probe(rules=False, styles=False):
+    """The reference's probe (chromedom.py's script, without boxes; with the rules when asked, and the computed
+    values of chromedom.STYLE_PROPS with styles): it is in the copy both sides read."""
     sys.path.insert(0, HERE)
     import chromedom
     return (chromedom.SCRIPT.replace('__BOXES__', 'false').replace('__RULES__', 'true' if rules else 'false')
+            .replace('__STYLES__', 'true' if styles else 'false')
+            .replace('__STYLE_PROPS__', json.dumps(chromedom.STYLE_PROPS) if styles else '[]')
             .replace('__NONCE__', chromedom.NONCE).encode('ascii'))
+
+
+# An address of the network, in the copy both sides read, is made to fail at once without the
+# network being asked: the letters of its scheme are replaced (the same number of them, so that
+# the engine's side can do the same in place: tests/htmltree_checks.fd). Chrome is told to
+# resolve no name as well (engine/tools/chromedom.py). A page read from a file whose address is
+# written without its scheme (//host/x) asks for a file of a machine of that name, and that
+# takes long to fail: the document was dumped while the parser still waited for a style sheet
+# (measured on December 23, 2026: the same page gave 69 elements three times, 1081 once).
+SCHEMES = ((b'http://', b'xxxx://'), (b'https://', b'xxxxx://'))
+NO_SCHEME = re.compile(rb'=["\']//|=//')
+
+
+def dead_network(data):
+    for live, dead in SCHEMES:
+        data = re.sub(live, dead, data, flags=re.I)
+    return NO_SCHEME.sub(lambda m: m.group(0)[:2] + b'xx', data)
+
+
+def copy_bytes(raw, rules=False, at=None, styles=False):
+    """The copy of the page both sides read: the two lines in its head (where probe_offset says),
+    and no address that could ask the network. With the rules' probe when asked, the styles' too."""
+    if at is None:
+        at = probe_offset(raw)
+    # The page's bytes only: the probe's own text holds addresses (the names of
+    # the namespaces), and the page's bytes are what the engine's side rewrites
+    # in the same way (tests/htmltree_checks.fd).
+    dead = dead_network(raw)
+    return dead[:at] + CSP + probe(rules, styles) + dead[at:]
 
 
 def ws(b):
@@ -139,7 +172,7 @@ def compare(page, show, quiet, keep_dir=None):
     name, ext = os.path.splitext(page)
     copy = name + '.fides-copy' + ext
     with open(copy, 'wb') as h:
-        h.write(raw[:at] + CSP + probe() + raw[at:])
+        h.write(copy_bytes(raw, at=at))
     base = os.path.join(ROOT, 'build', 'page')
     try:
         ref = os.path.join(base, os.path.basename(name) + '.chrome')

@@ -654,6 +654,8 @@ pub fn wg_cookie_clear() -> void {
 // that take no secure connection are not a trace of anyone: they stay
 pub fn wg_forget() -> void {
     wg_cookie_clear();
+    // The connection kept to a place: closed (it is a place's to answer, not a file's)
+    wg_ka_drop();
     var n: i64 = wg_len;
     var b: i64 = wg_buf;
     if wg_zbuf != 0 {
@@ -1255,6 +1257,272 @@ fn wg_tr_close(is_tls: i64, sid: i64) -> void {
     if is_tls == 1 { tls_close_session(); } else { ts_close(sid); }
 }
 
+// ─── The connection kept ──────────────────────────────────────────────────
+// Until December 23, 2026 every file of a page — its sheet, its script, each
+// of its pictures — was asked for on a connection of its own: a TCP
+// connection made, and on a secure page a TLS handshake made too (the
+// server's certificate read and its signature checked), for each. HTTP/1.1
+// lets a connection carry more than one answer. After an answer that came
+// whole, on a connection the server did not say it would close, the
+// connection is kept for the next file of the same place, asked for within
+// WG_KA_IDLE ticks. One is kept, the last: before any other connection is
+// made it is closed (the kernel has four sockets, net.fd), and a file of
+// another place does not find it. A POST is not asked on a kept connection
+// (on one the server closed meanwhile, a request would be sent twice); a GET
+// that finds the kept connection closed is asked again on a new one, once.
+// The client of TLS has one session: the kept connection's state is kept
+// aside in a page of its own, and made the client's again when the next file
+// is asked for on it (tlsclient.fd: tls_state_save, tls_state_restore).
+// Nothing of it is written to a disk, and the browser's Fire closes it
+// (wg_forget).
+pub var wg_ka_on: i64 = 1;
+pub var wg_ka_count: i64 = 0;      // how many requests were made on a kept connection
+const WG_KA_IDLE: i64 = 15000;     // ticks: how long a connection is kept for the next file
+var wg_ka_tls: i64 = -1;           // 1 a secure connection, 0 a plain one; -1: none is kept
+var wg_ka_sid: i64 = -1;
+var wg_ka_state: i64 = 0;          // a page: the client of TLS's state as it was on the kept connection
+var wg_ka_port: i64 = 0;
+var wg_ka_host: i64 = 0;           // a page: the place's name, 255 letters at most
+var wg_ka_hlen: i64 = 0;
+var wg_ka_tick: i64 = 0;           // when it was kept
+var wg_ka_using: i64 = 0;          // 1 while a request is made on the connection that was kept
+
+// The connection kept, closed, and none kept. A secure one is the client of
+// TLS's session again first (its state kept aside is made the client's), and
+// is closed through the client
+pub fn wg_ka_drop() -> void {
+    if wg_ka_tls == -1 { return; }
+    if wg_ka_tls == 0 {
+        ts_close(wg_ka_sid);
+    } else {
+        if wg_ka_state != 0 { tls_state_restore(wg_ka_state); }
+        if tls_sid() == wg_ka_sid {
+            tls_close_session();
+        } else {
+            // (no page for its state: the stream is closed by its own number)
+            ts_close(wg_ka_sid);
+        }
+    }
+    wg_ka_tls = -1;
+    wg_ka_sid = -1;
+}
+
+// The connection kept, if it is this place's, the other side has not ended
+// it, and it was kept a moment ago: its stream, and none kept from here (it
+// is in use); -1 (what was kept for another place, or too long ago, or that
+// the other side ended, is closed)
+fn wg_ka_take(host: i64, hlen: i64, port: i64, is_tls: i64) -> i64 {
+    if wg_ka_tls == -1 { return -1; }
+    var same: i64 = 0;
+    if wg_ka_tls == is_tls && wg_ka_port == port && wg_ka_hlen == hlen && wg_ka_host != 0 { same = 1; }
+    var i: i64 = 0;
+    while same == 1 && i < hlen {
+        if p_mem_read8(wg_ka_host + i) != p_mem_read8(host + i) { same = 0; }
+        i = i + 1;
+    }
+    if same == 1 && wg_ka_sid >= 0 && ts_ended(wg_ka_sid) == 1 { same = 0; }
+    if same == 1 && ((ts_ticks() - wg_ka_tick) & 0xFFFFFFFF) >= WG_KA_IDLE { same = 0; }
+    if same == 1 && is_tls == 1 && wg_ka_state == 0 { same = 0; }
+    if same == 0 {
+        wg_ka_drop();
+        return -1;
+    }
+    if is_tls == 1 {
+        // The client's session again (another may have been opened since: a name's, over DoH)
+        tls_state_restore(wg_ka_state);
+    } else {
+        // What the stream still holds is not this request's answer
+        while ts_have(wg_ka_sid) > 0 { ts_take(wg_ka_sid, wg_line, 1024); }
+    }
+    var sid: i64 = wg_ka_sid;
+    wg_ka_tls = -1;
+    wg_ka_sid = -1;
+    wg_ka_count = wg_ka_count + 1;
+    return sid;
+}
+
+// The connection kept for the next file of this place (or closed, when its
+// name cannot be kept)
+fn wg_ka_keep(is_tls: i64, sid: i64, host: i64, hlen: i64, port: i64) -> void {
+    if hlen <= 0 || hlen > 255 {
+        wg_tr_close(is_tls, sid);
+        return;
+    }
+    if is_tls == 1 && wg_ka_state == 0 {
+        wg_ka_state = vm_alloc_page();
+        if wg_ka_state == 0 {
+            wg_tr_close(is_tls, sid);
+            return;
+        }
+    }
+    if wg_ka_host == 0 {
+        wg_ka_host = vm_alloc_page();
+        if wg_ka_host == 0 {
+            wg_tr_close(is_tls, sid);
+            return;
+        }
+    }
+    if is_tls == 1 { tls_state_save(wg_ka_state); }
+    var i: i64 = 0;
+    while i < hlen {
+        p_mem_write8(wg_ka_host + i, p_mem_read8(host + i));
+        i = i + 1;
+    }
+    wg_ka_hlen = hlen;
+    wg_ka_tls = is_tls;
+    wg_ka_sid = sid;
+    wg_ka_port = port;
+    wg_ka_tick = ts_ticks();
+}
+
+// Whether the request that failed was made on the connection kept: then it
+// is not kept any more (the caller closed it), and is to be made again on a
+// new one — once (the request made again is not made on a kept connection)
+fn wg_ka_again() -> i64 {
+    if wg_ka_using != 1 { return 0; }
+    wg_ka_using = 0;
+    return 1;
+}
+
+// How long the last fetch took (ticks), and how many of its requests were
+// made on a connection kept (the command `kept`)
+pub var wg_last_ms: i64 = 0;
+pub var wg_last_kept: i64 = 0;
+var wg_last_t0: i64 = 0;
+
+// ─── The cache of a page's parts ──────────────────────────────────────────
+// (December 23, 2026) A page's sheet, script, picture or icon — what the
+// browser asks for through wg_get_into — that the server says is fresh for
+// a time (Cache-Control's max-age; else the time from its Date to its
+// Expires: RFC 9111, 4.2.1) is not asked for again while it is: the answer
+// kept in memory (the part "what is kept of the last fetches") answers, as
+// it came. A page itself is never answered so: a page gone to anew is asked
+// for. Nor what may not be kept (no-store) or must be asked for again
+// (no-cache), nor what varies by a field of the request (Vary, other than
+// Accept-Encoding: this kernel asks again with no validator), nor an answer
+// that is not a success, nor a POST's. The rule of privacy: all that is
+// taken of a place is what it says
+// of how long its answer stands; nothing is written to a disk; it is kept
+// for as long as the browser is open, and its Fire forgets it with all else
+// it fetched; the asking of a script for another origin is never answered
+// from it.
+var wg_fresh_ms: i64 = 0;          // how long the answer that came is fresh (0: not kept for a later asking)
+
+// The value of the head line `line` (`len` letters) whose name is `name`,
+// the line being a field's (the name, a colon, then the spaces before the
+// value): where the value begins; -1. (wg_header lets the colon out: a line
+// whose name only begins with `name` is taken for it)
+fn wg_head(line: i64, len: i64, name: i64) -> i64 {
+    var i: i64 = 0;
+    while p_mem_read8(name + i) != 0 {
+        if i >= len { return -1; }
+        var c: i64 = wg_c(line + i);
+        if c >= 65 && c <= 90 { c = c + 32; }
+        if c != p_mem_read8(name + i) { return -1; }
+        i = i + 1;
+    }
+    if i >= len || wg_c(line + i) != 58 { return -1; }
+    i = i + 1;
+    while i < len && (wg_c(line + i) == 32 || wg_c(line + i) == 9) { i = i + 1; }
+    return i;
+}
+
+// What the value of Cache-Control (`at`, `len` letters) says of an answer
+// that may be kept: -1 it may not, or must be asked for again (no-store,
+// no-cache); otherwise its max-age in seconds (0 when it says none, or 0)
+fn wg_cache_control(at: i64, len: i64) -> i64 {
+    var p: i64 = 0;
+    var secs: i64 = 0;
+    while p < len {
+        while p < len && (wg_c(at + p) == 32 || wg_c(at + p) == 9 || wg_c(at + p) == 44) { p = p + 1; }
+        var e: i64 = p;
+        while e < len && wg_c(at + e) != 44 { e = e + 1; }
+        // The word from p to e: its name to an equals sign, its value after
+        var q: i64 = p;
+        while q < e && wg_c(at + q) != 61 && wg_c(at + q) != 32 { q = q + 1; }
+        if wg_eq_ci(at + p, q - p, "no-store" as i64, 8) == 1 { return -1; }
+        if wg_eq_ci(at + p, q - p, "no-cache" as i64, 8) == 1 { return -1; }
+        if wg_eq_ci(at + p, q - p, "max-age" as i64, 7) == 1 {
+            var v: i64 = q;
+            while v < e && wg_c(at + v) != 61 { v = v + 1; }
+            if v < e { v = v + 1; }
+            while v < e && wg_c(at + v) == 32 { v = v + 1; }
+            secs = wg_number(at + v, e - v);
+        }
+        p = e;
+    }
+    return secs;
+}
+
+// Whether the value of Vary (`at`, `len` letters) names a field of the
+// request other than Accept-Encoding: 1 it does (the answer kept may then be
+// another's than the next asking's); 0 it does not. Accept-Encoding alone is
+// no bar: this kernel asks the same way every time, and what is kept is the
+// body made plain
+fn wg_vary_other(at: i64, len: i64) -> i64 {
+    var p: i64 = 0;
+    var other: i64 = 0;
+    while p < len {
+        while p < len && (wg_c(at + p) == 32 || wg_c(at + p) == 9 || wg_c(at + p) == 44) { p = p + 1; }
+        var e: i64 = p;
+        while e < len && wg_c(at + e) != 44 && wg_c(at + e) != 32 && wg_c(at + e) != 9 { e = e + 1; }
+        if e > p {
+            if wg_eq_ci(at + p, e - p, "accept-encoding" as i64, 15) == 0 { other = 1; }
+        }
+        p = e + 1;
+    }
+    return other;
+}
+
+// `kept [on|off]`: the connection kept for the next file of a place, and
+// how the last fetch went
+pub fn wg_kept_cmd(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = 4;
+    while s < input_len && input_get(s) == 32 { s = s + 1; }
+    if s < input_len {
+        var e: i64 = s;
+        while e < input_len && input_get(e) != 32 { e = e + 1; }
+        if wg_eq_ci(INPUT_BUF_ADDR + s, e - s, "on" as i64, 2) == 1 {
+            wg_ka_on = 1;
+            con_puts("kept: on (after an answer whole the connection is kept for the next file of the same place)\n");
+            return;
+        }
+        if wg_eq_ci(INPUT_BUF_ADDR + s, e - s, "off" as i64, 3) == 1 {
+            wg_ka_on = 0;
+            wg_ka_drop();
+            con_puts("kept: off (every file is asked for on a connection of its own; the one kept is closed)\n");
+            return;
+        }
+        con_puts("kept [on|off]: the connection kept for the next file of a place, and how the last fetch went\n");
+        return;
+    }
+    if wg_ka_tls == -1 {
+        con_puts("kept: no connection is kept (");
+    } else {
+        con_puts("kept: a connection to ");
+        con_putn(wg_ka_host, wg_ka_hlen);
+        con_putc(58);
+        print_dec(wg_ka_port);
+        if wg_ka_tls == 1 { con_puts(", secure"); } else { con_puts(", plain"); }
+        con_puts(", kept ");
+        print_dec((ts_ticks() - wg_ka_tick) & 0xFFFFFFFF);
+        con_puts(" ms ago for the next file of that place (");
+    }
+    if wg_ka_on == 1 { con_puts("on"); } else { con_puts("off"); }
+    con_puts("); ");
+    print_dec(wg_ka_count);
+    con_puts(" request(s) were made on a kept connection\n");
+    con_puts("kept: the last fetch took ");
+    print_dec(wg_last_ms);
+    con_puts(" ms");
+    if wg_last_kept > 0 {
+        con_puts(", its request on a connection kept\n");
+    } else {
+        con_puts(", on a connection made anew\n");
+    }
+}
+
 fn wg_more_tr(is_tls: i64, sid: i64, want: i64) -> i64 {
     var left: i64 = want;
     while left > 0 {
@@ -1452,6 +1720,8 @@ fn wg_https_first(url: i64, ulen: i64, parts: i64, hops: i64) -> i64 {
     // The clock, before a certificate is read (as tls_open asks for it):
     // when nothing gives the time, no secure connection can be checked
     if tm_ensure(host, hlen, 0) == 0 { return -1; }
+    // A connection is made here, before wg_http_core: the one kept is closed first
+    wg_ka_drop();
     var ip: i64 = 0;
     if sp_on() == 0 {
         wg_prog_set(1, host, hlen);
@@ -1520,6 +1790,9 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
     // address: the page that comes was asked for the plain way and is had
     // the secure way (said to the browser, which shows that address)
     var upgraded: i64 = 0;
+    // (Not on the connection kept: not yet. A POST's answer does not keep the connection, and a POST is not asked on one)
+    wg_ka_using = 0;
+    var post: i64 = wg_post_on;
 
     // Stopped already (Esc, or the time, while another part of the page was fetched)
     if wg_person == 1 && ts_stop != 0 {
@@ -1535,7 +1808,23 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
         return -1;
     }
 
-    if wg_tls_ready == 1 {
+    // The connection kept from the answer before, for a GET ("The connection
+    // kept"): taken if it is this place's. Not when wg_https_first made one
+    // for this request
+    if wg_ka_on == 1 && post == 0 && wg_tls_ready != 1 {
+        var kept: i64 = wg_ka_take(host, host_len, port, is_tls);
+        if kept >= 0 {
+            sid = kept;
+            wg_ka_using = 1;
+        }
+    }
+    if wg_ka_using != 1 && wg_tls_ready != 1 {
+        // A connection is made: the one kept is closed first (one of the four sockets, net.fd)
+        wg_ka_drop();
+    }
+    if wg_ka_using == 1 {
+        // On the connection kept: nothing is made
+    } else if wg_tls_ready == 1 {
         // Made by wg_https_first, for this request: not to be made again
         wg_tls_ready = 0;
         sid = wg_tls_sid;
@@ -1613,7 +1902,14 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
     }
     // Sec-GPC: Global Privacy Control, as a private browser sends it (December 22, 2026):
     // the site is told not to sell or to share what it learns of this visit
-    p = wg_put_lit(line, p, "\r\nUser-Agent: FidesOS/1.0\r\nAccept: */*\r\nAccept-Encoding: gzip\r\nSec-GPC: 1\r\nConnection: close\r\n" as i64);
+    p = wg_put_lit(line, p, "\r\nUser-Agent: FidesOS/1.0\r\nAccept: */*\r\nAccept-Encoding: gzip\r\nSec-GPC: 1\r\n" as i64);
+    // After a GET's answer the connection is kept for the next file of this
+    // place ("The connection kept"); a POST's is closed
+    if wg_ka_on == 1 && post == 0 {
+        p = wg_put_lit(line, p, "Connection: keep-alive\r\n" as i64);
+    } else {
+        p = wg_put_lit(line, p, "Connection: close\r\n" as i64);
+    }
 
     // The cookies that go: as many of them as the line has room for. Not for
     // what a page's script asks of another origin (wg_xorigin): that is asked
@@ -1649,6 +1945,7 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
 
     if wg_tr_send(is_tls, sid, line, p) != 0 {
         wg_tr_close(is_tls, sid);
+        if wg_ka_again() == 1 { return wg_http_core(is_tls, url, ulen, parts, hops); }
         wg_why = wg_wait_why(5);
         return -1;
     }
@@ -1669,6 +1966,7 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
         n = wg_tr_read_line(is_tls, sid, line, 1024);
         if n < 12 {
             wg_tr_close(is_tls, sid);
+            if wg_ka_again() == 1 { return wg_http_core(is_tls, url, ulen, parts, hops); }
             wg_why = wg_wait_why(5);
             return -1;
         }
@@ -1681,6 +1979,12 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
             return -1;
         }
     }
+
+    // Whether the connection may be kept after the answer ("The connection
+    // kept"): the answer is HTTP/1.1's, and the server does not say it
+    // closes the connection
+    var server_close: i64 = 0;
+    if wg_starts(line, n, "HTTP/1.1" as i64) == 0 { server_close = 1; }
 
     // Read response headers (capture Set-Cookie, Location, Content-Length, Transfer-Encoding, Access-Control-Allow-Origin).
     // The head ends with an empty line: a stream that ends before it, a wait that is cut, or a head of more than 1024 lines, is no head
@@ -1697,6 +2001,11 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
     var acao: i64 = wg_line + WGX_ACAO;
     var head_end: i64 = 0;
     var nh: i64 = 0;
+    // What the answer says of its being fresh ("The cache of a page's parts")
+    var cc: i64 = -2;
+    var exp: i64 = -1;
+    var date: i64 = -1;
+    var vary: i64 = 0;
     p_mem_write8(acao, 0);
     while nh < 1024 {
         n = wg_tr_read_line(is_tls, sid, line, WG_LINE_MAX - 1);
@@ -1708,12 +2017,22 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
         nh = nh + 1;
         // A line longer than the room given is left out whole: a value cut (a place to go to, a cookie) would be a wrong one
         if ts_line_end == 2 { continue; }
-        var at: i64 = wg_header(line, n, "content-length" as i64);
+        var at: i64 = wg_header(line, n, "connection" as i64);
+        if at >= 0 && wg_has_word(line + at, n - at, "close" as i64) == 1 { server_close = 1; }
+        at = wg_header(line, n, "content-length" as i64);
         if at >= 0 { length = wg_number(line + at, n - at); }
         at = wg_header(line, n, "transfer-encoding" as i64);
         if at >= 0 && wg_has_word(line + at, n - at, "chunked" as i64) == 1 { chunked = 1; }
         at = wg_header(line, n, "content-encoding" as i64);
         if at >= 0 { enc = wg_encoding(line + at, n - at); }
+        at = wg_head(line, n, "cache-control" as i64);
+        if at >= 0 { cc = wg_cache_control(line + at, n - at); }
+        at = wg_head(line, n, "expires" as i64);
+        if at >= 0 { exp = wg_http_date(line + at, n - at); }
+        at = wg_head(line, n, "date" as i64);
+        if at >= 0 { date = wg_http_date(line + at, n - at); }
+        at = wg_head(line, n, "vary" as i64);
+        if at >= 0 && wg_vary_other(line + at, n - at) == 1 { vary = 1; }
         at = wg_header(line, n, "set-cookie" as i64);
         // Kept for the page's own site only (wg_cookies_ok): what another
         // site's server sends back is dropped, and never sent to it
@@ -1734,6 +2053,23 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
             i = 0;
             while i < al { p_mem_write8(acao + i, wg_c(line + at + i)); i = i + 1; }
             p_mem_write8(acao + al, 0);
+        }
+    }
+    // How long the answer is fresh ("The cache of a page's parts"): what
+    // Cache-Control says (its max-age), else the time from the answer's Date
+    // to its Expires (RFC 9111, 4.2.1). Not fresh when it says no-store or
+    // no-cache, or that it varies by a field of the request (this kernel
+    // asks again with no validator), or when no Date came with its Expires.
+    // A day at most
+    wg_fresh_ms = 0;
+    if vary == 0 {
+        if cc >= 0 {
+            if cc > 86400 { cc = 86400; }
+            wg_fresh_ms = cc * 1000;
+        } else if cc == -2 && exp >= 0 && date >= 0 && exp - date > 0 {
+            var fs: i64 = exp - date;
+            if fs > 86400 { fs = 86400; }
+            wg_fresh_ms = fs * 1000;
         }
     }
     if head_end != 1 {
@@ -1827,6 +2163,15 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
             }
             if size == 0 {
                 whole = 1;
+                // The last of the answer: what comes after the chunks (its
+                // fields, if any) and its empty line, that on a connection
+                // kept the next answer is not read behind them
+                var tr: i64 = 0;
+                while tr < 64 {
+                    n = wg_tr_read_line(is_tls, sid, line, 256);
+                    if n <= 0 { break; }
+                    tr = tr + 1;
+                }
                 break;
             }
             r = wg_more_tr(is_tls, sid, size);
@@ -1856,7 +2201,23 @@ fn wg_http_core(is_tls: i64, url: i64, ulen: i64, parts: i64, hops: i64) -> i64 
     }
     // A body with no length said ends where the stream does: a wait that was cut is not that end
     if wg_person == 1 && ts_stop != 0 { short = 1; }
-    wg_tr_close(is_tls, sid);
+    // (From here the request on the connection kept is over: what fails now is not begun again on another)
+    wg_ka_using = 0;
+    // The connection kept for the next file of this place ("The connection
+    // kept"): a GET's answer that came whole, with its length known (a body
+    // that ends where the stream does leaves no connection to keep), on one
+    // the server does not close
+    var keep: i64 = 0;
+    if wg_ka_on == 1 && post == 0 && server_close == 0 && short == 0 && r == 0 && ts_stop == 0 {
+        if chunked == 1 || length >= 0 { keep = 1; }
+    }
+    if keep == 1 {
+        var ksid: i64 = sid;
+        if is_tls == 1 { ksid = tls_sid(); }
+        if ksid >= 0 { wg_ka_keep(is_tls, ksid, host, host_len, port); } else { wg_tr_close(is_tls, sid); }
+    } else {
+        wg_tr_close(is_tls, sid);
+    }
     if gz == 1 { return wg_gz_end(short); }
     if short == 1 {
         wg_why = wg_wait_why(13);
@@ -2021,7 +2382,8 @@ const WG_MEMO_REC: i64 = 512;
 // length (0: the record is free), [248] the address fetched last (191 at
 // most), [440] its length, [448] where the body is, [456] how long it is,
 // [464] the room it has, [472] when it was shown last, [480] the answer,
-// [488] a page (1) or a part of one (2)
+// [488] a page (1) or a part of one (2), [496] until when a part is still
+// fresh for a later asking (a tick, with the mark 1 above it; 0: it is not)
 const WG_MEMO_PAGES: i64 = 5;
 var wg_memo: i64 = 0;
 var wg_memo_tick: i64 = 0;
@@ -2175,7 +2537,27 @@ fn wg_memo_keep(url: i64, ulen: i64, body: i64, len: i64, kind: i64) -> void {
     p_mem_write64(e + 472, wg_memo_tick);
     p_mem_write64(e + 480, wg_status);
     p_mem_write64(e + 488, kind);
+    // Until when it is fresh for a later asking ("The cache of a page's
+    // parts"): a part's answer that is a success and that the server says
+    // is fresh — the tick, and the mark 1 above it; else 0
+    var fu: i64 = 0;
+    if kind == 2 && wg_status == 200 && wg_fresh_ms > 0 {
+        fu = ((ts_ticks() + wg_fresh_ms) & 0xFFFFFFFF) + 4294967296;
+    }
+    p_mem_write64(e + 496, fu);
     wg_memo_bound(e);
+}
+
+// Whether a part kept of an earlier asking (the part "The cache of a page's
+// parts") is still fresh for `url`: 1, or 0
+fn wg_memo_fresh(url: i64, ulen: i64) -> i64 {
+    var e: i64 = wg_memo_find(url, ulen);
+    if e == 0 { return 0; }
+    var w: i64 = p_mem_read64(e + 496);
+    if w < 4294967296 { return 0; }
+    var left: i64 = ((w & 0xFFFFFFFF) - ts_ticks()) & 0xFFFFFFFF;
+    if left < 0x80000000 { return 1; }
+    return 0;
 }
 
 // The answer kept to `url` into `buf` (`max` bytes at most), things left as
@@ -2488,8 +2870,15 @@ fn wg_keep_final(url: i64, ulen: i64) -> void {
 // told to be over when the fetch is the outermost (a redirect is fetched by a
 // second call from within the first, whose hops are not 0)
 fn wg_fetch_inner(url: i64, ulen: i64, hops: i64) -> i64 {
+    var before: i64 = wg_ka_count;
+    if hops == 0 { wg_last_t0 = ts_ticks(); }
     var r: i64 = wg_fetch_body(url, ulen, hops);
-    if hops == 0 { wg_prog_end(); }
+    if hops == 0 {
+        // How long it took, and whether a connection kept carried a request of it (the command `kept`)
+        wg_last_ms = (ts_ticks() - wg_last_t0) & 0xFFFFFFFF;
+        wg_last_kept = wg_ka_count - before;
+        wg_prog_end();
+    }
     return r;
 }
 
@@ -2501,6 +2890,7 @@ fn wg_fetch_body(url: i64, ulen: i64, hops: i64) -> i64 {
     wg_why = 0;
     wg_status = 0;
     wg_len = 0;
+    wg_fresh_ms = 0;
     if hops == 0 && wg_line != 0 {
         p_mem_write8(wg_line + WGX_TLSWHY, 0);
     }
@@ -2709,9 +3099,9 @@ pub fn wg_get_into(url: i64, ulen: i64, buf: i64, max: i64) -> i64 {
         wg_status = 0;
         wg_len = 0;
         r = -1;
-    } else if wg_memo_on == 1 && wg_memo_take(url, ulen, buf, max) == 0 {
+    } else if (wg_memo_on == 1 || (wg_xorigin == 0 && wg_memo_fresh(url, ulen) == 1)) && wg_memo_take(url, ulen, buf, max) == 0 {
         // Kept when this page was first shown (the browser, going back to
-        // it): nothing is asked
+        // it), or still fresh ("The cache of a page's parts"): nothing is asked
         r = 0;
         ofl_after(url, ulen, wg_final, wg_final_len, 0, wg_status, 0, buf, wg_len);
     } else {

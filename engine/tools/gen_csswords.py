@@ -31,11 +31,15 @@ NAMES = [
     ('VALUE', 'value'), ('HIDDEN', 'hidden'), ('OPEN', 'open'), ('CONTENT', 'content'),
     ('CHECKBOX', 'checkbox'), ('RADIO', 'radio'), ('SUBMIT', 'submit'), ('RESET', 'reset'), ('FILE', 'file'),
     ('IMAGE', 'image'), ('PASSWORD', 'password'),
+    ('MIN', 'min'), ('MAX', 'max'), ('MULTIPLE', 'multiple'), ('STEP', 'step'),
 ]
 NAMED = len(NAMES)
 
 WORDS = [
     ('IMPORTANT', 'important'), ('OF', 'of'), ('ODD', 'odd'), ('EVEN', 'even'), ('I', 'i'), ('S', 's'),
+    ('T_NUMBER', 'number'), ('T_RANGE', 'range'), ('T_EMAIL', 'email'), ('T_URL', 'url'),
+    ('T_DATE', 'date'), ('T_TIME', 'time'), ('T_MONTH', 'month'), ('T_WEEK', 'week'),
+    ('T_DATETIME_LOCAL', 'datetime-local'), ('T_COLOR', 'color'), ('T_SEARCH', 'search'),
     ('LTR', 'ltr'), ('RTL', 'rtl'), ('AUTO', 'auto'), ('NOT', 'not'), ('AND', 'and'), ('OR', 'or'), ('ONLY', 'only'),
     # pseudo-classes
     ('ANY_LINK', 'any-link'), ('VISITED', 'visited'), ('TARGET', 'target'), ('ROOT', 'root'), ('EMPTY', 'empty'),
@@ -45,27 +49,30 @@ WORDS = [
     ('NTH_LAST_OF_TYPE', 'nth-last-of-type'), ('IS', 'is'), ('WHERE', 'where'), ('HAS', 'has'),
     ('ENABLED', 'enabled'), ('OPTIONAL', 'optional'), ('READ_ONLY', 'read-only'), ('READ_WRITE', 'read-write'),
     ('PLACEHOLDER_SHOWN', 'placeholder-shown'), ('DEFAULT', 'default'), ('INDETERMINATE', 'indeterminate'),
-    ('DEFINED', 'defined'), ('WEBKIT_ANY', '-webkit-any'), ('WEBKIT_AUTOFILL', '-webkit-autofill'), ('MOZ_ANY', '-moz-any'),
-    ('NTH_COL', 'nth-col'), ('NTH_LAST_COL', 'nth-last-col'),
+    ('DEFINED', 'defined'), ('WEBKIT_ANY', '-webkit-any'), ('WEBKIT_AUTOFILL', '-webkit-autofill'),
     ('HOVER', 'hover'), ('ACTIVE', 'active'), ('FOCUS', 'focus'), ('FOCUS_WITHIN', 'focus-within'),
-    ('FOCUS_VISIBLE', 'focus-visible'), ('TARGET_WITHIN', 'target-within'), ('AUTOFILL', 'autofill'), ('MODAL', 'modal'),
+    ('FOCUS_VISIBLE', 'focus-visible'), ('AUTOFILL', 'autofill'), ('MODAL', 'modal'),
     ('FULLSCREEN', 'fullscreen'), ('PIP', 'picture-in-picture'), ('USER_VALID', 'user-valid'), ('USER_INVALID', 'user-invalid'),
-    ('POPOVER_OPEN', 'popover-open'), ('CLOSED', 'closed'), ('VALID', 'valid'), ('INVALID', 'invalid'),
-    ('IN_RANGE', 'in-range'), ('OUT_OF_RANGE', 'out-of-range'), ('BLANK', 'blank'), ('CURRENT', 'current'),
+    ('POPOVER_OPEN', 'popover-open'), ('VALID', 'valid'), ('INVALID', 'invalid'),
+    ('IN_RANGE', 'in-range'), ('OUT_OF_RANGE', 'out-of-range'), ('CURRENT', 'current'),
     ('PAST', 'past'), ('FUTURE', 'future'), ('PLAYING', 'playing'), ('PAUSED', 'paused'), ('SEEKING', 'seeking'),
     ('BUFFERING', 'buffering'), ('STALLED', 'stalled'), ('MUTED', 'muted'), ('VOLUME_LOCKED', 'volume-locked'),
-    ('DEFERRED', 'deferred'), ('INVISIBLE', 'invisible'), ('RENDERED', 'rendered'), ('BOTTOM', 'bottom'), ('TOP', 'top'),
+    # of the pseudo-element of a scroll bar (Chrome 158 keeps these after it, and no other pseudo-class)
+    ('HORIZONTAL', 'horizontal'), ('VERTICAL', 'vertical'), ('WINDOW_INACTIVE', 'window-inactive'),
     ('P_WEBKIT', '-webkit-'), ('P_MOZ', '-moz-'), ('P_MS', '-ms-'), ('P_O', '-o-'), ('P_BLINK', '-blink-'),
     # pseudo-elements
     ('BEFORE', 'before'), ('AFTER', 'after'), ('FIRST_LINE', 'first-line'), ('FIRST_LETTER', 'first-letter'),
-    ('MARKER', 'marker'), ('SELECTION', 'selection'), ('BACKDROP', 'backdrop'),
+    ('MARKER', 'marker'), ('SELECTION', 'selection'), ('BACKDROP', 'backdrop'), ('PE_PLACEHOLDER', 'placeholder'),
     ('FILE_SELECTOR_BUTTON', 'file-selector-button'), ('DETAILS_CONTENT', 'details-content'),
     ('SCROLL_MARKER', 'scroll-marker'), ('SCROLL_MARKER_GROUP', 'scroll-marker-group'), ('SEARCH_TEXT', 'search-text'),
     ('SPELLING_ERROR', 'spelling-error'), ('GRAMMAR_ERROR', 'grammar-error'), ('TARGET_TEXT', 'target-text'),
     ('VT_GROUP', 'view-transition-group'), ('VT_IMAGE_PAIR', 'view-transition-image-pair'),
     ('VT_OLD', 'view-transition-old'), ('VT_NEW', 'view-transition-new'), ('VIEW_TRANSITION', 'view-transition'),
-    ('PART', 'part'), ('HIGHLIGHT', 'highlight'), ('SLOTTED', 'slotted'), ('CUE', 'cue'), ('CUE_REGION', 'cue-region'),
-    ('REGION', 'region'),
+    ('PART', 'part'), ('HIGHLIGHT', 'highlight'), ('SLOTTED', 'slotted'), ('CUE', 'cue'),
+    # the pseudo-elements of a scroll bar (their names tell what may follow them)
+    ('SBAR', '-webkit-scrollbar'), ('SBAR_BUTTON', '-webkit-scrollbar-button'), ('SBAR_THUMB', '-webkit-scrollbar-thumb'),
+    ('SBAR_TRACK', '-webkit-scrollbar-track'), ('SBAR_TRACK_PIECE', '-webkit-scrollbar-track-piece'),
+    ('SBAR_CORNER', '-webkit-scrollbar-corner'), ('RESIZER', '-webkit-resizer'),
     # at-rules
     ('AT_MEDIA', 'media'), ('AT_SUPPORTS', 'supports'), ('AT_IMPORT', 'import'), ('AT_LAYER', 'layer'),
     ('AT_FONT_FACE', 'font-face'), ('AT_PAGE', 'page'), ('AT_PROPERTY', 'property'), ('AT_CHARSET', 'charset'),

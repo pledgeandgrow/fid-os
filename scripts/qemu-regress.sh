@@ -59,6 +59,8 @@ build_kernel() {
   [ -n "$FID" ] || { echo "error: no fid (set FID)"; exit 2; }
   # (scripts/fid-env.sh: what the compiler is told for the kernel)
   . scripts/fid-env.sh
+  # The hole only shrinks: no module gains the memory grant (scripts/physmem-grants.txt)
+  "$PY" -B scripts/capability-audit.py --check || { echo "error: the kernel was not built (the memory grant: scripts/physmem-grants.txt)"; exit 1; }
   "$FID" emit kernel/shell.fd --boot --load 0x1000000 -o "$WORK/kernel.bin" > "$WORK/shell.build.log" 2>&1 \
     || { grep -v '^\[' "$WORK/shell.build.log" | head -20; exit 1; }
   # The image fits where it goes: between its load address and the screen's
@@ -202,9 +204,9 @@ line:/t
 line:/t (writable)
 line:a.txt                   21 B
 has:exited with 7
-has:code at 0x400000, data at 0x401000
+has:code at 0x5000000, data at 0x5001000
 has:elfhigh: wrote into its data segment
-has:page fault at 0x4
+has:page fault at 0x5000
 has:the kernel ended it
 has:HELLO.BIN (3) exited with 0
 has:my copy ended with 42; my own marker is still 0
@@ -1174,6 +1176,67 @@ nore:No such file
 nore:kernel fault
 nore:page fault
 EOF
+}
+
+# ─── two files that say they are linked over the kernel's own memory ──────
+# The loader asks the kernel's table of its own memory (kernel/boot.fd)
+# since December 23, 2026 and refuses a segment that touches one of its
+# ranges: in a process's tables the kernel is where it is, and a page of the
+# program's over it would be read as the kernel's own. Until then nothing
+# asked: a program whose room for its heap reached the image was started
+# with the kernel's tables under its own pages, and the machine went down.
+# Here one file is over the image and one over the buddy allocator (where
+# HIGH.ELF was linked until that day; scripts/tests/elfover.py moves its
+# addresses). Both are refused before a byte of them runs, each refusal is
+# said, no page of theirs is taken, and the loader goes on: HIGH.ELF, linked
+# where nothing is the kernel's, runs after them and is ended as it asks to
+# be (it writes into its own code page).
+elfover_prep() {
+  [ -f "$WORK/elfover.img" ] && return 0
+  local nasm="${NASM:-}" d="$WORK/elfover-user"
+  if [ -z "$nasm" ]; then
+    nasm="$(command -v nasm || true)"
+    if [ -z "$nasm" ] && command -v gcc > /dev/null 2>&1; then
+      [ -x "$(dirname "$(command -v gcc)")/nasm.exe" ] && nasm="$(dirname "$(command -v gcc)")/nasm.exe"
+    fi
+  fi
+  [ -n "$nasm" ] || { echo "error: no NASM (set NASM=<path>)"; return 1; }
+  mkdir -p "$d"
+  "$nasm" -f bin -o "$d/elfhigh.bin" user/elfhigh.asm > "$WORK/elfover.nasm.log" 2>&1 || return 1
+  "$PY" -I -B scripts/tests/elfover.py "$d/elfhigh.bin" "$d/elfover1.bin" "$d/elfover2.bin" > "$WORK/elfover.py.log" 2>&1 || return 1
+  "$PY" scripts/mkdisk.py "$WORK/elfover.img" "$d/elfover1.bin=OVERIMG.ELF" "$d/elfover2.bin=OVERLOW.ELF" "$d/elfhigh.bin=HIGH.ELF" > "$WORK/elfover.mk.log" 2>&1
+}
+elfover_args() { echo "-drive file=elfover.img,format=raw,if=ide"; }
+elfover_cmds() { cat <<'EOF'
+spawn OVERIMG.ELF
+spawn OVERLOW.ELF
+jobs
+spawn HIGH.ELF
+@sleep 3
+jobs
+EOF
+}
+elfover_want() { cat <<'EOF'
+has:spawn: a segment of it lies over the kernel's own memory: not loaded
+has:  none
+has:HIGH.ELF started as
+has:elfhigh: code at 0x5000000, data at 0x5001000
+has:elfhigh: wrote into its data segment
+has:not allowed, a write
+has:  HIGH.ELF  ended by the kernel after its fault
+nore:OVERIMG.ELF started
+nore:OVERLOW.ELF started
+nore:not an ELF program this kernel loads
+nore:[kernel fault]
+nore:Triple fault
+EOF
+}
+elfover_after() {
+  # Each file was refused in a line of its own, before any other line was
+  # said of it
+  local n
+  n=$(tr -d '\r' < "$1" | grep -caF -- "spawn: a segment of it lies over the kernel's own memory: not loaded") || true
+  [ "$n" = 2 ] || { echo "the loader said its refusal $n times: twice (the file over the image, the file over the buddy allocator)"; return 1; }
 }
 
 # ─── the vault: made, files added, two generations in the two files, opened
@@ -2875,6 +2938,403 @@ soak_after() {
   return 0
 }
 
+# ─── The services that are programs ──────────────────────────────────────
+# kernel/service.fd, kernel/user.fd ("A service that is a program") since
+# December 16, 2026 (as drivers); December 23, 2026: a service, its image
+# from a file. A program built by the compiler (services/toy, made into a file
+# by scripts/mkprog.py) runs in ring 3 in an address space of its own; the
+# kernel keeps it running and talks to it through a page they share. Each way
+# it can die is asked of it: after each, the kernel answers and the toy is
+# back; three deaths in a row leave it stopped, and a start by hand brings it
+# back; what it had goes back to the pool when it is let go (service_after);
+# and a program gets none of a service's calls (the built-in svccall, the
+# 20th since fpsse came). The toy's sums in doubles (its request 7) are asked
+# while two copies of fpsse run beside the shell: the service's arithmetic and
+# the programs' registers are each kept whole (the floating-point state,
+# kernel/sched.fd, is kept per context, and a service has a context of its own
+# at each start).
+service_prep() {
+  local d="$WORK/svc"
+  mkdir -p "$d"
+  FID="$FID" "$PY" -B scripts/mkprog.py "$d" > "$WORK/service.mk.log" 2>&1 || return 1
+  "$PY" -B scripts/mkdisk.py "$WORK/svc.img" "$d/TOY.FSP=TOY.FSP" > "$WORK/service.disk.log" 2>&1
+}
+service_args() { echo "-drive file=svc.img,format=raw,if=ide"; }
+service_cmds() { cat <<'SEOF'
+mount ata0 0 ro
+spawn 1
+jobs
+service start toy
+services
+service req toy 1 2 3
+service req toy 3 4 0
+service req toy 6 0 0
+service req toy 7 20 0
+service req toy 120 4096 0
+service waits toy
+spawn 19
+spawn 19
+service req toy 7 20 0
+service req toy 7 40 0
+service req toy 7 20 0
+@until fpsse-odd-held: 90
+@until fpsse-even-held: 90
+service crash toy write
+service req toy 1 5 6
+service crash toy div
+service req toy 1 7 8
+service crash toy overflow
+service req toy 1 9 10
+service crash toy port
+service req toy 1 21 22
+service crash toy stack
+service req toy 1 11 12
+service crash toy wx
+service req toy 1 13 14
+service crash toy nx
+service req toy 1 15 16
+service crash toy loop
+service req toy 1 17 18
+service crash toy row
+@sleep 3
+services
+service start toy
+services
+service req toy 1 19 20
+service stop toy
+jobs
+service unload toy
+jobs
+services
+service start toy
+service crash toy write
+service req toy 1 23 24
+service stop toy
+jobs
+service unload toy
+jobs
+spawn 20
+jobs
+SEOF
+}
+service_want() { cat <<'SEOF'
+has:Mounted: partition 0 of ata0, FAT32, read-only
+has:Hello from user mode (ring 3)!
+has:service start: none is kept by that name: loading TOY.FSP
+has:service toy: loaded from TOY.FSP (its image
+has:toy started as 2 (a service that is a program)
+has:service toy: started (its process 2)
+has:asked 1 with 2 and 3: it answered 5 (0x5)
+has:asked 3 with 4 and 0: it answered 1 (0x1)
+has:asked 6 with 0 and 0: it answered 1
+has:asked 7 with 20 and 0: it answered 10480728 (0x9fec58)
+has:asked 120 with 4096 and 0: it answered 151060480 (0x9010000)
+has:asked how many waits it has made:
+has:asked 7 with 40 and 0: it answered 11173862 (0xaa7fe6)
+has:asked 7 with 20 and 0: it answered 10480728 (0x9fec58)
+has:fpsse-odd-held:
+has:fpsse-even-held:
+has:16 SSE registers kept through 4000 sleeps
+nore:changed with rounds to go
+has:page fault at 0x300000 (not allowed, a write)
+has:asked 1 with 5 and 6: it answered 11 (0xb)
+has:general protection fault
+has:asked 1 with 7 and 8: it answered 15 (0xf)
+has:asked 1 with 9 and 10: it answered 19 (0x13)
+has:asked 1 with 21 and 22: it answered 43 (0x2b)
+has:page fault at 0xbeffff8
+has:asked 1 with 11 and 12: it answered 23 (0x17)
+has:page fault at 0x8001010 (not allowed, a write)
+has:asked 1 with 13 and 14: it answered 27 (0x1b)
+has:page fault at 0x9010000 (not allowed, an instruction fetch)
+has:asked 1 with 15 and 16: it answered 31 (0x1f)
+has:no answer in 500 ms: ended (it is started again, as after any end)
+has:asked 1 with 17 and 18: it answered 35 (0x23)
+has:asked to die at once at each of its next 3 starts
+has:3 times in a row (each within 2000 ms of its start): left stopped (`service start toy` starts it again)
+has:stopped: exited with 7 the last time
+has:service toy: started (its process
+has:asked 1 with 19 and 20: it answered 39 (0x27)
+has:service toy: its process is ended, and it is not started again
+has:service toy: let go (7 pages back to the pool)
+has:asked 1 with 23 and 24: it answered 47 (0x2f)
+has:  none (service load NAME FILE keeps one)
+has:svccall: a program's calls at a service's numbers: 40 of 40 answered -1
+has:svccall: reading a port, which a program may not
+nore:svccall: it read a port!
+nore:[kernel fault]
+nore:inside the kernel's side of its call
+nore:panic
+SEOF
+}
+# The pool: jobs says the pages free five times — before the toy was loaded,
+# with it stopped and with it let go after a first round (a death in each way
+# asked of it, then three in a row), and the same two after a second round of
+# one death. A loaded toy keeps its image (7 pages: 6 of its image, 1 of their
+# list), and the second round ends with exactly as many pages free as the
+# first: nothing is kept per start, per death or per round. (Not compared:
+# before the load against the end. Measured on December 23, 2026, 5 pages
+# fewer at the end, none of them the service's doing: a record page for each
+# place of the table of processes used first in the boot — the two fpsse, the
+# toy (user.fd: pr_alloc keeps a page a place, as for a program) — and the two
+# pages the time module takes at its first use (timesync.fd), asked here by
+# the toy's wall clock.)
+service_after() {
+  mapfile -t f < <(tr -d '\r' < "$1" | sed -n 's/^pages of the pool free: //p')
+  if [ "${#f[@]}" -lt 5 ]; then echo "service: jobs said the pages free ${#f[@]} time(s), 5 wanted"; return 1; fi
+  if [ "${f[1]}" != "${f[3]}" ]; then
+    echo "service: pages of the pool free with the toy stopped: ${f[1]} after the first round, ${f[3]} after the second"
+    return 1
+  fi
+  if [ "${f[2]}" != "${f[4]}" ]; then
+    echo "service: pages of the pool free with the toy let go: ${f[2]} after the first round, ${f[4]} after the second"
+    return 1
+  fi
+  local kept=$((f[2] - f[1]))
+  if [ "$kept" != 7 ]; then
+    echo "service: letting the toy go gave back $kept pages (7 wanted: 6 of its image, 1 of their list)"
+    return 1
+  fi
+  return 0
+}
+
+# ─── A service that is an ELF program of Fid ──────────────────────────────
+# Since December 23, 2026 a service may be what the engine is: a program of
+# Fid made by scripts/mkfidprog.py (kernel/user.fd, pr_start_service_elf;
+# kernel/service.fd, `service load NAME FILE.ELF`). Two things come with that
+# form, and are what this case shows. (1) Its file says what it calls, and
+# the kernel holds it to that among the calls of a service too: TOYELF.ELF
+# says exit, dma, brk, register and wait; LIAR.ELF, made from it by
+# scripts/tests/saidless.py with the wait taken out of what its file says,
+# has its wait refused, ends with 9, and is left stopped after three in a
+# row. (2) Its heap is the break's, mapped as the break needs it (SVC_BRK,
+# the calls' version 4): a megabyte taken while it runs is written at both
+# ends. The rest is as for the other toy (services/toy): each way of dying
+# is asked of it — a write into the kernel's memory, into its own code, a
+# jump into its heap, a division by zero, a loop, a recursion, its exit — and
+# after each the kernel answers and it is back; `service unload` gives the
+# pages of its file back to the pool.
+svcelf_prep() {
+  newer_than_image "$WORK/svcelf.img" services/toyelf/main.fd engine/fides/*.fd scripts/mkfidprog.py scripts/tests/saidless.py
+  [ -f "$WORK/svcelf.img" ] && return 0
+  local d="$WORK/svcelf-prog"
+  mkdir -p "$d"
+  "$PY" scripts/mkfidprog.py build "$d/TOYELF.ELF" --main services/toyelf/main.fd \
+      --with engine/fides/os.fd --with engine/fides/svc.fd > "$WORK/svcelf.build.log" 2>&1 || return 1
+  "$PY" -I -B scripts/tests/saidless.py "$d/TOYELF.ELF" "$d/LIAR.ELF" 32 > "$WORK/svcelf.liar.log" 2>&1 || return 1
+  "$PY" -B scripts/mkdisk.py "$WORK/svcelf.img" "$d/TOYELF.ELF=TOYELF.ELF" "$d/LIAR.ELF=LIAR.ELF" > "$WORK/svcelf.disk.log" 2>&1
+}
+svcelf_args() { echo "-drive file=svcelf.img,format=raw,if=ide"; }
+svcelf_cmds() { cat <<'SEOF'
+mount ata0 0 ro
+spawn 1
+jobs
+abilities TOYELF.ELF
+jobs
+service load elf TOYELF.ELF
+jobs
+services
+service start elf
+service req elf 1 2 3
+service req elf 2 0 0
+service req elf 120 0 0
+service req elf 121 0 0
+jobs
+service crash elf write
+service req elf 1 5 6
+service crash elf wx
+service req elf 1 7 8
+service crash elf nx
+service req elf 1 9 10
+service crash elf loop
+service req elf 1 11 12
+service crash elf exit
+service req elf 1 13 14
+service crash elf stack
+service req elf 1 15 16
+service crash elf row
+services
+service start elf
+service req elf 1 17 18
+service stop elf
+service unload elf
+jobs
+service load liar LIAR.ELF
+service start liar
+@sleep 3
+services
+service unload liar
+jobs
+services
+# A second service loaded, started, asked, stopped and let go: the pool
+# is where it was after the first (nothing is kept of a service)
+service load elf TOYELF.ELF
+service start elf
+service req elf 1 19 20
+service stop elf
+service unload elf
+jobs
+SEOF
+}
+svcelf_want() { cat <<'SEOF'
+has:Mounted: partition 0 of ata0, FAT32, read-only
+has:Hello from user mode (ring 3)!
+has:TOYELF.ELF can use: the screen, a service's calls
+has:It cannot use: the keyboard, files, more memory, the network, other programs
+has:(As its file says of it, and as read from its code: 9 calls to the kernel.
+has:service elf: loaded from TOYELF.ELF (an ELF program of Fid,
+has:loaded, not started; started 0 times, ended 0; an ELF program of Fid,
+has:elf started as 2 (a service that is a program) (an ELF program, entry 0x
+has:service elf: started (its process 2)
+has:label: can use the screen, a service's calls; cannot use the keyboard, files, more memory, the network, other programs
+has:asked 1 with 2 and 3: it answered 5 (0x5)
+has:asked 2 with 0 and 0: it answered 2 (0x2)
+has:asked 120 with 0 and 0: it answered
+has:asked 121 with 0 and 0: it answered 104857755 (0x640009b)
+has:page fault at 0x300000 (not allowed, a write)
+has:asked 1 with 5 and 6: it answered 11 (0xb)
+has:page fault at 0x100010a0 (not allowed, a write)
+has:asked 1 with 7 and 8: it answered 15 (0xf)
+has:(not allowed, an instruction fetch)
+has:asked 1 with 9 and 10: it answered 19 (0x13)
+has:no answer in 500 ms: ended (it is started again, as after any end)
+has:asked 1 with 11 and 12: it answered 23 (0x17)
+has:exited with 7
+has:asked 1 with 13 and 14: it answered 27 (0x1b)
+has:(not allowed, a
+has:asked 1 with 15 and 16: it answered 31 (0x1f)
+has:asked to die at once at each of its next 3 starts
+has:3 times in a row (each within 2000 ms of its start): left stopped (`service start elf` starts it again)
+has: bytes, held to the calls its file says
+has:service elf: started (its process
+has:asked 1 with 17 and 18: it answered 35 (0x23)
+has:service elf: its process is ended, and it is not started again
+has:service elf: let go (7 pages back to the pool)
+has:service liar: loaded from LIAR.ELF (an ELF program of Fid,
+has:label: call 32 is not on the program's label: refused
+has:exited with 9
+has:stopped: exited with 9 the last time
+has:service liar: let go (7 pages back to the pool)
+has:  none (service load NAME FILE keeps one)
+nore:it read a port!
+nore:[kernel fault]
+nore:inside the kernel's side of its call
+nore:panic
+SEOF
+}
+# LIAR.ELF asked for its wait three times in all (its start, and the two
+# starts again before it was left stopped), and each was refused. The pool:
+# what the pages free were before the load and after the let go is said, and
+# the same after both were let go (measured on December 23, 2026: 7711 and
+# 7711; the record page of the place the service's process took is given
+# back with it, as a service's is).
+svcelf_after() {
+  local n t
+  t=$(tr -d '\r' < "$1")
+  n=$(echo "$t" | grep -caF -- "is not on the program's label: refused") || true
+  [ "$n" = 3 ] || { echo "svcelf: a call was refused for a label $n times: three (LIAR.ELF's wait, at each of its three starts)"; return 1; }
+  n=$(echo "$t" | grep -cae "^liar ([0-9]*) exited with 9") || true
+  [ "$n" = 3 ] || { echo "svcelf: LIAR.ELF's process ended with 9 $n times: three"; return 1; }
+  mapfile -t f < <(echo "$t" | sed -n 's/^pages of the pool free: //p')
+  if [ "${#f[@]}" -lt 7 ]; then echo "svcelf: jobs said the pages free ${#f[@]} time(s), 7 wanted"; return 1; fi
+  # Before anything, after the label was read, after the load, while it ran
+  # (its heap grown by a MB), after it was let go, after LIAR.ELF was let go,
+  # after a second service was loaded, run and let go: the last three are the
+  # same (nothing is kept of a service), and one page at most stands between
+  # the first and them (the kernel's own, taken the first time a process is
+  # ended by an order: once a boot, with the other session's toy as well)
+  if [ "${f[4]}" != "${f[5]}" ] || [ "${f[4]}" != "${f[6]}" ] || [ $((f[0] - f[4])) -gt 1 ] || [ $((f[0] - f[4])) -lt 0 ]; then
+    echo "svcelf: pages of the pool free: ${f[0]} ${f[1]} ${f[2]} ${f[3]} ${f[4]} ${f[5]} ${f[6]} (the last three the same, and at most one below the first: wanted)"
+    return 1
+  fi
+  return 0
+}
+
+# ─── The engine as a service ──────────────────────────────────────────────
+# kernel/engine.fd, engine/service/main.fd since December 23, 2026: the
+# engine's core — the page reader: engine/htmltok.fd, htmltree.fd,
+# htmlmodes.fd over dom.fd — is a program of Fid in ring 3, a service that
+# the kernel keeps running (kernel/service.fd), and the kernel asks it to
+# read a page through memory the two share. `engine PAGE1.HTM` gives it the
+# page the program epage reads (the case epage): what it says of the lines is
+# what the hosted reader makes of the same page (their print, as
+# tools/htmldump writes it: engine/fides/golden.py). A page longer than the
+# engine's block is said so by the kernel, and not given. A page too slow for
+# the engine — the time it may take made shorter than the page takes
+# (`engine FILE MS`), which is what a page that hangs the engine amounts to —
+# ends the engine and nothing else: the page says so, the engine is started
+# again, and reads again. Its file says what it may call (exit, the break,
+# dma, register, wait, the ticks: its label), and nothing else is open to it.
+engine_prep() {
+  newer_than_image "$WORK/engine.img" engine/service/main.fd engine/fides/*.fd engine/dom.fd \
+      engine/htmlbase.fd engine/entities.fd engine/kwords.fd engine/uni.fd engine/unicode.fd \
+      engine/htmltok.fd engine/htmltree.fd engine/htmlmodes.fd scripts/mkfidprog.py
+  [ -f "$WORK/engine.img" ] && return 0
+  local d="$WORK/engine-prog"
+  mkdir -p "$d"
+  "$PY" scripts/mkfidprog.py build "$d/ENGINE.ELF" --main engine/service/main.fd \
+      --with engine/fides/os_svc.fd --with engine/fides/svc.fd --with engine/fides/mem.fd \
+      --with engine/fides/dumpbuf.fd --with engine/dom.fd --with engine/htmlbase.fd \
+      --with engine/entities.fd --with engine/kwords.fd --with engine/uni.fd --with engine/unicode.fd \
+      --with engine/htmltok.fd --with engine/htmltree.fd --with engine/htmlmodes.fd > "$WORK/engine.build.log" 2>&1 || return 1
+  cp engine/fides/test/page1.html "$d/PAGE1.HTM"
+  # A page longer than the engine's block for a page (2 MB) by seven bytes
+  (cd "$d" && "$PY" -I -B -c "open('BIG.HTM', 'wb').write(b'<p>' + b'a' * 2097152 + b'</p>')") > "$WORK/engine.big.log" 2>&1 || return 1
+  "$PY" -B scripts/mkdisk.py "$WORK/engine.img" "$d/ENGINE.ELF=ENGINE.ELF" "$d/PAGE1.HTM=PAGE1.HTM" "$d/BIG.HTM=BIG.HTM" > "$WORK/engine.disk.log" 2>&1
+}
+engine_args() { echo "-drive file=engine.img,format=raw,if=ide"; }
+engine_cmds() { cat <<'SEOF'
+mount ata0 0 ro
+service start engine
+abilities ENGINE.ELF
+service req engine 0 0 0
+engine PAGE1.HTM
+engine BIG.HTM
+engine NOFILE.HTM
+engine PAGE1.HTM 1
+@sleep 3
+services
+engine PAGE1.HTM
+jobs
+SEOF
+}
+engine_want() { cat <<'SEOF'
+has:Mounted: partition 0 of ata0, FAT32, read-only
+has:service start: none is kept by that name: loading ENGINE.ELF
+has:service engine: loaded from ENGINE.ELF (an ELF program of Fid,
+has:ENGINE.ELF can use: the screen, a service's calls
+has:engine started as 1 (a service that is a program) (an ELF program, entry 0x
+has:service engine: started (its process 1)
+has:label: can use the screen, a service's calls
+has:asked 0 with 0 and 0: it answered
+has:engine: PAGE1.HTM: 2075 bytes, given to the engine (its process 1)
+has:engine: the tree:
+has:engine: 128 lines, 3264 bytes of them; their print 4b65a0d467dae0f9 aee6754e76247354
+has:engine: read in
+has:0 document CSS1Compat
+has:1 doctype html "" ""
+has:4 text "Page one & <b>the rest</b>
+has:engine: BIG.HTM is 2097159 bytes: the engine takes 2097152 at a time
+has:engine: no file NOFILE.HTM
+has:service engine: no answer in 1 ms: ended (it is started again, as after any end)
+has:engine: the page PAGE1.HTM was not read: the kernel goes on, and the engine is started again (services says how it is)
+has:service engine: started again (its 2. start), after it
+has:engine  running (its process
+has:; started 2 times, ended 1; an ELF program of Fid,
+has:engine: PAGE1.HTM: 2075 bytes, given to the engine (its process
+nore:[kernel fault]
+nore:inside the kernel's side of its call
+nore:panic
+SEOF
+}
+# The page was read twice (before the engine was ended, and after it was
+# started again), and said the same both times
+engine_after() {
+  local n
+  n=$(tr -d '\r' < "$1" | grep -caF -- "their print 4b65a0d467dae0f9 aee6754e76247354") || true
+  [ "$n" = 2 ] || { echo "engine: the page's print was said $n times: two"; return 1; }
+}
+
 # ─── The desktop the machine starts in ───────────────────────────────────
 # kernel/desktop.fd since December 21, 2026. The one case the kernel is not
 # asked for its text console in (START, scripts/qemu-typer.sh): it must come
@@ -2943,6 +3403,59 @@ nore:sneak: open worked
 nore:[kernel fault
 nore:panic
 TEOF
+}
+
+# ─── a file that says what its program calls, and one that says nothing ────
+# The kernel reads a program's label from its code (kernel/abilities.fd):
+# every two bytes CD 80 with the move that sets rax before it. In a program
+# of some size two such bytes that are no call are to be expected, and one
+# leaves the program without a label: not held to one. Since December 23,
+# 2026 a file may say what its program calls (a program header of the type
+# 0x60000001 naming eight bytes, a bit for each call; scripts/mkfidprog.py
+# writes it for a program of Fid). scripts/tests/labelfile.py makes one
+# program twice: its code calls brk(0), ends, and holds the distance of a
+# jump made of the two bytes. SAID.ELF says it calls nothing but exit: the
+# kernel keeps that where its reading of the code agrees, refuses the call
+# to brk when the program makes it, and the two bytes that are no call
+# leave the label whole. UNSAID.ELF says nothing: its label could not be
+# read, it is not held to one, and brk(0) is answered.
+labelfile_prep() {
+  [ -f "$WORK/labelfile.img" ] && return 0
+  local d="$WORK/labelfile-user"
+  mkdir -p "$d"
+  "$PY" -I -B scripts/tests/labelfile.py "$d/SAID.ELF" "$d/UNSAID.ELF" > "$WORK/labelfile.py.log" 2>&1 || return 1
+  "$PY" scripts/mkdisk.py "$WORK/labelfile.img" "$d/SAID.ELF=SAID.ELF" "$d/UNSAID.ELF=UNSAID.ELF" > "$WORK/labelfile.mk.log" 2>&1
+}
+labelfile_args() { echo "-drive file=labelfile.img,format=raw,if=ide"; }
+labelfile_cmds() { cat <<'EOF'
+abilities SAID.ELF
+abilities UNSAID.ELF
+spawn SAID.ELF
+spawn UNSAID.ELF
+@sleep 3
+jobs
+EOF
+}
+labelfile_want() { cat <<'EOF'
+has:SAID.ELF can use: nothing
+line:It cannot use: the screen, the keyboard, files, more memory, the network, other programs
+has:(As its file says of it, and as read from its code: 3 calls to the kernel.
+has:UNSAID.ELF: its label could not be read: 1 of its 3 calls to the kernel take their number from where its code cannot say.
+has:label: can use nothing; cannot use the screen, the keyboard, files, more memory, the network, other programs
+has:label: could not be read from its code: not held to one
+has:label: call 5 is not on the program's label: refused
+has:SAID.ELF (1) exited with 0
+has:UNSAID.ELF (2) exited with 0
+nore:UNSAID.ELF: call 5
+nore:kernel fault
+nore:page fault
+EOF
+}
+labelfile_after() {
+  # One refusal said on the console, for SAID.ELF alone: UNSAID.ELF's brk(0) was answered
+  local n
+  n=$(tr -d '\r' < "$1" | grep -caF -- "is not on the program's label: refused") || true
+  [ "$n" = 1 ] || { echo "the kernel refused $n calls for a label: one (SAID.ELF's brk)"; return 1; }
 }
 
 # --- the label on the desktop: a program opened in Files is asked about
@@ -3738,7 +4251,441 @@ nore:[kernel fault]
 EOF
 }
 
-CASES=(core fuzz files smap netclients netservers rtl8139 ipv6 keys socks bigheap bigheapram bigheap5g usb hub ext4 sata slowdisk power reset sleep uefi devload install installed tools ntfs exfat rescue startup bigelf vault jpeg wav users tls apps cutwrite cutboot fatfull browser gzip room bkeys brpriv bnew bkeep font desk torrent drop platform igb usbnet wifi virtio hid uas uashs sdhci ehci smbus userial uaudio trash trash4 abilities abildesk desktop soak)
+# Two copies of the program of the SSE registers beside the shell, with
+# patterns of their own, started one right after the other so that they run
+# together for most of their four thousand sleeps: the floating-point state
+# each has is kept at every switch of context (kernel/sched.fd, "The
+# floating-point state"). The odd number says one line, the even number the
+# other. (On a kernel that keeps none, each finds the other's pattern and
+# ends with 1: seen December 23, 2026.)
+fpsse_cmds() { cat <<'EOF'
+spawn 19
+spawn 19
+@until fpsse-odd-held: 90
+@until fpsse-even-held: 90
+jobs
+EOF
+}
+fpsse_want() { cat <<'EOF'
+has:fpsse-odd-held:
+has:fpsse-even-held:
+has:16 SSE registers kept through 4000 sleeps
+nore:changed with rounds to go
+nore:exited with 1
+nore:ended by the kernel
+has:exited with 0
+nore:kernel fault
+EOF
+}
+
+# A prep keeps its image in WORK from one run to the next: forget the image
+# when one of the files named is newer than it (newer_than_image <image> <file>...)
+newer_than_image() {
+  local img=$1 s; shift
+  [ -f "$img" ] || return 1
+  for s in "$@"; do
+    if [ -e "$s" ] && [ "$s" -nt "$img" ]; then rm -f "$img"; return 0; fi
+  done
+  return 1
+}
+
+# ─── the engine outside the kernel: its page reader as a program of ring 3 ──
+# engine/fides/epage.fd is built by scripts/mkfidprog.py into an ELF file,
+# put with a page written for it (engine/fides/test/page1.html) on a volume
+# of the test, and started beside the shell (`spawn`: a program beside the
+# shell has a break that goes far). It reads the page, makes its tree with
+# the engine's own modules (dom, htmltok, htmltree, htmlmodes: the code the
+# host's tools/htmldump is built of) and says what it made. The numbers it
+# must say are what the host's reader makes of the page
+# (engine/fides/golden.py).
+epage_prep() {
+  newer_than_image "$WORK/epage.img" engine/fides/*.fd engine/fides/test/page1.html scripts/mkfidprog.py \
+      engine/dom.fd engine/htmlbase.fd engine/entities.fd engine/kwords.fd engine/uni.fd engine/unicode.fd \
+      engine/htmltok.fd engine/htmltree.fd engine/htmlmodes.fd
+  [ -f "$WORK/epage.img" ] && return 0
+  local d="$WORK/epage-prog"
+  mkdir -p "$d"
+  # the page as the volume holds it: its lines end in LF
+  "$PY" -c "import sys; open(sys.argv[2], 'wb').write(open(sys.argv[1], 'rb').read().replace(b'\r\n', b'\n'))" engine/fides/test/page1.html "$d/EPAGE.HTM" || return 1
+  "$PY" scripts/mkfidprog.py build "$d/EPAGE.ELF" --main engine/fides/epage.fd \
+      --with engine/fides/os.fd --with engine/fides/mem.fd --with engine/fides/dumpbuf.fd \
+      --with engine/dom.fd --with engine/htmlbase.fd --with engine/entities.fd --with engine/kwords.fd \
+      --with engine/uni.fd --with engine/unicode.fd --with engine/htmltok.fd --with engine/htmltree.fd \
+      --with engine/htmlmodes.fd > "$WORK/epage.build.log" 2>&1 || return 1
+  "$PY" scripts/mkdisk.py "$WORK/epage.img" "$d/EPAGE.ELF=EPAGE.ELF" "$d/EPAGE.HTM=EPAGE.HTM" > "$WORK/epage.disk.log" 2>&1
+}
+epage_args() { echo "-drive file=epage.img,format=raw,if=ide"; }
+epage_cmds() { cat <<'EOF'
+spawn EPAGE.ELF
+@until done 90
+jobs
+EOF
+}
+epage_want() { cat <<'EOF'
+has:label: can use the screen, the keyboard, files, more memory; cannot use the network, other programs
+has:EPAGE.ELF started as
+has:epage: EPAGE.HTM: 2075 bytes
+has:epage: 128 lines, 3264 bytes of them; their print 4b65a0d467dae0f9 aee6754e76247354
+has:epage: 0 document CSS1Compat
+has:epage: 1 doctype html "" ""
+has:epage: 1 element html lang="en"
+has:epage: 3 element title
+has:epage: 4 text "Page one & <b>the rest</b>"
+has:exited with 0
+nore:kernel fault
+nore:page fault
+nore:panic:
+nore:out of memory
+nore:not a file this program may read
+nore:could not be read
+EOF
+}
+
+# ─── the smallest program of Fid in ring 3 (engine/fides/probe.fd) ────────
+# Built by scripts/mkfidprog.py, on a volume of the test, started beside the
+# shell: what the platform gives a program, in lines (probe.fd says which).
+fprobe_prep() {
+  newer_than_image "$WORK/fprobe.img" engine/fides/*.fd scripts/mkfidprog.py
+  [ -f "$WORK/fprobe.img" ] && return 0
+  local d="$WORK/fprobe-prog"
+  mkdir -p "$d"
+  "$PY" scripts/mkfidprog.py build "$d/FPROBE.ELF" --main engine/fides/probe.fd \
+      --with engine/fides/os.fd --with engine/fides/mem.fd > "$WORK/fprobe.build.log" 2>&1 || return 1
+  "$PY" scripts/mkdisk.py "$WORK/fprobe.img" "$d/FPROBE.ELF=FPROBE.ELF" > "$WORK/fprobe.disk.log" 2>&1
+}
+fprobe_args() { echo "-drive file=fprobe.img,format=raw,if=ide"; }
+fprobe_cmds() { cat <<'EOF'
+spawn FPROBE.ELF
+@until hello 90
+@sleep 2
+jobs
+EOF
+}
+fprobe_want() { cat <<'EOF'
+has:label: can use the screen, more memory
+has:FPROBE.ELF started as
+has:fp3 B 1
+has:fp3 D 77
+has:fp3 E 7812437500 56
+has:fp3 F 42
+has:fp3 G 3fd8000000000000
+has:fp3 H 3fd3333333333334
+has:fp3 I 3fd5555555555555
+has:fp3 J 33
+has:fp3 K 9007199254740993
+has:fp3 L 4340000000000000
+has:fp3 Z hello from a program of Fid in ring 3
+has:exited with 0
+nore:kernel fault
+nore:page fault
+nore:panic:
+nore:no block from p_malloc
+EOF
+}
+
+# ─── The connection kept, and the cache of a page's parts ─────────────────
+# kernel/webget.fd since December 23, 2026. Until then each file of a page
+# was asked for on a connection of its own (a TCP connection made, and a TLS
+# handshake made, for each). Now the connection of an answer that came whole
+# is kept for the next file of the same place: the lab's server on 8460 keeps
+# its connections (KEEPALIVE=1), and the kernel's `kept` command says what is
+# kept and how the last fetch went. Three fetches of that place go over one
+# connection (the third's answer is in chunks: its end is read to the empty
+# line, or the next answer would begin behind it); a fetch of another place
+# closes it; `kept off` closes it, and none is kept. And a part of a page
+# that the server says is fresh (Cache-Control: max-age) is not asked for
+# again while it is: the browser's server has /x/kpage, whose sheet, script
+# and picture are said to be fresh and one picture is said nothing of; the
+# page loaded again, the first three are answered from the memory and the
+# last is asked for. What the servers saw is counted after the boot.
+# (Loaded again after 18 seconds: a connection is kept for 15, so the second
+# load makes its own. Until December 24, 2026 ten were enough, because the
+# kernel's clock ran twice too fast here: tick.fd, tick_recheck)
+kept_prep() {
+  [ -f scripts/tests/tlspki/a.chain.crt ] || "$PY" scripts/mktlspki.py scripts/tests/tlspki > "$WORK/tlspki.mk.log" 2>&1
+  if [ ! -f "$WORK/keptdisk.img" ]; then
+    "$PY" -I -B scripts/mkdisk.py "$WORK/keptdisk.img" scripts/tests/tlspki/a.pem=ROOTS.PEM > "$WORK/keptdisk.mk.log" 2>&1
+  fi
+}
+kept_args() { echo "-drive file=keptdisk.img,format=raw,if=ide -netdev user,id=n0 -device e1000,netdev=n0"; }
+kept_cmds() { cat <<'EOF'
+mount ata0 0 ro
+rss https://10.0.2.2:8460/hello
+kept
+rss https://10.0.2.2:8460/chunked/5000
+kept
+rss https://10.0.2.2:8460/page.html
+kept
+rss https://10.0.2.2:8443/hello
+kept
+rss https://10.0.2.2:8460/size/100000
+kept
+kept off
+kept
+rss https://10.0.2.2:8460/hello
+kept
+kept on
+~browse http://10.0.2.2:18641/x/kpage
+@sleep 18
+@sendkey r
+@sleep 10
+@sendkey esc
+@sleep 3
+EOF
+}
+kept_want() { cat <<'EOF'
+has:Mounted: partition 0 of ata0, FAT32, read-only
+has:kept: a connection to 10.0.2.2:8460, secure, kept
+has:ms ago for the next file of that place (on); 0 request(s) were made on a kept connection
+has:kept: the last fetch took
+has:ms, on a connection made anew
+has:(on); 1 request(s) were made on a kept connection
+has:ms, its request on a connection kept
+has:(on); 2 request(s) were made on a kept connection
+has:kept: no connection is kept (on); 2 request(s) were made on a kept connection
+has:kept: off (every file is asked for on a connection of its own; the one kept is closed)
+has:kept: no connection is kept (off); 2 request(s) were made on a kept connection
+has:kept: on (after an answer whole
+nore:[kernel fault
+nore:panic
+EOF
+}
+kept_after() {
+  # What the servers saw (at the end of this log). On 8460: three connections
+  # (the first three fetches over one; one after a fetch of another place
+  # came between, which closed it; one after `kept off` closed that), and
+  # five requests. On 8443, whose server closes after each answer: one
+  # connection, one request. The browser's server: the page twice, what it
+  # says fresh once, what it says nothing of twice, each load's files over one
+  # kept connection (two connections after the lab's first seconds: the lab's
+  # own looks at its servers come before then)
+  local log="$1" k a b
+  k=$(awk '/^--- TLS \(keep\)/{p=1; next} /^--- /{p=0} p' "$log")
+  a=$(awk '/^--- TLS \(a\)/{p=1; next} /^--- /{p=0} p' "$log")
+  b=$(awk '/^--- the browser.s servers/{p=1} p' "$log")
+  local n
+  n=$(printf '%s\n' "$k" | grep -c '^TLS ') || true
+  [ "$n" = 3 ] || echo "kept: the server on 8460 saw $n connections: three"
+  n=$(printf '%s\n' "$k" | grep -c '^GET ') || true
+  [ "$n" = 5 ] || echo "kept: the server on 8460 was asked $n times: five"
+  n=$(printf '%s\n' "$a" | grep -c '^TLS ') || true
+  [ "$n" = 1 ] || echo "kept: the server on 8443 saw $n connections: one"
+  n=$(printf '%s\n' "$a" | grep -c '^GET ') || true
+  [ "$n" = 1 ] || echo "kept: the server on 8443 was asked $n times: one"
+  n=$(printf '%s\n' "$b" | grep -c 'GET /x/kpage ') || true
+  [ "$n" = 2 ] || echo "kept: the page /x/kpage was asked for $n times: twice (loaded again)"
+  n=$(printf '%s\n' "$b" | grep -c 'GET /x/kc/a.css ') || true
+  [ "$n" = 1 ] || echo "kept: the sheet the server says is fresh was asked for $n times: once"
+  n=$(printf '%s\n' "$b" | grep -c 'GET /x/kc/a.js ') || true
+  [ "$n" = 1 ] || echo "kept: the script the server says is fresh was asked for $n times: once"
+  n=$(printf '%s\n' "$b" | grep -c 'GET /x/kc/a.png ') || true
+  [ "$n" = 1 ] || echo "kept: the picture the server says is fresh was asked for $n times: once"
+  n=$(printf '%s\n' "$b" | grep -c 'GET /x/kn/b.png ') || true
+  [ "$n" = 2 ] || echo "kept: the picture the server says nothing of was asked for $n times: twice"
+  n=$(printf '%s\n' "$b" | awk '/-- connection/ && $1 + 0 >= 5' | wc -l | tr -d ' ') || true
+  [ "$n" = 2 ] || echo "kept: the browser's servers saw $n connections after the lab's first seconds: two (the files of each load over one kept connection)"
+}
+
+# ─── programs built for Linux (kernel/linux.fd) ──────────────────────────
+# A disk made by scripts/mklinux.sh, inside Linux (WSL on a Windows host): its
+# own ls, sort, grep and dash as they are, and the three programs of
+# scripts/tests/linux. `linux`: what the calls answer (files, pipes, signals,
+# threads); `linuxsh`: a shell typed at, a program beside the shell, one ended
+# by Esc, and 60 programs one after the other, then 90 more, after which the
+# pages free are as many as after the first 60 (whose places, and the pages of
+# the files they read, are kept).
+linux_disk() {
+  [ -f "$WORK/linuxdisk.img" ] && return 0
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*)
+    tr -d '\r' < scripts/mklinux.sh > "$WORK/mklinux.lf.sh"
+    MSYS_NO_PATHCONV=1 wsl ${WSL_DISTRO:+-d "$WSL_DISTRO"} -e bash "$(wslp "$WORK/mklinux.lf.sh")" "$(wslp "$WORK/linuxdisk.img")" "$(wslp "$here/scripts/tests/linux")" < /dev/null ;;
+  *) bash scripts/mklinux.sh "$WORK/linuxdisk.img" scripts/tests/linux ;;
+  esac
+}
+linux_prep() { linux_disk; }
+linux_args() { echo "-m 3G -drive file=linuxdisk.img,format=raw,if=ide"; }
+linux_cmds() { cat <<'EOF'
+linux hello one 'two words'
+linux hello-static
+linux hello-fixed
+linux ls -la /usr
+linux signals
+linux threads
+linux sh /usr/bin/try.sh hi
+elf /usr/bin/uname -s
+EOF
+}
+linux_want() { cat <<'EOF'
+line:arg 2: two words
+line:file: written 42
+has:hello-fixed
+has:lib64
+nore:Function not implemented
+line:usr1 hits 2 d=6.50
+line:segv caught 2
+line:pipe 14 'from the child' wait 1 code 5
+line:killed by 15
+line:segv ends it: 11
+line:ro 0 wx -1
+line:mremap keeps 1
+line:exec code 7
+line:signals done
+line:8 threads: count 160000 ok 8
+line:ping-pong 200 turns done
+line:many: 40 made, count right
+line:timed wait timed out
+line:exit with threads running: 3
+line:threads done
+line:script hi
+line:found 1
+line:kept
+line:status 1
+line:Linux
+nore:kernel fault
+nore:inside the kernel's side
+EOF
+}
+linuxsh_prep() { linux_disk; }
+linuxsh_args() { echo "-m 3G -drive file=linuxdisk.img,format=raw,if=ide"; }
+linuxsh_cmds() { cat <<'EOF'
+linux many.sh 60
+jobs
+linux many.sh 90
+jobs
+linux sh -c 'ls /usr/bin | grep -c many.sh; x=5; echo x is $x'
+~linux sh
+!echo typed $((6*7))
+!ls /etc | grep mo
+!exit 4
+~linux sh -c 'echo waits; while true; do seq 1 3 > /dev/null; done'
+@sleep 2
+@sendkey esc
+@sleep 2
+linux sh -c 'sleep 1; echo beside' &
+@sleep 3
+jobs
+EOF
+}
+linuxsh_want() { cat <<'EOF'
+has:did 60 in
+has:did 90 in
+line:x is 5
+line:linux: ended by signal 9
+line:linux: exited with 4
+has:typed 42
+line:motd
+line:waits
+has:beside
+nore:kernel fault
+nore:inside the kernel's side
+EOF
+}
+# The pages free after 90 more programs are those free before them
+linuxsh_after() {
+  local n
+  n=$(tr -d '\r' < "$1" | grep -o 'pages of the pool free: [0-9]*' | head -2 | sort -u | wc -l | tr -d ' ')
+  [ "$n" = 1 ] || { echo "linuxsh: the pages free differ between the times they were said"; tr -d '\r' < "$1" | grep -o 'pages of the pool free: [0-9]*'; }
+}
+
+# `linuxnet`: sockets between programs, TCP and UDP over the machine's own
+# address (then again with one packet of every 20 lost), epoll, eventfd,
+# timerfd, select. Each program says a line a call, and scripts/tests/linux/
+# *.txt is what a Linux answered: the same is wanted, line for line
+# Then calls no honest program makes, thousands of them (hostile.c).
+# (first 70 small programs: `jobs` keeps a page for each of the last that ended,
+# and the pages free are compared once that list is full)
+linuxnet_prep() { linux_disk; }
+linuxnet_args() { echo "-m 3G -drive file=linuxdisk.img,format=raw,if=ide"; }
+linuxnet_cmds() { cat <<'EOF'
+linux many.sh 70
+linux inet 1
+linux sockets
+linux events
+~linux sh -c 'echo waits; nc -l 9001 & nc -l -U /tmp/s & inet 500'
+@sleep 4
+@sendkey esc
+@sleep 2
+linux net lose 20
+linux inet 1
+linux net lose 0
+jobs
+linux hostile 6 7
+linux sockets
+~linux sh -c 'echo waits; nc -l 9001 & nc -l -U /tmp/s & inet 500'
+@sleep 4
+@sendkey esc
+@sleep 2
+jobs
+EOF
+}
+linuxnet_want() { cat <<'EOF'
+line:sockets done
+line:events done
+line:inet done
+line:a circle: refused
+line:after a deep chain: ok
+line:hostile done
+line:waits
+line:linux: ended by signal 9
+has:one of every 20 is lost
+nore:kernel fault
+nore:inside the kernel's side
+EOF
+}
+linuxnet_after() {
+  local t k n
+  for t in 'inet 1' 'sockets 1' 'events 1' 'inet 2'; do
+    k=${t#* }; t=${t% *}
+    # (what it says from its command on; its own times are not compared)
+    diff <(tr -d '\r' < "scripts/tests/linux/$t.txt") \
+         <(tr -d '\r' < "$1" | grep -v '^(.* ms' | awk -v c="linux $t" -v z="$t done" -v k="$k" \
+             'on && $0!="" {print} on && $0==z {exit} index($0, c) && !on {if (++n==k) on=1}') > "$WORK/linuxnet.$t$k.diff" ||
+      echo "linuxnet: $t (time $k) does not answer as a Linux does: $(head -3 "$WORK/linuxnet.$t$k.diff" | tr '\n' '/')"
+  done
+  n=$(tr -d '\r' < "$1" | grep -o 'pages of the pool free: [0-9]*' | sort -u | wc -l | tr -d ' ')
+  [ "$n" = 1 ] || { echo "linuxnet: the pages free differ between the times they were said"; tr -d '\r' < "$1" | grep -o 'pages of the pool free: [0-9]*'; }
+}
+
+# `linuxweb`: programs of a Linux as they are, over the network: curl and wget
+# from the servers of scripts/netlab.sh, over TLS with the certificate checked
+# and one refused, openssl, nc; a program that serves, asked from outside; the
+# plain questions of DNS refused while DoH is on
+linuxweb_prep() { [ -f scripts/tests/tlspki/a.chain.crt ] || "$PY" scripts/mktlspki.py scripts/tests/tlspki > "$WORK/tlspki.mk.log" 2>&1; linux_disk; }
+linuxweb_args() { echo "-m 3G -drive file=linuxdisk.img,format=raw,if=ide -netdev user,id=n0,hostfwd=tcp:127.0.0.1:18081-:9000 -device e1000,netdev=n0"; }
+linuxweb_cmds() { cat <<EOF
+linux curl -sS http://10.0.2.2/p-plain-80.html
+linux wget -nv -O /tmp/x http://10.0.2.2/p-plain-80.html
+linux wc -c /tmp/x
+linux curl -sS --cacert /etc/testroot.pem https://10.0.2.2:8443/hello
+linux curl -sS --cacert /etc/testroot.pem https://10.0.2.2:8446/hello
+linux sh -c 'curl -s --cacert /etc/testroot.pem https://10.0.2.2:8443/size/1000000 | openssl dgst -sha256'
+linux sh -c 'openssl s_client -connect 10.0.2.2:8449 -CAfile /etc/testroot.pem -brief </dev/null 2>&1'
+linux curl -sS http://10.0.2.2:81/
+~linux sh -c "printf 'HTTP/1.0 200 OK\\r\\n\\r\\nGET /from-nc HTTP/1.0' | nc -N -l 9000"
+@run python3 $(clients)/guest_clients.py tcp 18081 "GET /from-nc HTTP/1.0"
+doh on 10.0.2.2 localhost
+linux curl -sS -m 5 http://10.0.2.2:53/
+doh off
+jobs
+EOF
+}
+linuxweb_want() { cat <<'EOF'
+has:fetched the plain way
+line:142 /tmp/x
+line:Fides OS over TLS 1.3: hello from the test server.
+has:curl: (60)
+has:Protocol version: TLSv1.2
+line:Verification: OK
+has:curl: (7) Failed to connect to 10.0.2.2 port 81
+has:OK — the page says what was asked
+has:to 10.0.2.2 port 53
+has:7a4c7c00608f27b65c31415047a3fb4bdf34bf20f4113acbd87429460d93d567
+nore:kernel fault
+nore:inside the kernel's side
+EOF
+}
+
+CASES=(core fuzz files smap netclients netservers rtl8139 ipv6 keys socks bigheap bigheapram bigheap5g usb hub ext4 sata slowdisk power reset sleep uefi devload install installed tools ntfs exfat rescue startup bigelf vault jpeg wav users tls apps cutwrite cutboot fatfull browser gzip room bkeys brpriv bnew bkeep font desk torrent drop platform igb usbnet wifi virtio hid uas uashs sdhci ehci smbus userial uaudio trash trash4 abilities abildesk desktop soak fpsse elfover labelfile fprobe epage service svcelf engine kept linux linuxsh linuxnet linuxweb)
 [ "${1:-}" = "-l" ] && { printf '%s\n' "${CASES[@]}"; exit 0; }
 if [ $# -gt 0 ]; then CASES=("$@"); fi
 
@@ -3791,7 +4738,7 @@ for c in "${CASES[@]}"; do
   uefi=0
   case "$c" in uefi|devload|install|installed) uefi=1 ;; esac
   lab=0
-  case "$c" in netclients|smap|rtl8139|tls|browser|gzip|room|bkeys|brpriv|bnew|font|platform|igb|usbnet|wifi) lab=1 ;; esac
+  case "$c" in netclients|smap|rtl8139|tls|browser|gzip|room|bkeys|brpriv|bnew|font|platform|igb|usbnet|wifi|kept|linuxweb) lab=1 ;; esac
   # One directory per case, holding what the boot names: the kernel, the
   # images, and the logs of this run
   log="$WORK/$c.serial.log"
@@ -3802,7 +4749,7 @@ for c in "${CASES[@]}"; do
   [ -f "$WORK/ext4disk.img" ] && cp "$WORK/ext4disk.img" "$WORK/$c/"
   [ -f "$WORK/ext4inline.img" ] && cp "$WORK/ext4inline.img" "$WORK/$c/"
   # (the images of the other cases, each made by its own case's prep)
-  for img in ntfs exfat rescue startup bigelf vault jpeg wav users usrdst tlsdisk featdisk cutdisk fulldisk brdisk brpdisk bnewdisk bkeepdisk fontdisk btdisk dropdisk blank drv8 abil; do
+  for img in ntfs exfat rescue startup bigelf vault jpeg wav users usrdst tlsdisk featdisk cutdisk fulldisk brdisk brpdisk bnewdisk bkeepdisk fontdisk btdisk dropdisk blank drv8 abil elfover labelfile epage fprobe svc svcelf engine keptdisk linuxdisk; do
     [ -f "$WORK/$img.img" ] && cp "$WORK/$img.img" "$WORK/$c/"
   done
   if [ -f "$WORK/usb/fides-os-usb.img" ]; then mkdir -p "$WORK/$c/usb"; cp "$WORK/usb/fides-os-usb.img" "$WORK/$c/usb/"; fi
@@ -3812,11 +4759,11 @@ for c in "${CASES[@]}"; do
   # host is busy (the emulator's serial port is the limit: about 1 KB/s,
   # less then). A case that prints much gets more.
   case "$c" in
-    core) total=150 ;; fuzz) total=200 ;; files) total=220 ;; smap) total=220 ;;
+    core) total=150 ;; fuzz) total=200 ;; files) total=220 ;; smap) total=220 ;; fpsse) total=220 ;; elfover|labelfile) total=140 ;; epage|fprobe) total=200 ;; linux|linuxsh|linuxnet|linuxweb) total=170 ;;
     netclients) total=170 ;; netservers) total=180 ;; rtl8139) total=170 ;; ipv6) total=220 ;; keys) total=100 ;; socks) total=170 ;; bigheap) total=90 ;; bigheapram) total=200 ;; bigheap5g) total=290 ;; usb|hub) total=140 ;; ext4) total=330 ;; sata) total=100 ;;
     slowdisk) total=200 ;;
     tools) total=200 ;; ntfs) total=220 ;; exfat) total=160 ;; rescue) total=260 ;; startup) total=170 ;; vault) total=340 ;; jpeg) total=260 ;; wav) total=200 ;; users) total=240 ;; tls) total=330 ;; apps) total=360 ;;
-    power|reset) total=70 ;; uefi|devload) total=240 ;; install) total=420 ;; installed) total=200 ;; cutwrite|cutboot) total=150 ;; fatfull) total=200 ;; browser) total=420 ;; gzip) total=330 ;; room) total=420 ;; bkeys) total=330 ;; brpriv) total=540 ;; bnew) total=330 ;; bkeep) total=150 ;; font) total=330 ;; desk) total=200 ;; torrent) total=260 ;; drop) total=220 ;; soak) total=200 ;; platform) total=200 ;; wifi) total=200 ;; *) total=180 ;;
+    power|reset) total=70 ;; uefi|devload) total=240 ;; install) total=420 ;; installed) total=200 ;; cutwrite|cutboot) total=150 ;; fatfull) total=200 ;; browser) total=420 ;; gzip) total=330 ;; room) total=420 ;; bkeys) total=330 ;; brpriv) total=540 ;; bnew) total=330 ;; bkeep) total=150 ;; font) total=330 ;; desk) total=200 ;; torrent) total=260 ;; drop) total=220 ;; soak) total=200 ;; service) total=660 ;; svcelf) total=360 ;; engine) total=240 ;; kept) total=220 ;; platform) total=200 ;; wifi) total=200 ;; *) total=180 ;;
   esac
   # shellcheck disable=SC2086
   # How still the log must be for the typer (scripts/qemu-try.sh's SETTLE):

@@ -1,11 +1,15 @@
-# chromedom.py — what Chrome makes of an HTML page: its tree of nodes, and the
-# place and size of every element's box. The reference's half of the comparison
-# of the page layer (tools/htmldiff.py is the comparison).
+# chromedom.py — what Chrome makes of an HTML page: its tree of nodes, the
+# place and size of every element's box, the style rules its elements meet,
+# and the values its elements compute to. The reference's half of the
+# comparison of the page layer (tools/htmldiff.py and tools/cssdiff.py are
+# the comparisons).
 #
-#   python -I -B -X utf8 engine/tools/chromedom.py <page.html> <out lines> [--boxes] [--width=W] [--height=H] [--budget=ms]
+#   python -I -B -X utf8 engine/tools/chromedom.py <page.html> <out lines> [--boxes] [--rules] [--styles] [--width=W] [--height=H] [--budget=ms]
 #
 # Chrome, installed on the host by the user (nothing is downloaded), in its
-# headless form loads the page and prints the document (`--dump-dom`). The
+# headless form loads the page and prints the document (`--dump-dom`); it
+# is told to resolve no name, so that nothing the page links to is fetched
+# from the network. The
 # page's tree is written by a probe, a script of ours that is part of the
 # page both sides of the comparison read (tools/htmldiff.py puts it in the
 # copy it writes, in the head). A copy of the page is made in the page's own
@@ -33,6 +37,9 @@
 #   margins paddings borders (top right bottom left) textAlign whiteSpace
 # and on the line of a text node: a rectangle a line of text (<x>,<y> <w>x<h>,
 # many joined by ";").
+# with --styles, after a " | " on the line of an element:
+#   styles: {"<property>": <computed value as JSON>, ...}
+# for the properties of STYLE_PROPS below, as Chrome prints them.
 # A name is the local name in the HTML namespace, `svg|name` or `mathml|name`
 # elsewhere. In a string of JSON every character beyond ASCII is written
 # \uXXXX, a half of a pair by itself (tools/htmldump.fd writes the same).
@@ -58,6 +65,29 @@ CHROMES = (
 
 NONCE = 'fides-probe'
 PROBE_MARK = 'data-fides="probe"'
+
+# With --styles: the properties whose computed value stands on the line of
+# every element (the cascade's fourth part). The first comparison is of
+# computed values where no box is needed.
+STYLE_PROPS = [
+    'color', 'background-color', 'font-family', 'font-size', 'font-style', 'font-weight', 'font-stretch',
+    'font-variant-caps', 'line-height', 'letter-spacing', 'word-spacing', 'text-align', 'text-align-last',
+    'text-transform', 'text-decoration-line', 'text-decoration-color', 'text-decoration-style', 'text-indent',
+    'white-space', 'white-space-collapse', 'text-overflow', 'overflow-wrap', 'word-break',
+    'vertical-align', 'visibility', 'opacity', 'direction', 'unicode-bidi',
+    'display', 'position', 'float', 'clear', 'box-sizing', 'overflow-x', 'overflow-y', 'z-index',
+    'margin-top', 'margin-right', 'margin-bottom', 'margin-left',
+    'padding-top', 'padding-right', 'padding-bottom', 'padding-left',
+    'border-top-style', 'border-right-style', 'border-bottom-style', 'border-left-style',
+    'border-top-width', 'border-right-width', 'border-bottom-width', 'border-left-width',
+    'border-top-color', 'border-right-color', 'border-bottom-color', 'border-left-color',
+    'border-top-left-radius', 'border-top-right-radius', 'border-bottom-right-radius', 'border-bottom-left-radius',
+    'width', 'height', 'min-width', 'min-height', 'max-width', 'max-height',
+    'list-style-type', 'list-style-position', 'list-style-image',
+    'border-collapse', 'border-spacing', 'empty-cells', 'caption-side', 'table-layout',
+    'widows', 'orphans', 'tab-size', 'cursor', 'quotes', 'content',
+    'outline-style', 'outline-width', 'outline-color', 'outline-offset',
+]
 
 SCRIPT = r"""<script data-fides="probe" nonce="__NONCE__">(function () {
   function r2(x) { return Math.round(x * 100) / 100; }
@@ -91,6 +121,8 @@ SCRIPT = r"""<script data-fides="probe" nonce="__NONCE__">(function () {
   // the rules it meets (`--rules`). The nesting selector of a nested rule
   // stands for the list of its rule, as :is() does.
   var RULES = [];
+  // With styles: the properties asked for (STYLE_PROPS of the tool)
+  var STYLE_PROPS = __STYLE_PROPS__;
   // A selector with a pseudo-element stands for the element it comes from.
   // For the comparison the pseudo-element is taken out of the selector and
   // :where(*) put in its place (matches() says no to it, since the element is
@@ -160,8 +192,10 @@ SCRIPT = r"""<script data-fides="probe" nonce="__NONCE__">(function () {
       if (a[i].name === 'data-fides-out') continue;
       line += ' ' + esc(a[i].name) + '=' + jstr(a[i].value);
     }
-    if (__BOXES__) {
+    if (__BOXES__ || __STYLES__) {
       cs = getComputedStyle(n);
+    }
+    if (__BOXES__) {
       line += ' | ' + rect(n) + ' ' + cs.display + ' ' + cs.position + ' ' + cs.fontFamily + ' ' + cs.fontSize + '/' + cs.lineHeight
             + ' ' + cs.fontWeight + ' ' + cs.fontStyle + ' ' + cs.color + ' ' + cs.backgroundColor + ' ' + cs.visibility + ' ' + cs.cssFloat
             + ' ' + cs.marginTop + ' ' + cs.marginRight + ' ' + cs.marginBottom + ' ' + cs.marginLeft
@@ -173,6 +207,13 @@ SCRIPT = r"""<script data-fides="probe" nonce="__NONCE__">(function () {
       var mq = [];
       for (q = 0; q < RULES.length; q++) { if (meets(n, q)) mq.push(q); }
       line += ' | rules:' + mq.join(' ');
+    }
+    // With styles: the computed values of the properties asked for, as JSON,
+    // as Chrome prints them (the cascade's fourth part: the values)
+    if (__STYLES__) {
+      var sv = [];
+      for (q = 0; q < STYLE_PROPS.length; q++) { sv.push('"' + STYLE_PROPS[q] + '":' + jstr(cs[STYLE_PROPS[q]])); }
+      line += ' | styles: {' + sv.join(',') + '}';
     }
     out.push(line);
     // a template's children are not in the tree: its content is walked where it stands
@@ -208,6 +249,7 @@ def main():
     page, out_path = os.path.abspath(a[0]), os.path.abspath(a[1])
     boxes = '--boxes' in a
     rules = '--rules' in a
+    styles = '--styles' in a
     width, height, budget = 800, 600, 2000
     for x in a[2:]:
         if x.startswith('--width='):
@@ -244,22 +286,34 @@ def main():
     # still open. The probe waits for the page's load, so the head is early
     # enough.
     if PROBE_MARK in text:
-        copy = text
+        copy = raw
     else:
         script = (SCRIPT.replace('__BOXES__', 'true' if boxes else 'false').replace('__RULES__', 'true' if rules else 'false')
-                  .replace('__NONCE__', NONCE))
+                  .replace('__STYLES__', 'true' if styles else 'false')
+                  .replace('__STYLE_PROPS__', json.dumps(STYLE_PROPS) if styles else '[]')
+                  .replace('__NONCE__', NONCE)).encode('ascii')
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import htmldiff
         at = htmldiff.probe_offset(raw)
-        copy = text[:at] + script + text[at:]
+        # in bytes (the offset is one of bytes, and a character beyond ASCII
+        # is more than one of them); the page's addresses are made dead as in
+        # the copies of tools/htmldiff.py (not the probe's: its text holds the
+        # names of the namespaces)
+        dead = htmldiff.dead_network(raw)
+        copy = dead[:at] + script + dead[at:]
     name, ext = os.path.splitext(page)
     probe = name + '.chromedom-probe' + ext
-    with open(probe, 'w', encoding='utf-8', newline='\n') as h:
+    with open(probe, 'wb') as h:
         h.write(copy)
     url = 'file:///' + urllib.parse.quote(probe.replace('\\', '/'), safe='/:')
+    # No name is resolved: nothing of the page is fetched from the network
+    # (a style sheet, a script, an image), and a script the head waits for
+    # fails at once instead of leaving the page half read when the document
+    # is dumped (measured on December 22, 2026: a page with a script of the
+    # network in its head gave 74 elements, 1086 with every name not found)
     try:
         r = subprocess.run([chrome, '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
-                            '--disable-extensions', '--allow-file-access-from-files',
+                            '--disable-extensions', '--allow-file-access-from-files', '--host-resolver-rules=MAP * ~NOTFOUND',
                             '--user-data-dir=' + profile, '--window-size=%d,%d' % (width, height),
                             '--virtual-time-budget=%d' % budget, '--dump-dom', url],
                            capture_output=True, text=True, errors='replace', timeout=120)

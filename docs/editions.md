@@ -89,16 +89,24 @@ global state.
 entry module's `use` lines and checked by the compiler
 (`use serial with { Port };` in `shell.fd`). A module cannot use a port
 instruction, physical memory, paging or an interrupt instruction it was not
-granted. In `shell.fd` today (December 18, 2026) 151 modules hold a grant:
-150 may touch physical memory, 18 may use ports, 2 may change paging, 6 may
-control interrupts; none holds one it never calls
-(`scripts/capability-audit.py` says of each). On December 1, 62 grants that
+granted. In `shell.fd` on December 23, 2026 178 modules hold a grant: 177
+may touch physical memory, 22 may use ports, 2 may change paging, 8 may
+control interrupts; 3 hold one they never call (`perm`: `IO` and `FS`;
+`sndout`: `PhysMem`) (`scripts/capability-audit.py` says of each). Since
+December 23, 2026 the 177 are named in `scripts/physmem-grants.txt` and no
+kernel is built while a module holds the grant that is not named there: the
+number may only go down. On December 1, 62 grants that
 were never called were taken back; on December 18, `dma` and `wait` gave the
 memory grant back, asking `pci.fd` and `isr.fd` for what they read at
 addresses before.
 
+What runs outside the kernel's address space, since December 23, 2026: a
+**service** (`kernel/service.fd`), a program built by the compiler in ring 3
+that the kernel keeps running — each way it can die ends it alone. The
+browser's engine is to be one; today no reader of a page or a packet is.
+
 **Where it falls short:**
-1. **Memory is open to almost everything.** 150 modules of 151 may read and
+1. **Memory is open to almost everything.** 177 modules of 178 may read and
    write any physical address, because the kernel's own interfaces hand out
    raw addresses: the typed line at `INPUT_BUF_ADDR`, a file's reference at
    `LM_FS_REF`, and 32 KB at `LM_GAME_SCRATCH` that every tool uses as its

@@ -72,6 +72,13 @@ Besides the files of the pages directory:
                    page: /x/tK.css and so on): each sets a cookie (tid=cssK,
                    tid=jsK, tid=pngK), so that the log shows whether one went back
   /x/dot.png       a picture of one pixel that sets nothing
+  /x/kpage         a page whose sheet, script and picture (/x/kc/a.css, a.js,
+                   a.png) are said to be fresh for five minutes and whose other
+                   picture (/x/kn/b.png) are said nothing of, all on connections
+                   the server keeps after an answer (the case `kept`: the
+                   connection kept between the files of a place, and the cache
+                   of a page's parts, kernel/webget.fd; each connection is
+                   written to the log as "-- connection")
   /s/NAME         a page that says NAME (whether an address was gone to);
                    /s/link has one link, to /s/h3
   /x/search?q=WORDS  a page of results for WORDS (the words are said in it)
@@ -145,6 +152,26 @@ class Handler(BaseHTTPRequestHandler):
             status, 'X' if status != 200 else 'OK', ctype, len(body), ''.join(h + '\r\n' for h in extra))
         return self.raw(head.encode('latin-1') + body)
 
+    def kept(self, body, extra=(), ctype='text/html; charset=UTF-8'):
+        # An answer on a connection the server keeps after it (HTTP/1.1's own
+        # way): for the files of /x/kpage (the case `kept` of the suite). Each
+        # connection is written to the log as it is made (setup)
+        if isinstance(body, str):
+            body = body.encode('utf-8', 'replace')
+        head = 'HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %d\r\n%s\r\n' % (
+            ctype, len(body), ''.join(h + '\r\n' for h in extra))
+        self.close_connection = False
+        try:
+            self.wfile.write(head.encode('latin-1') + body)
+            self.wfile.flush()
+        except OSError:
+            pass
+        return True
+
+    def setup(self):
+        BaseHTTPRequestHandler.setup(self)
+        log('-- connection')
+
     def do_GET(self):
         self.any()
 
@@ -217,6 +244,25 @@ class Handler(BaseHTTPRequestHandler):
                               ctype={'css': 'text/css', 'js': 'application/javascript', 'png': 'image/png'}[kind])
         if p == '/x/dot.png':
             return self.reply(PNG1, ctype='image/png')
+        if p == '/x/kpage':
+            # A page whose sheet, script and picture (/x/kc/a.*) the server
+            # says are fresh for five minutes, and a picture (/x/kn/b.png) it
+            # says nothing of: all on connections the server keeps. Loaded
+            # again, the first three are not asked for (the cache of a page's
+            # parts, kernel/webget.fd: the case `kept` of the suite)
+            return self.kept(
+                '<html><head><title>KPAGE</title><link rel="stylesheet" href="/x/kc/a.css">'
+                '<script src="/x/kc/a.js"></script></head>'
+                '<body><h1>KPAGE</h1><img src="/x/kc/a.png"><img src="/x/kn/b.png"><p>END-KPAGE</p></body></html>')
+        m = re.match(r'^/x/(kc|kn)/([a-z0-9]+)\.(css|js|png)$', p)
+        if m:
+            # kc: fresh for five minutes (Cache-Control: max-age=300); kn: nothing said
+            kind = m.group(3)
+            return self.kept({'css': 'body { color: #222222 }',
+                              'js': 'console.log("KEPT-JS RAN");',
+                              'png': PNG1}[kind],
+                             extra=['Cache-Control: max-age=300'] if m.group(1) == 'kc' else [],
+                             ctype={'css': 'text/css', 'js': 'application/javascript', 'png': 'image/png'}[kind])
         m = re.match(r'^/s/([a-z0-9]+)$', p)
         if m:
             # A page that says its name: the log says whether it was asked

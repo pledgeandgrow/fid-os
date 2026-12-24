@@ -1,7 +1,10 @@
 ; user/elfhigh.asm — an ELF executable linked away from the start of memory:
-; its code at 0x400000, its data at 0x401000, each a loadable segment of
+; its code at 0x5000000, its data at 0x5001000, each a loadable segment of
 ; its own with its own permissions (the headers are written by hand, as in
-; user/elfhello.asm).
+; user/elfhello.asm). It is linked where nothing is the kernel's (kernel/
+; boot.fd: between the place of a driver file and the tensors' arena): the
+; loader refuses a segment over the kernel's own memory since December 23,
+; 2026 (until then this one was at 0x400000, the buddy allocator's).
 ;
 ; It says where it is and writes into its data (as it may), then writes
 ; into its own code page: code is mapped read-only, so the processor
@@ -10,9 +13,9 @@
 ; On a disk as HIGH.ELF (scripts/mkdisk.sh): `elf /HIGH.ELF` runs it in the
 ; foreground, `spawn /HIGH.ELF` beside the shell.
 	bits 64
-	org 0x400000
+	org 0x5000000
 
-scratch	equ 0x401000			; the data segment: not in the file
+scratch	equ 0x5001000			; the data segment: not in the file
 numbuf	equ scratch + 0x100		; print_dec's digits: data, as the code page is not writable
 
 ehdr:						; Elf64_Ehdr, 64 bytes
@@ -165,7 +168,7 @@ print_dec:
 	inc rdx
 	jmp .len
 
-where0:		db "elfhigh: code at 0x400000, data at 0x401000; its number is ", 0
+where0:		db "elfhigh: code at 0x5000000, data at 0x5001000; its number is ", 0
 where1:		db 10, 0
 stack_at:	db "elfhigh: its stack is at ", 0
 mmap_at:	db ", a page from mmap at ", 0

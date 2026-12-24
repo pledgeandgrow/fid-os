@@ -4,7 +4,10 @@
 # where the guest sees it as 10.0.2.2; scripts/netlab.sh starts one for each
 # chain of scripts/mktlspki.py and scripts/mkecpki.py, in the modes below.
 #
-# What it answers, with HTTP/1.1 and the connection closed after each answer:
+# What it answers, with HTTP/1.1 and the connection closed after each answer
+# (KEEPALIVE=1 in the environment: the connection is kept after an answer
+# instead, HTTP/1.1's own way — for the client's keeping of a connection
+# between the files of a place, kernel/webget.fd, the case `kept`):
 #
 #   /hello            a short text, saying the version the connection took
 #   /page.html        a page of two kilobytes
@@ -12,13 +15,17 @@
 #                     the file is "line 100071 of N"), by their length
 #   /chunked/N        the same, in chunks of a thousand bytes
 #   /redirect/N       302, to /size/N on the same server
+#   /cache/NAME       a short text that the server says is fresh for five
+#                     minutes (Cache-Control: max-age=300)
+#   /nostore/NAME     the same, which it says may not be kept (no-store)
 #   /biglen           Content-Length of twenty figures, ten bytes sent, the
 #                     stream closed: a number too long to be read (until
 #                     December 17, 2026 the machine stopped on it)
 #   /bigchunk         a chunk line of twenty-four figures: the same
 #   anything else     404
 #
-# Every request is written to its standard output, one line each.
+# Every request is written to its standard output, one line each, and every
+# connection too ("TLS <cipher> from <address>").
 #
 # Usage: python3 tls_server.py <port> <chain.crt> <server.key> [mode]
 #   mode (TLS 1.3 alone unless said):
@@ -50,6 +57,10 @@ SETTINGS = {
     'tls12chacha': 'CipherString = ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305\n',
     'tls12aes': 'CipherString = ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256\n',
 }
+
+# The connection is kept after an answer (HTTP/1.1's own way) when the
+# environment says KEEPALIVE=1; else each answer says the connection is closed
+KEEPALIVE = os.environ.get('KEEPALIVE') == '1'
 
 
 def body(n):
@@ -136,6 +147,14 @@ class Handler(BaseHTTPRequestHandler):
             data = ('<html><head><title>Fides OS</title></head><body>\n<h1>It works</h1>\n<p>' + 'The quick brown fox jumps over the lazy dog. ' * 28
                     + '</p>\n</body></html>\n').encode()
             headers['Content-Type'] = 'text/html'
+        elif path.startswith('/cache/') or path.startswith('/nostore/'):
+            # A part the server says is fresh for five minutes, or says may
+            # not be kept (the cache of a page's parts, kernel/webget.fd);
+            # its name is said in it
+            name = path.split('/', 2)[2] or 'x'
+            data = ('part %s of the test server\n' % name).encode()
+            headers['Content-Type'] = 'text/plain'
+            headers['Cache-Control'] = 'max-age=300' if path.startswith('/cache/') else 'no-store'
         else:
             self.send_error(404)
             return
@@ -144,11 +163,13 @@ class Handler(BaseHTTPRequestHandler):
             headers['Content-Type'] = 'application/octet-stream'
         self.send_response(status)
         self.send_header('Content-Type', headers.get('Content-Type', 'application/octet-stream'))
+        if 'Cache-Control' in headers:
+            self.send_header('Cache-Control', headers['Cache-Control'])
         if kind == 'chunked':
             self.send_header('Transfer-Encoding', 'chunked')
         else:
             self.send_header('Content-Length', str(len(data)))
-        self.send_header('Connection', 'close')
+        self.send_header('Connection', 'keep-alive' if KEEPALIVE else 'close')
         self.end_headers()
         if kind == 'chunked':
             at = 0
@@ -162,7 +183,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.flush()
         print('GET %s -> %d %s %d bytes %s' % (path, status, kind, len(data), hashlib.sha256(data).hexdigest()[:16]),
               flush=True)
-        self.close_connection = True
+        # (kept for the next request when the environment says so)
+        self.close_connection = not KEEPALIVE
 
 
 class Server(ThreadingHTTPServer):

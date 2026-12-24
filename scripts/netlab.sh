@@ -76,6 +76,12 @@ if [ -f "$here/tests/tlspki/a.chain.crt" ]; then
     > "$work/netlab-tls-wide.log" 2>&1 &
   python3 "$here/tests/tls_mitm.py" 8451 8453 > "$work/netlab-tls-mitm.log" 2>&1 &
   ports="$ports 8448 8449 8451 8452 8453 8454"
+  # The first chain, on a connection the server keeps after an answer
+  # (HTTP/1.1's own way: the case `kept`, the client's keeping of a connection
+  # between the files of a place)
+  KEEPALIVE=1 python3 "$here/tests/tls_server.py" 8460 "$here/tests/tlspki/a.chain.crt" "$here/tests/tlspki/a.key" \
+    > "$work/netlab-tls-keep.log" 2>&1 &
+  ports="$ports 8460"
   # TLS 1.2 with the chain of scripts/mkecpki.py (ECDSA), ChaCha20-Poly1305
   if [ -f "$here/tests/tlspki/e.chain.crt" ]; then
     python3 "$here/tests/tls_server.py" 8450 "$here/tests/tlspki/e.chain.crt" "$here/tests/tlspki/e.key" tls12chacha \
@@ -138,7 +144,7 @@ wait $servers 2>/dev/null
   echo "--- SMTP (port 2525)"; cat "$work/netlab-smtp.log" 2>/dev/null
   echo "--- SMPP (port 2775)"; cat "$work/netlab-smpp.log" 2>/dev/null
   echo "--- HTTP (port 80)";   tail -n 12 "$work/netlab-http.log" 2>/dev/null
-  for chain in a b c d aes p256 tls12 ec mitm d12 wide tls12aes; do
+  for chain in a b c d aes p256 tls12 ec mitm d12 wide tls12aes keep; do
     if [ -f "$work/netlab-tls-$chain.log" ]; then
       echo "--- TLS ($chain)"; cat "$work/netlab-tls-$chain.log"
       # (its key log, what the server derived, stays in netlab-tls-$chain.keylog:

@@ -32,6 +32,13 @@ qemu-system-x86_64 -kernel build/kernel.bin -m 256 -serial stdio -no-reboot
   linked wherever they say. A program beside the shell can start a
   copy of itself (`fork`), put another program in its place (`exec`) and
   wait for one to end (`wait`).
+- A **service**: a program built by the kernel's own compiler, run in ring 3
+  in an address space of its own and kept running by the kernel; its image
+  comes from a file of the volume and its code is read-only to it; a fault,
+  a stray write or a port it was not given ends the service alone, and the
+  kernel starts it again (`kernel/service.fd`, `services/`,
+  `docs/architecture.md`, "Services"). Nothing that reads a page or a
+  packet is a service yet.
 - Hard against its programs: the processor's SMEP and SMAP are switched on
   where it has them, every address a program hands the kernel is checked
   page by page, a program's stack and mapped pages are somewhere else on
@@ -42,7 +49,8 @@ qemu-system-x86_64 -kernel build/kernel.bin -m 256 -serial stdio -no-reboot
   under one root.
 - A design exercise: the "fractal kernel" tables (capabilities, messages,
   domains, drivers). They are data structures with self-test commands and
-  enforce nothing yet; `docs/fractal-vision.md` says what is missing.
+  enforce nothing yet; `docs/fractal-vision.md` says what is missing. The
+  real beginning is the service manager (`kernel/service.fd`).
 
 ## Status
 
@@ -56,6 +64,29 @@ State on November 29, 2026.
   firmware (OVMF).
 - **Not run on real hardware.** Everything below marked "verified" was
   verified in the emulator only.
+- **December 23: the hole only shrinks, and a service.** (1) The modules
+  that take memory by a raw address are named once, in
+  `scripts/physmem-grants.txt` (177), and no kernel is built while a module
+  holds that grant and is not named there (`scripts/capability-audit.py
+  --check`, run by `make`, the suite, `qemu-try.sh` and `mkusb.sh`). (2) A
+  program built by the compiler runs in ring 3 as a **service**
+  (`kernel/service.fd`): loaded from a file (`scripts/mkprog.py`,
+  `services/toy`), its code mapped read-only, kept running by a manager that
+  starts it again 200 ms after it dies and leaves it stopped after three
+  deaths in a row, and asked through a page it shares with the kernel. In
+  QEMU: a write into kernel memory, a division by zero, an overflow, a port
+  not given, a loop for ever, a recursion past its stack, a wild read, a
+  jump into its heap, a write into its own code and its own exit each ended
+  only the toy; two programs holding the sixteen SSE registers beside it kept
+  them while it summed in doubles; a program making all forty of a service's
+  calls got -1 each time; loaded, the toy kept 7 pages of the pool and letting
+  it go gave them back, and a second round of loading it, starting it and
+  letting it go left the pool with exactly as many pages free as the first
+  (the suite's case `service`). Nothing on hardware. (3) A fault of longer
+  standing, met on the way in the suite's case `files`: `wait` on a copy
+  that had called `exec` returned at once with 0 while the copy ran on (the
+  wait watched the record `exec` had left behind, `kernel/user.fd`: now it
+  follows the program into its new record).
 - **December 22, evening: the kernel builds from this tree again,** with
   everything that works in one place: the browser and its privacy, the one
   table of colours, the desktop with its bar and dock, the trash and undo,
@@ -120,7 +151,8 @@ State on November 29, 2026.
 |------|---------|
 | Ring 3 programs, their system calls, capability grants at the gate | verified |
 | Programs beside the shell (`spawn`, `jobs`, `end`): several at once, each in its own address space, pre-empted by the timer | verified |
-| ELF programs linked away from 0x10000 (0x400000), code read-only, data not executable (`nxtest`), a fault ending the program only | verified |
+| Programs built for Linux, unchanged (`linux ls`, `linux sh`): files, pipes, threads, signals, and since December 24, 2026 the network (`linux curl https://example.com`); no display for them yet | verified |
+| ELF programs linked away from 0x10000 (0x5000000), code read-only, data not executable (`nxtest`), a segment over the kernel's own memory not loaded (`elfover`), a fault ending the program only | verified |
 | `fork`, `exec`, `wait` for a program beside the shell (`forktest`, `exectest`), also with SMEP and SMAP on | verified |
 | SMEP and SMAP on (`-cpu max`): the kernel may not run a program's page, nor touch its memory unasked; `vm` says whether they are on | verified |
 | A kernel fault ends one thread (`fault thread`) or one shell command (`fault shell`); the kernel goes on | verified |
@@ -256,6 +288,10 @@ bash scripts/qemu-regress.sh ext4 hub  # some of them
 
 | Case | What it holds |
 |------|---------------|
+| `linux` | the programs of an Ubuntu (ls, dash, sort, grep) and three of `scripts/tests/linux`: files, pipes, exit codes, signals, 8 and 40 threads at once |
+| `linuxsh` | a Linux shell typed at, one ended by Esc, one beside the shell; 150 programs one after the other, and the pages free the same after |
+| `linuxnet` | sockets between programs, TCP and UDP over the machine's own address (again with one packet in 20 lost), `epoll`, `eventfd`, `timerfd`, `select`, alarms: line for line what a Linux answered (`scripts/tests/linux/*.txt`); thousands of hostile calls; the pages free the same after |
+| `linuxweb` | an Ubuntu's `curl`, `wget`, `openssl` and `nc`: http, TLS 1.3 and 1.2 with the certificate checked, one refused, 1 MB with its sum; a Linux server asked from outside; plain DNS refused while DoH is on |
 | `core` | random numbers before and after a fault in a shell command and in a thread; four programs in the foreground; two counters beside the shell; `jobs`, `kt`, `vm` |
 | `fuzz` | `run 13` and `spawn 13`: 150,000 hostile system calls each, and none of the kernel's fault messages; `heap` and `files` after them |
 | `files` | a FAT32 disk mounted `rw`: a folder made, a file written, read and removed; two ELF programs; `fork`, `exec`, `wait` |
@@ -314,7 +350,7 @@ back the lines that have gone from the screen (December 22, 2026).
 | General | `help` `clear` `echo` `info` `mem` `time` `date` `ticks` `vars` `random` `fault` `hwreport` `devices` `devload` `reboot` `poweroff` `halt` |
 | Memory | `malloc` `free` `heap` `buddy` `slab` `vm` `vmproc` `mmap` |
 | Threads and processes | `threads` `kt` `sched` `ps` `procs` `nice` `kill` `fork` |
-| Programs | `run` `programs` `elf` `grant` `spawn` `jobs` `end` |
+| Programs | `linux` `run` `programs` `elf` `grant` `spawn` `jobs` `end` |
 | Disk and files | `disk` `disks` `mount` `ls` `cd` `pwd` `mkdir` `rmdir` `cat` `touch` `rm` `write` `fs` `ext4` `ils` `itree` `icat` |
 | Devices | `pci` `apic` `acpi` `dma` `fb` `mouse` `smp` `boot` `nvme` `usb` `hda` `sound` `rtl` `rtl8139` `beep` `audio` `music` |
 | Graphics and games | `gfxtest` `gfxdemo` `snake` |
@@ -345,6 +381,9 @@ Two ways to run one:
   the timer moves from one to the other as from any thread. `jobs` lists
   them with how each ended, `end N` stops one. A process has its own open
   files and capabilities; it has no keyboard (the shell's is the user's).
+- `linux PROGRAM` runs a program built for Linux from a mounted ext4
+  volume, with its own libraries (`scripts/mklinux.sh` makes a disk to
+  try it with).
 - `elf FILE` runs an ELF program in the foreground, `spawn FILE` beside
   the shell; `run FILE` a flat binary linked at 0x10000. FILE is a file of
   the mounted volume, named without a slash (`run HELLO.BIN`); a name
@@ -370,11 +409,15 @@ disk, and the shell had said no such file.)
 What a program may do to its pages: an ELF program's segments are mapped
 as their flags say, code executable and not writable, data writable and
 not executable (the processor's no-execute bit), and a segment that is
-both is refused. The stack, the heap and `mmap` pages are never
+both is refused. Nor is one loaded over the kernel's own memory (the
+kernel's one table of it, `kernel/boot.fd`, asked since December 23, 2026):
+in a process's tables the kernel is where it is, and a page of the
+program's over it would be read as the kernel's own. The stack, the heap and `mmap` pages are never
 executable, for a flat binary too; a flat binary's own two pages are
 writable and executable, as nothing says which of its bytes are code.
 `nxtest` calls into a page of data and is ended; `user/elfhigh.asm`
-(0x400000 on a test disk) writes into its code page and is ended.
+(0x5000000 on a test disk: where nothing is the kernel's) writes into its
+code page and is ended.
 
 A fault in a program ends the program, never the kernel: in its ring 3,
 or in the kernel's side of its system call (the kernel checks every
@@ -442,7 +485,7 @@ The fifteen are written in assembly (`user/`) and kept in the kernel as
 hexadecimal text (`kernel/user_programs.fd`, made by
 `scripts/gen-user-programs.py`). `scripts/mkdisk.sh` makes a test disk
 with three files on it: `PROG.ELF` (linked at 0x10000), `HIGH.ELF` (at
-0x400000: a code segment and a data segment) and `HELLO.BIN` (flat).
+0x5000000: a code segment and a data segment) and `HELLO.BIN` (flat).
 A name with no slash is a file of the disk: `elf HIGH.ELF`.
 
 ## Files

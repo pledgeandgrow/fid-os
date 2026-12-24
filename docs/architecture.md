@@ -176,7 +176,7 @@ content, lowest address first (that file is the source of truth;
 | `0x1000000` | `LM_KERNEL_LOAD` | the kernel image: 12 MB at most, to `LM_GFX_BACKBUF`. A larger one is refused as it is built (`scripts/kernel-size.sh`, by every script that builds a kernel or makes a stick) and by the USB stick's loader, which has the same map (`scripts/kernel-map.py`); nothing checked before December 9, 2026 |
 | `0x1C00000` | `LM_GFX_BACKBUF` | 4 MB: the screen's back buffer (`framebuffer.fd`), to 0x1FFFFFFF. It was at `0x1800000`, which left the image 8 MB; from `0x2000000` up is the page pool's, so this is the highest place it could go |
 | `0x2000000` | `LM_PAGE_POOL` | 8192 pages of 4 KB (32 MB), to 0x3FFFFFF: `vm_alloc_page` |
-| `0x2A4000` | `LM_KSTACK_TABLE` | 272 bytes: the stacks taken from the page pool, the shell's and the 16 threads' (`kstack.fd`): 17 records of 16 bytes |
+| `0x2A4000` | `LM_KSTACK_TABLE` | 1008 bytes: the stacks taken from the page pool, the shell's and the 62 threads' (`kstack.fd`): 63 records of 16 bytes |
 | `0x2A0000` | `LM_DEVTAB` | 8 KB: the device table, what each driver serves and which device it took (`devtab.fd`). `0x2A2000` `LM_DEVIF`, 4 KB: the driver interface (`kv.fd`); `0x2A3000` `LM_DEVLOAD`, 4 KB: what the loader of driver files knows (`devload.fd`) |
 | `0x4000000` | `LM_DRV0` | 16 MB, to 0x4FFFFFF: where a driver file is loaded (`devload.fd`); its last page (`0x4FFF000`) is the driver's records |
 | `0x6000000` | `LM_TENSOR_ARENA` | 32 MB: the tensors of `ttest` (`tensor.fd`), made afresh by each run of the command, to 0x7FFFFFFF |
@@ -249,7 +249,7 @@ a fixed region would spare.
   switching. While a user program runs, it also takes what a USB keyboard
   has sent (the program may never ask itself) and looks for Esc, which ends
   the program.
-- **Kernel threads** (`sched.fd`): 16 threads, created with
+- **Kernel threads** (`sched.fd`): 62 threads (16 until December 24, 2026), created with
   an entry function and one argument, scheduled round-robin with the shell
   (`kthread_create`, `kthread_yield`, `kthread_sleep`, `kthread_join`,
   `kthread_exit`). `kt` runs two threads that print and sleep.
@@ -491,7 +491,10 @@ is mapped supervisor-only. Two ways:
   the process's kernel stack of 16 KB in the TSS and loads CR3): under it
   are the process's own three tables (512 GB, 1 GB, 2 MB), copies of the
   kernel's where the kernel has them. An ELF program's segments go where
-  their addresses say (under 1.75 GB), its stack is 16 pages below 2 GB,
+  their addresses say (under 1.75 GB, and never over the kernel's own
+  memory: `pr_load_elf` asks `boot.fd`'s one table of it since December 23,
+  2026 — in a process's tables the kernel is where it is, and a page of
+  the program's over it would be read as the kernel's own), its stack is 16 pages below 2 GB,
   its heap (16 MB, mapped as `brk` needs it) 16 MB after the program, its
   `mmap` pages from 0x70000000 — each moved by a random number of pages
   on every run (section 6). A flat binary keeps the foreground
@@ -592,6 +595,205 @@ kernel memory, of nothing mapped, negative lengths, descriptors nobody
 opened — and some that should work; the kernel must answer each one and
 stay up. It found one hole on its first run (a `mmap` page not yet
 mapped passed a range check; `legacy_range_ok` now walks the tables).
+
+### Programs built for Linux (`linux.fd`, December 24, 2026)
+
+A program built for Linux on x86-64 runs as it is, unchanged, from a mounted
+ext4 volume, with the loader (`ld-linux-x86-64.so.2`) and the C library it was
+built for. The kernel answers the calls it makes; none of Linux's code is in it.
+
+- **Where it lives.** In one entry of the top table, 0x7F8000000000 to
+  0x7FFFFFFFFFFF, swapped with the program at each switch. Nothing of the
+  kernel's is there and the kernel never reads or writes through a program's
+  address: it walks the program's tables to the page (`lx_at`), so a wrong
+  address is an error of the call (EFAULT). A program that must be at an
+  address of its own choosing (an ELF of type EXEC, 0x400000 as a rule) is
+  refused: the kernel's own memory is there. Distributions build almost
+  everything position-independent; Ubuntu's `python3` is an exception.
+- **The entry.** `syscall` goes to a page of machine code made at the first
+  use, which builds the frame an interrupt would and joins the handler of
+  interrupt 0x81.
+- **Memory.** Areas (at most 1,024 for a program), whose pages come when they
+  are touched. A page of a file is read once and shared by all who map it; a
+  copy (`fork`) shares its parent's pages; whoever writes first gets a copy
+  of the page. A page that can be written and executed is refused, by `mmap`
+  and by `mprotect`.
+- **Processes and threads.** `fork`, `vfork`, `execve` (scripts with `#!`
+  too), `wait4`; threads (`clone`) with `futex`; signals with handlers, masks
+  and an alternate stack. 24 programs at a time and 62 threads of the kernel
+  in all, on one processor.
+- **Files.** The mounted volume is `/`, and is only read. `/tmp` and
+  `/dev/shm` can be written (the memory file system: 48 KB for a file).
+  `/dev/null`, `zero`, `urandom`, `tty`; `/proc/self/exe`. Pipes, `poll`, the
+  console as a terminal.
+- **Sockets.** Between programs (AF_UNIX): streams, datagrams and packets,
+  by `socketpair`, by a name in `/tmp` or an abstract one; open files sent
+  along (SCM_RIGHTS), and who sent them. TCP and UDP over IPv4, as a client
+  and as a server; `/etc/resolv.conf` names the machine's own name server, so
+  the C library's resolver works as it is. IPv6 answers EAFNOSUPPORT.
+- **Waiting.** `poll`, `select`, `epoll` (level, edge, one-shot, lists in
+  lists), `eventfd`, `timerfd`, `alarm` and `setitimer`. A call that waits
+  looks again every millisecond; nothing wakes it sooner yet.
+- **What it may do** is what Fides' permissions leave it (the permission file,
+  `grant`): the console, the keyboard, files, memory, the network. What it
+  sends goes through the firewall as the kernel's own does, each connection
+  is in the ledger, and port 53 is closed to it while `doh` is on.
+- **Not there:** `memfd`, a file mapped to be written back, IPv6, raw
+  sockets, a display. A call the kernel does not have
+  answers ENOSYS; `linux trace unknown` names each.
+
+What was found on the way, and cured in the kernel: an address made into a
+function takes 16 bytes of the compiler's own heap (0x300000) that nothing
+gives back, and the kernel did so at each thread's start and each program's
+end; after some thousands the records went over the scheduler's state. The
+addresses are now asked for once. `vm_alloc_pages` left interrupts off when it
+found no room at the end of the pool. A directory of an ext4 volume opened by
+its path listed its parent's names first.
+
+**The TCP of these programs** (`net.fd`, `nc_*`) is new, beside the small one
+of the kernel's own clients, which sends one segment and waits. This one has a
+window of 128 KB each way (window scaling), keeps what comes out of order,
+sends again what is lost (three equal answers, or a clock that follows the
+connection's own times), slows down when the network loses, and starts each
+connection at a number and a port nobody can guess. 128 connections and 64
+UDP sockets at a time, for all programs. `linux net` says how much was sent
+again; `linux net lose 20` throws away one segment of every 20 that come, for
+the tests. While a packet is made or taken in, the timer changes no thread
+(`net_hold`).
+
+**The clock ran fast, and does not any more.** The kernel's count of
+milliseconds, by which everything waits, made two thousand a second in QEMU
+from the moment the interrupts came through the I/O APIC: QEMU raises the
+PIT's line again in the middle of a period, and its I/O APIC takes that for
+another tick. The count is now checked a second time there (`tick_recheck`,
+`tick.fd`), and the local APIC's timer takes over if the PIT is off by half;
+`tick` says so. Whether a real machine ever does this is not known. A thread
+that gave its turn away also counted as a millisecond, on any machine
+(`sched_raise`, `sched.fd`). Times this project measured before December 24,
+2026 with its own clock in QEMU are up to twice too long.
+
+### Services: programs in ring 3 that the kernel keeps running (`service.fd`, `services/`)
+
+Since December 16, 2026 (as drivers that were programs), and December 23,
+2026 as a service whose image comes from a file. A **service** is a program
+built by the compiler for bare metal at one address and run in ring 3 in an
+address space of its own: a fault, a stray write, a port it was not given or
+a run of its stack ends that service alone, and the kernel goes on. The
+kernel keeps it running and talks to it through a page they share. Nothing
+that reads a page or a packet is a service yet: the browser's readers are
+still the kernel's (`docs/fractal-vision.md` says what is real).
+
+**Its file.** `scripts/mkprog.py` builds `services/<name>/main.fd` with
+`services/svc.fd` (`fid emit --boot --load 0x8000000`), finds `main` as
+`scripts/mkdrv.py` finds it, moves the run time's heap base to where the
+kernel puts a service's, and writes `build/service/<NAME>.FSP`: a header of
+64 bytes (the mark `FSP`, the entry, the heap, the length of the image, how
+many of its first bytes are code, the version of the calls, a sum of its
+bytes) and the bare image. The kernel looks at the header before it starts
+anything, and a file whose sum is not what its header says is not started.
+
+**Where it lives** (`kernel/user.fd`, `SVC_...`): its image at 128 MB (16 MB
+of room), the page that enters it at 144 MB, the run time's heap — a bump,
+without an end — of 8 MB above, and a stack of 1 MB with its top at 192 MB:
+all above the kernel's own memory, which every process's tables map for ring
+0 at the address where it is. `service load NAME FILE` reads the file once,
+straight into pages of the pool that the kernel keeps (`kernel/service.fd`);
+each start maps the image's **code** into the new process — the same pages,
+read-only and executable — and copies its **data** into pages of the
+process's own (not executable): what a service cannot write cannot be
+changed by it, and every start begins from the same bytes. A service is
+started again from the pages the kernel keeps, without reading the file
+again; `service unload` gives them back.
+
+**What it takes from the pool** (measured December 23, 2026): loaded and not
+started, the toy keeps 7 pages (6 of its image, 1 of the list of them), and
+`service unload` gives them back; its record in the table of processes is one
+page more, kept as a program's is and used again by the next service in its
+place. A service that runs holds about 2,380 pages,
+9.3 MB: its heap of 8 MB and its stack of 1 MB are mapped whole at each
+start, whether a byte of them is touched or not. A start, a death, a restart
+and a round of the manager's leave nothing behind: the pool had as many pages
+free after a second round of loading, starting and letting go as after the
+first. Not made: a heap mapped as a service touches it, and one sized by its
+image's header. The engine needs both, for it needs more than 8 MB.
+
+**What it may call** (`services/svc.fd`; the gate: numbers from 24, and for a
+service only; a service gets none of a program's 24 calls): print (bounded),
+ports within those it was given (a map of its own, `drv_tss_init`), a block
+of shared memory (at most 2 MB, at the same address on both sides, in its
+space alone, not executable), saying where the page it shares with the
+kernel is, waiting for a request or its device's interrupt — blocked, with
+no time of the processor — the milliseconds since the kernel started, and
+the time of day in milliseconds since 1970. No display, no window and no
+event yet: the engine's calls come with it.
+
+**The manager** (`kernel/service.fd`, a thread of its own; the table
+`LM_SERVICES`): `service load | start | stop | unload | crash | req | waits`,
+and `services`. Told by `user.fd` when the process of a service ended
+(`pr_on_service_end`), it stops the device the service had (a function of
+ring 0 that the loader gives) and starts the service again 200 ms after an
+end; three ends each within 2 s of its start, or 20 starts that could not be
+made, leave it stopped until `service start`. A request is four words in the
+shared page (what is asked, two numbers, and the request's number written
+last) and an answer (the service's word, then the request's number written
+last); who asks waits at most 500 ms, and a service that has not answered is
+ended and started again. What a service writes there is read as numbers,
+never as an address or a length.
+
+**Proof:** the suite's case `service` (`services/toy`: it answers sums and a
+sum in doubles, and dies on demand in each way; two copies of the program
+`fpsse` hold the sixteen SSE registers beside it while it sums — a service's
+floating-point state is kept as a program's is, `kernel/sched.fd`).
+
+### A service that is a program of Fid, held to its label; the engine as a service (`engine.fd`, `engine/service/`, December 23, 2026)
+
+Two things were added to the host above:
+
+- **A service that is an ELF program of Fid** (`scripts/mkfidprog.py`; the
+  toy `services/toyelf`). `service load NAME FILE` takes an ELF file as well
+  as an FSP image (its magic is told): the whole file is kept in pages of the
+  pool, and at each start it is loaded as a program beside the shell is
+  (`pr_load_elf`, `pr_src_kept` in `user.fd`). Its heap is the break's, not
+  8 MB mapped whole: **the break is call 29** (`svc_brk`; `SVC_VERSION` and
+  `SVC_CALLS_VERSION` are 4, and the two must agree). And **it is held to
+  the calls its file says**: the label `scripts/mkfidprog.py` writes
+  (`PT_SAID`) is read from the kept pages at each start (`abil_scan_file`
+  with `ab_kept0`, `ab_kept1`), and `syscall` refuses it any other before the
+  service's own gate does — the first rule of privacy written for the
+  engine: a service's file says what it may call, and nothing else is open
+  to it. `service start NAME` looks for `NAME.FSP`, then `NAME.ELF`.
+- **The engine's core as that service.** `engine/service/main.fd` is the
+  page reader (`engine/htmltok.fd`, `htmltree.fd`, `htmlmodes.fd` over
+  `dom.fd`) as a program in ring 3: it takes two blocks by `svc_dma` (ASK,
+  64 KB, and PAGE, 2 MB), gives the kernel its request page by
+  `svc_register`, and waits. A request is `0 WHERE` (answered with where a
+  page goes) or `1 READ(len)` (answered with the bytes of the answer, at
+  ASK + 64: the tree as lines of text and their print, as the hosted reader
+  makes them; or -100 the page is longer than the block, -103 no room for
+  the tree, -104 no room for the answer). `kernel/engine.fd` is the kernel's
+  client and holds no memory grant (`scripts/physmem-grants.txt` is
+  unchanged): `fs.fd` reads the page straight into the engine's block,
+  `service.fd` makes the request and waits 30,000 ticks for a page
+  (`sv_request_in`), `console.fd` writes what came. `engine FILE [MS]`:
+  the page in a file of the volume, read by the engine; `MS` is for the
+  tests of a page too slow for it.
+
+**What this stands for:** the reading of a page — untrusted input — is in a
+process of ring 3 with an address space of its own: a page that faults it
+ends it, and the manager starts it again; a page too slow for it ends it
+too (the case `engine` gives the time as shorter than the page takes: "no
+answer in 1 ms: ended … started again"), and the kernel goes on and reads
+again. **Not yet:** one process to a site (one engine is kept today); the
+browser's own reader (`webdoc.fd`) is still the kernel's — the day the
+engine answers for a whole page (its style, its boxes, its drawing, its
+script), the browser asks the engine and `webdoc.fd` goes.
+
+**Proof:** the suite's cases `svcelf` (a toy that is an ELF program: its
+label; its break grown by a MB and written at both ends; write, wx, nx,
+loop, exit, stack and row each end it and it is started again, three in a
+row leave it stopped; a file that says less than its code calls is refused
+its wait) and `engine` (the tree of a page, the same print as the host's
+reader; a page too long; a page too slow).
 
 ## 8. Disk and files
 
@@ -813,7 +1015,7 @@ mapped passed a range check; `legacy_range_ok` now walks the tables).
 
 ## 9. Processes and the tables (`syscall.fd`, `sched.fd`, `user.fd`)
 
-- Kernel threads (`sched.fd`): 16, each on a 4 KB stack, started by
+- Kernel threads (`sched.fd`): 62, each on a stack of its own (`kstack.fd`), started by
   `kthread_create` with a frame the timer's handler can return to; the
   handler saves the interrupted context's frame pointer in its slot and
   loads the next one's (`mov rbp, rcx`, then the epilogue's `iretq`), by
@@ -1051,7 +1253,40 @@ of machine; the parts are given up before the pages, the oldest first), so
 `br_back`, `br_tab_show` and the load of a page laid out from what was kept
 ask the servers for nothing, and the place on the page is kept with the
 history (`br_hist_place`). A page gone to anew and the answer of a form are
-never taken from there; Fire forgets all of it (`wg_memo_clear`). The words
+never taken from there; Fire forgets all of it (`wg_memo_clear`).
+
+Since December 23, 2026 two things in `webget.fd` make a page's load shorter;
+the command `kept` says how they went, and the suite's case `kept` measures
+them against servers of the test. **The connection kept** ("The connection
+kept"): HTTP/1.1 lets a connection carry more than one answer, and until that
+day each file of a page was asked for on a connection of its own — a TCP
+connection made, and on a secure page a TLS handshake made, for each. The
+connection of an answer that came whole (its length known, or its chunks
+read to the empty line that ends them) is kept for the next file of the same
+scheme, port and host asked for within fifteen seconds: one is kept, the
+last. The kernel has four sockets and the client of TLS one session, so the
+kept connection is closed before any other connection is made (`wg_ka_drop`
+at the top of `wg_http_core` and of `wg_https_first`, by `kept off`, by
+Fire), and its state in the client of TLS is kept aside in a page and made
+the client's again when a file is asked for on it (`tls_state_save`,
+`tls_state_restore` in `tlsclient.fd`). A POST is never asked on one (on one
+the server closed meanwhile the request would go twice); a GET whose request
+fails on one is made again on a new connection, once (`wg_ka_again`). **The
+cache of a page's parts**: a part (what the browser asks for through
+`wg_get_into`: a sheet, a script, a picture, an icon) whose answer says it is
+fresh — `Cache-Control: max-age`, else `Expires` a time after the answer's
+`Date` — is not asked for again while it is: its record among what is kept
+carries the tick until when (`wg_memo_fresh`). A page itself never is (a page
+gone to anew is asked for); nor what says `no-store` or `no-cache`; nor an
+answer that varies by a field of the request other than `Accept-Encoding`
+(this kernel asks the same way each time, and keeps the body made plain); nor
+one that is not a success. The rule of privacy is: all that is taken of a
+place is what it says of how long its answer stands; nothing is written to a
+disk; it lives for as long as the browser is open and Fire forgets it; a
+script's asking of another origin is never answered from it. Under the
+emulator a short file over a new secure connection took 2.2 to 4.5 seconds,
+and 13 to 47 ms over the connection kept; the five files of the test's page
+went over one connection in each load. The words
 of a page are entries of the layout, one a word (`webdoc.fd`), so choosing
 is from one word to another (`br_tx_*`): what is chosen is drawn on the
 theme's own ground, and `Ctrl+C` makes a text of it in `br_q`; `Ctrl+A`
@@ -1406,7 +1641,7 @@ What was run on November 28 and 29, 2026, all in QEMU 8.2.2: the commands
 of the tables on both boot paths (the direct one and the USB stick under
 OVMF); the ring-3 programs — the first twelve in the foreground and beside
 the shell, `fuzz` in both layouts, `forktest` and `exectest` beside the
-shell — and two taking turns; an ELF program linked at 0x400000; the
+shell — and two taking turns; an ELF program linked at 0x5000000; the
 files on ATA, SATA, NVMe and a USB stick, on whole disks and partitions
 of both tables, written and found again after a reboot (and by a reader of
 the image outside the kernel); DHCP, a name resolved, a datagram and a
@@ -1455,7 +1690,8 @@ Two habits came out of that day and are worth keeping:
   The shell's stack, the threads' and the programs' kernel stacks have
   guards (section 4); the other processors' stacks (16 KB each) have
   none, and a double fault on one of them is still a reset.
-- Four programs beside the shell, a forked copy included, no keyboard for
+- Four programs of Fides beside the shell (Linux programs have 24 places of
+  their own: section 7), a forked copy included, no keyboard for
   any of them. A process's heap is as long as the memory allows (from
   64 MB to the `mmap` area, mapped as `brk` needs it: 16 MB in pages of
   4 KB, then pages of 2 MB), and so takes what the pool has for programs:

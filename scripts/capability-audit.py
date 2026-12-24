@@ -24,8 +24,20 @@
 #                                                   read the typed line, the
 #                                                   file reference or the shared
 #                                                   scratch area
+#   python3 scripts/capability-audit.py --check    the hole only shrinks: fails
+#                                                   when a module holds the
+#                                                   memory grant and is not in
+#                                                   scripts/physmem-grants.txt,
+#                                                   and when a name is there
+#                                                   whose module lost it (then
+#                                                   strike it). Run by every
+#                                                   kernel build.
+#   python3 scripts/capability-audit.py --write    writes that list as the
+#                                                   tree is (after a grant was
+#                                                   taken back)
 #
-# It reads only; it changes nothing. Comment lines are not counted.
+# It reads only (but for --write, which writes the one list); it changes nothing
+# else. Comment lines are not counted.
 
 import glob
 import os
@@ -34,6 +46,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
+KEPT = os.path.join(HERE, "physmem-grants.txt")
 
 KINDS = {
     "Port": re.compile(r"\bp_(?:in|out)[bwl]\("),
@@ -81,9 +94,73 @@ def grants():
     return out
 
 
+def with_memory():
+    """The modules that hold the memory grant, sorted"""
+    return sorted(n for n, caps in grants().items() if "PhysMem" in caps)
+
+
+def kept():
+    """The names in the kept list (one a line; from `#` to the end of a line is a comment)"""
+    out = []
+    for line in read(KEPT).split("\n"):
+        line = line.split("#", 1)[0].strip()
+        if line:
+            out.append(line)
+    return out
+
+
+def check(write):
+    """The hole only shrinks: a module may lose the memory grant, never gain it"""
+    have = with_memory()
+    if write:
+        with open(KEPT, "w", encoding="utf-8", newline="\n") as f:
+            f.write(KEPT_HEAD % len(have))
+            f.write("".join(n + "\n" for n in have))
+        print("%s: %d names written" % (os.path.relpath(KEPT, ROOT), len(have)))
+        return 0
+    if not os.path.exists(KEPT):
+        print("capability-audit: no %s (python3 scripts/capability-audit.py --write once)" % os.path.relpath(KEPT, ROOT))
+        return 1
+    was = kept()
+    gained = sorted(set(have) - set(was))
+    freed = sorted(set(was) - set(have))
+    twice = sorted(set(n for n in was if was.count(n) > 1))
+    for n in gained:
+        print("capability-audit: `%s` holds the memory grant and is not in the kept list: it was given since the list "
+              "was written (docs/fractal-vision.md says why a module is not to be given it)" % n)
+    for n in freed:
+        print("capability-audit: `%s` no longer holds the memory grant: strike it from %s (--write does)" % (
+            n, os.path.relpath(KEPT, ROOT).replace(os.sep, "/")))
+    for n in twice:
+        print("capability-audit: `%s` is named twice in the kept list" % n)
+    print("modules with the memory grant: %d; the kept list: %d" % (len(have), len(set(was))))
+    return 1 if gained or freed or twice else 0
+
+
+KEPT_HEAD = """\
+# scripts/physmem-grants.txt — the kernel modules that hold the memory grant
+# (PhysMem: the builtins p_mem_*, p_phys_*, p_volatile_*, with which a module
+# writes any address).
+#
+# The grant is to be taken back, module by module, and never given:
+#   python3 scripts/capability-audit.py --check
+# (run by every kernel build) fails when a module holds it that is not named
+# here, and when a name is here whose module no longer holds it (then the name
+# is struck: --write writes the list as the tree is). A new module that needs
+# raw memory is a decision, not a default: say so before adding its name.
+#
+# The first list: %d names, December 23, 2026. The order of work and what
+# replaces what: docs/fractal-vision.md.
+"""
+
+
 def main(argv):
     g = grants()
     modules = sorted(os.path.basename(p)[:-3] for p in glob.glob(os.path.join(ROOT, "kernel", "*.fd")))
+    if "--check" in argv:
+        return check(False)
+    if "--write" in argv:
+        return check(True)
     if "--memory" in argv:
         names = argv[argv.index("--memory") + 1:]
         print("| Module | Memory accesses | Of the typed line | Of the file reference | Of the scratch area |")

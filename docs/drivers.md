@@ -352,6 +352,32 @@ Found on the way, and cured:
   for ever for a log that kept growing; it now gives up after the case's
   time. A command that never returns is written with `~` before it.
 
+## 6. A driver as a program: the service (December 16 and 23, 2026)
+
+A driver file (section 3) runs in the kernel's ring: its fault is the
+machine's. A driver that is a **service** runs in ring 3, in an address space
+of its own, and its fault ends it alone. What there is of it is
+`kernel/service.fd` (the manager), `kernel/user.fd` ("A service that is a
+program"), `services/svc.fd` (what a service may call) and
+`docs/architecture.md`, "Services": the manager keeps a service's image from
+a file of the volume, starts it again 200 ms after it dies, leaves it
+stopped after three deaths in a row, and asks it through a shared page with
+a deadline of 500 ms.
+
+What a service with a device has, and what it has not:
+
+- **Ports**: given when it is loaded (`service load NAME FILE FIRST COUNT`),
+  opened by the service within that range, by a map of its own in the task
+  segment (`drv_tss_init`: the segment is at `LM_DRV_TSS`, with four maps).
+  A port outside them is a fault of the service's. Run in QEMU on December
+  16, 2026: the toy read port 0x80, which it was given, and its reading of
+  0x81 ended it.
+- **Not yet**: the device's memory (its BARs) is not mapped into a service's
+  space, and no interrupt is recorded and masked for one. Both were designed
+  on December 16, 2026 and run there with the RTL8139 as a program, in a
+  copy that is gone; they are to be rebuilt on `service.fd`. Until then
+  every driver that has a device is the kernel's, or a driver file.
+
 ## What is not done
 
 - **Below this section's work** (December 20, 2026): the Wi-Fi chips'

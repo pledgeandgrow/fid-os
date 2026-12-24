@@ -1,0 +1,285 @@
+// engine/service/main.fd — the engine as a service: the page reader first
+// (December 23, 2026). The engine's core was taken out of the kernel one
+// module at a time on the host (engine/); this is the way back in: a program
+// of Fid in ring 3, in an address space of its own, that the kernel asks
+// things of through memory the two share (services/svc.fd; kernel/service.fd
+// keeps it running; kernel/engine.fd is the kernel's side, the browser's
+// client). A page that ends it ends that process: the kernel goes on, and
+// the engine is started again.
+//
+// Two blocks are shared. The page comes into one of 2 MB, as it was fetched
+// (the kernel writes it there: engine/fides/epage.fd reads it from a file
+// instead). The kernel's requests come through the other, 64 KB, and the
+// answer is written after the request's words. A request is op, a and b:
+//
+//   0 (where):       -> the address of the block a page goes to
+//   1 (read):        (the page's bytes) -> how many bytes the answer is, or
+//                    -100 (more than the block holds), -103 (no room for
+//                    the tree), -104 (no room for the answer). (Not -1, -3,
+//                    -4: kernel/service.fd says -1 of its own when a request
+//                    came to nothing.)
+//
+// The answer is lines of text: the tree as the hosted reader writes it
+// (engine/fides/dumpbuf.fd: a line a node, the form of engine/pagedump.fd),
+// after three lines that say it — the tree's size, the lines' number, their
+// bytes and their print (as engine/fides/epage.fd says them, so that what
+// the host's tools/htmldump makes of the same page can be compared with
+// it), and the time. The lines that do not fit are left out, whole; the
+// lines that say it tell how many there were.
+//
+// The tree of a page is given back when it was said: a process serves the
+// pages of its site one after the other (one process to a site,
+// kernel/engine.fd). What the service may ask is in its file: exit, the
+// break, dma, register, wait and the ticks (scripts/mkfidprog.py), and the
+// kernel holds it to that.
+//
+//   python scripts/mkfidprog.py build ENGINE.ELF --main engine/service/main.fd \
+//          --with engine/fides/os_svc.fd --with engine/fides/svc.fd --with engine/fides/mem.fd \
+//          --with engine/fides/dumpbuf.fd --with engine/dom.fd \
+//          --with engine/htmlbase.fd --with engine/entities.fd \
+//          --with engine/kwords.fd --with engine/uni.fd --with engine/unicode.fd \
+//          --with engine/htmltok.fd --with engine/htmltree.fd --with engine/htmlmodes.fd
+//   (the file on a volume; then `service start engine`, and `engine PAGE.HTM`)
+
+module main;
+
+use mem;
+use os;
+use svc;
+use dom;
+use htmlmodes;
+use dumpbuf;
+
+// The shared blocks (services/svc.fd: svc_dma)
+pub const ASK: i64 = 0x10000;           // the requests, and the answer after them
+pub const PAGE: i64 = 0x200000;         // a page, as it was fetched
+pub const ANSWER_AT: i64 = 64;          // the answer begins after the request's words
+
+// The requests (kernel/engine.fd writes them twice)
+pub const OP_WHERE: i64 = 0;
+pub const OP_READ: i64 = 1;
+pub const TOO_LONG: i64 = -100;         // more than the block holds
+pub const NO_ROOM_TREE: i64 = -103;
+pub const NO_ROOM_ANSWER: i64 = -104;
+
+var page_blk: i64 = 0;                  // where a page goes (said to the kernel at each request 0)
+
+// The word at `at` of a shared block; a word written there
+fn word(at: i64) -> i64 {
+    var v: i64 = 0;
+    unsafe {
+        val w: *mut i64 = (at) as *mut i64;
+        v = *w;
+    }
+    return v;
+}
+
+fn putw(at: i64, v: i64) {
+    unsafe {
+        val w: *mut i64 = (at) as *mut i64;
+        *w = v;
+    }
+}
+
+fn byte(at: i64) -> i64 {
+    var c: i64 = 0;
+    unsafe {
+        val w: *mut u8 = (at) as *mut u8;
+        c = (*w) as i64;
+    }
+    return c;
+}
+
+// A literal's bytes (`n` is its length)
+fn out_word(v: &mut Buf, s: str, n: i64) {
+    val p: i64 = s as i64;
+    var i: i64 = 0;
+    while i < n {
+        v.put(byte(p + i));
+        i = i + 1;
+    }
+}
+
+// A number, in decimal
+fn put_dec(v: &mut Buf, x: i64) {
+    var n: i64 = x;
+    if n < 0 {
+        v.put(45);
+        n = 0 - n;
+    }
+    var p: i64 = 1;
+    while p <= 922337203685477580 && n >= p * 10 {
+        p = p * 10;
+    }
+    while p > 0 {
+        val dgt: i64 = n / p;
+        v.put(48 + dgt);
+        n = n - dgt * p;
+        p = p / 10;
+    }
+}
+
+// A word, in hexadecimal (16 digits)
+fn put_hex64(v: &mut Buf, x: u64) {
+    var k: i64 = 60;
+    while k >= 0 {
+        val dgt: i64 = ((x >> k) & 0xF) as i64;
+        if dgt < 10 {
+            v.put(48 + dgt);
+        } else {
+            v.put(87 + dgt);
+        }
+        k = k - 4;
+    }
+}
+
+// The print of the bytes at `p` (`n` of them), from the seed `a`: as
+// engine/fides/epage.fd makes it (only shifts and exclusive ors: a bare
+// image's arithmetic stops the program on an overflow), and golden.py beside
+// that file makes it of what the host's tools/htmldump writes
+fn print_of(p: i64, n: i64, a: u64) -> u64 {
+    var h: u64 = a;
+    var i: i64 = 0;
+    while i < n {
+        var u: i64 = byte(p + i);
+        h = ((h & 0x07FFFFFFFFFFFFFF) << 5) | (h >> 59);
+        h = h ^ (u as u64);
+        h = h ^ (h >> 13);
+        h = ((h & 0x1FFFFFFFFFFFFFFF) << 3) | (h >> 61);
+        h = h ^ (h >> 7);
+        i = i + 1;
+    }
+    return h;
+}
+
+// How many lines (of new lines) are in the bytes at `p`
+fn lines_in(p: i64, n: i64) -> i64 {
+    var lines: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        if byte(p + i) == 10 {
+            lines = lines + 1;
+        }
+        i = i + 1;
+    }
+    return lines;
+}
+
+// Where the whole lines of the bytes at `p` (`n` of them) end within `room`
+fn lines_that_fit(p: i64, n: i64, room: i64) -> i64 {
+    if n <= room {
+        return n;
+    }
+    var i: i64 = room;
+    // (The byte the room ends at is not read: it may be the first of what does not fit)
+    while i > 0 && byte(p + i - 1) != 10 {
+        i = i - 1;
+    }
+    return i;
+}
+
+// The answer to a request to read: written after the request's words of the
+// block `ask`, the `n` bytes at page_blk being the page. Its bytes, or
+// TOO_LONG, NO_ROOM_TREE, NO_ROOM_ANSWER.
+fn read_page(ask: i64, n: i64) -> i64 {
+    if n < 0 || n > PAGE {
+        return TOO_LONG;
+    }
+    val t0: i64 = os_ticks();
+    var d: Dom = Dom::new();
+    val doc: i64 = html_parse(&mut d, page_blk, n);
+    if d.oom != 0 || mem_failed != 0 {
+        d.free();
+        return NO_ROOM_TREE;
+    }
+    val nodes: i64 = d.n - 1;
+    val names: i64 = d.ncount - 1;
+    val attrs: i64 = d.an - 1;
+    var lines: Buf = Buf::new();
+    page_dump(&mut lines, &d, doc);
+    d.free();
+    if lines.oom != 0 || mem_failed != 0 {
+        lines.free();
+        return NO_ROOM_ANSWER;
+    }
+    // What says it: the tree, the lines, their print, the time
+    var head: Buf = Buf::new();
+    out_word(&mut head, "engine: the tree: ", 18);
+    put_dec(&mut head, nodes);
+    out_word(&mut head, " nodes, ", 8);
+    put_dec(&mut head, names);
+    out_word(&mut head, " names, ", 8);
+    put_dec(&mut head, attrs);
+    out_word(&mut head, " attributes\n", 12);
+    out_word(&mut head, "engine: ", 8);
+    put_dec(&mut head, lines_in(lines.p, lines.n));
+    out_word(&mut head, " lines, ", 8);
+    put_dec(&mut head, lines.n);
+    out_word(&mut head, " bytes of them; their print ", 28);
+    put_hex64(&mut head, print_of(lines.p, lines.n, 0x9E3779B97F4A7C15));
+    head.put(32);
+    put_hex64(&mut head, print_of(lines.p, lines.n, 0x2545F4914F6CDD1D));
+    head.put(10);
+    out_word(&mut head, "engine: read in ", 16);
+    put_dec(&mut head, os_ticks() - t0);
+    out_word(&mut head, " ms\n", 4);
+    if head.oom != 0 || mem_failed != 0 {
+        head.free();
+        lines.free();
+        return NO_ROOM_ANSWER;
+    }
+    // Into the block: what says it, then as many whole lines as fit
+    val room: i64 = ASK - ANSWER_AT - head.n;
+    val fit: i64 = lines_that_fit(lines.p, lines.n, room);
+    val said: i64 = head.n + fit;
+    var i: i64 = 0;
+    while i < said {
+        var u: i64 = 0;
+        if i < head.n {
+            u = byte(head.p + i);
+        } else {
+            u = byte(lines.p + i - head.n);
+        }
+        unsafe {
+            val w: *mut u8 = (ask + ANSWER_AT + i) as *mut u8;
+            *w = u as u8;
+        }
+        i = i + 1;
+    }
+    head.free();
+    lines.free();
+    return said;
+}
+
+pub fn main() -> i64 {
+    var ask: i64 = svc_dma(ASK);
+    page_blk = svc_dma(PAGE);
+    if ask == -1 || page_blk == -1 {
+        os_exit(1);
+    }
+    if svc_register(ask) != 0 {
+        os_exit(2);
+    }
+    var go: i64 = 1;
+    while go == 1 {
+        var came: i64 = svc_wait(3000);
+        if came <= 0 {
+            continue;
+        }
+        val seq: i64 = word(ask + SH_SEQ);
+        var op: i64 = word(ask + SH_OP);
+        var a: i64 = word(ask + SH_A);
+        var res: i64 = -2;
+        if op == OP_WHERE {
+            res = page_blk;
+        }
+        if op == OP_READ {
+            res = read_page(ask, a);
+        }
+        putw(ask + SH_RES, res);
+        // Last: from here the answer is there
+        putw(ask + SH_RSEQ, seq);
+    }
+    os_exit(0);
+    return 0;
+}

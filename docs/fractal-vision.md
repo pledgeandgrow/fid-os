@@ -20,22 +20,29 @@ State on December 18, 2026.
 
 - The commands, file systems, network stack and drivers run in ring 0, in one
   address space, by direct calls: a fault in any of them is a kernel fault.
-- 150 of the 151 modules with a grant take memory by a raw address. The
+  (A program built by the compiler can run outside them, as a **service**
+  — `kernel/service.fd`, since December 23, 2026 — but nothing that reads a
+  page or a packet does yet.)
+- 177 of the 178 modules with a grant take memory by a raw address. The
   interfaces between modules hand out addresses, so the grant confines
-  nothing.
+  nothing. Since December 23, 2026 the number may only go down: the names
+  are kept in `scripts/physmem-grants.txt`, and no kernel is built while a
+  module holds the grant that is not named there.
 - The five phases exist as tables and functions with self-test commands
   (`caps`, `capfs`, `capcon`, `capnet`, `capkbd`, `capfb`, `caprtc`,
   `cappci`, `msg`, `msgfs`, `msgcon`, `msgproc`, `vmproc`, `domains`,
   `domtest`, `drivers`, `drvtest`, `drvtest2`). None of them changes how the
-  kernel runs.
+  kernel runs. They are to be deleted as the service manager takes their
+  place (`service.fd` is real: its gate, its restarts and its requests are
+  what the tables of phases 2, 4 and 5 were the name of).
 
 | Phase | What exists | What is missing |
 |-------|-------------|-----------------|
 | 1. Capabilities | `capability.fd`: a global table of 128 entries, create, check, grant, revoke; gated wrappers for the console, disk, network, keyboard, framebuffer, RTC and PCI; the compiler's check of the grants in `shell.fd` | The checks of the table run only in the `cap*` tests. Every real path calls the subsystem directly, a handle is a plain integer, and the table is ordinary memory |
-| 2. Messages | `msg.fd`: 8 endpoints of 15 messages, send and receive | No waiter: both are non-blocking, and the "servers" are functions the test calls in the same thread |
-| 3. Address spaces | `vm.fd`, `user.fd`: page tables of each process, switched at each change of thread; programs run in ring 3 in them | Only the programs: no kernel module runs outside the kernel's own tables |
+| 2. Messages | `msg.fd`: 8 endpoints of 15 messages, send and receive | No waiter: both are non-blocking, and the "servers" are functions the test calls in the same thread. (Real for one case: a request to a service and its answer, through a shared page, with a wait and a deadline: `service.fd`.) |
+| 3. Address spaces | `vm.fd`, `user.fd`: page tables of each process, switched at each change of thread; programs run in ring 3 in them | No kernel module runs outside the kernel's own tables: programs, and services (`service.fd`), only |
 | 4. Domains | `domain.fd`: 16 rows with a parent, a capability mask and a memory range | Nothing owns a scheduler, a heap or endpoints; the rows are written and read back |
-| 5. Drivers | `driver.fd`: 8 rows with a domain, an endpoint and a state | No execution context; `driver_send` queues into the driver's own ring. (A driver as a program in ring 3, with only its device in reach and a manager that starts it again when it dies, exists in a harness copy of another session's work and is not in this tree.) |
+| 5. Drivers | `driver.fd`: 8 rows with a domain, an endpoint and a state | No execution context; `driver_send` queues into the driver's own ring. (The real thing is `service.fd`: a program in ring 3, with a manager that starts it again when it dies; a driver that has a device is not yet one.) |
 
 The first real step was on the language side: the bare-metal intrinsics take
 hardware capabilities in the compiler, granted per module (`compiler-patch/`),
@@ -206,17 +213,30 @@ This is a fundamental redesign, not a refactor. But it can be done
 incrementally. The order below is the one of December 18, 2026; the phases
 are those of the table above.
 
+**Changed on December 23, 2026:** the road that comes first is the service.
+`kernel/service.fd` runs a program built by the compiler in ring 3, in an
+address space of its own, keeps it running and talks to it through a shared
+page; each way it can die was made to happen and ended only it (the suite's
+case `service`). In that order: the engine of the browser as a service (then
+a hostile page ends a process, not the kernel), then the readers of packets
+and of files, then the drivers that have devices; the exercise tables of
+phases 2, 4 and 5 (`msg.fd`, `domain.fd`, `driver.fd`,
+`capability_enforce.fd`) are deleted as it takes their place. The order of
+December 18 follows, as it still holds for what is not a service.
+
 1. **Interfaces instead of addresses.** The modules that own memory stop
    handing out its address and give a function instead, module by module,
    starting with those that touch the least: the number above goes down, each
-   step with the whole regression run.
+   step with the whole regression run. (Begun: the number may only go down,
+   `scripts/physmem-grants.txt`.)
 2. **One subsystem by messages.** A message protocol (sender, receiver,
    operation, payload) and one subsystem — the file system — asked by it from
    the shell's commands. The pattern proven there, then the others.
 3. **Drivers outside the kernel.** Each driver a program in ring 3 with only
    its device in reach, started again when it dies, its device unable to write
-   where it was not told (an IOMMU). The work is under way in another
-   session's harness; it comes into this tree with its two whole runs.
+   where it was not told (an IOMMU). The half that is a service is in this
+   tree (`service.fd`); the half that has a device (the RTL8139, run as a
+   program on December 16, 2026) is to be rebuilt on it.
 4. **A process that is a kernel to its children.** The same six calls at every
    level; a process that gives its children a subset of what it holds.
 
@@ -228,7 +248,8 @@ are those of the table above.
   in page tables of its own in ring 3, a fault in one ends it and not the kernel
 - Phase 4: Recursive Processes (the fractal moment) — `fork`, `exec` and
   `wait` exist for programs; a process is not yet a kernel to its children
-- Phase 5: Driver Isolation (fully fractal) — in a harness copy, not here
+- Phase 5: Driver Isolation (fully fractal) — a service that is a program is
+  in this tree (`service.fd`); a driver that has a device is not yet one
 
 ## Blockers
 
