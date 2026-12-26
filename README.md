@@ -37,8 +37,19 @@ qemu-system-x86_64 -kernel build/kernel.bin -m 256 -serial stdio -no-reboot
   comes from a file of the volume and its code is read-only to it; a fault,
   a stray write or a port it was not given ends the service alone, and the
   kernel starts it again (`kernel/service.fd`, `services/`,
-  `docs/architecture.md`, "Services"). Nothing that reads a page or a
-  packet is a service yet.
+  `docs/architecture.md`, "Services"). Nothing that reads a page is a
+  service yet.
+- **Readers of what strangers send, out of the kernel**: PNG and JPEG
+  pictures, secure connections (TLS and the servers' certificates) and the
+  answers of web servers (their heads, cookies, chunks and gzip) are
+  each read by a program in ring 3, started for that one picture,
+  connection or answer and ended with it (`services/pictures/`,
+  `services/secure/`, `services/answers/`;
+  `docs/architecture.md`, "A reader"). The packets themselves — ARP, IP, TCP,
+  UDP, IPv6 — are read and built by one more, which the kernel calls for each
+  frame (`services/packets/`; "The packets"): it has no card, and the kernel
+  looks at every frame before it leaves. Web pages and their scripts are still
+  read in the kernel.
 - Hard against its programs: the processor's SMEP and SMAP are switched on
   where it has them, every address a program hands the kernel is checked
   page by page, a program's stack and mapped pages are somewhere else on
@@ -151,7 +162,7 @@ State on November 29, 2026.
 |------|---------|
 | Ring 3 programs, their system calls, capability grants at the gate | verified |
 | Programs beside the shell (`spawn`, `jobs`, `end`): several at once, each in its own address space, pre-empted by the timer | verified |
-| Programs built for Linux, unchanged (`linux ls`, `linux sh`): files, pipes, threads, signals, and since December 24, 2026 the network (`linux curl https://example.com`); no display for them yet | verified |
+| Programs built for Linux, unchanged (`linux ls`, `linux sh`): files, pipes, threads, signals, and since December 24, 2026 the network (`linux curl https://example.com`) and up to eight processors for their threads; no display for them yet | verified |
 | ELF programs linked away from 0x10000 (0x5000000), code read-only, data not executable (`nxtest`), a segment over the kernel's own memory not loaded (`elfover`), a fault ending the program only | verified |
 | `fork`, `exec`, `wait` for a program beside the shell (`forktest`, `exectest`), also with SMEP and SMAP on | verified |
 | SMEP and SMAP on (`-cpu max`): the kernel may not run a program's page, nor touch its memory unasked; `vm` says whether they are on | verified |
@@ -197,7 +208,11 @@ State on November 29, 2026.
 Requirements: the compiler (`../p-lang/release/fid`, or `fid` on the PATH,
 or `FID=<path>`), QEMU, and GNU make. For an ISO, also `grub-mkrescue` and
 `xorriso`. On a Windows host without QEMU, the scripts run it in WSL
-(`WSL_DISTRO` picks the distribution).
+(`WSL_DISTRO` picks the distribution); where QEMU for Windows is on the `PATH`
+of Git Bash, they use that one, without WSL (December 25, 2026). The guest's
+clock is slower than the wall's there, and the cases that need the test network
+(`scripts/netlab.sh`), a program that forks on this side, ext4 or NTFS images,
+Linux programs or UEFI need WSL or a Linux still.
 
 ```bash
 make                 # build/kernel.bin
@@ -276,7 +291,7 @@ pieces of it are repeatable:
 - `python scripts/layout-check.py` checks that the memory map's regions
   do not overlap.
 
-Most of it is now one script, `scripts/qemu-regress.sh`: thirty-seven cases,
+Most of it is now one script, `scripts/qemu-regress.sh`: eighty-five cases,
 each one boot in QEMU with its own devices, the commands typed at the
 shell and what the serial log must hold.
 
@@ -292,7 +307,7 @@ bash scripts/qemu-regress.sh ext4 hub  # some of them
 | `linuxsh` | a Linux shell typed at, one ended by Esc, one beside the shell; 150 programs one after the other, and the pages free the same after |
 | `linuxnet` | sockets between programs, TCP and UDP over the machine's own address (again with one packet in 20 lost), `epoll`, `eventfd`, `timerfd`, `select`, alarms: line for line what a Linux answered (`scripts/tests/linux/*.txt`); thousands of hostile calls; the pages free the same after |
 | `linuxweb` | an Ubuntu's `curl`, `wget`, `openssl` and `nc`: http, TLS 1.3 and 1.2 with the certificate checked, one refused, 1 MB with its sum; a Linux server asked from outside; plain DNS refused while DoH is on |
-| `core` | random numbers before and after a fault in a shell command and in a thread; four programs in the foreground; two counters beside the shell; `jobs`, `kt`, `vm` |
+| `core` | random numbers before and after a fault in a shell command and in a thread; four programs in the foreground; two counters beside the shell, and four faults in shell commands while they run; `jobs`, `kt`, `vm` |
 | `fuzz` | `run 13` and `spawn 13`: 150,000 hostile system calls each, and none of the kernel's fault messages; `heap` and `files` after them |
 | `files` | a FAT32 disk mounted `rw`: a folder made, a file written, read and removed; two ELF programs; `fork`, `exec`, `wait` |
 | `smap` | the same kernel with `-cpu max` and the local test servers: SMEP and SMAP on (`vm`), an ELF program twice with a different stack each time, programs in the foreground and beside the shell, mail and SMS sent through the gate |
@@ -301,6 +316,13 @@ bash scripts/qemu-regress.sh ext4 hub  # some of them
 | `usb` | a USB keyboard, mouse and stick on `qemu-xhci`; a file written on the stick |
 | `hub` | the stick behind a USB hub, the same file written (a keyboard and a mouse behind a hub were tried by hand) |
 | `ext4` | an ext4 volume (made by `scripts/mkext4.sh` in WSL) mounted read-only: `ls`, `cd`, `pwd`, `cat`, a program's `open`, a write refused; a second volume with a feature the reader does not know is refused with its reason (writing to one is checked by hand with `e2fsck`, see the table above) |
+| `secure` | the programs of the secure connections, in ring 3: one made to write into the kernel, divide by zero, never answer and exit; the program of a kept connection ended, and the next page asked for on a new one; 300 changed certificates; 66 whole answers of a server made by `scripts/tests/tls_flights.py`, 30 of them sound (all taken) and the others damaged before they are sealed and signed (none ends the program); as many pages free after as before; nothing left in the compiler's own heap |
+| `answers` | the program that reads what web servers answer, in ring 3: sixty answers made by `scripts/tests/http_answers.py` (interim answers, dates, cookies, chunks, gzip in every way zlib writes it), each compared with what the script knows of it — status, lengths, how long it is fresh, its texts, its cookies, the sum of its body; sixty damaged ones (none ends the program, and one whose gzip was changed is read only if it comes to the very same bytes); 192 rounds of changes; one made to write into the kernel, divide by zero, never answer and exit; as many pages free after as before |
+| `packets` | the program that reads the network's packets, in ring 3: made to write and read the kernel's memory, divide by zero, call the kernel, never answer, stop the interrupts, use the floating point registers — each time the call is ended, and an address is given and a ping answered after it; seven forged frames, none let out; wrong numbers in all it shares with the kernel, and the commands that show the network typed; 3,000 changed frames of every kind (`scripts/tests/frames.py`) and 1,000 changed segments, none of which ends it; as many pages free after as before |
+| `wire` | the network of a Linux at the other end of the guest's cable (a tap, in a network of the test's own) in place of QEMU's, which forgives much: a ping each way, over IPv4 and to an address of IPv6, the guest in that Linux's table of neighbors, a page over TCP, a datagram answered |
+| `tunnel` | WireGuard to a peer written for it (`scripts/tests/wgpeer.py`) as the first use of the network: the handshake, a ping through the tunnel; the packet program ended, then another address for the card, and a ping through it after each |
+| `screens` | a second screen (virtio-gpu) beside QEMU's display: a window dragged onto it, made large there, taken to a third by `Alt+M`; the lock over all; a screen that comes, changes its size and goes while the desktop runs; what draws, against plain loops |
+| `vcard` | the virtio card as the only display: the console, a fault's band, S3 sleep and waking, the desktop in both sizes |
 | `users`, `tls`, `sleep`, `apps` | login and a user's rights; the TLS 1.3 client against local servers and its own vectors; S3 sleep entered and woken; 49 checks across the new crypto, archive, media, text, math, disk, REPL, UDP and firewall/ramwipe commands |
 | `sata` | a SATA disk on the `q35` machine: `disks`, `ls`, `cat` |
 | `tools` | `cipher` (twenty tests, every one passed), `sha256 text:abc`, `memtest quick` (191 MB, no error), `identify`, `smart` |
@@ -311,6 +333,7 @@ bash scripts/qemu-regress.sh ext4 hub  # some of them
 | `vault` | a vault made, two files added and saved, closed, a wrong passphrase refused, reopened, a file of three chunks extracted with its digest, one removed, the second generation opened |
 | `wav` | two WAV files played and the folder's three by `jukebox`, with what the codec plays recorded by QEMU's `wav` audio backend and read on the host side (`scripts/tests/wav_check.py`: pitch, length, both channels, no gap) |
 | `jpeg` | eight JPEG images of `scripts/tests/jpeg` decoded by `view`, each with the digest of its pixels as `scripts/jpegref.py` gives it; a name not there; a progressive file refused and said so; a file cut short in its data, shown to where it ends; `slideshow` over the folder |
+| `pictures` | the reader of pictures, a program in ring 3: PNG files of every colour type and bit depth against digests worked out by `scripts/tests/pngforms.py`; a PNG with one byte of its signature changed, refused; the reader made to write into the kernel, divide by zero, never answer and exit, and a picture read right after each; 600 pictures with changed bytes; as many pages free after the second half as after the first; nothing left in the compiler's own heap by a picture |
 | `power`, `reset` | `poweroff` and `reboot` as the ACPI tables say them |
 | `uefi` | the USB stick's image through OVMF, with a network card: the loader's hand-over (`boot`), `disks`, `ls`, `dhcp`, a program beside the shell |
 | `install`, `installed` | the stick through OVMF and a second, blank disk of 256 MB: `install 1` without `YES` (the warning only), `install 1 YES` (the six steps, both files copied and read back the same), the image kept and checked by `scripts/tests/install.py`; `installed` boots that image alone: the loader and the kernel from the disk, `ls` of its first partition, a file written on the second and read back |
@@ -600,12 +623,14 @@ pause before the program starts again, or when the program has ended at
 once five times running (one that is not there is not started for ever).
 `startup` shows the menu again; `startup <n>` runs entry `n` at once.
 
-`view <file>` puts a JPEG image on the screen (enlarged by a whole
+`view <file>` puts a JPEG or PNG image on the screen (enlarged by a whole
 number when it is smaller than the screen, made smaller otherwise) and
 prints the digest of the pixels it made; `slideshow [folder] [seconds]`
 shows the JPEG images of a folder in turn (a key goes on, Esc ends). A
 photo frame is then `entry Photos | slideshow photos 10` in the
-start-up file, with `loop yes`.
+start-up file, with `loop yes`. Pictures, here and in the browser, are read
+by a program in ring 3 started for each one (`pictures` says how it did): a
+picture made to break its reader breaks that program and nothing else.
 
 `play <file>` plays a WAV file and `jukebox [folder]` the WAV files of a
 folder in turn (a key goes on to the next, Esc ends): a jukebox is `entry
@@ -724,12 +749,14 @@ machine.** Two things are known about the first such try:
 | `devtab.fd` | the device table | what each driver serves (PCI ids, or a class) and, after the bus is scanned, which device it took; `devices` lists them and names the ones without a driver (`docs/drivers.md`) |
 | `kv.fd` | the driver interface | the calls a driver makes on the kernel (its device, its registers, memory below 4 GB, text, time) and the calls a network card's driver gives back; a driver file has the same interface through a table of addresses (`drivers/kv.fd`) |
 | `devload.fd` | driver files | a driver built on its own and signed as a kernel update is: read to its place, checked in five steps (the signature against the kernel's key among them), its entry called once; `devload`, or a line of STARTUP.TXT |
-| `ipv6.fd` | IPv6 | the link-local address (watched for a duplicate), the global address from a router's advertisement, a neighbor cache with solicitations and advertisements, ICMPv6 echo (`ping6`), UDP (`udp6`, `udpecho6`) and a TCP client of one connection (`tcp6`); frames of type 0x86DD come in through `net.fd`'s dispatcher |
+| `ipv6.fd` | IPv6 | the link-local address (watched for a duplicate), the global address from a router's advertisement, a neighbor cache with solicitations and advertisements, ICMPv6 echo (`ping6`), UDP (`udp6`, `udpecho6`) and a TCP client of one connection (`tcp6`); the packets are the packet program's (`services/packets/six.fd`), the commands and their waits are here |
 | `wait.fd` | waiting for a device | a deadline in milliseconds and a pause between two reads of a register, never a count of reads; `wait_ms` |
 | `ata.fd` | the ATA disk, by interrupt | the disk's own interrupt (IRQ14, routed by `intr.fd`) ends each wait: the processor halts while the disk works; every wait is bounded in time |
 | `boot.fd` | the loader's note | `boot_keeps`, `boot_rsdp`, the `boot` command |
-| `tlsclient.fd` | TLS 1.3 and TLS 1.2 | X25519 or secp256r1 with ChaCha20-Poly1305 or AES-128-GCM (AES-256-GCM in TLS 1.3), HKDF over SHA-256 or SHA-384, the extended master secret in TLS 1.2, the server's certificates checked to a root in `ROOTS.PEM` on the boot volume and its name against them, the server's signature in the handshake checked: `fetch https://host[:port]/path [file]`, `fetchv` (the same, printing what the handshake derived), `tls test` (66 vectors of `tlsvec.fd`) |
-| `bignum.fd`, `curve.fd`, `ecdsa.fd`, `aesgcm.fd`, `rsa.fd`, `x509.fd` | the parts of the TLS client | 16-bit limbs with Montgomery's product and powers (RSA keys to 4096 bits); X25519 (RFC 7748); secp256r1: ECDSA's signature checked and the point multiplied for the key exchange (not constant-time); AES-128, AES-256 and GCM (GHASH a nibble at a time); RSA signatures checked, PKCS #1 v1.5 and PSS with SHA-256; ECDSA on P-256 with SHA-256; DER, the fields of a certificate, its names, its time, and the roots read from PEM |
+| `tlsclient.fd` | TLS 1.3 and TLS 1.2 | X25519 or secp256r1 with ChaCha20-Poly1305 or AES-128-GCM (AES-256-GCM in TLS 1.3), HKDF over SHA-256 or SHA-384, the extended master secret in TLS 1.2, the server's certificates checked to a root in `ROOTS.PEM` on the boot volume and its name against them, the server's signature in the handshake checked: `fetch https://host[:port]/path [file]`, `fetchv` (the same, printing what the handshake derived), `tls test` (66 vectors of `tlsvec.fd`). The protocol is in `services/secure/tlsproto.fd`, a program in ring 3 for each connection; this file is the kernel's side: the stream, the requests over it, names over it |
+| `answers.fd` | what web servers answer | the kernel's side of the program that reads it (`services/answers/`: the head, the cookies, the chunks, the gzip), one for each answer; the browser, `fetch`, encrypted names, the clock's Date, printers, trackers, `mchat` and web sockets have theirs read so. It holds no memory grant; `answers` says how the program did |
+| `packets.fd`, `cell.fd` | the network's packets | the kernel's side of the program that reads and builds them (`services/packets/`): the way into it and back, the frame handed over, the look at each frame that goes, the memory of connections, a new beginning when a call was ended |
+| `bignum.fd`, `curve.fd`, `aesgcm.fd`, `rsa.fd`, `x509.fd`; `ecdsa.fd` and `chain.fd` in `services/secure/` | the parts of the TLS client, built into its program (the kernel keeps the first five for updates, encrypted disks, Wi-Fi, WireGuard and `ssh2`) | 16-bit limbs with Montgomery's product and powers (RSA keys to 4096 bits); X25519 (RFC 7748); secp256r1: ECDSA's signature checked and the point multiplied for the key exchange (not constant-time); AES-128, AES-256 and GCM (GHASH a nibble at a time); RSA signatures checked, PKCS #1 v1.5 and PSS with SHA-256; ECDSA on P-256 with SHA-256; DER, the fields of a certificate, its names, its time, and the roots read from PEM |
 | `netproto.fd` | DHCP, DNS, servers | the whole DHCP exchange (address, mask, gateway, name server, lease), a name to an address by DNS (`resolve`), a datagram answered (`udpecho`) and a page served over TCP (`serve`); on a stack that now keeps what comes in over UDP, listens (`net.fd`) and is asked for frames while the shell waits |
 | `intr.fd` | the I/O APIC | routes the timer, keyboard and mouse through it when ACPI gives one; the 8259 stays as the way in otherwise |
 | `ext4.fd` | ext4 volumes, read-only | the superblock, the group descriptors, inodes, a file's blocks through extents or the old pointers, folders as lists of checked entries; `ls`, `cd`, `pwd`, `cat` on it and a program's `open`; `ext4` says what is mounted or why it was refused |
@@ -741,6 +768,8 @@ machine.** Two things are known about the first such try:
 | `fwload.fd` | device firmware | files of `FIRMWARE`, given only when their SHA-256 is in a list signed with the kernel's key (`scripts/mkfw.py`); `kv_fw_load` for a driver file |
 | `quirks.fd`, `bus.fd`, `panicscr.fd` | what a new machine needs | SMBIOS read and quirks by model or PCI id; every device on PCI, USB and ACPI with its driver, and the hardware-compatibility lines of what has none (`buses`, `hcl`); a fault drawn into the framebuffer |
 | `virtio.fd` | a virtual machine's devices (December 20, 2026) | virtio 1.0 over PCI: net (a card of the driver interface), blk (`vd0`), input (keyboard, mouse, tablet), rng; polled; `virtio` |
+| `pixels.asm`, `pixels.fd`, `pixels_code.fd` | what draws (December 25, 2026) | fills, copies, compares and blends sixteen bytes at a time, shared between processors; assembled by `scripts/build-pixels.sh`; `fb test`, `fb bench` |
+| `screens.fd`, `virtiogpu.fd` | several screens (December 25, 2026) | the desktop over screens side by side; the virtio-gpu card of a virtual machine, up to four screens or as the only display; `screens` |
 | `usbhid.fd`, `hidq.fd` | any USB HID device | the report descriptor read into fields; keys, moves, absolute places, consumer keys, a gamepad's axes; `hid`, `hid test` |
 | `xhci.fd` (UAS) | USB 3 disks | USB Attached SCSI: four pipes, streams on SuperSpeed, none at high speed; bulk-only if it will not come up |
 | `sdhci.fd` | SD card readers | the SD host controller interface (class 08/05): a card brought up, four lines at 25 MHz, PIO; `sd0`; `sdhci` |
@@ -862,7 +891,7 @@ docs/             architecture, user guide, roadmap, editions, feature roadmap, 
 initrd/           mkinitrd.c: a RAM-disk packer (its binary is not kept)
 iso/              the grub.cfg template
 scripts/          build, boot test and QEMU scripts; mkusb, mkdisk, mkext4, mkexfat, mkntfs, netlab
-scripts/qemu-regress.sh   the regression: thirty-six cases, one boot each (the power cut is two)
+scripts/qemu-regress.sh   the regression: eighty-five cases, one boot each (the power cut is two)
 scripts/tests/    the network test servers, clients of the kernel's own, jpeg/ (eight JPEG test images, a progressive one and one cut short) and wav/ (five WAV test tones); fatcut.py, what a power cut in the middle of a
 write left on a volume
 scripts/tests/wav_check.py  what a recording of the codec's output holds (the oracle of `play`)

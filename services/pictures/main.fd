@@ -1,0 +1,170 @@
+// services/pictures/main.fd — the picture reader: PNG and JPEG files made
+// into pixels by a program in ring 3 (December 24, 2026). Until then the
+// decoders were the kernel's (kernel/png.fd, kernel/jpeg.fd): a picture is
+// bytes anyone may have written, and a mistake in reading them was a mistake
+// of ring 0. Here it is this program's: it has an address space of its own,
+// no file, no network, no device, and five calls (exit, the break, dma,
+// register, wait: its file says so, and the kernel holds it to that). A
+// picture that ends it ends it alone.
+//
+// The kernel starts it for a picture and ends it when it has the pixels
+// (kernel/service.fd, "A reader"; kernel/pictures.fd asks): nothing of a
+// picture is left for the next one to find. It is in the kernel's image
+// (kernel/pictures_program.fd, made by scripts/gen-service-program.py).
+//
+// Two blocks are shared: the requests' page, and one of BLOCK bytes that the
+// file comes through and the pixels go back through, a piece at a time.
+//
+//   1 (begin)   a: the file's bytes in all -> 0: a new picture
+//   2 (piece)   a: how many bytes of it are in the block -> 0
+//   3 (look)    -> the kind, 1 a JPEG, 2 a PNG: its width, height, turn and
+//               kind are in the requests' page; or REFUSED - why
+//   4 (pixels)  a: how many come next, at most BLOCK / 4 -> as many: three
+//               bytes each at the block's beginning, and the alpha of each at
+//               ALPHA_AT (255 in a JPEG). OUT_CUT is 1 once the file ended
+//               early (the rest is grey). Or REFUSED - why
+//   5 (end)     it exits
+//   101, 102, 105, 106: it writes into the kernel's memory, divides by zero,
+//               never answers, exits (`pictures crash`: that such an end is
+//               its own)
+//
+// What the kernel reads of the answers are numbers it bounds and bytes it
+// takes for colours: nothing said here is an address or a length to it.
+
+module main;
+
+use os;
+use svc;
+use room with { PhysMem };
+use jpeg with { PhysMem };
+use png with { PhysMem };
+
+// (kernel/pictures.fd writes them twice)
+const BLOCK: i64 = 262144;
+const ALPHA_AT: i64 = 196608;
+const REFUSED: i64 = -100;
+const OUT_W: i64 = 64;
+const OUT_H: i64 = 72;
+const OUT_TURN: i64 = 80;
+const OUT_CUT: i64 = 88;
+
+var ask: i64 = 0;
+var blk: i64 = 0;
+var file: i64 = 0;                 // the picture's file, whole
+var file_len: i64 = 0;
+var file_got: i64 = 0;
+var kind: i64 = 0;                 // 1 a JPEG, 2 a PNG, 0 none is looked at
+var w: i64 = 0;
+var h: i64 = 0;
+var row_rgb: i64 = 0;              // the row that is made, and its alpha
+var row_alpha: i64 = 0;
+var row_y: i64 = 0;                // the next one
+var row_x: i64 = 0;                // the first of its pixels that did not go yet (w: all went)
+
+fn look() -> i64 {
+    kind = 0;
+    if file_len < 4 || file_got != file_len { return REFUSED - 1; }
+    var k: i64 = 1;
+    if p_mem_read8(file) == 137 { k = 2; }
+    if k == 1 {
+        if jpeg_begin(file, file_len) != 0 { return REFUSED - jpeg_why(); }
+        w = jpeg_w();
+        h = jpeg_h();
+        p_mem_write64(ask + OUT_TURN, jpeg_turn());
+    } else {
+        if png_begin(file, file_len) != 0 { return REFUSED - 10 - png_why(); }
+        w = png_w();
+        h = png_h();
+        p_mem_write64(ask + OUT_TURN, 1);
+    }
+    p_mem_write64(ask + OUT_W, w);
+    p_mem_write64(ask + OUT_H, h);
+    p_mem_write64(ask + OUT_CUT, 0);
+    row_rgb = room_take(w * 3);
+    row_alpha = room_take(w);
+    if k == 1 {
+        var i: i64 = 0;
+        while i < w {
+            p_mem_write8(row_alpha + i, 255);
+            i = i + 1;
+        }
+    }
+    row_y = 0;
+    row_x = w;
+    kind = k;
+    return k;
+}
+
+fn pixels(n: i64) -> i64 {
+    if kind == 0 || n < 1 || n > BLOCK / 4 { return REFUSED; }
+    var done: i64 = 0;
+    while done < n {
+        if row_x == w {
+            if row_y >= h { return REFUSED; }
+            if kind == 1 {
+                jpeg_row(row_y, row_rgb);
+            } else {
+                if png_row(row_rgb, row_alpha) != 0 { return REFUSED - 10 - png_why(); }
+            }
+            row_y = row_y + 1;
+            row_x = 0;
+        }
+        var take: i64 = w - row_x;
+        if take > n - done { take = n - done; }
+        copy(blk + done * 3, row_rgb + row_x * 3, take * 3);
+        copy(blk + ALPHA_AT + done, row_alpha + row_x, take);
+        row_x = row_x + take;
+        done = done + take;
+    }
+    if kind == 1 { p_mem_write64(ask + OUT_CUT, jpeg_cut()); }
+    return n;
+}
+
+fn answer(op: i64, a: i64) -> i64 {
+    if op == 1 {
+        room_begin();
+        kind = 0;
+        file_len = a;
+        file_got = 0;
+        file = room_take(a);
+        return 0;
+    }
+    if op == 2 {
+        if a < 1 || a > BLOCK || a > file_len - file_got { return REFUSED; }
+        copy(file + file_got, blk, a);
+        file_got = file_got + a;
+        return 0;
+    }
+    if op == 3 { return look(); }
+    if op == 4 { return pixels(a); }
+    if op == 101 { p_mem_write64(0x300000, 1); }
+    if op == 102 { return 100 / (a - a); }
+    if op == 105 {
+        while a >= 0 { file_got = file_got ^ 1; }
+    }
+    if op == 106 { os_exit(7); }
+    return REFUSED;
+}
+
+pub fn main() -> i64 {
+    ask = svc_dma(4096);
+    blk = svc_dma(BLOCK);
+    if ask == -1 || blk == -1 { os_exit(NO_ROOM); }
+    if svc_register(ask) != 0 { os_exit(2); }
+    var seen: i64 = 0;
+    while true {
+        var seq: i64 = p_mem_read64(ask + SH_SEQ);
+        if seq == seen {
+            if svc_wait(3000) == -1 { os_exit(9); }
+        } else {
+            seen = seq;
+            var op: i64 = p_mem_read64(ask + SH_OP);
+            if op == 5 { os_exit(0); }
+            var res: i64 = answer(op, p_mem_read64(ask + SH_A));
+            p_mem_write64(ask + SH_RES, res);
+            // Last: from here the answer is there
+            p_mem_write64(ask + SH_RSEQ, seq);
+        }
+    }
+    return 0;
+}

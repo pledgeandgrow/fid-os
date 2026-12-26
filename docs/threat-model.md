@@ -37,7 +37,10 @@ address space of its own; code never writable, data never executable; SMEP
 and SMAP where the processor has them; every address a program hands the
 kernel checked page by page; what each program was granted asked at the
 system-call gate; the gate under 150,000 hostile calls; a fault on a program's
-behalf ends the program, not the kernel.
+behalf ends the program, not the kernel. (Whether a fault is a program's is known
+for each context by itself since December 25, 2026. Before, a shell command that
+faulted while a program beside it slept in a call was taken for the program, and
+the machine went round in faults without end.)
 
 **The permission file** (December 11, 2026; run in QEMU on December 12): a
 file beside a program, named as it is with `.CAP`, narrows what it may be
@@ -103,6 +106,13 @@ confined after.
   Still so: that GET is sent (with no cookie), so the local network and the
   machine's own ports can be asked by a page's script, as by any browser's,
   though nothing of what they answer is read.
+- **Threads of a Linux program run beside the kernel** (December 24, 2026): on
+  several processors one thread can change what another's call was given while
+  the kernel reads it. What a call is given is copied first and looked at
+  after, and lists of buffers are looked at again as they are used. Tried
+  with a thread that writes over the arguments of bad calls, about 177,000 of
+  them, on the emulator's processors and on KVM's: the kernel stood. The
+  other processors never run the kernel's calls.
 - **Programs built for Linux have the network** (December 24, 2026), when
   `grant` and their permission file leave it to them. What they send goes
   through the same gate, and to port 53 nothing goes while `doh` is on. **A
@@ -125,12 +135,47 @@ confined after.
 - No built-in Tor client (only an external SOCKS5/Tor gateway via `proxy`), no DNS over TLS (853).
 - The **browser's readers and JavaScript engine run in kernel space**: the page
   (`webdoc.fd`), its CSS layout (Flexbox/Grid/boxes), HTTP/cookie/redirect handling,
-  WebSocket framing (`websocket.fd`), media decoders (`mediaplay.fd`), the TLS 1.3
-  handshake, and the bounded ECMAScript-subset interpreter (`js.fd`: 80,000-step
+  WebSocket framing (`websocket.fd`), the sound decoders (`mp3.fd`, `wav.fd`),
+  and the bounded ECMAScript-subset interpreter (`js.fd`: 80,000-step
   limit, 512 KB stack floor guard, 20-deep call limit, fixed arena tables) all
   process untrusted network input in ring 0. Every table is bounded and `fuzzread`
-  has exercised `html`, `css`, `jpeg`, `png`, `inflate`, `http`, `wav`, and
-  `tlsrec`; those are bounds and sample fuzzing, not a sandbox or proof.
+  has exercised `html`, `css`, `inflate`, `http` and `wav`; those are bounds and sample fuzzing, not a sandbox or proof.
+  **Pictures are the first to have left** (December 24, 2026): PNG and JPEG
+  files are read by a program in ring 3, one for each picture, with no file,
+  no network and no device (`services/pictures/`, `kernel/pictures.fd`). What
+  a picture that takes it over could do is give wrong colours for itself; for
+  a video, for the frames after it in the same file.
+  **Secure connections are the second** (December 25, 2026): the records, the
+  handshake, the keys and the servers' certificates are in a program in ring 3,
+  one for each connection, with no file, no network of its own and no device
+  (`services/secure/`, `kernel/tlsclient.fd`). What this does not do: a server
+  that took its program over could say anything of **its own connection**,
+  that its certificate was good among it. So could someone in the middle who
+  has a fault to use in what is read before the certificate is checked: that
+  page would then be shown as the site's. It would reach no other connection,
+  no file and no memory of the kernel.
+  **The answers of web servers are the third** (December 25, 2026): the head,
+  the cookies, the chunks and the gzip of each answer are read by a program in
+  ring 3 started for it (`services/answers/`, `kernel/answers.fd`). A server
+  that took it over could say what it likes of its own answer, as it can
+  anyway: another site's cookie is refused by the kernel, which looks at the
+  domain itself, and no text with the end of a line in it goes into a request.
+  Every program here is as alone as the others, and none is proven: what is
+  bounded is what it reaches.
+  **The packets are the fourth** (December 25, 2026): frames, ARP, IPv4, ICMP, UDP,
+  TCP, IPv6, and the answers of DHCP and name servers are read by a program in
+  ring 3 (`services/packets/`, `kernel/packets.fd`). Unlike the others it is
+  **one for the whole network**: a packet that took it over would have all
+  traffic that is not encrypted, could change it, answer names wrongly and
+  break connections — what somebody on the same wire can do too. It would
+  have no file, no key, no memory of the kernel or of another program, and it
+  could not send under another address, in a form the firewall cannot read, or
+  past the firewall and the kill-switch: the kernel looks at each frame itself.
+  It could also be slow: a call has a second before it is ended.
+  Still read in the kernel: the page itself and its scripts; the tunnel's
+  datagrams (`wireguard.fd`), Wi-Fi's own frames (`wifi.fd`, `wpa.fd`), the
+  lines and messages of the small clients (`ssh2`, mail, chat, torrents, web
+  sockets), and an archive opened from a volume.
 - **The time comes from unsigned sources** (`ntp`, the Date line of a site; `timesync.fd`, December 7): whoever
   answers is believed. It can make a certificate that was valid on another day pass; it cannot make one. A clock
   that says nothing now fails a certificate's dates (until December 7 it let every one through).
@@ -170,7 +215,7 @@ program** (`kernel/service.fd`; December 16 and 23, 2026) runs in ring 3 in an
 address space of its own, its code read-only to it: each way it can die was
 made to happen in QEMU, and after each the kernel answered and the service
 came back (the suite's case `service`). It is the road by which hostile input
-is to leave ring 0; nothing that reads a page or a packet is on it yet.
+is to leave ring 0; pictures are on it since December 24, 2026 (`kernel/pictures.fd`), secure connections and the answers of web servers since December 25 (`kernel/tlsclient.fd`, `kernel/answers.fd`), and packets since the same day (`kernel/packets.fd`), pages are not yet.
 
 **What does not stand:** anything between modules that still share one address space and call each other directly. Measured on December 23, 2026 (`python -I -B scripts/capability-audit.py`):
 
@@ -200,20 +245,21 @@ program's kernel stack (the tree's keeps 64 KB): each program's first call
 into the kernel went past it, was said as an overflow, and the program was
 ended with the kernel up. Not yet: the other processors' stacks.
 
-**The readers under changed bytes** (`fuzzread`): run in QEMU on December 7 and 8, 2026, each to its end or its time: frames 60,000 rounds, TCP segments 60,000, certificates 58,816, a program's segments 11,520 and 51,072, pages, style sheets and deflated streams 20,000 each, PNG images 5,000, JPEG images 968, and `http`, `wav`, and `tlsrec` 100 rounds each (December 8). Three faults were found and repaired (the PNG chunk count never reset; an ELF header whose addition overflowed and stopped the machine; a JPEG block asking for more bits than a JPEG has, which did the same). The class is worth saying: an overflow in a reader stops the whole machine, since nothing isolates it. Not yet heavily fuzzed: full TLS handshakes, WebSocket/JS parsers, and MP3/AVI decoders.
+**The readers under changed bytes** (`fuzzread`): run in QEMU on December 7 and 8, 2026, each to its end or its time: frames 60,000 rounds, TCP segments 60,000, certificates 58,816, a program's segments 11,520 and 51,072, pages, style sheets and deflated streams 20,000 each, PNG images 5,000, JPEG images 968, and `http`, `wav`, and `tlsrec` 100 rounds each (December 8). Three faults were found and repaired (the PNG chunk count never reset; an ELF header whose addition overflowed and stopped the machine; a JPEG block asking for more bits than a JPEG has, which did the same). The class is worth saying: an overflow in a reader stops the whole machine, since nothing isolates it. On December 24, 2026 the picture reader, by then a program in ring 3, was given 13,000 changed JPEG and 13,000 changed PNG files, 10,100 of them in one run of the final kernel: none ended it, none held it. The first long run did stop the kernel, and not by a picture: the kernel made the address of its "a service ended" function into a function again at each end, 16 bytes of the compiler's heap each time that nothing gives back, and the 8,193rd reader's end wrote over the scheduler's state. It is made once now, and the case `pictures` reads that heap. On December 25, 2026 the program of the secure connections was given whole answers of a server (TLS 1.2 and 1.3, damaged before they are sealed and signed, so that the damage reaches the readers behind the keys: `scripts/tests/tls_flights.py`), 2,250 of them, 7,300 rounds of changed bytes, and more than 50,000 changed certificates. One fault that ended the program was found (an answer with no key share: address 2 was read; in ring 0 that read went through, and its number was believed) and repaired; after it none did. Not yet heavily fuzzed: WebSocket/JS parsers, and MP3/AVI decoders.
 
 **Devices and memory above 4 GB** (found December 8, 2026, with `toram`): the USB storage driver gave the device 32-bit addresses, so a page of the pool above 4 GB was written at its low half, in the kernel's own tables. It is repaired, and so are the ring bases AHCI, the sound controller and the RTL8168 were given with their upper half as 0; those repairs have not been exercised above 4 GB.
 
 **Drivers as files** (December 8, 2026; `docs/drivers.md`): a driver built on its own and signed with the kernel's own key (the key that signs updates) is loaded by `devload`, after its signature, its trailer and the place it goes to are checked; run in QEMU on December 8. The signature says who made the file, and nothing more: a loaded driver runs in the kernel's ring with the kernel's whole memory in its reach, the interface (`kv.fd`) being what it is given and not a fence around it, and its fault is the machine's. Three modules more hold `PhysMem` for this (`devtab`, `kv`, `devload`, each used; the audit counted 141 modules with a grant at 18:20 that day). Not there: a key of drivers' own, a list of revoked files, a version check.
 
-**A service that is a program** (December 16, 2026, as a driver; December 23, 2026; `kernel/service.fd`, `kernel/user.fd`, `services/`, `scripts/mkprog.py`; `docs/architecture.md`, "Services"): a program built by the compiler runs in ring 3, in an address space of its own, its image read from a file of the volume (`NAME.FSP`: a header the kernel looks at, and a sum of its bytes; signed by nobody). What such a program can reach is its own memory: a write into the kernel's, a division by zero, an overflow, a port it was not given, a recursion past its stack, a read of an address nothing maps, a jump into its heap and a write into its own code each ended only it, in QEMU, and the kernel went on and started it again; three deaths in a row leave it stopped. It has none of a program's calls (a program that made all forty of the service calls got -1 each time), and what it shares with the kernel is read by the kernel as numbers only. What it does not give yet: no reader of pages or of packets runs there, so a hostile page or packet is still a kernel fault; a service's file is not signed; a request is trusted to come from the kernel's own commands (no program can make one); the device's interrupt and its memory are not mapped for a service yet (they come with the first driver that is one).
+**A service that is a program** (December 16, 2026, as a driver; December 23, 2026; `kernel/service.fd`, `kernel/user.fd`, `services/`, `scripts/mkprog.py`; `docs/architecture.md`, "Services"): a program built by the compiler runs in ring 3, in an address space of its own, its image read from a file of the volume (`NAME.FSP`: a header the kernel looks at, and a sum of its bytes; signed by nobody). What such a program can reach is its own memory: a write into the kernel's, a division by zero, an overflow, a port it was not given, a recursion past its stack, a read of an address nothing maps, a jump into its heap and a write into its own code each ended only it, in QEMU, and the kernel went on and started it again; three deaths in a row leave it stopped. It has none of a program's calls (a program that made all forty of the service calls got -1 each time), and what it shares with the kernel is read by the kernel as numbers only. What it does not give yet: of the readers of hostile input only those of pictures (since December 24, 2026) and of secure connections (December 25) run there, so a hostile page or packet is still a kernel fault; a service's file is not signed; a request is trusted to come from the kernel's own commands (no program can make one); the device's interrupt and its memory are not mapped for a service yet (they come with the first driver that is one).
 
 **What would change it** (`docs/fractal-vision.md`): interfaces that hand a
 module what it asked for instead of its address, so that `PhysMem` can be
 taken back module by module; the readers of hostile input — the engine of the
 browser first — as services, and drivers in a domain of their own reached by
 messages; then a fault in one ends that one. The first is begun (the kept
-list), the second has its road (a service, the suite's case `service`).
+list), so is the second (pictures and secure connections: the suite's cases
+`pictures` and `secure`).
 
 ### E. Before boot
 
@@ -246,7 +292,7 @@ frozen. What runs on a machine still cannot be tied to what was reviewed.
 ## Weaknesses, in the order of what they expose
 
 1. The network stack, browser readers, and bounded JS interpreter run in kernel space: under changed bytes since December 7, 2026 (`http`, `wav`, `tlsrec` added December 8), three faults found and repaired; JS/WebSocket/MP3/AVI parsers and full TLS handshakes are not yet deeply fuzzed, and other deep shell commands outside `bigstack.fd` still share the 44 KB kernel stack (B, D).
-2. Most kernel modules still share one ring-0 address space with `PhysMem` (37 modules hold no grant; 177 of the 178 with one take memory by a raw address; the list of them is kept and may only shrink since December 23, 2026); a program can run outside it as a service, but no reader of pages or packets does yet (D).
+2. Most kernel modules still share one ring-0 address space with `PhysMem` (37 modules hold no grant; 177 of the 178 with one take memory by a raw address; the list of them is kept and may only shrink since December 23, 2026); a program can run outside it as a service: the reader of pictures does since December 24, 2026, those of pages and packets do not yet (D).
 3. Boot security and TPM measurement have been verified in QEMU only, never on real hardware; `STARTUP.TXT` is not signed or measured (E).
 4. The RAM wipe is partial; LUKS1 and `toram crypt` exist, but there is no LUKS2/BitLocker decryption or automated encrypted system-disk installer (C).
 5. Remaining stubs and limits: the desktop's lock is the desktop's (a restart is not stopped); `usbnet` is a stub; `wifi` finds its device and no more; USB Bluetooth and USB printer drivers have not been tested on real hardware; the browser's same-origin rule is young (since December 12, 2026, run in QEMU by the case `browser`: a page's script asks of the network its own origin only; until then it read what any site answered, and reached the local network) and it has a unique handmade fingerprint; nothing has had an outside security audit. Each is in `docs/command-reference.md`.

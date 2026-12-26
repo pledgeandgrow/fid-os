@@ -526,6 +526,10 @@ fn sv_start(i: i64) -> i64 {
     return pid;
 }
 
+fn sv_quiesce_none(z: i64, p: i64) -> i64 { return 0; }
+var sv_quiesce_f: fn(i64, i64) -> i64 = sv_quiesce_none;
+var sv_quiesce_at: i64 = 0;         // the address it was made of
+
 // Said by user.fd when the process `p` of a service ended (from pr_exit, on
 // the thread that ended): `why` (0 by itself, 1 by a fault, 2 the kernel
 // ended it), `code`. Its device is stopped here and now — after a stop by
@@ -566,10 +570,13 @@ pub fn sv_ended(p: i64, why: i64, code: i64) -> i64 {
     }
     var q: i64 = sv_r(place, SV_QUIESCE);
     if q != 0 {
-        unsafe {
-            var f: fn(i64, i64) -> i64 = q as fn(i64, i64) -> i64;
-            f(0, p);
+        // (Made into a function once: user.fd, pr_linux_set, says why)
+        if sv_quiesce_at != q {
+            unsafe { sv_quiesce_f = q as fn(i64, i64) -> i64; }
+            sv_quiesce_at = q;
         }
+        var f: fn(i64, i64) -> i64 = sv_quiesce_f;
+        f(0, p);
     }
     sv_wake();
     return 0;
@@ -770,6 +777,285 @@ pub fn sv_request_in(i: i64, op: i64, a: i64, b: i64, answer_in: i64) -> i64 {
     sv_w(i, SV_REQ_AT, 0);
     if got == 0 { return -1; }
     return answer;
+}
+
+// ─── A reader ───────────────────────────────────────────────────────────
+// (December 24, 2026) A reader is a service for one piece of input: bytes
+// anyone may have written — a picture, what a server on a secure connection
+// sends — are read by a program in ring 3 that the kernel starts for them and
+// ends when it has what it asked for. It is not in the table above: nothing
+// starts it again, and nothing of one input is left for the next. Its program
+// is in the kernel's image (there may be no volume), kept here in pages.
+//
+// The first block it takes is the requests' page, the second the one the
+// bytes go through: both where the kernel gave them (pr_block_of), never
+// where the reader says. What it answers is a number to who asks.
+//
+// There are three programs (RD_PICTURES: pictures.fd; RD_SECURE: tlsclient.fd;
+// RD_ANSWERS: answers.fd),
+// and RD_MAX readers at a time: a page may be fetched on one secure
+// connection while another is kept and a picture is read, each by its own.
+
+const RD_BLOCK: i64 = 262144;       // what the second block holds
+const RD_START_IN: i64 = 5000;      // ticks: from its start to its first wait
+const RD_OP_END: i64 = 5;           // every reader's: it exits
+const RD_MAX: i64 = 5;              // (user.fd: its places, PROC_READER to PROC_LX0)
+
+pub const RD_PICTURES: i64 = 0;
+pub const RD_SECURE: i64 = 1;
+pub const RD_ANSWERS: i64 = 2;
+const RD_PROGS: i64 = 3;
+
+pub const RD_FINE: i64 = 0;
+pub const RD_DIED: i64 = 1;         // it ended (a fault, or it exited)
+pub const RD_LATE: i64 = 2;         // it did not answer in time, and was ended
+pub const RD_NONE: i64 = 3;         // it could not be started
+
+// A page: a record of 64 bytes for each reader (RD_P ... ), then from 1024 one
+// for each program
+var rd_tab: i64 = 0;
+const RD_P: i64 = 0;                // its process (user.fd), 0: none runs
+const RD_ASK: i64 = 8;              // the requests' page
+const RD_BLK: i64 = 16;
+const RD_SEQ: i64 = 24;
+const RD_PROG: i64 = 32;            // which program it is
+const RD_PID: i64 = 40;             // the process's number: its place may be another's once it ended
+const RG_AT: i64 = 1024;
+const RG_LIST: i64 = 0;             // the page of the addresses of the program's pages
+const RG_STARTS: i64 = 8;           // since the start: how many were started,
+const RG_DEATHS: i64 = 16;          // ended of themselves midway,
+const RG_LATES: i64 = 24;           // were late
+
+pub var rd_how: i64 = 0;            // how the last request came out: RD_...
+pub var rd_code: i64 = 0;           // what it exited with, when it did
+
+fn rd_r(r: i64, field: i64) -> i64 {
+    if rd_tab == 0 || r < 0 || r >= RD_MAX { return 0; }
+    return p_mem_read64(rd_tab + r * 64 + field);
+}
+fn rd_w(r: i64, field: i64, v: i64) -> void { p_mem_write64(rd_tab + r * 64 + field, v); }
+fn rg_at(prog: i64, field: i64) -> i64 { return rd_tab + RG_AT + prog * 64 + field; }
+fn rg_more(prog: i64, field: i64) -> void { p_mem_write64(rg_at(prog, field), p_mem_read64(rg_at(prog, field)) + 1); }
+
+// How the program's readers did since the start: started, ended midway, late
+pub fn sv_reader_starts(prog: i64) -> i64 { if rd_tab == 0 { return 0; } return p_mem_read64(rg_at(prog, RG_STARTS)); }
+pub fn sv_reader_deaths(prog: i64) -> i64 { if rd_tab == 0 { return 0; } return p_mem_read64(rg_at(prog, RG_DEATHS)); }
+pub fn sv_reader_lates(prog: i64) -> i64 { if rd_tab == 0 { return 0; } return p_mem_read64(rg_at(prog, RG_LATES)); }
+
+// Page `n` of a readers' program: `len` bytes, two hexadecimal digits each
+// at `hex`. 0, or -1 (no page)
+pub fn sv_reader_keep(prog: i64, n: i64, hex: i64, len: i64) -> i64 {
+    if prog < 0 || prog >= RD_PROGS || n < 0 || n >= SV_LIST || len < 1 || len > 0x1000 { return -1; }
+    if rd_tab == 0 { rd_tab = vm_alloc_page(); }
+    if rd_tab == 0 { return -1; }
+    var list: i64 = p_mem_read64(rg_at(prog, RG_LIST));
+    if list == 0 { list = vm_alloc_page(); }
+    if list == 0 { return -1; }
+    p_mem_write64(rg_at(prog, RG_LIST), list);
+    var at: i64 = p_mem_read64(list + n * 8);
+    if at == 0 { at = vm_alloc_page(); }
+    if at == 0 { return -1; }
+    var i: i64 = 0;
+    while i < len {
+        var a: i64 = p_mem_read8(hex + i * 2) - 48;
+        var b: i64 = p_mem_read8(hex + i * 2 + 1) - 48;
+        if a > 9 { a = a - 39; }
+        if b > 9 { b = b - 39; }
+        p_mem_write8(at + i, (a << 4) | b);
+        i = i + 1;
+    }
+    p_mem_write64(list + n * 8, at);
+    return 0;
+}
+
+// A reader of program `prog` started: `len` bytes of it (sv_reader_keep had
+// its pages). Its number once it waits for a request, or -1 (rd_how says why)
+pub fn sv_reader_start(prog: i64, name: i64, name_len: i64, len: i64) -> i64 {
+    rd_how = RD_NONE;
+    rd_code = 0;
+    if rd_tab == 0 || prog < 0 || prog >= RD_PROGS { return -1; }
+    var list: i64 = p_mem_read64(rg_at(prog, RG_LIST));
+    if list == 0 { return -1; }
+    var r: i64 = 0;
+    while r < RD_MAX && rd_r(r, RD_P) != 0 { r = r + 1; }
+    if r == RD_MAX { return -1; }
+    var pid: i64 = pr_start_reader(prog, name, name_len, list, (len + 0xFFF) / 0x1000, len);
+    if pid < 0 { return -1; }
+    var p: i64 = pr_service_by_pid(pid);
+    if p == 0 { return -1; }
+    rd_w(r, RD_P, p);
+    rd_w(r, RD_ASK, 0);
+    rd_w(r, RD_BLK, 0);
+    rd_w(r, RD_SEQ, 0);
+    rd_w(r, RD_PROG, prog);
+    rd_w(r, RD_PID, pid);
+    rg_more(prog, RG_STARTS);
+    var t0: i64 = sv_ticks();
+    while pr_page_of(p) == 0 {
+        if pr_state_of(p) != 1 { return rd_ended(r, RD_DIED); }
+        if sv_since(t0) >= RD_START_IN { return rd_ended(r, RD_LATE); }
+        sched_rest();
+    }
+    var ask: i64 = pr_block_of(p, 0);
+    var blk: i64 = pr_block_of(p, 1);
+    if ask == 0 || pr_page_of(p) != ask || blk == 0 || pr_block_len(p, 1) != RD_BLOCK {
+        return rd_ended(r, RD_DIED);
+    }
+    rd_w(r, RD_ASK, ask);
+    rd_w(r, RD_BLK, blk);
+    rd_how = RD_FINE;
+    return r;
+}
+
+// Whether reader `r` still runs. One that waits between two requests (a
+// connection kept) may have been ended meanwhile, what it had given back,
+// and its place taken by another
+fn rd_runs(r: i64) -> i64 {
+    var p: i64 = rd_r(r, RD_P);
+    if p == 0 { return 0; }
+    if pr_state_of(p) != 1 || pr_pid_of(p) != rd_r(r, RD_PID) { return 0; }
+    return 1;
+}
+
+// Reader `r` ended midway, or is to be ended for being late: said, and given back
+fn rd_ended(r: i64, how: i64) -> i64 {
+    var p: i64 = rd_r(r, RD_P);
+    if how == RD_DIED {
+        rg_more(rd_r(r, RD_PROG), RG_DEATHS);
+        if pr_pid_of(p) == rd_r(r, RD_PID) { rd_code = pr_code_of(p); }
+    } else {
+        rg_more(rd_r(r, RD_PROG), RG_LATES);
+        pr_kill(p);
+    }
+    sv_reader_end(r);
+    rd_how = how;
+    return -1;
+}
+
+// Ask reader `r`: `op` with `a`, waited for `within` ticks at most. Its
+// answer, or -1 (rd_how says why, and it is ended: RD_FINE when -1 is what it
+// answered)
+pub fn sv_reader_ask(r: i64, op: i64, a: i64, within: i64) -> i64 {
+    var p: i64 = rd_r(r, RD_P);
+    if p == 0 {
+        rd_how = RD_NONE;
+        return -1;
+    }
+    rd_how = RD_FINE;
+    if rd_runs(r) == 0 { return rd_ended(r, RD_DIED); }
+    var ask: i64 = rd_r(r, RD_ASK);
+    rd_send(r, op, a);
+    var seq: i64 = rd_r(r, RD_SEQ);
+    var t0: i64 = sv_ticks();
+    while p_mem_read64(ask + PAGE_RSEQ) != seq {
+        if pr_state_of(p) != 1 { return rd_ended(r, RD_DIED); }
+        if sv_since(t0) >= within { return rd_ended(r, RD_LATE); }
+        // The processor is the reader's meanwhile
+        sched_rest();
+    }
+    return p_mem_read64(ask + PAGE_RES);
+}
+
+fn rd_send(r: i64, op: i64, a: i64) -> void {
+    var ask: i64 = rd_r(r, RD_ASK);
+    var seq: i64 = rd_r(r, RD_SEQ) + 1;
+    rd_w(r, RD_SEQ, seq);
+    p_mem_write64(ask + PAGE_OP, op);
+    p_mem_write64(ask + PAGE_A, a);
+    // Last: from here the request is there
+    p_mem_write64(ask + PAGE_SEQ, seq);
+    pr_wake(rd_r(r, RD_P), 1);
+}
+
+// The word at `off` of the requests' page, after the request's own: read, and
+// (before a request) written
+pub fn sv_reader_word(r: i64, off: i64) -> i64 {
+    if rd_r(r, RD_ASK) == 0 || off < 64 || off > 4088 { return 0; }
+    return p_mem_read64(rd_r(r, RD_ASK) + off);
+}
+pub fn sv_reader_word_set(r: i64, off: i64, v: i64) -> void {
+    if rd_r(r, RD_ASK) == 0 || off < 64 || off > 4088 { return; }
+    p_mem_write64(rd_r(r, RD_ASK) + off, v);
+}
+
+fn rd_copy(to: i64, from: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i + 8 <= n {
+        p_mem_write64(to + i, p_mem_read64(from + i));
+        i = i + 8;
+    }
+    while i < n {
+        p_mem_write8(to + i, p_mem_read8(from + i));
+        i = i + 1;
+    }
+}
+
+// `n` bytes at `from` into the block at `off`; `n` bytes of the block from
+// `off` to `to`. 0, or -1 when nothing was copied (no such place, no reader)
+pub fn sv_reader_put(r: i64, off: i64, from: i64, n: i64) -> i64 {
+    if rd_r(r, RD_BLK) == 0 || off < 0 || n < 0 || off > RD_BLOCK || n > RD_BLOCK - off { return -1; }
+    rd_copy(rd_r(r, RD_BLK) + off, from, n);
+    return 0;
+}
+pub fn sv_reader_take(r: i64, off: i64, to: i64, n: i64) -> i64 {
+    if rd_r(r, RD_BLK) == 0 || off < 0 || n < 0 || off > RD_BLOCK || n > RD_BLOCK - off { return -1; }
+    rd_copy(to, rd_r(r, RD_BLK) + off, n);
+    return 0;
+}
+
+// The same of a text: a character that is not printed (a control character)
+// comes as a "?". How many there were
+pub fn sv_reader_text(r: i64, off: i64, to: i64, n: i64) -> i64 {
+    if sv_reader_take(r, off, to, n) != 0 { return n; }
+    var bad: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        var c: i64 = p_mem_read8(to + i);
+        if c < 32 || c == 127 {
+            p_mem_write8(to + i, 63);
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    return bad;
+}
+
+// Every reader of the program ended where it is, unasked, and none of who
+// uses them told (the tests: `tls crash all`): how many there were
+pub fn sv_reader_kill(prog: i64) -> i64 {
+    var n: i64 = 0;
+    var r: i64 = 0;
+    while r < RD_MAX {
+        if rd_r(r, RD_PROG) == prog && rd_runs(r) == 1 {
+            pr_kill(rd_r(r, RD_P));
+            pr_wake(rd_r(r, RD_P), 1);
+            n = n + 1;
+        }
+        r = r + 1;
+    }
+    return n;
+}
+
+// The reader ended, and what it had given back: it exits when asked to, and is
+// ended when it does not
+pub fn sv_reader_end(r: i64) -> void {
+    var p: i64 = rd_r(r, RD_P);
+    if p == 0 { return; }
+    if rd_r(r, RD_ASK) != 0 && rd_runs(r) == 1 { rd_send(r, RD_OP_END, 0); }
+    var t0: i64 = sv_ticks();
+    while rd_runs(r) == 1 && sv_since(t0) < 1000 {
+        if sv_since(t0) >= 20 {
+            pr_kill(p);
+            pr_wake(p, 1);
+        }
+        sched_rest();
+    }
+    // Its thread gone too, before what it had is anyone's
+    while pr_state_of(p) == 2 && pr_pid_of(p) == rd_r(r, RD_PID) && pr_tid_of(p) >= 0 && sv_since(t0) < 1000 { sched_rest(); }
+    proc_reap();
+    rd_w(r, RD_P, 0);
+    rd_w(r, RD_ASK, 0);
+    rd_w(r, RD_BLK, 0);
 }
 
 // ─── The commands ───────────────────────────────────────────────────────

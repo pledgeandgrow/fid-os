@@ -92,6 +92,7 @@ start there. `Esc` pressed while it starts does so once.
 | `Tab` | Next window |
 | `Alt+T` | Windows side by side, or free again |
 | `Alt+arrows`, `Alt+1` to `Alt+4` | Window to a half or a quarter of the screen, or all of it |
+| `Alt+M` | Window to the next screen, where there are several |
 | `Alt+S` | Settings |
 | `Alt+H` | Everything twice as large, or normal |
 | `Alt+C` | High contrast (black, white and yellow, a larger pointer) |
@@ -338,7 +339,11 @@ makes still shows.
     certificates every browser trusts by default, `assets/roots/ROOTS.PEM`;
     `tls roots` says how many this volume holds),
     with clock sanity checks (`clock`, `ntp`). Servers are
-    asked for gzip, and an answer so sent is made plain.
+    asked for gzip, and an answer so sent is made plain. Each secure
+    connection is held by a program of its own, outside the kernel (`tls
+    programs` says how they did): a server that breaks it ends that
+    connection and nothing else. So is each answer, with its cookies and its
+    gzip (`answers` says how those programs did).
   - **Multi-tab browsing** (up to 6 tabs): `t` or `Ctrl+T` opens a new tab, `Ctrl+W`
     closes the active tab, `Ctrl+Tab` / `Ctrl+Shift+Tab` and `Alt+1`–`Alt+6` switch
     tabs, or click tabs and their `x` button.

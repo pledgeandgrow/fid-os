@@ -50,6 +50,9 @@ use user;
 use net;
 use netproto;
 use ledger;
+use smp;
+use cell;
+use apic;
 
 // ─── Errors, as Linux numbers them ───────────────────────────────────────
 const E_PERM: i64 = -1;
@@ -304,6 +307,21 @@ fn lx_b32(at: i64, v: i64) -> i64 {
     return at + 4;
 }
 
+// The entry's code at `page`, one for each processor: its two words are its own
+fn lx_way_in(page: i64, to: i64) -> void {
+    var user_sp: i64 = page + 0x800;
+    var kernel_sp: i64 = page + 0x808;
+    var a: i64 = page;
+    a = lx_b(a, 0x48); a = lx_b(a, 0x89); a = lx_b(a, 0x24); a = lx_b(a, 0x25); a = lx_b32(a, user_sp);     // mov [user_sp], rsp
+    a = lx_b(a, 0x48); a = lx_b(a, 0x8B); a = lx_b(a, 0x24); a = lx_b(a, 0x25); a = lx_b32(a, kernel_sp);   // mov rsp, [kernel_sp]
+    a = lx_b(a, 0x6A); a = lx_b(a, 0x23);                                                                   // push 0x23      (ss)
+    a = lx_b(a, 0xFF); a = lx_b(a, 0x34); a = lx_b(a, 0x25); a = lx_b32(a, user_sp);                        // push [user_sp] (rsp)
+    a = lx_b(a, 0x41); a = lx_b(a, 0x53);                                                                   // push r11       (rflags)
+    a = lx_b(a, 0x6A); a = lx_b(a, 0x1B);                                                                   // push 0x1B      (cs)
+    a = lx_b(a, 0x51);                                                                                      // push rcx       (rip)
+    a = lx_b(a, 0xE9); a = lx_b32(a, to - (a + 4));                                                         // jmp the gate's code
+}
+
 pub fn lx_init() -> i64 {
     if lx_ready != 0 { return lx_ready; }
     lx_ready = -1;
@@ -319,21 +337,12 @@ pub fn lx_init() -> i64 {
     if lx_page == 0 || lx_descs == 0 || lx_scr == 0 || lx_args == 0 || lx_thr == 0 { return -1; }
     // The entry's code names its two words by a 32-bit address
     if lx_page >= 0x7FFFF000 { return -1; }
-    var user_sp: i64 = lx_page + 0x800;
-    var kernel_sp: i64 = lx_page + 0x808;
     // Where interrupt 0x81 goes, from its gate
     var gate: i64 = LX_IDT + 0x81 * 16;
     var to: i64 = r16(gate) | (r16(gate + 6) << 16) | (r32(gate + 8) << 32);
     if to == 0 { return -1; }
-    var a: i64 = lx_page;
-    a = lx_b(a, 0x48); a = lx_b(a, 0x89); a = lx_b(a, 0x24); a = lx_b(a, 0x25); a = lx_b32(a, user_sp);     // mov [user_sp], rsp
-    a = lx_b(a, 0x48); a = lx_b(a, 0x8B); a = lx_b(a, 0x24); a = lx_b(a, 0x25); a = lx_b32(a, kernel_sp);   // mov rsp, [kernel_sp]
-    a = lx_b(a, 0x6A); a = lx_b(a, 0x23);                                                                   // push 0x23      (ss)
-    a = lx_b(a, 0xFF); a = lx_b(a, 0x34); a = lx_b(a, 0x25); a = lx_b32(a, user_sp);                        // push [user_sp] (rsp)
-    a = lx_b(a, 0x41); a = lx_b(a, 0x53);                                                                   // push r11       (rflags)
-    a = lx_b(a, 0x6A); a = lx_b(a, 0x1B);                                                                   // push 0x1B      (cs)
-    a = lx_b(a, 0x51);                                                                                      // push rcx       (rip)
-    a = lx_b(a, 0xE9); a = lx_b32(a, to - (a + 4));                                                         // jmp the gate's code
+    lx_way_in(lx_page, to);
+    cell_call_word = lx_page + 0x808;
     // The processor is told: where to go, the segments, the flags it clears
     // (interrupts, the trap flag, the direction, the alignment check), and
     // that the instruction is there
@@ -342,14 +351,119 @@ pub fn lx_init() -> i64 {
     lx_wrmsr(0xC0000084, 0x47700);
     lx_wrmsr(0xC0000080, lx_rdmsr(0xC0000080) | 1);
     pr_linux_set(r64(lx_hook as i64));
+    // The other processors: each its own way in, then they are started
+    var n: i64 = cores_make(LX_TOP, LX_GDT);
+    var i: i64 = 1;
+    while i <= n { lx_way_in(cores_at(i) + CORE_ENTRY, to); i = i + 1; }
+    if n > 0 { cores_start(n); }
     lx_ready = 1;
     return 1;
 }
 
+const LX_GDT: i64 = LM_KERNEL_LOAD + 0x400;    // the table of segments, as the boot image has it
+
+// ─── The other processors ────────────────────────────────────────────────
+// (smp.fd, "The programs on the other processors")
+
+const LX_CORE_SLICE: i64 = 10;      // ticks a thread has a processor when others wait for one
+var lx_core_next: i64 = 0;          // where the looking begins: each has its turn
+
+// The page of the thread `tid` (one that is on another processor)
+fn lx_core_p(tid: i64) -> i64 {
+    return r64(KTHREAD_TABLE + tid * KTHREAD_ENTRY_SIZE + KTHREAD_OFF_ARG);
+}
+
+// At a tick, on the BSP, no call being served: a thread that waits for its turn
+// and stands in ring 3 goes to a processor that has none. One that is to end is
+// asked back, and so is the one that ran longest when others wait.
+fn lx_cores() -> void {
+    var n: i64 = cores_n();
+    var all: i64 = cores_all();
+    var room: i64 = 0;
+    var i: i64 = 1;
+    while i <= all {
+        var tid: i64 = cores_has(i);
+        if tid >= 0 {
+            if r64(lx_core_p(tid) + PR_KILL) != 0 || i > n { cores_ask(i); }
+        } else if i <= n { room = room + 1; }
+        i = i + 1;
+    }
+    if lx_live == 0 { return; }
+    var waits: i64 = 0;
+    var cur: i64 = p_mem_read32(SCHED_CURRENT_ADDR);
+    var core: i64 = 1;
+    var k: i64 = 0;
+    var from: i64 = lx_core_next;
+    while k < LX_CTX {
+        var at: i64 = from + k;
+        if at >= LX_CTX { at = at - LX_CTX; }
+        var q: i64 = lx_ctx(at);
+        if q != 0 {
+            var tid: i64 = r64(q + PR_TID);
+            // (Not the one that runs here now, whatever its state says: woken
+            // before it was off the processor it is READY, and the frame that
+            // is kept of it is an old one)
+            if tid >= 0 && tid != cur && r64(q + PR_KILL) == 0 {
+                if p_mem_read32(KTHREAD_TABLE + tid * KTHREAD_ENTRY_SIZE) == KTHREAD_READY && tid + 1 != sched_hint {
+                    if (r64(sched_ctx_rbp(tid) + 128) & 3) == 3 {
+                        if room > 0 {
+                            while cores_has(core) >= 0 { core = core + 1; }
+                            var m: i64 = r64(q + PR_LX);
+                            cores_send(core, tid, r64(m + LM_PDPT) | PTE_PRESENT | PTE_WRITE | PTE_USER, r64(q + LT_FS), r64(q + LT_GS), r64(q + PR_KTOP));
+                            core = core + 1;
+                            room = room - 1;
+                            lx_core_next = at + 1;
+                            if lx_core_next >= LX_CTX { lx_core_next = 0; }
+                        } else { waits = waits + 1; }
+                    }
+                }
+            }
+        }
+        k = k + 1;
+    }
+    if waits == 0 { return; }
+    var most: i64 = LX_CORE_SLICE - 1;
+    var who: i64 = 0;
+    i = 1;
+    while i <= n {
+        if cores_has(i) >= 0 {
+            if cores_since(i) > most { most = cores_since(i); who = i; }
+        }
+        i = i + 1;
+    }
+    if who != 0 { cores_ask(who); }
+}
+
+// Before pages of the memory `m` are taken away or made read-only: its other
+// threads come back, and with them what their processors remember of its
+// tables. None goes out again while this call is served (the timer gives
+// nothing then), and a processor reads the tables anew for each thread.
+fn lx_home(m: i64) -> void {
+    var all: i64 = cores_all();
+    if all == 0 { return; }
+    if r64(m + LM_REF) < 2 { return; }
+    var mine: i64 = 0;
+    var i: i64 = 1;
+    while i <= all {
+        var tid: i64 = cores_has(i);
+        if tid >= 0 {
+            if r64(lx_core_p(tid) + PR_LX) == m { cores_ask(i); mine = mine | (1 << i); }
+        }
+        i = i + 1;
+    }
+    i = 1;
+    while i <= all {
+        if (mine & (1 << i)) != 0 { cores_wait(i); }
+        i = i + 1;
+    }
+}
+
 @interrupt(0x81) fn lx_syscall_entry() -> void {
+    if cores_away() == 1 { cores_home(); }      // (from here on this is the BSP)
     unsafe { asm!("sti"); }
     var hbp: i64 = 0;
     unsafe { hbp = asm!("mov rax, rbp", out("rax") hbp); }
+    if cell_in != 0 && cell_fault(hbp, 0x81, 0) == 1 { return; }
     // Only a Linux program's (another's `syscall` is refused by name)
     var p: i64 = proc_cur;
     if p == 0 {
@@ -546,6 +660,7 @@ fn lx_file_page(kind: i64, ref: i64, size: i64, off: i64, n: i64) -> i64 {
 
 // The pages from `a` to `b` given back
 fn lx_drop(m: i64, a: i64, b: i64) -> void {
+    lx_home(m);
     var v: i64 = a;
     while v < b {
         var n: i64 = lx_skip(m, v);
@@ -703,6 +818,7 @@ fn lx_touch(m: i64, va: i64, want: i64) -> i64 {
         if want == 2 && shared == 0 {
             if lx_others(f) > 0 {
                 // Another has it too: a copy, which is this one's
+                lx_home(m);
                 var c: i64 = lx_page_new();
                 if c == 0 { return 0; }
                 lx_move(f, c, 4096);
@@ -1256,6 +1372,8 @@ fn lx_nap(ticks: i64) -> void {
     w64(t + KTHREAD_OFF_WAKE, (p_mem_read32(LX_TICKS) + n) & 0xFFFFFFFF);
     p_mem_write32(t + KTHREAD_OFF_STATE, KTHREAD_BLOCKED);
     user_lock = 0;
+    // (The processor is another's from here, not from the next tick)
+    sched_raise();
     while p_mem_read32(t + KTHREAD_OFF_STATE) == KTHREAD_BLOCKED { p_hlt(); }
     user_lock = 1;
     user_in_call = 1;
@@ -2487,7 +2605,7 @@ fn lx_sock_note(s: i64) -> void {
     if (r64(c + NC_RIP) >> 24) == 127 { return; }
     var ok: i64 = 1;
     if r64(c + NC_ERR) != 0 { ok = 0; }
-    ledger_conn(r64(c + NC_RIP), r64(c + NC_RPORT), ok);
+    ledger_conn(r64(c + NC_RIP) & 0xFFFFFFFF, r64(c + NC_RPORT) & 0xFFFF, ok);
 }
 
 fn lx_connect(fd: i64, at: i64, len: i64) -> i64 {
@@ -2538,7 +2656,8 @@ fn lx_connect(fd: i64, at: i64, len: i64) -> i64 {
 fn lx_sock_error(s: i64) -> i64 {
     var e: i64 = 0;
     if r64(s) == LSK_TCP {
-        e = r64(r64(s + LS_NC) + NC_ERR);
+        // (Its words are the packet program's too: no number of it is taken whole)
+        e = r64(r64(s + LS_NC) + NC_ERR) & 0xFF;
         w64(r64(s + LS_NC) + NC_ERR, 0);
     } else {
         e = r64(s + LS_ERR);
@@ -2818,8 +2937,8 @@ fn lx_send(d: i64, list: i64, n: i64, total: i64, flags_: i64, to: i64, nf: i64)
 
 fn lx_send_udp(s: i64, list: i64, n: i64, total: i64, flags: i64, to: i64) -> i64 {
     var u: i64 = r64(s + LS_NC);
-    var ip: i64 = r64(u + NU_RIP);
-    var port: i64 = r64(u + NU_RPORT);
+    var ip: i64 = r64(u + NU_RIP) & 0xFFFFFFFF;
+    var port: i64 = r64(u + NU_RPORT) & 0xFFFF;
     if to > 0 {
         if r16(lx_sname()) != 2 || to < 16 { return E_AFNOSUP; }
         ip = lx_inet_ip();
@@ -3447,8 +3566,8 @@ fn lx_arrivals(d: i64) -> i64 {
     if t == LDT_PIPER || t == LDT_PIPEW { return r64(r64(d + LD_FREF) + 32); }
     if t == LDT_SOCK {
         var s: i64 = r64(d + LD_FREF);
-        if r64(s) == LSK_TCP { return r64(r64(s + LS_NC) + NC_ARR); }
-        if r64(s) == LSK_UDP { return r64(r64(s + LS_NC) + NU_ARR); }
+        if r64(s) == LSK_TCP { return r64(r64(s + LS_NC) + NC_ARR) & 0xFFFFFFFF; }
+        if r64(s) == LSK_UDP { return r64(r64(s + LS_NC) + NU_ARR) & 0xFFFFFFFF; }
         return r64(s + LS_ARR);
     }
     if t == LDT_TIMER { return r64(d + LD_SEQ) * 0x1000000 + lx_rung(d); }
@@ -3460,7 +3579,7 @@ fn lx_rooms(d: i64) -> i64 {
     if t == LDT_PIPER || t == LDT_PIPEW { return r64(r64(d + LD_FREF) + 40); }
     if t == LDT_SOCK {
         var s: i64 = r64(d + LD_FREF);
-        if r64(s) == LSK_TCP { return r64(r64(s + LS_NC) + NC_FREED); }
+        if r64(s) == LSK_TCP { return r64(r64(s + LS_NC) + NC_FREED) & 0xFFFFFFFF; }
         if r64(s) == LSK_UNIX { return r64(s + LS_FREED); }
     }
     return 0;
@@ -4110,6 +4229,8 @@ fn lx_fork(hbp: i64, sp: i64) -> i64 {
     var m: i64 = lx_m();
     var n: i64 = lx_mm_new();
     if n == 0 { return E_NOMEM; }
+    // (What is shared from here on is read-only: no thread writes it meanwhile)
+    lx_home(m);
     // The areas, the open files, the signals, the names
     lx_move(r64(m + LM_VMAS), r64(n + LM_VMAS), r64(m + LM_NVMA) * LV_BYTES);
     w64(n + LM_NVMA, r64(m + LM_NVMA));
@@ -4305,6 +4426,7 @@ fn lx_switch(p: i64) -> void {
 // What user.fd asks of this module, through the address left at pr_linux
 pub fn lx_hook(what: i64, p: i64, a: i64, b: i64) -> i64 {
     if what == PL_SWITCH { lx_switch(p); return 0; }
+    if what == PL_CORES { lx_cores(); return 0; }
     if what == PL_FAULT { return lx_fault(p, a, b); }
     if what == PL_EXIT { lx_ends(p, a, b); return 0; }
     if what == PL_RELEASE {
@@ -5050,6 +5172,7 @@ fn lx_mprotect(at: i64, size: i64, prot: i64) -> i64 {
         }
         i = i + 1;
     }
+    lx_home(m);
     var a: i64 = at;
     while a < end {
         var n: i64 = lx_skip(m, a);
@@ -5119,6 +5242,7 @@ fn lx_mremap(at: i64, was: i64, size: i64, flags: i64) -> i64 {
         i = i + 0x1000;
     }
     if lx_area_add(m, to, to + b, prot, kind, ref, fsize, off) != 0 { return E_NOMEM; }
+    lx_home(m);
     i = 0;
     while i < a {
         var s: i64 = lx_pte(m, at + i, 0);
@@ -5607,9 +5731,9 @@ fn lx_calls(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, hbp: 
         return lx_random(a1, a2);
     }
     if nr == 202 { return lx_futex(a1, a2, a3, a4, a5, a6); }
-    if nr == 204 {                                       // sched_getaffinity: one processor
+    if nr == 204 {                                       // sched_getaffinity: a bit for each processor
         if a2 < 8 { return E_INVAL; }
-        if lx_put64(a3, 1) != 0 { return E_FAULT; }
+        if lx_put64(a3, (2 << cores_n()) - 1) != 0 { return E_FAULT; }
         return 8;
     }
     if nr == 157 { if lx_int(a1) == 15 || lx_int(a1) == 38 { return 0; } return E_INVAL; }
@@ -5763,7 +5887,7 @@ pub fn lx_try(text: i64, n: i64, wait: i64, sure: i64) -> i64 {
     proc_fg = p;
     user_lock = 0;
     while lx_fg_status == -1 {
-        p_hlt();
+        sched_rest();
         // (What the programs it starts leave behind goes back meanwhile)
         proc_reap();
     }
@@ -5792,6 +5916,7 @@ pub fn cmd_linux(text: i64, n: i64) -> void {
         con_puts("  a name without a slash is looked for in /usr/bin and /bin; it can write in /tmp only; Esc ends it\n");
         con_puts("  the whole line is the program's: linux sh -c 'ls /usr | wc -l'; with & at its end it runs beside the shell\n");
         con_puts("linux trace on|unknown|off: say each call it makes, or only those this kernel does not have\n");
+        con_puts("linux cores [N]: on how many processors its programs' threads run\n");
         con_puts("linux net [lose N]: how its programs' connections go; for a test, one packet of every N lost\n");
         return;
     }
@@ -5804,6 +5929,16 @@ pub fn cmd_linux(text: i64, n: i64) -> void {
         if lx_trace == 0 { con_puts("off\n"); }
         if lx_trace == 1 { con_puts("every call\n"); }
         if lx_trace == 2 { con_puts("the calls this kernel does not have\n"); }
+        return;
+    }
+    if lx_begins(text, "cores") == 1 && (n == 5 || lx_begins(text, "cores ") == 1) {
+        // `cores N`: how many processors the programs have, the first among them
+        if n > 6 {
+            var c: i64 = p_mem_read8(text + 6);
+            if c >= 49 && c <= 57 { cores_most = c - 49; }
+        }
+        con_puts("linux cores: ");
+        cores_say();
         return;
     }
     if lx_begins(text, "net") == 1 && (n == 3 || lx_begins(text, "net lose ") == 1) {

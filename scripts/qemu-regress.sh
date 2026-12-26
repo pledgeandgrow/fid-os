@@ -61,6 +61,7 @@ build_kernel() {
   . scripts/fid-env.sh
   # The hole only shrinks: no module gains the memory grant (scripts/physmem-grants.txt)
   "$PY" -B scripts/capability-audit.py --check || { echo "error: the kernel was not built (the memory grant: scripts/physmem-grants.txt)"; exit 1; }
+  "$PY" -B scripts/gen-service-program.py --check || { echo "error: the kernel was not built (a program in it is not of its sources)"; exit 1; }
   "$FID" emit kernel/shell.fd --boot --load 0x1000000 -o "$WORK/kernel.bin" > "$WORK/shell.build.log" 2>&1 \
     || { grep -v '^\[' "$WORK/shell.build.log" | head -20; exit 1; }
   # The image fits where it goes: between its load address and the screen's
@@ -100,6 +101,10 @@ run 12
 spawn 11
 !spawn 11
 @sleep 3
+fault shell
+fault shell
+fault shell
+fault shell
 jobs
 kt
 vm
@@ -120,6 +125,7 @@ has:in a command: the command is dropped
 has:The shell is back
 has:in a kernel thread: the thread is ended
 nore:general protection fault, error
+nore:the program faulted inside the kernel's side of its call
 line:Hello from user mode (ring 3)!
 has:run: hello exited with 0
 has:run: the program faulted (page fault at 0x300000 (not allowed, a write)); the kernel ended it
@@ -725,7 +731,8 @@ EOF
 # The stick carries what it works on its own with since December 22, 2026:
 # ROOTS.PEM and FONT.TTF (assets/), and the kernel reads the whole of the
 # first (the number is what assets/roots/ROOTS.PEM holds: scripts/mkroots.py
-# check says it; change the two lines when the store is made again)
+# check says it; change the two lines when the store is made again). The
+# program that reads the roots is number 1 (services/secure/), hello is 2
 uefi_want() { cat <<'EOF'
 has:usb0, 65 MB
 has:KERNEL.BIN
@@ -733,7 +740,7 @@ has:ROOTS.PEM
 has:FONT.TTF
 has:roots in ROOTS.PEM: 146 trusted
 has:DHCP ACK 10.0.2.15
-has:hello (1) exited with 0
+has:hello (2) exited with 0
 has:pages of the pool free:
 EOF
 }
@@ -846,7 +853,9 @@ install_keep() { :; }
 install_cmds() { cat <<'EOF'
 disks
 install 1
-install 1 YES
+~install 1 YES
+@until one-time 240
+@sleep 3
 disks
 @sleep 5
 EOF
@@ -1340,6 +1349,71 @@ nore:[kernel fault]
 EOF
 }
 
+# ─── The reader of pictures, a program in ring 3 (December 24, 2026;
+# kernel/pictures.fd, services/pictures/): PNG files of every form it reads
+# against the digests scripts/tests/pngforms.py works out itself; a PNG with
+# one byte of its signature changed, refused; the reader ended in each way (a
+# write into the kernel's memory, a division by zero, no answer, its exit),
+# and a picture read right after each; pictures with changed bytes, 150 of
+# each kind (a reader for each JPEG, one for all the PNGs); and as many pages free
+# after a second round as after the first. The compiler's own heap (64 KB at
+# 0x300000, never given back: kernel/layout.fd) is read at the end: a record
+# of 16 bytes made for each picture ran over the page bitmap and then the
+# scheduler's state, and stopped the machine at the 8,193rd (December 24, 2026)
+pictures_prep() {
+  newer_than_image "$WORK/pictures.img" scripts/tests/pngforms.py
+  [ -f "$WORK/pictures.img" ] && return 0
+  "$PY" -B scripts/tests/pngforms.py "$WORK/pictures.img" > "$WORK/pictures.digests" 2> "$WORK/pictures.mk.log"
+}
+pictures_args() { echo "-drive file=pictures.img,format=raw,if=ide"; }
+pictures_cmds() {
+  echo "mount ata0 0 ro"
+  sed -n 's/^\([^ ]*\) .*/view \1/p' "$WORK/pictures.digests" | tr -d '\r'
+  cat <<'EOF'
+view bad.png
+pictures crash write
+view tiny.jpg
+pictures crash div
+view tiny.jpg
+pictures crash loop
+view tiny.jpg
+pictures crash exit
+view tiny.jpg
+fuzzread jpeg jpeg.bin 150
+fuzzread png png.bin 150
+jobs
+fuzzread jpeg jpeg.bin 150
+fuzzread png png.bin 150
+jobs
+@pmemsave 0x300000 0x10000 "@BUILD/compheap.bin"
+pictures
+services
+EOF
+}
+pictures_want() {
+  sed -n 's/^[^ ]* \([0-9a-f]*\).*/has:digest \1/p' "$WORK/pictures.digests" | tr -d '\r'
+  cat <<'EOF'
+has:bad.png: not a PNG file, or one with no pixels in it
+has:the program faulted (page fault at 0x300000 (not allowed, a write)); the kernel ended it
+has:pictures: the reader ended: the kernel goes on
+has:pictures: the reader did not answer in 500 ms, and was ended: the kernel goes on
+has:fuzzread jpeg: 150 rounds to 150
+has:fuzzread png: 150 rounds to 150
+has:started 328 times since the start of the system; ended midway 3, ended for being late 1
+nore:[kernel fault]
+nore:could not be started
+EOF
+}
+pictures_after() {
+  local n
+  n=$(tr -d '\r' < "$1" | grep -caF "tiny.jpg: 16x12 from 468 bytes") || true
+  [ "$n" = 4 ] || { echo "pictures: tiny.jpg was read $n times after an end: four"; return 1; }
+  mapfile -t f < <(tr -d '\r' < "$1" | sed -n 's/^pages of the pool free: //p')
+  [ "${#f[@]}" = 2 ] && [ "${f[0]}" = "${f[1]}" ] || { echo "pictures: pages of the pool free: ${f[*]} (two, the same: wanted)"; return 1; }
+  n=$("$PY" -c 'import sys; print(len(open(sys.argv[1], "rb").read().rstrip(b"\0")))' "$WORK/pictures/compheap.bin" 2>/dev/null | tr -d '\r')
+  [ -n "$n" ] && [ "$n" -le 1024 ] || { echo "pictures: ${n:-no} bytes of the compiler's heap are taken: 1024 at most"; return 1; }
+}
+
 # ─── WAV files played: the codec's output written to a file by QEMU's `wav`
 # audio backend, read from the host side while QEMU runs (scripts/tests/
 # wav_check.py: the pitch, the length, the level on both channels, and no
@@ -1430,7 +1504,7 @@ nore:[kernel fault]
 EOF
 }
 
-# ─── TLS: the client's parts against their vectors (kernel/tlsvec.fd), then
+# ─── TLS: the client's parts against their vectors (services/secure/tlsvec.fd), then
 # pages over TLS 1.3 from the test servers of scripts/netlab.sh: the chains
 # scripts/mktlspki.py makes, the trusted ones named in ROOTS.PEM on the disk
 # (scripts/mkdisk.py), the others refused; and since December 17, 2026 the
@@ -1498,7 +1572,7 @@ line:fetch: TLS 1.2, x25519, ECDHE-ECDSA-CHACHA20-POLY1305-SHA256, the extended 
 line:fetch: the server's answer to our TLS 1.3 is a TLS 1.2 carrying the mark of a hello cut down on the way (a downgrade)
 line:fetch: TLS 1.2, x25519, ECDHE-RSA-AES128-GCM-SHA256, the extended master secret
 line:BIGLEN-end
-line:(fetch: 10 bytes)
+nore:(fetch: 10 bytes)
 line:BIGCHUNK-end
 line:fetch: the stream ended before the body's end
 line:fetch: the port is not one
@@ -1515,12 +1589,299 @@ tls_after() {
   local log="$1" n
   n=$(grep -c "42046f187652d1b789991e1cdcd30f5e64df5b8dab6c489e983afdf22f483c1b" "$log")
   [ "$n" = 2 ] || echo "the hash of the 70000 bytes is printed $n times, not 2 (over TLS 1.3 and over TLS 1.2)"
+  # (Until December 25, 2026 the first, ten bytes of the length of twenty
+  # figures said, was taken for a whole file)
+  n=$(grep -c "^fetch: the stream ended before the body's end" "$log")
+  [ "$n" = 2 ] || echo "a body cut off was said $n times, not 2 (/biglen, /bigchunk)"
   n=$(grep -c "^fetch: the chain ends at nobody in ROOTS.PEM" "$log")
   [ "$n" = 2 ] || echo "the chain nobody trusts is refused $n times, not 2 (over TLS 1.3 and over TLS 1.2)"
   # A length, a chunk line and a port of twenty figures (until December 17,
   # 2026 each stopped the machine): the fetch after them is answered
   awk '/^> fetch https:\/\/10.0.2.2:99999999999999999999\/hello/{on=1} on && /^Fides OS over TLS 1.3: hello from the test server\.$/{found=1} END{exit found?0:1}' "$log" || echo "nothing was fetched after the port of twenty figures: the machine stopped there"
   return 0
+}
+
+# ─── What a server sends, read in ring 3 ──────────────────────────────────
+# A secure connection is held by a program of its own since December 25, 2026
+# (services/secure/, kernel/tlsclient.fd). It is ended in every way a program
+# can end, and those of the open connections at once (a page asked for again
+# on the kept one is asked for on a new one); then whole answers of a server
+# that means harm are read (scripts/tests/tls_flights.py: damaged before they
+# are sealed and signed, so that the damage reaches what reads them), and
+# damaged certificates. The first 30 answers are sound: all must be taken. No
+# round may end the program, and the compiler's heap holds what one start
+# needs
+secure_prep() {
+  tls_prep
+  newer_than_image "$WORK/secure.img" scripts/tests/tls_flights.py
+  [ -f "$WORK/secure.img" ] && return 0
+  { "$PY" -B scripts/tests/tls_flights.py scripts/tests/tlspki "$WORK/flights.bin" 66 3 &&
+    "$PY" -B scripts/tests/tls_flights.py scripts/tests/tlspki "$WORK/certs.bin" certs &&
+    "$PY" scripts/mkdisk.py "$WORK/secure.img" "$WORK/roots.pem=ROOTS.PEM" "$WORK/flights.bin=FLIGHTS.BIN" "$WORK/certs.bin=CERTS.BIN"; } > "$WORK/secure.mk.log" 2>&1
+}
+secure_args() { echo "-drive file=secure.img,format=raw,if=ide -netdev user,id=n0 -device e1000,netdev=n0"; }
+secure_cmds() { cat <<'EOF'
+mount ata0 0 ro
+tls roots
+fetch https://10.0.2.2:8443/hello
+rss https://10.0.2.2:8460/hello
+kept off
+kept on
+fuzzread x509 CERTS.BIN 300
+fuzzread tlsrec FLIGHTS.BIN 0
+jobs
+tls crash write
+tls crash div
+tls crash loop
+tls crash exit
+rss https://10.0.2.2:8460/hello
+kept
+tls crash all
+rss https://10.0.2.2:8460/hello
+kept
+kept off
+fetch https://10.0.2.2:8449/hello
+jobs
+@pmemsave 0x300000 0x10000 "@BUILD/compheap.bin"
+tls programs
+EOF
+}
+secure_want() { cat <<'EOF'
+line:roots in ROOTS.PEM: 3 trusted
+has:the program faulted (page fault at 0x300000 (not allowed, a write)); the kernel ended it
+has:tls: the program ended: the kernel goes on
+has:tls: the program did not answer in 500 ms, and was ended: the kernel goes on
+line:Fides OS over TLS 1.3: hello from the test server.
+line:tls: programs ended: 1
+has:fuzzread x509: 300 rounds to 300
+line:Fides OS over TLS 1.2: hello from the test server.
+nore:the bytes ended the program
+nore:[kernel fault
+nore:panic
+nore:could not be started
+EOF
+}
+secure_after() {
+  local n f
+  n=$(tr -d '\r' < "$1" | sed -n 's/^fuzzread tlsrec: 66 seeds, \([0-9]*\) read without a refusal, 0 ended the program.*/\1/p')
+  [ -n "$n" ] && [ "$n" -ge 30 ] || { echo "secure: ${n:-no} of the 66 answers were taken: the 30 sound ones at least"; return 0; }
+  n=$(tr -d '\r' < "$1" | grep -c "ms, on a connection made anew") || true
+  [ "$n" = 2 ] || echo "secure: $n fetches were made on a new connection: two (the kept one's program had been ended)"
+  # (Counted once the fuzzer and the fetches have their own room, which they
+  # keep: what programs and connections took since is all back)
+  mapfile -t f < <(tr -d '\r' < "$1" | sed -n 's/^pages of the pool free: //p')
+  [ "${#f[@]}" = 2 ] && [ "${f[0]}" = "${f[1]}" ] || echo "secure: pages of the pool free: ${f[*]} (two, the same: wanted)"
+  n=$("$PY" -c 'import sys; print(len(open(sys.argv[1], "rb").read().rstrip(b"\0")))' "$WORK/secure/compheap.bin" 2>/dev/null | tr -d '\r')
+  [ -n "$n" ] && [ "$n" -le 1024 ] || echo "secure: ${n:-no} bytes of the compiler's heap are taken: 1024 at most"
+}
+
+# ─── The answers of web servers, read by a program (services/answers/) ─────
+# (December 25, 2026) Sixty answers made by scripts/tests/http_answers.py —
+# heads, cookies, chunks, gzip — are read by the program in ring 3 as a
+# server's are, and what it says of each must be what the script knows of it
+# (its status, its lengths, its dates, its cookies, the sum of its body); then
+# sixty damaged ones: none may end the program, and one whose gzip was changed
+# is read only if it comes to the very same bytes. Then 192 rounds of changes
+# of the kernel's own fuzzer. The program is ended in every way a program
+# ends: the kernel goes on, and no page is lost.
+answers_prep() {
+  newer_than_image "$WORK/answers.img" scripts/tests/http_answers.py
+  [ -f "$WORK/answers.img" ] && return 0
+  { "$PY" -B scripts/tests/http_answers.py make "$WORK/good.bin" 60 1 &&
+    "$PY" -B scripts/tests/http_answers.py damage "$WORK/bad.bin" 60 1 &&
+    "$PY" scripts/mkdisk.py "$WORK/answers.img" "$WORK/good.bin=GOOD.BIN" "$WORK/bad.bin=BAD.BIN"; } > "$WORK/answers.mk.log" 2>&1
+}
+answers_args() { echo "-drive file=answers.img,format=raw,if=ide"; }
+answers_cmds() { cat <<'EOF'
+mount ata0 0 ro
+fuzzread http GOOD.BIN 0 1 v
+jobs
+fuzzread http BAD.BIN 0 1 v
+fuzzread http GOOD.BIN 192
+answers
+answers crash write
+answers crash div
+answers crash loop
+answers crash exit
+jobs
+@pmemsave 0x300000 0x10000 "@BUILD/compheap.bin"
+answers
+EOF
+}
+answers_want() { cat <<'EOF'
+has:fuzzread http: 60 seeds, unchanged
+has:fuzzread http: 192 rounds to 192
+has:the program faulted (page fault at 0x300000 (not allowed, a write)); the kernel ended it
+has:answers: the program ended: the kernel goes on
+has:answers: the program did not answer in 500 ms, and was ended: the kernel goes on
+has:ended midway 3, ended for being late 1
+nore:the bytes ended the program
+nore:[kernel fault
+nore:panic
+nore:could not be started
+EOF
+}
+answers_after() {
+  local n f
+  # (The lines of each run apart: the script reads one run's)
+  tr -d '\r' < "$1" | awk -v w="$WORK/answers.run" '/^fuzzread http: 60 seeds/ {k++} /rounds [0-9]* to/ {k=9} k {print > (w k)}'
+  n=$("$PY" -B scripts/tests/http_answers.py check "$WORK/good.bin.txt" "$WORK/answers.run1" | tr -d '\r')
+  [ "$(printf '%s\n' "$n" | tail -1)" = "60 answers, 0 not as they must be, 60 read" ] || printf 'answers: the sound ones: %s\n' "$(printf '%s\n' "$n" | tail -5)"
+  n=$("$PY" -B scripts/tests/http_answers.py check "$WORK/bad.bin.txt" "$WORK/answers.run2" | tr -d '\r' | tail -4)
+  case "$n" in *"60 answers, 0 not as they must be, "*) ;; *) printf 'answers: the damaged ones: %s\n' "$n" ;; esac
+  mapfile -t f < <(tr -d '\r' < "$1" | sed -n 's/^pages of the pool free: //p')
+  [ "${#f[@]}" = 2 ] && [ "${f[0]}" = "${f[1]}" ] || echo "answers: pages of the pool free: ${f[*]} (two, the same: wanted)"
+  n=$("$PY" -c 'import sys; print(len(open(sys.argv[1], "rb").read().rstrip(b"\0")))' "$WORK/answers/compheap.bin" 2>/dev/null | tr -d '\r')
+  [ -n "$n" ] && [ "$n" -le 1024 ] || echo "answers: ${n:-no} bytes of the compiler's heap are taken: 1024 at most"
+}
+
+# ─── The network's packets, read by a program (services/packets/) ──────────
+# `packets` (December 25, 2026): the packet program is made to do what one that
+# was taken over could try (write and read the kernel's memory, divide by zero,
+# call the kernel, never come back, stop the interrupts, use the floating point
+# registers): each ends the call and nothing else, and the network works after it.
+# It asks for seven frames this machine's stack would never send: none leaves. It
+# writes numbers that are none into every word it shares with the kernel, and
+# the commands that show the network are typed. Then
+# sound frames of every kind (scripts/tests/frames.py) with changed bytes: none
+# may end it. The pages free are the same after all of it.
+packets_prep() {
+  newer_than_image "$WORK/packets.img" scripts/tests/frames.py
+  [ -f "$WORK/packets.img" ] && return 0
+  { "$PY" -B scripts/tests/frames.py "$WORK/frames.bin" "$WORK/segs.bin" &&
+    "$PY" scripts/mkdisk.py "$WORK/packets.img" "$WORK/frames.bin=FRAMES.BIN" "$WORK/segs.bin=SEGS.BIN"; } > "$WORK/packets.mk.log" 2>&1
+}
+packets_args() { echo "-drive file=packets.img,format=raw,if=ide"; }
+packets_cmds() { cat <<'EOF'
+mount ata0 0 ro
+dhcp
+ip6
+fuzzread tcp SEGS.BIN 0
+packets
+packets forge
+packets crash write
+ping
+packets crash div
+packets crash read
+packets crash call
+packets crash loop
+packets crash irq
+packets crash float
+packets crash syscall
+packets lie
+arp
+ip6
+ip6dump
+ping6 fec0::2
+packets
+packets crash write
+dhcp
+ping
+fuzzread frame FRAMES.BIN 3000
+fuzzread tcp SEGS.BIN 1000
+ip6
+ping6 fec0::2
+ping
+packets
+EOF
+}
+packets_want() { cat <<'EOF'
+has:packets: frame 7 was not let out
+nore: WENT OUT
+has:was ended (a page fault at 0x300000): the kernel goes on, the network begins anew
+has:was ended (a page fault at 0x1000000): the kernel goes on
+has:was ended (it did not come back): the kernel goes on
+has:was ended (a general protection fault): the kernel goes on
+has:was ended (floating point): the kernel goes on
+has:was ended (an invalid instruction): the kernel goes on
+has:packets: its numbers are all wrong, and the kernel goes on
+has:fuzzread frame: 3000 rounds to 3000, 
+has:fuzzread tcp: 1000 rounds to 1000, 
+nore:ended the packet program
+nore:it was to end
+nore:[kernel fault
+nore:panic
+nore:no memory for the program
+EOF
+}
+packets_after() {
+  local n f
+  n=$(tr -d '\r' < "$1" | grep -c '^packets: frame [1-7] was not let out') || true
+  [ "$n" = 7 ] || echo "packets: $n of the seven forged frames were kept back: seven"
+  n=$(tr -d '\r' < "$1" | grep -c '^Reply from 10\.0\.2\.2') || true
+  [ "$n" = 3 ] || echo "packets: $n answers to a ping after the program had been ended: three"
+  n=$(tr -d '\r' < "$1" | grep -c '^DHCP ACK') || true
+  [ "$n" = 2 ] || echo "packets: $n addresses were given: two"
+  mapfile -t f < <(tr -d '\r' < "$1" | sed -n 's/^pages of the pool free: //p')
+  [ "${#f[@]}" = 3 ] && [ "${f[0]}" = "${f[1]}" ] && [ "${f[0]}" = "${f[2]}" ] || echo "packets: pages of the pool free: ${f[*]} (three, the same: wanted)"
+}
+
+# ─── A real network on the cable ──────────────────────────────────────────
+# `wire` (December 25, 2026): not QEMU's own network, which forgives much, but
+# the network of a Linux at the other end of the guest's cable (a tap in a network
+# of the test's own). Until that day the kernel's ARP packets had two bytes the
+# wrong way round: QEMU's network answered them, and a Linux (or a router) never did.
+wire_args() { echo "-netdev tap,id=n0,ifname=tap0,script=$CLIENTS/wire-up.sh,downscript=no -device e1000,netdev=n0"; }
+wire_cmds() { cat <<EOF
+ping
+arp
+tcp
+rss http://10.0.2.2/p-plain-80.html
+~udpecho 7000
+@run sh -c "ping -c 3 -W 2 10.0.2.15; ip neigh show dev tap0; echo hello | nc -u -w 2 10.0.2.15 7000"
+@sleep 5
+ping6 fe80::2
+ping
+EOF
+}
+wire_want() { cat <<'EOF'
+has:Reply from 10.0.2.2
+nore:no ARP reply from the address
+has:[1] PLAIN80
+has:Recv: 
+has:3 packets transmitted, 3 received, 0% packet loss
+has:10.0.2.15 lladdr 52:54:00:12:34:56
+has:hello
+has:Reply from fe80::2
+nore:kernel fault
+EOF
+}
+
+# `tunnel` (December 25, 2026): WireGuard to scripts/tests/wgpeer.py, as the first
+# use of the network (the card was not started for it until that day); a ping
+# answered through it; changed frames; the packet program ended, and the tunnel
+# there after it, with another address of the card too.
+tunnel_cmds() { cat <<EOF
+@run sh -c "timeout 100 python3 -u $CLIENTS/wgpeer.py 51821 > /dev/null 2>&1 &"
+wg setkey 0101010101010101010101010101010101010101010101010101010101010101
+wg up 10.0.2.2 51821 13be4feaeaf204c7fd3358fc9c00721881d174278128227ec674f37f7fe97b6d
+wg route 10.9.0.0/24
+ping 10.9.0.1
+packets crash write
+ping
+ping 10.9.0.1
+macspoof
+ping
+ping 10.9.0.1
+wg down
+ping 10.9.0.1
+packets
+EOF
+}
+tunnel_want() { cat <<'EOF'
+has:wg: tunnel up (the handshake verified)
+has:the kernel goes on, the network begins anew
+has:the card's address is now
+has:no ARP reply from the address
+has:that were none of this machine's 0
+nore:no handshake response
+nore:kernel fault
+EOF
+}
+tunnel_after() {
+  local n
+  n=$(tr -d '\r' < "$1" | grep -c '^Reply from 10\.9\.0\.1') || true
+  [ "$n" = 3 ] || echo "tunnel: $n of the pings through the tunnel were answered: three"
 }
 
 # ─── The browser ──────────────────────────────────────────────────────────
@@ -2318,6 +2679,182 @@ drop_after() {
   n=$(grep -c "drop: a machine is connected" "$log"); [ "$n" = 2 ] || echo "a machine connected $n times, not 2"
   n=$(grep -c "nothing was taken" "$log"); [ "$n" = 2 ] || echo "nothing was taken $n times, not 2"
   return 0
+}
+
+# ─── screens: a second one beside the first (screens.fd, virtiogpu.fd) ───────
+# A card of virtio beside QEMU's own display. A window dragged across with the
+# mouse, made as large as the screen it is on, taken to the next by Alt+M; the
+# lock over all of them; and a third screen that comes, changes its size and
+# goes, and is too large for the memory, while the desktop runs (scripts/tests/vnc_screen.py does what a person
+# does who opens the host's window and drags its corner).
+SCREENS_VNC=$((100 + $$ % 800))
+screens_prep() { disk_prep; }
+screens_args() { echo "-drive file=progdisk.img,format=raw,if=ide -device virtio-gpu-pci,id=gpu0,max_outputs=2 -vnc 127.0.0.1:$SCREENS_VNC,display=gpu0,head=1"; }
+screens_cmds() { cat <<EOF
+screens
+fb test
+~desktop
+@sleep 5
+@screendump @BUILD/s0.ppm
+@screendump @BUILD/s1.ppm gpu0 0
+$(i=0; while [ $i -lt 9 ]; do echo '@mouse_move -127 -127'; i=$((i + 1)); done)
+@mouse_move 127 39
+@mouse_move 127 0
+@mouse_move 127 0
+@sleep 1
+@mouse_button 1
+@mouse_move 127 0
+@mouse_move 127 0
+@mouse_move 127 0
+@mouse_move 127 0
+@sleep 1
+@mouse_button 0
+@sleep 1
+@screendump @BUILD/s2.ppm
+@screendump @BUILD/s3.ppm gpu0 0
+@sendkey alt-up
+@sleep 2
+@screendump @BUILD/s4.ppm gpu0 0
+@sendkey alt-l
+@sleep 2
+@screendump @BUILD/s5.ppm
+@screendump @BUILD/s6.ppm gpu0 0
+@sendkey esc
+@sleep 1
+@run python3 -I -B $(clients)/vnc_screen.py $((5900 + SCREENS_VNC)) 800 600
+@sleep 3
+!screens
+@sendkey alt-m
+@sleep 2
+@screendump @BUILD/s7.ppm gpu0 1
+@run python3 -I -B $(clients)/vnc_screen.py $((5900 + SCREENS_VNC)) 640 480
+@sleep 3
+@screendump @BUILD/s8.ppm gpu0 1
+@run python3 -I -B $(clients)/vnc_screen.py $((5900 + SCREENS_VNC)) 2560 1600
+@sleep 3
+@screendump @BUILD/sb.ppm gpu0 0
+@run python3 -I -B $(clients)/vnc_screen.py $((5900 + SCREENS_VNC)) 0 0
+@sleep 3
+@screendump @BUILD/s9.ppm gpu0 0
+!echo still here
+@sendkey alt-q
+@sleep 3
+@screendump @BUILD/sa.ppm gpu0 0
+jobs
+screens
+EOF
+}
+screens_want() { cat <<'EOF'
+has:screens: 2
+has:  1: 1024 by 768, the display the machine started with
+has:  2: 1280 by 800, of a virtio card: 
+has:rectangles drawn, 0 of them by more than one processor; wrong: 0
+has:screens: 3
+has:  3: 800 by 600, of a virtio card: 
+has:still here
+nore:[kernel fault
+nore:panic
+EOF
+}
+# How many pixels of a picture are of a colour, in a rectangle or in all of it
+ppm_n() { "$PY" -B scripts/ppm_check.py "$@"; }
+screens_after() {
+  local w="$WORK/screens" log=$1 n f
+  for f in "s0 1024 768" "s1 1280 800" "s7 800 600" "s8 640 480" "sa 1280 800"; do
+    # shellcheck disable=SC2086
+    set -- $f
+    n=$(ppm_n "$w/$1.ppm" size | tr -d '\r')
+    [ "$n" = "$2 $3" ] || echo "$1.ppm is $n, not $2 by $3"
+  done
+  # The wall alone on the second at first (and no pointer: it begins on the
+  # first)
+  n=$(ppm_n "$w/s1.ppm" count e2e8f0); [ "$n" -eq 1024000 ] || echo "the second screen begins with $n pixels of the wall, not 1024000"
+  # The Terminal's title: on the first, then on the second
+  n=$(ppm_n "$w/s0.ppm" count 2563eb 336 50 1000 74); [ "$n" -gt 8000 ] || echo "no title on the first screen ($n)"
+  n=$(ppm_n "$w/s2.ppm" count 2563eb 336 50 1000 74); [ "$n" -eq 0 ] || echo "the title is still on the first screen ($n)"
+  n=$(ppm_n "$w/s3.ppm" count 2563eb); [ "$n" -gt 8000 ] || echo "the title is not on the second screen ($n)"
+  # As large as that screen: no wall left
+  n=$(ppm_n "$w/s4.ppm" count e2e8f0); [ "$n" -lt 2000 ] || echo "large on its screen, and $n pixels of the wall"
+  # Locked: neither shows anything of the desktop
+  for f in s5 s6; do
+    n=$(ppm_n "$w/$f.ppm" count 142628); [ "$n" -gt 740000 ] || echo "$f.ppm, locked, has $n pixels of the lock"
+    n=$(ppm_n "$w/$f.ppm" count 2563eb); [ "$n" -eq 0 ] || echo "$f.ppm, locked, shows $n pixels of a title"
+  done
+  # On the third, in both its sizes; made too large for the memory there is (a
+  # machine of 256 MB), it is left out and its window is on the second
+  for f in s7 s8 sb s9; do
+    n=$(ppm_n "$w/$f.ppm" count 2563eb); [ "$n" -gt 8000 ] || echo "no title in $f.ppm ($n)"
+  done
+  # The desktop left: dark
+  n=$(ppm_n "$w/sa.ppm" count 000000); [ "$n" -eq 1024000 ] || echo "the desktop left, the second screen has $n black pixels"
+  n=$(tr -d '\r' < "$log" | grep -a 'of a virtio card' | grep -avc ' 0 refused')
+  [ "$n" -eq 0 ] || echo "the card refused something"
+}
+
+# ─── vcard: that card alone, the kernel's display on it ─────────────────────
+# No display from the loader: the console, the desktop, a fault's band and
+# what is there after a sleep are pictures in memory, sent to the card.
+vcard_prep() { disk_prep; }
+vcard_args() { echo "-drive file=progdisk.img,format=raw,if=ide -vga none -device virtio-gpu-pci,id=gpu0"; }
+vcard_cmds() { cat <<'EOF'
+screens
+@sleep 1
+@screendump @BUILD/v0.ppm
+fault shell
+@sleep 1
+@screendump @BUILD/v1.ppm
+clear
+~sleep
+@info status
+@sleep 1
+@system_wakeup
+@sleep 3
+ls
+@sleep 1
+@screendump @BUILD/v2.ppm
+~mandelbrot
+@sleep 4
+@screendump @BUILD/v3.ppm
+@sendkey esc
+~desktop
+@sleep 5
+@screendump @BUILD/v4.ppm
+@sendkey alt-h
+@sleep 3
+@screendump @BUILD/v5.ppm
+@sendkey alt-h
+@sleep 2
+@sendkey alt-q
+@sleep 3
+@screendump @BUILD/v6.ppm
+screens
+EOF
+}
+vcard_want() { cat <<'EOF'
+has:  1: 1280 by 800, of a virtio card: 
+has:Resumed from ACPI S3 sleep.
+has:desktop: up
+nore:panic
+EOF
+}
+vcard_after() {
+  local w="$WORK/vcard" n f
+  for f in v0 v1 v2 v3 v4 v5 v6; do
+    n=$(ppm_n "$w/$f.ppm" size | tr -d '\r')
+    [ "$n" = "1280 800" ] || echo "$f.ppm is $n, not 1280 by 800"
+  done
+  # Black writing on the console's white
+  for f in v0 v2 v6; do
+    n=$(ppm_n "$w/$f.ppm" count ffffff); [ "$n" -gt 900000 ] && [ "$n" -lt 1023900 ] || echo "$f.ppm has $n white pixels: no text console"
+  done
+  n=$(ppm_n "$w/v1.ppm" count a00000 0 720 1280 800); [ "$n" -gt 80000 ] || echo "no band for the fault ($n)"
+  n=$(ppm_n "$w/v3.ppm" count 000000); [ "$n" -gt 100000 ] || echo "no picture of the set ($n)"
+  for f in v4 v5; do
+    n=$(ppm_n "$w/$f.ppm" count e2e8f0); [ "$n" -gt 60000 ] || echo "no wall in $f.ppm ($n)"
+    n=$(ppm_n "$w/$f.ppm" count 2563eb); [ "$n" -gt 8000 ] || echo "no title in $f.ppm ($n)"
+  done
+  n=$(tr -d '\r' < "$1" | grep -a 'of a virtio card' | grep -avc ' 0 refused')
+  [ "$n" -eq 0 ] || echo "the card refused something"
 }
 
 # ─── ACPI S3 sleep & resume (FACS waking vector 0x9000 + system_wakeup) ──
@@ -4598,6 +5135,7 @@ linuxnet_prep() { linux_disk; }
 linuxnet_args() { echo "-m 3G -drive file=linuxdisk.img,format=raw,if=ide"; }
 linuxnet_cmds() { cat <<'EOF'
 linux many.sh 70
+linux hostile 6 7
 linux inet 1
 linux sockets
 linux events
@@ -4646,6 +5184,80 @@ linuxnet_after() {
   [ "$n" = 1 ] || { echo "linuxnet: the pages free differ between the times they were said"; tr -d '\r' < "$1" | grep -o 'pages of the pool free: [0-9]*'; }
 }
 
+# `linuxcores` (December 24, 2026): four processors. Threads of a Linux program
+# run on all of them (manycores.c: work, doubles, locks, a page made read-only
+# while another processor writes it, copies of a program that writes on, threads
+# that never call the kernel ended): the answers are those of a Linux, line for
+# line, with four processors and with one, and the pages free are the same
+# after. Hostile calls. Then the machine sleeps, twice, and the programs have
+# all four processors again. And each exception a program can raise with one
+# instruction (traps.c): it ends the program, where some of them stopped the
+# machine until December 25, 2026 (7, 8 and 9 raise none in this emulator). (Its speed is not judged: the host may be busy.)
+linuxcores_prep() { linux_disk; }
+linuxcores_args() { echo "-m 3G -smp 4 -drive file=linuxdisk.img,format=raw,if=ide"; }
+linuxcores_cmds() { cat <<'EOF'
+linux many.sh 70
+linux hostile 2 9
+linux threads
+linux manycores 3
+linux cores
+linux traps
+jobs
+linux threads
+linux cores 1
+linux manycores 3
+linux cores 4
+linux hostile 6 9
+linux traps
+linux manycores 3
+jobs
+~sleep
+@sleep 2
+@system_wakeup
+@sleep 3
+~sleep
+@sleep 2
+@system_wakeup
+@sleep 3
+linux uname -s
+smp test
+linux manycores 3
+jobs
+EOF
+}
+linuxcores_want() { cat <<'EOF'
+line:cores done
+line:traps done
+has:trap 1: signal 
+has:trap 6: signal 
+has:trap 14: signal 
+line:threads done
+line:hostile done
+has:the programs' threads run on 4 of 4 processor(s)
+has:the programs' threads run on 1 of 4 processor(s)
+has:Resumed from ACPI S3 sleep.
+line:Linux
+nore:kernel fault
+nore:inside the kernel's side
+EOF
+}
+linuxcores_after() {
+  local k n
+  for k in 1 2 3 4; do
+    diff <(tr -d '\r' < scripts/tests/linux/manycores.txt) \
+         <(tr -d '\r' < "$1" | awk -v k="$k" 'on && $0!="" && !/^\(/ {print} on && $0=="cores done" {exit} index($0, "linux manycores") && !on {if (++n==k) on=1}') > "$WORK/linuxcores.$k.diff" ||
+      echo "linuxcores: the time $k does not answer as a Linux does: $(head -3 "$WORK/linuxcores.$k.diff" | tr '\n' '/')"
+  done
+  # (No other processor ran a thread: then this proved nothing)
+  tr -d '\r' < "$1" | grep -q 'processor 3: threads run [1-9]' || echo "linuxcores: the fourth processor ran no thread"
+  # (Two pages at most between the readings: what the kernel takes once and
+  # keeps comes sooner or later by where the threads' stacks fell. December 24,
+  # 2026: one page less at the third reading of a whole run; the same programs
+  # 21 rounds long, and manycores 8 times, end at the same count each time)
+  n=$(tr -d '\r' < "$1" | sed -n 's/^pages of the pool free: //p' | sort -n | awk 'NR==1 {a=$1} {b=$1} END {print b - a}')
+  [ "${n:-9}" -le 2 ] || { echo "linuxcores: the pages free differ"; tr -d '\r' < "$1" | grep -o 'pages of the pool free: [0-9]*'; }
+}
+
 # `linuxweb`: programs of a Linux as they are, over the network: curl and wget
 # from the servers of scripts/netlab.sh, over TLS with the certificate checked
 # and one refused, openssl, nc; a program that serves, asked from outside; the
@@ -4685,7 +5297,7 @@ nore:inside the kernel's side
 EOF
 }
 
-CASES=(core fuzz files smap netclients netservers rtl8139 ipv6 keys socks bigheap bigheapram bigheap5g usb hub ext4 sata slowdisk power reset sleep uefi devload install installed tools ntfs exfat rescue startup bigelf vault jpeg wav users tls apps cutwrite cutboot fatfull browser gzip room bkeys brpriv bnew bkeep font desk torrent drop platform igb usbnet wifi virtio hid uas uashs sdhci ehci smbus userial uaudio trash trash4 abilities abildesk desktop soak fpsse elfover labelfile fprobe epage service svcelf engine kept linux linuxsh linuxnet linuxweb)
+CASES=(core fuzz files smap netclients netservers rtl8139 ipv6 keys socks bigheap bigheapram bigheap5g usb hub ext4 sata slowdisk power reset sleep uefi devload install installed tools ntfs exfat rescue startup bigelf vault jpeg pictures wav users tls secure answers packets wire tunnel apps cutwrite cutboot fatfull browser gzip room bkeys brpriv bnew bkeep font desk torrent drop platform igb usbnet wifi virtio hid uas uashs sdhci ehci smbus userial uaudio trash trash4 abilities abildesk desktop screens vcard soak fpsse elfover labelfile fprobe epage service svcelf engine kept linux linuxsh linuxnet linuxcores linuxweb)
 [ "${1:-}" = "-l" ] && { printf '%s\n' "${CASES[@]}"; exit 0; }
 if [ $# -gt 0 ]; then CASES=("$@"); fi
 
@@ -4697,7 +5309,9 @@ if [ "$HOST" = windows ] && ! command -v qemu-system-x86_64 > /dev/null 2>&1; th
   QPRE=(wsl ${WSL_DISTRO:+-d "$WSL_DISTRO"} -e)
 fi
 wslp() { local p d; p=$(cygpath -m -a "$1"); d=$(printf '%s' "${p:0:1}" | tr 'A-Z' 'a-z'); echo "/mnt/$d${p:2}"; }
-if [ ${#QPRE[@]} -gt 0 ]; then CLIENTS=$(wslp "$here/scripts/tests"); else CLIENTS="$here/scripts/tests"; fi
+if [ ${#QPRE[@]} -gt 0 ]; then CLIENTS=$(wslp "$here/scripts/tests")
+elif [ "$HOST" = windows ]; then CLIENTS=$(cygpath -m "$here/scripts/tests")
+else CLIENTS="$here/scripts/tests"; fi
 
 # serial_ok <checks> <log> -> 0 if the log passes; the checks that fail are
 # in MISS, one per line (all of them, so that one run tells all that is wrong)
@@ -4738,7 +5352,7 @@ for c in "${CASES[@]}"; do
   uefi=0
   case "$c" in uefi|devload|install|installed) uefi=1 ;; esac
   lab=0
-  case "$c" in netclients|smap|rtl8139|tls|browser|gzip|room|bkeys|brpriv|bnew|font|platform|igb|usbnet|wifi|kept|linuxweb) lab=1 ;; esac
+  case "$c" in wire|tunnel|netclients|smap|rtl8139|tls|secure|browser|gzip|room|bkeys|brpriv|bnew|font|platform|igb|usbnet|wifi|kept|linuxweb) lab=1 ;; esac
   # One directory per case, holding what the boot names: the kernel, the
   # images, and the logs of this run
   log="$WORK/$c.serial.log"
@@ -4749,7 +5363,7 @@ for c in "${CASES[@]}"; do
   [ -f "$WORK/ext4disk.img" ] && cp "$WORK/ext4disk.img" "$WORK/$c/"
   [ -f "$WORK/ext4inline.img" ] && cp "$WORK/ext4inline.img" "$WORK/$c/"
   # (the images of the other cases, each made by its own case's prep)
-  for img in ntfs exfat rescue startup bigelf vault jpeg wav users usrdst tlsdisk featdisk cutdisk fulldisk brdisk brpdisk bnewdisk bkeepdisk fontdisk btdisk dropdisk blank drv8 abil elfover labelfile epage fprobe svc svcelf engine keptdisk linuxdisk; do
+  for img in ntfs exfat rescue startup bigelf vault jpeg pictures wav users usrdst tlsdisk secure answers packets featdisk cutdisk fulldisk brdisk brpdisk bnewdisk bkeepdisk fontdisk btdisk dropdisk blank drv8 abil elfover labelfile epage fprobe svc svcelf engine keptdisk linuxdisk; do
     [ -f "$WORK/$img.img" ] && cp "$WORK/$img.img" "$WORK/$c/"
   done
   if [ -f "$WORK/usb/fides-os-usb.img" ]; then mkdir -p "$WORK/$c/usb"; cp "$WORK/usb/fides-os-usb.img" "$WORK/$c/usb/"; fi
@@ -4759,11 +5373,11 @@ for c in "${CASES[@]}"; do
   # host is busy (the emulator's serial port is the limit: about 1 KB/s,
   # less then). A case that prints much gets more.
   case "$c" in
-    core) total=150 ;; fuzz) total=200 ;; files) total=220 ;; smap) total=220 ;; fpsse) total=220 ;; elfover|labelfile) total=140 ;; epage|fprobe) total=200 ;; linux|linuxsh|linuxnet|linuxweb) total=170 ;;
+    core) total=150 ;; fuzz) total=200 ;; files) total=220 ;; smap) total=220 ;; fpsse) total=220 ;; elfover|labelfile) total=140 ;; epage|fprobe) total=200 ;; linux|linuxsh|linuxnet|linuxweb) total=170 ;; linuxcores) total=230 ;;
     netclients) total=170 ;; netservers) total=180 ;; rtl8139) total=170 ;; ipv6) total=220 ;; keys) total=100 ;; socks) total=170 ;; bigheap) total=90 ;; bigheapram) total=200 ;; bigheap5g) total=290 ;; usb|hub) total=140 ;; ext4) total=330 ;; sata) total=100 ;;
     slowdisk) total=200 ;;
-    tools) total=200 ;; ntfs) total=220 ;; exfat) total=160 ;; rescue) total=260 ;; startup) total=170 ;; vault) total=340 ;; jpeg) total=260 ;; wav) total=200 ;; users) total=240 ;; tls) total=330 ;; apps) total=360 ;;
-    power|reset) total=70 ;; uefi|devload) total=240 ;; install) total=420 ;; installed) total=200 ;; cutwrite|cutboot) total=150 ;; fatfull) total=200 ;; browser) total=420 ;; gzip) total=330 ;; room) total=420 ;; bkeys) total=330 ;; brpriv) total=540 ;; bnew) total=330 ;; bkeep) total=150 ;; font) total=330 ;; desk) total=200 ;; torrent) total=260 ;; drop) total=220 ;; soak) total=200 ;; service) total=660 ;; svcelf) total=360 ;; engine) total=240 ;; kept) total=220 ;; platform) total=200 ;; wifi) total=200 ;; *) total=180 ;;
+    tools) total=200 ;; ntfs) total=220 ;; exfat) total=160 ;; rescue) total=260 ;; startup) total=170 ;; vault) total=340 ;; jpeg) total=260 ;; pictures) total=300 ;; answers) total=300 ;; packets) total=260 ;; wire|tunnel) total=150 ;; wav) total=200 ;; users) total=240 ;; tls) total=330 ;; secure) total=420 ;; apps) total=360 ;;
+    power|reset) total=70 ;; uefi|devload) total=240 ;; install) total=420 ;; installed) total=200 ;; cutwrite|cutboot) total=150 ;; fatfull) total=200 ;; browser) total=420 ;; gzip) total=330 ;; room) total=420 ;; bkeys) total=330 ;; brpriv) total=540 ;; bnew) total=330 ;; bkeep) total=150 ;; font) total=330 ;; desk|screens|vcard) total=200 ;; torrent) total=260 ;; drop) total=220 ;; soak) total=200 ;; service) total=660 ;; svcelf) total=360 ;; engine) total=240 ;; kept) total=220 ;; platform) total=200 ;; wifi) total=200 ;; *) total=180 ;;
   esac
   # shellcheck disable=SC2086
   # How still the log must be for the typer (scripts/qemu-try.sh's SETTLE):
@@ -4781,7 +5395,7 @@ for c in "${CASES[@]}"; do
   # A network of its own reaches nothing outside: not for the cases that ask a
   # name server for example.com, or a time server for the time
   priv=${PRIVNET:-0}
-  case "$c" in rtl8139|brpriv) priv=0 ;; esac
+  case "$c" in rtl8139|brpriv) priv=0 ;; wire) priv=1 ;; esac
   # shellcheck disable=SC2086
   WORK="$WORK/$c" PRIVNET=$priv BOOT="$BOOT" TOTAL=$total UEFI=$uefi NETLAB=$lab WRITEBACK=$keep SETTLE=$settle START=$start ARGS="$args" bash scripts/qemu-try.sh "${cmds[@]}" > "$WORK/$c.run.log" 2>&1
   mv "$WORK/$c/try.serial.log" "$log" 2>/dev/null

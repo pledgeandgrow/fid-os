@@ -1,0 +1,582 @@
+// services/answers/body.fd — the bytes of an answer: as they come from the
+// server, the lines of its head, its body out of its chunks, and out of its
+// gzip (December 25, 2026)
+//
+// The kernel has the stream. A piece of it is asked for when the one before
+// is used up (gate.fd), and what is made of the body is given back a piece
+// at a time, 64 KB at most. Nothing is kept of either but what deflate looks
+// back at (32 KB), so an answer of any size takes the same room.
+
+module body;
+
+use gate with { PhysMem };
+use room with { PhysMem };
+
+// (kernel/answers.fd writes them twice)
+pub const Q_COOKIE: i64 = 0x10000004;  // a cookie is at COOKIE_AT -> 0
+pub const Q_BODY: i64 = 0x10000005;    // word N: how many bytes of the body are at APP_AT -> 0, or -1: no more of it
+const PIECE: i64 = 8192;               // what is asked for at a time
+
+pub const SHORT: i64 = -13;            // the stream ended before the body did, or its chunks are none
+pub const BROKEN: i64 = -16;           // it is not the gzip it is said to be
+pub const ENOUGH: i64 = -17;           // the kernel wants no more of it
+
+// ─── What the server sends ────────────────────────────────────────────────
+
+var in_at: i64 = 0;
+var in_n: i64 = 0;
+var in_over: i64 = 0;                  // 1: nothing more comes
+
+pub fn in_begin() -> void {
+    in_at = 0;
+    in_n = 0;
+    in_over = 0;
+}
+
+// How much of the last piece was not read
+pub fn in_left() -> i64 { return in_n - in_at; }
+
+// Whether there is a byte to read: 1, or 0 at the end
+fn in_more() -> i64 {
+    if in_at < in_n { return 1; }
+    if in_over == 1 { return 0; }
+    var n: i64 = gate_ask(Q_NEED, PIECE);
+    in_at = 0;
+    in_n = 0;
+    if n < 1 || n > PIECE {
+        in_over = 1;
+        return 0;
+    }
+    in_n = n;
+    return 1;
+}
+
+// A line, without its end, at `to` (`max` bytes at most, and a 0): how long
+// it is; -1 when the stream ended before its end. line_cut: it was longer,
+// and the rest of it is left out
+pub var line_cut: i64 = 0;
+pub fn in_line(to: i64, max: i64) -> i64 {
+    var n: i64 = 0;
+    line_cut = 0;
+    while in_more() == 1 {
+        var c: i64 = p_mem_read8(gt_blk + NET_AT + in_at);
+        in_at = in_at + 1;
+        if c == 10 {
+            if n > 0 && line_cut == 0 && p_mem_read8(to + n - 1) == 13 { n = n - 1; }
+            p_mem_write8(to + n, 0);
+            return n;
+        }
+        if n < max {
+            p_mem_write8(to + n, c);
+            n = n + 1;
+        } else {
+            line_cut = 1;
+        }
+    }
+    return -1;
+}
+
+// ─── The body ─────────────────────────────────────────────────────────────
+
+pub const BY_LENGTH: i64 = 0;
+pub const BY_CHUNKS: i64 = 1;
+pub const TO_THE_END: i64 = 2;
+
+var by: i64 = 0;
+var left: i64 = 0;                     // BY_LENGTH: of the body; BY_CHUNKS: of the chunk
+var chunk: i64 = 0;                    // 0 a chunk's line comes; 1 in a chunk; 2 the last was read
+var short: i64 = 0;
+var line: i64 = 0;                     // 256 bytes
+
+pub fn body_begin(how: i64, length: i64) -> void {
+    by = how;
+    left = length;
+    if by == BY_CHUNKS { left = 0; }
+    chunk = 0;
+    short = 0;
+    line = room_take(272);
+}
+
+// The size a chunk's line says (in hexadecimal, up to a semicolon or a
+// space): -1 when it says none
+fn chunk_size(n: i64) -> i64 {
+    var size: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        var c: i64 = p_mem_read8(line + i);
+        if c == 59 || c == 32 || c == 9 { break; }
+        if c >= 48 && c <= 57 { c = c - 48; }
+        else if c >= 97 && c <= 102 { c = c - 87; }
+        else if c >= 65 && c <= 70 { c = c - 55; }
+        else { return -1; }
+        // (Not counted past what no body is: the stream ends first, and the
+        // body is cut off)
+        if size <= 0xFFFFFFFFFF { size = size * 16 + c; }
+        i = i + 1;
+    }
+    if i == 0 { return -1; }
+    return size;
+}
+
+// The next bytes of the body, as they lie: how many; 0 at its end (or short)
+var sp_at: i64 = 0;
+fn span() -> i64 {
+    while true {
+        if by == BY_CHUNKS && left == 0 {
+            if chunk == 2 { return 0; }
+            if chunk == 1 {
+                // The end of the line behind a chunk
+                if in_line(line, 256) != 0 {
+                    short = 1;
+                    return 0;
+                }
+                chunk = 0;
+            }
+            var n: i64 = in_line(line, 256);
+            var size: i64 = -1;
+            if n > 0 { size = chunk_size(n); }
+            if size < 0 {
+                short = 1;
+                return 0;
+            }
+            if size == 0 {
+                // What comes after the chunks (its fields, if any) and its
+                // empty line: read, that nothing of this answer is left
+                chunk = 2;
+                var t: i64 = 0;
+                while t < 64 && in_line(line, 256) > 0 { t = t + 1; }
+                return 0;
+            }
+            left = size;
+            chunk = 1;
+        }
+        if by == BY_LENGTH && left <= 0 { return 0; }
+        if in_more() == 0 {
+            if by != TO_THE_END { short = 1; }
+            return 0;
+        }
+        var k: i64 = in_n - in_at;
+        if by != TO_THE_END && k > left { k = left; }
+        sp_at = gt_blk + NET_AT + in_at;
+        in_at = in_at + k;
+        if by != TO_THE_END { left = left - k; }
+        return k;
+    }
+    return 0;
+}
+
+// The body as it is, out of its chunks: 0, SHORT, or ENOUGH
+pub fn body_plain() -> i64 {
+    var n: i64 = 0;
+    while true {
+        var k: i64 = span();
+        // (What is there goes before the next wait: a page is not kept back)
+        if n > 0 && (k == 0 || n + k > NET_SIZE) {
+            if gate_ask(Q_BODY, n) != 0 { return ENOUGH; }
+            n = 0;
+        }
+        if k == 0 { break; }
+        copy(gt_blk + APP_AT + n, sp_at, k);
+        n = n + k;
+    }
+    if short == 1 { return SHORT; }
+    return 0;
+}
+
+// ─── gzip (RFC 1952) and deflate (RFC 1951) ───────────────────────────────
+
+var src: i64 = 0;                      // the bytes of the body being read
+var src_end: i64 = 0;
+var over: i64 = 0;                     // 1: the body has no more
+var bits: i64 = 0;                     // those not used yet, the first in the lowest place
+var nbits: i64 = 0;
+var bad: i64 = 0;
+
+const FAST: i64 = 10;                  // the codes up to this length are found at once
+// A table of codes: how many there are of each length (16 numbers of 32
+// bits), the symbols in their codes' order (320), then for each FAST bits the
+// symbol and its code's length (symbol × 16 + length; 0: a longer code)
+const T_SYMS: i64 = 64;
+const T_FAST: i64 = 1344;
+const T_BYTES: i64 = 5440;
+var lit: i64 = 0;
+var dist: i64 = 0;
+var cl: i64 = 0;
+var lens: i64 = 0;                     // 320: code lengths
+var offs: i64 = 0;                     // 16 numbers: where each length's symbols start, then its first code
+var crc_t: i64 = 0;                    // 256 numbers
+
+const BACK: i64 = 32768;               // how far deflate looks back
+const WIN: i64 = 98304;                // that, and 64 KB of new bytes
+var win: i64 = 0;
+var wr: i64 = 0;                       // where the next byte goes
+var made: i64 = 0;                     // how many were given to the kernel
+var crc: i64 = 0;
+
+// The bits not used filled up to 41 at the least, while there are bytes
+fn fill() -> void {
+    while nbits <= 40 {
+        if src == src_end {
+            if over == 1 { return; }
+            var k: i64 = span();
+            if k == 0 {
+                over = 1;
+                return;
+            }
+            src = sp_at;
+            src_end = sp_at + k;
+        }
+        bits = bits | (p_mem_read8(src) << nbits);
+        src = src + 1;
+        nbits = nbits + 8;
+    }
+}
+
+// `n` bits (0 to 25)
+fn take(n: i64) -> i64 {
+    if nbits < n { fill(); }
+    if nbits < n {
+        bad = 1;
+        return 0;
+    }
+    var v: i64 = bits & ((1 << n) - 1);
+    bits = bits >> n;
+    nbits = nbits - n;
+    return v;
+}
+
+// The table made of `n` code lengths at `from`. 0, or -1: too many codes
+fn table(t: i64, from: i64, n: i64) -> i64 {
+    zero(t, T_SYMS);
+    zero(t + T_FAST, 4096);
+    var s: i64 = 0;
+    while s < n {
+        var l: i64 = p_mem_read8(from + s);
+        if l != 0 { p_mem_write32(t + l * 4, p_mem_read32(t + l * 4) + 1); }
+        s = s + 1;
+    }
+    var room: i64 = 1;
+    var at: i64 = 0;
+    var code: i64 = 0;
+    var b: i64 = 1;
+    while b < 16 {
+        room = room * 2 - p_mem_read32(t + b * 4);
+        if room < 0 { return -1; }
+        p_mem_write32(offs + b * 4, at);
+        code = (code + p_mem_read32(t + (b - 1) * 4)) * 2;
+        p_mem_write32(offs + 64 + b * 4, code);
+        at = at + p_mem_read32(t + b * 4);
+        b = b + 1;
+    }
+    s = 0;
+    while s < n {
+        var len: i64 = p_mem_read8(from + s);
+        if len != 0 {
+            var o: i64 = p_mem_read32(offs + len * 4);
+            p_mem_write32(offs + len * 4, o + 1);
+            p_mem_write32(t + T_SYMS + o * 4, s);
+            var c: i64 = p_mem_read32(offs + 64 + len * 4);
+            p_mem_write32(offs + 64 + len * 4, c + 1);
+            if len <= FAST {
+                // Its bits come the first one first: turned round, and then
+                // with every ending that FAST bits can have
+                var r: i64 = 0;
+                var k: i64 = 0;
+                while k < len {
+                    r = (r << 1) | ((c >> k) & 1);
+                    k = k + 1;
+                }
+                while r < 1024 {
+                    p_mem_write32(t + T_FAST + r * 4, s * 16 + len);
+                    r = r + (1 << len);
+                }
+            }
+        }
+        s = s + 1;
+    }
+    return 0;
+}
+
+// The next symbol of the table; -1 (and bad) when the bits are none
+fn symbol(t: i64) -> i64 {
+    if nbits < 15 { fill(); }
+    var e: i64 = p_mem_read32(t + T_FAST + (bits & 1023) * 4);
+    var n: i64 = e & 15;
+    if e != 0 && n <= nbits {
+        bits = bits >> n;
+        nbits = nbits - n;
+        return e >> 4;
+    }
+    var code: i64 = 0;
+    var first: i64 = 0;
+    var at: i64 = 0;
+    n = 1;
+    while n < 16 && n <= nbits {
+        code = (code << 1) | ((bits >> (n - 1)) & 1);
+        var many: i64 = p_mem_read32(t + n * 4);
+        if code - first < many {
+            bits = bits >> n;
+            nbits = nbits - n;
+            return p_mem_read32(t + T_SYMS + (at + code - first) * 4);
+        }
+        at = at + many;
+        first = (first + many) << 1;
+        n = n + 1;
+    }
+    bad = 1;
+    return -1;
+}
+
+fn fixed() -> void {
+    var s: i64 = 0;
+    while s < 288 {
+        var l: i64 = 8;
+        if s >= 144 && s < 256 { l = 9; }
+        if s >= 256 && s < 280 { l = 7; }
+        p_mem_write8(lens + s, l);
+        s = s + 1;
+    }
+    table(lit, lens, 288);
+    s = 0;
+    while s < 30 {
+        p_mem_write8(lens + s, 5);
+        s = s + 1;
+    }
+    table(dist, lens, 30);
+}
+
+// The codes a block says for itself
+fn dynamic() -> void {
+    var nlit: i64 = take(5) + 257;
+    var ndist: i64 = take(5) + 1;
+    var ncl: i64 = take(4) + 4;
+    if bad != 0 { return; }
+    if nlit > 286 || ndist > 30 {
+        bad = 1;
+        return;
+    }
+    // (The order the specification has: each letter is its number and 48)
+    var order: i64 = "@AB08796:5;4<3=2>1?" as i64;
+    zero(lens, 320);
+    var i: i64 = 0;
+    while i < ncl {
+        p_mem_write8(lens + p_mem_read8(order + i) - 48, take(3));
+        i = i + 1;
+    }
+    if bad != 0 || table(cl, lens, 19) != 0 {
+        bad = 1;
+        return;
+    }
+    zero(lens, 320);
+    var n: i64 = nlit + ndist;
+    i = 0;
+    while i < n {
+        var s: i64 = symbol(cl);
+        if bad != 0 { return; }
+        if s < 16 {
+            p_mem_write8(lens + i, s);
+            i = i + 1;
+        } else {
+            var v: i64 = 0;
+            var rep: i64 = 0;
+            if s == 16 {
+                if i == 0 {
+                    bad = 1;
+                    return;
+                }
+                v = p_mem_read8(lens + i - 1);
+                rep = 3 + take(2);
+            }
+            if s == 17 { rep = 3 + take(3); }
+            if s == 18 { rep = 11 + take(7); }
+            if bad != 0 || i + rep > n {
+                bad = 1;
+                return;
+            }
+            while rep > 0 {
+                p_mem_write8(lens + i, v);
+                i = i + 1;
+                rep = rep - 1;
+            }
+        }
+    }
+    if table(lit, lens, nlit) != 0 || table(dist, lens + nlit, ndist) != 0 { bad = 1; }
+}
+
+fn crc_table() -> void {
+    var i: i64 = 0;
+    while i < 256 {
+        var c: i64 = i;
+        var k: i64 = 0;
+        while k < 8 {
+            if (c & 1) != 0 { c = (c >> 1) ^ 0xEDB88320; } else { c = c >> 1; }
+            k = k + 1;
+        }
+        p_mem_write32(crc_t + i * 4, c);
+        i = i + 1;
+    }
+}
+
+// The new bytes of the window given to the kernel, and the last 32 KB kept
+fn flush() -> i64 {
+    var n: i64 = wr - BACK;
+    if n == 0 { return 0; }
+    var i: i64 = 0;
+    var c: i64 = crc;
+    while i < n {
+        c = p_mem_read32(crc_t + ((c ^ p_mem_read8(win + BACK + i)) & 255) * 4) ^ (c >> 8);
+        i = i + 1;
+    }
+    crc = c;
+    copy(gt_blk + APP_AT, win + BACK, n);
+    made = made + n;
+    // (Upwards, and the two may lie over one another: `to` is the lower)
+    copy(win, win + wr - BACK, BACK);
+    wr = BACK;
+    if gate_ask(Q_BODY, n) != 0 { return ENOUGH; }
+    return 0;
+}
+
+const FULL: i64 = 98046;               // WIN less the longest thing written at once (258)
+
+// The blocks, up to the last one's end
+fn inflate() -> i64 {
+    var last: i64 = 0;
+    while last == 0 && bad == 0 {
+        last = take(1);
+        var kind: i64 = take(2);
+        if bad != 0 { break; }
+        if kind == 3 {
+            bad = 1;
+            break;
+        }
+        if kind == 0 {
+            // Bytes as they are: from the next whole byte on, a length and its contrary
+            take(nbits & 7);
+            var n: i64 = take(16);
+            if take(16) != (n ^ 0xFFFF) { bad = 1; }
+            while n > 0 && bad == 0 {
+                p_mem_write8(win + wr, take(8));
+                wr = wr + 1;
+                n = n - 1;
+                if wr >= FULL && flush() != 0 { return ENOUGH; }
+            }
+            continue;
+        }
+        if kind == 1 { fixed(); } else { dynamic(); }
+        while bad == 0 {
+            var s: i64 = symbol(lit);
+            if bad != 0 { break; }
+            if s < 256 {
+                p_mem_write8(win + wr, s);
+                wr = wr + 1;
+            } else {
+                if s == 256 { break; }
+                if s > 285 {
+                    bad = 1;
+                    break;
+                }
+                var len: i64 = s - 254;
+                if s >= 265 {
+                    var e: i64 = (s - 261) / 4;
+                    len = 3 + ((4 + ((s - 261) & 3)) << e);
+                    if s == 285 { len = 258; } else { len = len + take(e); }
+                }
+                var ds: i64 = symbol(dist);
+                if bad != 0 || ds > 29 {
+                    bad = 1;
+                    break;
+                }
+                var back: i64 = ds + 1;
+                if ds >= 4 {
+                    var de: i64 = ds / 2 - 1;
+                    back = ((2 + (ds & 1)) << de) + 1 + take(de);
+                }
+                if bad != 0 || back > made + wr - BACK {
+                    bad = 1;
+                    break;
+                }
+                var from: i64 = win + wr - back;
+                var to: i64 = win + wr;
+                wr = wr + len;
+                while len > 0 {
+                    p_mem_write8(to, p_mem_read8(from));
+                    to = to + 1;
+                    from = from + 1;
+                    len = len - 1;
+                }
+            }
+            if wr >= FULL && flush() != 0 { return ENOUGH; }
+        }
+    }
+    return 0;
+}
+
+// The head of a gzip member read over
+fn gz_head() -> void {
+    if take(8) != 31 || take(8) != 139 || take(8) != 8 { bad = 1; }
+    var flags: i64 = take(8);
+    if (flags & 0xE0) != 0 { bad = 1; }
+    take(24);
+    take(24);
+    if (flags & 4) != 0 {
+        var x: i64 = take(16);
+        while x > 0 && bad == 0 {
+            take(8);
+            x = x - 1;
+        }
+    }
+    // A file's name, then a comment: each ends with a 0
+    var k: i64 = 8;
+    while k <= 16 {
+        if (flags & k) != 0 {
+            while bad == 0 && take(8) != 0 { }
+        }
+        k = k * 2;
+    }
+    if (flags & 2) != 0 { take(16); }
+}
+
+// The body made plain: 0, SHORT, BROKEN, or ENOUGH. The check behind it and
+// its length must be right, and nothing may come after them
+pub fn body_gzip() -> i64 {
+    src = 0;
+    src_end = 0;
+    over = 0;
+    bits = 0;
+    nbits = 0;
+    bad = 0;
+    made = 0;
+    crc = 0xFFFFFFFF;
+    wr = BACK;
+    lit = room_take(T_BYTES);
+    dist = room_take(T_BYTES);
+    cl = room_take(T_BYTES);
+    lens = room_take(320);
+    offs = room_take(128);
+    crc_t = room_take(1024);
+    win = room_take(WIN);
+    crc_table();
+    fill();
+    if nbits == 0 {
+        // No body at all
+        if short == 1 { return SHORT; }
+        return 0;
+    }
+    gz_head();
+    var r: i64 = 0;
+    if bad == 0 { r = inflate(); }
+    if r != 0 { return r; }
+    if bad == 0 && flush() != 0 { return ENOUGH; }
+    take(nbits & 7);
+    var sum: i64 = take(16);
+    sum = sum | (take(16) << 16);
+    var n: i64 = take(16);
+    n = n | (take(16) << 16);
+    if short == 1 { return SHORT; }
+    if bad != 0 || sum != (crc ^ 0xFFFFFFFF) || n != (made & 0xFFFFFFFF) { return BROKEN; }
+    fill();
+    if short == 1 { return SHORT; }
+    if nbits != 0 { return BROKEN; }
+    return 0;
+}

@@ -1,0 +1,530 @@
+// kernel/virtiogpu.fd — the screens of a virtual machine: virtio-gpu, 2D
+//
+// The graphics card QEMU, Proxmox and the other hypervisors give a guest that
+// is to have more than one screen, or one of any size. It has no memory of its
+// own to draw in: a screen is a picture in the machine's memory, and the card
+// is told which rectangle of it changed (sent to the host, then shown). Up to
+// four screens, on one card or on several.
+//
+// When the display the machine started with belongs to such a card
+// (virtio-vga), or there was none (virtio-gpu-pci alone), the first screen
+// becomes the kernel's display: framebuffer.fd's address is then that picture
+// in memory. A card beside another display gives screens beside it (screens.fd).
+//
+// Nobody waits for the card: whoever draws marks the rectangle (vg_mark, and
+// fb_mark for the kernel's display), and the timer sends what is marked, one
+// rectangle a screen, at most sixty times a second and never before the last
+// one is done. (vg_sync waits, for a kernel that is about to stop.)
+//
+// Run in QEMU (December 25, 2026).
+
+module virtiogpu;
+
+use layout;
+use console;
+use pci;
+use vm;
+use wait;
+use virtio;
+use framebuffer;
+use pixels;
+
+pub const VG_MAX: i64 = 4;
+const VG_REC: i64 = 512;
+const VIO_GPU: i64 = 16;
+
+// The screens: a page and a half, 512 bytes each.
+//   [0] its card's record (0: nobody's)  [8] which of the card's screens
+//   [16] [24] its size  [32] its picture  [40] pages of it  [48] its number
+//   on the card  [56..80] what changed: x0, y0, x1, y1 (x1 0: nothing)
+//   [88] rectangles sent  [96] 1: the kernel's display  [104] requests on
+//   their way  [112] the card said no, so many times
+//   [128] the request that sends a rectangle, [192] its answer
+//   [256] the one that shows it, [320] its answer
+var vg_t: i64 = 0;
+pub var vg_on: i64 = 0;             // 1: there is a screen to send to
+var vg_busy: i64 = 0;               // 1: a request is being waited for: the timer keeps off
+var vg_every: i64 = 0;              // 1: a screen the card says is not in use is used too
+// What a card's place on the bus held, for after a sleep: 8 words a card
+var vg_pci: i64 = 0;
+
+fn vg_s(i: i64) -> i64 { return vg_t + i * VG_REC; }
+
+pub fn vg_here(i: i64) -> i64 {
+    if vg_t == 0 || i < 0 || i >= VG_MAX { return 0; }
+    if p_mem_read64(vg_s(i)) == 0 { return 0; }
+    return 1;
+}
+
+pub fn vg_first(i: i64) -> i64 { return p_mem_read64(vg_s(i) + 96); }
+pub fn vg_w(i: i64) -> i64 { return p_mem_read64(vg_s(i) + 16); }
+pub fn vg_h(i: i64) -> i64 { return p_mem_read64(vg_s(i) + 24); }
+pub fn vg_pixels(i: i64) -> i64 { return p_mem_read64(vg_s(i) + 32); }
+pub fn vg_sent(i: i64) -> i64 { return p_mem_read64(vg_s(i) + 88); }
+pub fn vg_no(i: i64) -> i64 { return p_mem_read64(vg_s(i) + 112); }
+
+// ─── What changed ────────────────────────────────────────────────────────
+
+// A rectangle is four numbers, and two processors may draw: one at a time has
+// them. Whoever finds them taken for long goes on (it is an interrupt of the
+// one that has them)
+fn vg_lock() -> void {
+    var n: i64 = 0;
+    while n < 20000 && p_atomic_xchg32(vg_t + 4088, 1) != 0 { n = n + 1; }
+}
+
+fn vg_unlock() -> void { p_atomic_xchg32(vg_t + 4088, 0); }
+
+// A rectangle of screen `i` changed: sent at one of the next ticks
+pub fn vg_mark(i: i64, x: i64, y: i64, w: i64, h: i64) -> void {
+    if vg_here(i) == 0 { return; }
+    var s: i64 = vg_s(i);
+    var x1: i64 = x + w;
+    var y1: i64 = y + h;
+    if x < 0 { x = 0; }
+    if y < 0 { y = 0; }
+    if x1 > p_mem_read64(s + 16) { x1 = p_mem_read64(s + 16); }
+    if y1 > p_mem_read64(s + 24) { y1 = p_mem_read64(s + 24); }
+    if x >= x1 || y >= y1 { return; }
+    vg_lock();
+    if p_mem_read64(s + 72) != 0 {
+        if p_mem_read64(s + 56) < x { x = p_mem_read64(s + 56); }
+        if p_mem_read64(s + 64) < y { y = p_mem_read64(s + 64); }
+        if p_mem_read64(s + 72) > x1 { x1 = p_mem_read64(s + 72); }
+        if p_mem_read64(s + 80) > y1 { y1 = p_mem_read64(s + 80); }
+    }
+    p_mem_write64(s + 56, x);
+    p_mem_write64(s + 64, y);
+    p_mem_write64(s + 72, x1);
+    p_mem_write64(s + 80, y1);
+    vg_unlock();
+}
+
+fn vg_head(at: i64, what: i64) -> void {
+    p_mem_write64(at, what);        // (and no flags)
+    p_mem_write64(at + 8, 0);
+    p_mem_write64(at + 16, 0);
+}
+
+fn vg_rect(at: i64, x: i64, y: i64, w: i64, h: i64) -> void {
+    p_mem_write32(at, x);
+    p_mem_write32(at + 4, y);
+    p_mem_write32(at + 8, w);
+    p_mem_write32(at + 12, h);
+}
+
+// The requests a card gave back
+fn vg_reap(r: i64) -> void {
+    var n: i64 = 0;
+    while n < 64 {
+        var t: i64 = vq_take(r, 0);
+        if t < 0 { return; }
+        var i: i64 = ((t & 0xFFFF) - 4) / 4;
+        if (t & 0xFFFF) >= 4 && i < VG_MAX {
+            var s: i64 = vg_s(i);
+            if p_mem_read64(s + 104) > 0 { p_mem_write64(s + 104, p_mem_read64(s + 104) - 1); }
+            var said: i64 = 192;
+            if ((t & 0xFFFF) & 3) != 0 { said = 320; }
+            if (p_mem_read32(s + said) & 0xFFFFFFFF) != 0x1100 { p_mem_write64(s + 112, p_mem_read64(s + 112) + 1); }
+        }
+        n = n + 1;
+    }
+}
+
+// What is marked of screen `i` sent, when the last is done: 1, or 0
+fn vg_send(i: i64) -> i64 {
+    var s: i64 = vg_s(i);
+    var r: i64 = p_mem_read64(s);
+    if r == 0 { return 0; }
+    vg_reap(r);
+    if p_mem_read64(s + 104) != 0 || p_mem_read64(s + 72) == 0 { return 0; }
+    // (Taken by another that marks one: at the next tick)
+    if p_atomic_xchg32(vg_t + 4088, 1) != 0 { return 0; }
+    var x: i64 = p_mem_read64(s + 56);
+    var y: i64 = p_mem_read64(s + 64);
+    var w: i64 = p_mem_read64(s + 72) - x;
+    var h: i64 = p_mem_read64(s + 80) - y;
+    p_mem_write64(s + 72, 0);
+    vg_unlock();
+    // Sent to the host ...
+    vg_head(s + 128, 0x105);
+    vg_rect(s + 152, x, y, w, h);
+    p_mem_write64(s + 168, (y * p_mem_read64(s + 16) + x) * 4);
+    p_mem_write64(s + 176, p_mem_read64(s + 48));
+    // ... and shown
+    vg_head(s + 256, 0x104);
+    vg_rect(s + 280, x, y, w, h);
+    p_mem_write64(s + 296, p_mem_read64(s + 48));
+    var d: i64 = 4 + i * 4;
+    vq_desc(r, 0, d, s + 128, 56, VD_NEXT, d + 1);
+    vq_desc(r, 0, d + 1, s + 192, 24, VD_WRITE, 0);
+    vq_desc(r, 0, d + 2, s + 256, 48, VD_NEXT, d + 3);
+    vq_desc(r, 0, d + 3, s + 320, 24, VD_WRITE, 0);
+    p_mem_write64(s + 104, 2);
+    vq_put(r, 0, d, 0);
+    vq_put(r, 0, d + 2, 1);
+    p_mem_write64(s + 88, p_mem_read64(s + 88) + 1);
+    return 1;
+}
+
+// From the timer (isr.fd), every millisecond
+pub fn vg_tick(now: i64) -> void {
+    if vg_busy != 0 || (now & 15) != 0 { return; }
+    var i: i64 = 0;
+    while i < VG_MAX {
+        vg_send(i);
+        i = i + 1;
+    }
+}
+
+// All that is marked sent and shown before this returns, without the timer:
+// for a machine about to stop, or a fault (interrupts may be off)
+pub fn vg_sync() -> void {
+    if vg_on == 0 { return; }
+    vg_busy = 1;
+    vg_unlock();
+    var i: i64 = 0;
+    while i < VG_MAX {
+        var tries: i64 = 0;
+        while tries < 2000000 && vg_here(i) == 1 {
+            vg_send(i);
+            if p_mem_read64(vg_s(i) + 104) == 0 && p_mem_read64(vg_s(i) + 72) == 0 { break; }
+            tries = tries + 1;
+        }
+        i = i + 1;
+    }
+    vg_busy = 0;
+}
+
+// A command was dropped while it marked a rectangle (shell.fd)
+pub fn vg_reset() -> void {
+    if vg_t == 0 { return; }
+    vg_busy = 0;
+    vg_unlock();
+}
+
+// ─── A request that is waited for ────────────────────────────────────────
+
+// The request at the start of the card's own page, `len` bytes: what the card
+// answers (its kind; the answer itself is at 2048 there), or -1
+fn vg_ask(r: i64, len: i64, room: i64) -> i64 {
+    var own: i64 = p_mem_read64(r + 88);
+    vg_busy = 1;
+    // (What is on its way first: the answers come in one ring)
+    var dl: i64 = wait_begin(1000);
+    var i: i64 = 0;
+    while i < VG_MAX {
+        while p_mem_read64(vg_s(i)) == r && p_mem_read64(vg_s(i) + 104) != 0 && wait_past(dl) == 0 {
+            vg_reap(r);
+            wait_pause();
+        }
+        i = i + 1;
+    }
+    p_mem_write64(own + 2048, 0);
+    vq_desc(r, 0, 0, own, len, VD_NEXT, 1);
+    vq_desc(r, 0, 1, own + 2048, room, VD_WRITE, 0);
+    vq_put(r, 0, 0, 1);
+    var t: i64 = vq_wait(r, 0, 2000);
+    vg_busy = 0;
+    if t < 0 { return -1; }
+    return p_mem_read32(own + 2048) & 0xFFFFFFFF;
+}
+
+fn vg_ask_1(r: i64, what: i64, a: i64, b: i64) -> i64 {
+    var own: i64 = p_mem_read64(r + 88);
+    vg_head(own, what);
+    p_mem_write32(own + 24, a);
+    p_mem_write32(own + 28, b);
+    return vg_ask(r, 32, 24);
+}
+
+// The card told of screen `i`'s picture: made, given its memory, shown. 0
+fn vg_tell(i: i64) -> i64 {
+    var s: i64 = vg_s(i);
+    var r: i64 = p_mem_read64(s);
+    var own: i64 = p_mem_read64(r + 88);
+    var w: i64 = p_mem_read64(s + 16);
+    var h: i64 = p_mem_read64(s + 24);
+    var id: i64 = p_mem_read64(s + 48);
+    vg_head(own, 0x101);
+    p_mem_write32(own + 24, id);
+    p_mem_write32(own + 28, 2);     // blue, green, red, and a byte that is nothing
+    p_mem_write32(own + 32, w);
+    p_mem_write32(own + 36, h);
+    if vg_ask(r, 40, 24) != 0x1100 { return -1; }
+    vg_head(own, 0x106);
+    p_mem_write32(own + 24, id);
+    p_mem_write32(own + 28, 1);
+    p_mem_write64(own + 32, p_mem_read64(s + 32));
+    p_mem_write64(own + 40, w * h * 4);
+    if vg_ask(r, 48, 24) != 0x1100 { return -2; }
+    vg_head(own, 0x103);
+    vg_rect(own + 24, 0, 0, w, h);
+    p_mem_write32(own + 40, p_mem_read64(s + 8));
+    p_mem_write32(own + 44, id);
+    if vg_ask(r, 48, 24) != 0x1100 { return -3; }
+    return 0;
+}
+
+fn vg_drop(i: i64) -> void {
+    var s: i64 = vg_s(i);
+    var r: i64 = p_mem_read64(s);
+    var own: i64 = p_mem_read64(r + 88);
+    if r == 0 { return; }
+    p_mem_write64(s + 72, 0);
+    // Nothing on that screen, then the picture is nobody's; its memory is
+    // given back only when the card said it has let go of it
+    vg_head(own, 0x103);
+    vg_rect(own + 24, 0, 0, 0, 0);
+    p_mem_write32(own + 40, p_mem_read64(s + 8));
+    p_mem_write32(own + 44, 0);
+    vg_ask(r, 48, 24);
+    vg_ask_1(r, 0x107, p_mem_read64(s + 48), 0);
+    var gone: i64 = vg_ask_1(r, 0x102, p_mem_read64(s + 48), 0);
+    p_mem_write64(s, 0);
+    vg_turns = vg_turns + 1;
+    if gone == 0x1100 {
+        var k: i64 = 0;
+        while k < p_mem_read64(s + 40) { vm_free_page(p_mem_read64(s + 32) + k * 4096); k = k + 1; }
+    }
+}
+
+var vg_ids: i64 = 0;
+pub var vg_turns: i64 = 0;          // how often a screen came or went (the desktop looks)
+
+// Screen `out` of card `r`, w by h: its number here, or -1
+fn vg_make(r: i64, out: i64, w: i64, h: i64) -> i64 {
+    var i: i64 = 0;
+    while i < VG_MAX && p_mem_read64(vg_s(i)) != 0 { i = i + 1; }
+    if i == VG_MAX { return -1; }
+    w = w - (w & 1);
+    if w < 320 { w = 320; }
+    if h < 200 { h = 200; }
+    if w > 4096 { w = 4096; }
+    if h > 4096 { h = 4096; }
+    var pages: i64 = (w * h * 4 + 4095) / 4096;
+    var at: i64 = vm_alloc_pages(pages);
+    if at == 0 { return -1; }
+    var s: i64 = vg_s(i);
+    var k: i64 = 0;
+    while k < VG_REC { p_mem_write64(s + k, 0); k = k + 8; }
+    vg_ids = vg_ids + 1;
+    p_mem_write64(s, r);
+    p_mem_write64(s + 8, out);
+    p_mem_write64(s + 16, w);
+    p_mem_write64(s + 24, h);
+    p_mem_write64(s + 32, at);
+    p_mem_write64(s + 40, pages);
+    p_mem_write64(s + 48, vg_ids);
+    if vg_tell(i) != 0 {
+        vg_drop(i);
+        return -1;
+    }
+    vg_mark(i, 0, 0, w, h);
+    vg_on = 1;
+    vg_turns = vg_turns + 1;
+    return i;
+}
+
+// ─── The cards ───────────────────────────────────────────────────────────
+
+// Card `r` begun: its two queues, no feature but that it is of version 1. 0
+fn vg_begin(r: i64) -> i64 {
+    var e: i64 = vio_begin(r, 1 << 32);
+    if e != 0 { p_mem_write64(r + 56, 0 - e); return -1; }
+    if vio_queue(r, 0) != 0 || vio_queue(r, 1) != 0 { p_mem_write64(r + 56, -4); return -1; }
+    if vio_own_page(r) == 0 { p_mem_write64(r + 56, -5); return -1; }
+    vio_go(r);
+    p_mem_write64(r + 56, 1);
+    return 0;
+}
+
+// Which screens the card has now: at 2048 + 24 of its own page, 24 bytes each
+// (x, y, w, h, in use, flags). 0
+fn vg_look(r: i64) -> i64 {
+    vg_head(p_mem_read64(r + 88), 0x100);
+    if vg_ask(r, 24, 408) != 0x1101 { return -1; }
+    return 0;
+}
+
+fn vg_outs(r: i64) -> i64 {
+    var n: i64 = p_mem_read32(p_mem_read64(r + 48) + 8) & 0xFFFFFFFF;
+    if n > 16 { n = 16; }
+    return n;
+}
+
+// Whether the kernel's display is this card's: a VGA card whose memory the
+// display lies in
+fn vg_owns_display(r: i64) -> i64 {
+    var at: i64 = p_mem_read64(r + 8);
+    var b: i64 = (at >> 16) & 0xFF;
+    var d: i64 = (at >> 8) & 0xFF;
+    var f: i64 = at & 0xFF;
+    if ((pci_config_read(b, d, f, 8) >> 16) & 0xFFFF) != 0x0300 { return 0; }
+    var bar: i64 = vio_bar(b, d, f, 0);
+    var fb: i64 = fb_read64(FB_ADDR);
+    if bar != 0 && fb >= bar && fb < bar + 0x10000000 { return 1; }
+    return 0;
+}
+
+fn vg_keep_pci(r: i64, k: i64, back: i64) -> void {
+    var at: i64 = p_mem_read64(r + 8);
+    var i: i64 = 0;
+    while i < 7 {
+        // The six addresses, and then what turns them on
+        var reg: i64 = 0x10 + i * 4;
+        if i == 6 { reg = 4; }
+        var w: i64 = vg_pci + (k * 8 + i) * 8;
+        if back == 0 {
+            p_mem_write64(w, pci_config_read((at >> 16) & 0xFF, (at >> 8) & 0xFF, at & 0xFF, reg) & 0xFFFFFFFF);
+        } else {
+            pci_config_write((at >> 16) & 0xFF, (at >> 8) & 0xFF, at & 0xFF, reg, p_mem_read64(w));
+        }
+        i = i + 1;
+    }
+}
+
+// The screens of card `r` that are in use and not had yet. `first` 1: one of
+// them becomes the kernel's display
+fn vg_take_screens(r: i64, first: i64) -> void {
+    if vg_look(r) != 0 { return; }
+    // (Read aside: the next request goes over the answer)
+    var own: i64 = p_mem_read64(r + 88);
+    var n: i64 = vg_outs(r);
+    var k: i64 = 0;
+    while k < n * 24 { p_mem_write64(own + 1024 + k, p_mem_read64(own + 2048 + 24 + k)); k = k + 8; }
+    var o: i64 = 0;
+    while o < n {
+        var at: i64 = own + 1024 + o * 24;
+        var w: i64 = p_mem_read32(at + 8) & 0xFFFFFFFF;
+        var h: i64 = p_mem_read32(at + 12) & 0xFFFFFFFF;
+        var used: i64 = p_mem_read32(at + 16) & 0xFFFFFFFF;
+        if vg_every == 1 || (o == 0 && first == 1) { used = 1; }
+        if w == 0 || h == 0 { w = 1024; h = 768; }
+        // The one there is of this output: as it was, or another size now,
+        // or gone
+        var i: i64 = 0;
+        var have: i64 = -1;
+        while i < VG_MAX {
+            if p_mem_read64(vg_s(i)) == r && p_mem_read64(vg_s(i) + 8) == o { have = i; }
+            i = i + 1;
+        }
+        if have >= 0 && vg_first(have) == 0 {
+            if used == 0 || vg_w(have) != w - (w & 1) || vg_h(have) != h {
+                vg_drop(have);
+                have = -1;
+            }
+        }
+        if used != 0 && have < 0 {
+            var s: i64 = vg_make(r, o, w, h);
+            if s >= 0 && first == 1 {
+                first = 0;
+                vg_become_display(s);
+            }
+        }
+        o = o + 1;
+    }
+}
+
+// Screen `i` is the kernel's display from now on
+fn vg_become_display(i: i64) -> void {
+    var s: i64 = vg_s(i);
+    p_mem_write64(s + 96, 1);
+    fb_soft = i + 1;
+    fb_set_info(p_mem_read64(s + 32), p_mem_read64(s + 16), p_mem_read64(s + 24), 32, p_mem_read64(s + 16) * 4);
+    con_repaint();
+}
+
+// At the start (after virtio_init), once
+pub fn vg_init() -> void {
+    if vg_t != 0 || virtio_scan() == 0 || vio_find(VIO_GPU, 0) == 0 { return; }
+    if px_ready() == 0 { return; }
+    vg_t = vm_alloc_page();
+    vg_pci = vm_alloc_page();
+    if vg_t == 0 || vg_pci == 0 { vg_t = 0; return; }
+    // The display's own card first, then the others in their order
+    var pass: i64 = 0;
+    while pass < 2 {
+        var k: i64 = 0;
+        while k < 8 {
+            var r: i64 = vio_find(VIO_GPU, k);
+            if r == 0 { break; }
+            if p_mem_read64(r + 56) == 0 {
+                var first: i64 = vg_owns_display(r);
+                if fb_active() == 0 { first = 1; }
+                if first == 1 || pass == 1 {
+                    vg_keep_pci(r, k, 0);
+                    if vg_begin(r) == 0 { vg_take_screens(r, first); }
+                }
+            }
+            k = k + 1;
+        }
+        pass = pass + 1;
+    }
+}
+
+// Whether a card says its screens changed (a window of the host opened, closed
+// or made another size): looked at again then. 1 when it did
+pub fn vg_events() -> i64 {
+    if vg_t == 0 { return 0; }
+    var any: i64 = 0;
+    var k: i64 = 0;
+    while k < 8 {
+        var r: i64 = vio_find(VIO_GPU, k);
+        if r == 0 { break; }
+        if p_mem_read64(r + 56) == 1 {
+            var cfg: i64 = p_mem_read64(r + 48);
+            if (p_mem_read32(cfg) & 1) != 0 {
+                p_mem_write32(cfg + 4, 1);
+                vg_take_screens(r, 0);
+                any = 1;
+            }
+        }
+        k = k + 1;
+    }
+    return any;
+}
+
+// `screens all`, `screens used`: every screen the cards have, or those in use
+pub fn vg_use(every: i64) -> void {
+    vg_every = every;
+    if vg_t == 0 { return; }
+    var k: i64 = 0;
+    while k < 8 {
+        var r: i64 = vio_find(VIO_GPU, k);
+        if r == 0 { break; }
+        if p_mem_read64(r + 56) == 1 { vg_take_screens(r, 0); }
+        k = k + 1;
+    }
+}
+
+// After a sleep: the cards forgot everything; the pictures are where they were
+pub fn vg_resume() -> void {
+    if vg_t == 0 { return; }
+    vg_busy = 1;
+    var j: i64 = 0;
+    while j < VG_MAX {
+        p_mem_write64(vg_s(j) + 104, 0);
+        p_mem_write64(vg_s(j) + 72, 0);
+        j = j + 1;
+    }
+    var k: i64 = 0;
+    while k < 8 {
+        var r: i64 = vio_find(VIO_GPU, k);
+        if r == 0 { break; }
+        if p_mem_read64(r + 56) == 1 {
+            vg_keep_pci(r, k, 1);
+            if vg_begin(r) == 0 {
+                var i: i64 = 0;
+                while i < VG_MAX {
+                    if p_mem_read64(vg_s(i)) == r {
+                        if vg_tell(i) == 0 { vg_mark(i, 0, 0, vg_w(i), vg_h(i)); }
+                    }
+                    i = i + 1;
+                }
+            }
+        }
+        k = k + 1;
+    }
+    vg_busy = 0;
+}

@@ -12,7 +12,7 @@
 ; kernel's, and every gate in it selects code segment 0x08, so 0x08 has to be
 ; the 64-bit code segment here too, or an interrupt would land the processor
 ; in compatibility mode. The 32-bit code it runs on the way in gets another
-; selector. There is no TSS: nothing runs in ring 3 on this processor.
+; selector. There is no TSS: smp.fd gives it one (cores_begin).
 ; Assembled by scripts/build-ap.sh, which writes the bytes into
 ; kernel/ap_trampoline.fd.
 ;

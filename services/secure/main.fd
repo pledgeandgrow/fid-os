@@ -1,0 +1,180 @@
+// services/secure/main.fd — a secure connection, in ring 3 (December 24, 2026)
+//
+// The kernel starts this program for each secure connection it makes, and
+// ends it with the connection (kernel/service.fd, "A reader"; kernel/
+// tlsclient.fd is the other side). Everything a server sends on the
+// connection is opened and read here: its records, its handshake, its
+// certificates. The program has an address space of its own, no file, no
+// network, no device, and five calls (exit, the break, dma, register, wait).
+// A server that takes it over has this connection, which was its own already:
+// not another one's keys, not the kernel.
+//
+// It is in the kernel's image (kernel/secure_program.fd, made by
+// scripts/gen-service-program.py).
+//
+// Two blocks are shared: the requests' page and one of 256 KB (gate.fd says
+// what is where, and how this program asks the kernel for the stream).
+//
+//   1 (pem)    a: how many bytes of ROOTS.PEM are in the block -> 0
+//   2 (table)  -> how many roots were taken from what came; the table of them
+//              is in the block, W_REFUSED says how many were left out
+//   3 (roots)  a: how many roots the table in the block has -> 0: trusted here
+//   4 (open)   the block has the peer (OPEN_...) -> 0 once the handshake is
+//              over, -1: refused
+//   5 (end)    it exits
+//   6 (send)   a: how many bytes at APP_AT go out sealed -> 0, or -1
+//   7 (read)   a: at most how many bytes, and BODY when the stream's end is
+//              no error -> how many are at APP_AT, 0 at the end, or -1
+//   8 (drop)   what is left of the last record is left out -> 0
+//   9 (go)     the kernel's answer to a question (gate.fd)
+//   10 (test)  each part against its vectors, said -> how many were wrong
+//   11 (cert)  a: the bytes in the block read as one certificate -> 0, or -1
+//   101, 102, 105, 106: it writes into the kernel's memory, divides by zero,
+//              never answers, exits (`tls crash`)
+//
+// After 4, 6 and 7 the words W_SUITE to W_CLOCK of the requests' page and the
+// text at WHY_AT say what the connection is, and what went wrong.
+
+module main;
+
+use os;
+use svc;
+use room with { PhysMem };
+use layout with { PhysMem };
+use gate with { PhysMem };
+use tcpstream with { PhysMem };
+use timesync;
+use crypt with { PhysMem };
+use x509 with { PhysMem };
+use chain with { PhysMem };
+use tlsproto with { PhysMem };
+use tlsvec with { PhysMem };
+// What those are made of: whoever starts them grants them the program's memory
+use console with { PhysMem };
+use vm with { PhysMem };
+use sha384 with { PhysMem };
+use aesgcm with { PhysMem };
+use bignum with { PhysMem };
+use rsa with { PhysMem };
+use curve with { PhysMem };
+use ecdsa with { PhysMem };
+
+// (kernel/tlsclient.fd writes them twice)
+const BODY: i64 = 0x100000;
+const APP_MAX: i64 = 16000;
+const W_REFUSED: i64 = 72;
+const W_SUITE: i64 = 80;
+const W_MODE: i64 = 88;
+const W_CURVE: i64 = 96;
+const W_FLAGS: i64 = 104;
+const W_ALERT: i64 = 112;
+const W_CLOCK: i64 = 120;
+const OPEN_HLEN: i64 = 0;
+const OPEN_IP: i64 = 8;
+const OPEN_DAY: i64 = 16;
+const OPEN_VERBOSE: i64 = 24;
+const OPEN_SEED: i64 = 32;          // 64 bytes
+const OPEN_HOST: i64 = 96;          // 64 bytes
+const ROOT_BYTES: i64 = 816;        // chain.fd, XR_ENTRY
+const ROOT_MOST: i64 = 256;         // chain.fd, XR_MAX
+
+var pem: i64 = 0;                   // 1: a file is being read
+
+fn said() -> void {
+    p_mem_write64(gt_ask + W_SUITE, tls_suite());
+    p_mem_write64(gt_ask + W_MODE, tls_mode());
+    p_mem_write64(gt_ask + W_CURVE, tls_curve());
+    p_mem_write64(gt_ask + W_FLAGS, tls_flags());
+    p_mem_write64(gt_ask + W_ALERT, tls_alert());
+    p_mem_write64(gt_ask + W_CLOCK, tls_clock);
+    copy(gt_blk + WHY_AT, tls_why_at(), 256);
+}
+
+fn answer(op: i64, a: i64) -> i64 {
+    if op == 1 {
+        if a < 1 || a > BLOCK { return -1; }
+        if pem == 0 { x509_roots_begin(); }
+        pem = 1;
+        x509_roots_piece(gt_blk, a);
+        return 0;
+    }
+    if op == 2 {
+        if pem == 0 { return 0; }
+        pem = 0;
+        var n: i64 = x509_roots_end();
+        p_mem_write64(gt_ask + W_REFUSED, x509_refused);
+        copy(gt_blk, LM_TLS_ROOTS, n * ROOT_BYTES);
+        return n;
+    }
+    if op == 3 {
+        if a < 1 || a > ROOT_MOST { return -1; }
+        copy(LM_TLS_ROOTS, gt_blk, a * ROOT_BYTES);
+        x509_roots = a;
+        return 0;
+    }
+    if op == 4 {
+        var hlen: i64 = p_mem_read64(gt_blk + OPEN_HLEN);
+        if hlen < 0 || hlen > 63 { return -1; }
+        cr_seed_with(gt_blk + OPEN_SEED, 64);
+        cr_zero(gt_blk + OPEN_SEED, 64);
+        tm_day = p_mem_read64(gt_blk + OPEN_DAY);
+        tls_verbose = p_mem_read64(gt_blk + OPEN_VERBOSE);
+        tls_peer(gt_blk + OPEN_HOST, hlen, gt_blk + OPEN_IP);
+        var r: i64 = tls_handshake();
+        said();
+        return r;
+    }
+    if op == 6 {
+        if a < 1 || a > APP_MAX { return -1; }
+        // (Copied first: the block is what the record goes out through)
+        var s: i64 = tls_send_record(23, gt_blk + APP_AT, a);
+        said();
+        return s;
+    }
+    if op == 7 {
+        tls_body((a / BODY) & 1);
+        a = a % BODY;
+        if a < 1 || a > APP_MAX { return -1; }
+        var got: i64 = tls_read_some(gt_blk + APP_AT, a);
+        said();
+        return got;
+    }
+    if op == 8 {
+        tls_drop();
+        return 0;
+    }
+    if op == 10 {
+        cr_seed_with("the tests' own" as i64, 14);
+        tls_test();
+        return tls_test_wrong();
+    }
+    if op == 11 {
+        if a < 0 || a > BLOCK { return -1; }
+        // At the end of room of its own: what is past it is not its
+        room_mark();
+        var at: i64 = room_take(a + 256);
+        copy(at, gt_blk, a);
+        var c: i64 = x509_parse(at, a, at + a + 16 - (a & 15));
+        room_back();
+        return c;
+    }
+    if op == 101 { p_mem_write64(0x300000, 1); }
+    if op == 102 { return 100 / (a - a); }
+    if op == 105 {
+        while a >= 0 { pem = pem ^ 1; }
+    }
+    if op == 106 { os_exit(7); }
+    return -1;
+}
+
+pub fn main() -> i64 {
+    gate_begin();
+    room_begin();
+    layout_begin();
+    while true {
+        var op: i64 = gate_next();
+        if op == 5 { os_exit(0); }
+        gate_answer(answer(op, gt_arg));
+    }
+    return 0;
+}

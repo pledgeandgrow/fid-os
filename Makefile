@@ -96,6 +96,7 @@ $(ISO): $(BASE_ISO) $(KERNEL)
 $(KERNEL): $(KERNEL_SRCS) $(SCRIPTS)/physmem-grants.txt | $(BUILD_DIR)
 	@# The hole only shrinks: no module gains the memory grant (scripts/physmem-grants.txt)
 	@$(PYTHON) $(SCRIPTS)/capability-audit.py --check || { echo "[build] stopped: a module holds the memory grant that the kept list does not name, or a name in it is to be struck"; exit 1; }
+	@$(PYTHON) $(SCRIPTS)/gen-service-program.py --check || { echo "[build] stopped: a program in the kernel is not of its sources"; exit 1; }
 	@echo "[build] Compiling kernel (fid emit --boot)..."
 	@$(FIDES) emit $(KERNEL_DIR)/shell.fd --boot --load $(LOAD) -o $(KERNEL)
 	@# The image fits where it goes: between its load address and the screen's back buffer

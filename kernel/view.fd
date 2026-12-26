@@ -1,0 +1,436 @@
+// kernel/view.fd — a picture on the screen: `view`, `slideshow`
+//
+// A PNG or JPEG file of the volume is read whole into pages of the pool,
+// made into pixels by the picture reader (pictures.fd: a program in ring 3)
+// and shown on the graphics screen, enlarged or made smaller, turned as the
+// camera's note says. `view` prints the digest of the pixels, which
+// scripts/jpegref.py makes of the same file (the case `jpeg` of
+// scripts/qemu-regress.sh). (Until December 24, 2026 this was in jpeg.fd,
+// with the decoder.)
+
+module view;
+
+use layout;
+use console;
+use vm;
+use fs;
+use crypt;
+use keyboard;
+use framebuffer;
+use isr;
+use user;
+use pictures;
+
+const VW_NAME: i64 = LM_JPEG;        // 512: a path being built
+const VW_MAX_FILE: i64 = 16777216;
+
+var vw_data: i64 = 0;                // pages: the file, kept for the next one
+var vw_file_pages: i64 = 0;
+var vw_list: i64 = 0;                // pages: the names of a slideshow, each as [its length, its letters]
+
+// A file read whole into pages of the pool (kept for the next one): its
+// length, or -1
+fn vw_read_file(kind: i64, ref: i64, size: i64) -> i64 {
+    if size < 1 || size > VW_MAX_FILE {
+        con_puts("more than 16 MB, or empty\n");
+        return -1;
+    }
+    var pages: i64 = (size + 4095) / 4096;
+    if pages > vw_file_pages {
+        var f: i64 = 0;
+        while f < vw_file_pages {
+            vm_free_page(vw_data + f * 4096);
+            f = f + 1;
+        }
+        vw_file_pages = 0;
+        var got: i64 = vm_alloc_pages(pages);
+        if got == 0 {
+            con_puts("no pages of the pool for the file\n");
+            return -1;
+        }
+        vw_data = got;
+        vw_file_pages = pages;
+    }
+    var at: i64 = 0;
+    while at < size {
+        var take: i64 = size - at;
+        if take > 65536 { take = 65536; }
+        if fs_read_at(kind, ref, size, at, vw_data + at, take) != take {
+            con_puts("the file could not be read\n");
+            return -1;
+        }
+        at = at + take;
+    }
+    return size;
+}
+
+// The image at pic_rgb (pic_w by pic_h, turned as pic_turn says) on the graphics
+// screen: enlarged by a whole number when it is smaller than the screen,
+// else made smaller by one, and centred
+fn vw_show() -> void {
+    if fb_active() == 0 {
+        con_puts("(no graphics screen to show it on)\n");
+        return;
+    }
+    var fa: i64 = fb_read64(FB_ADDR);
+    var pitch: i64 = fb_read64(FB_PITCH);
+    var bpp: i64 = fb_read64(FB_BPP);
+    var fw: i64 = fb_read64(FB_WIDTH);
+    var fh: i64 = fb_read64(FB_HEIGHT);
+    if fa == 0 || bpp != 32 || fw < 1 || fh < 1 { return; }
+    // The image as it is seen: a quarter turn makes it wide that was tall
+    var vw: i64 = pic_w;
+    var vh: i64 = pic_h;
+    if pic_turn >= 5 {
+        vw = pic_h;
+        vh = pic_w;
+    }
+    var su: i64 = 1;
+    var sd: i64 = 1;
+    if vw <= fw && vh <= fh {
+        su = fw / vw;
+        if fh / vh < su { su = fh / vh; }
+        if su < 1 { su = 1; }
+    } else {
+        sd = (vw + fw - 1) / fw;
+        if (vh + fh - 1) / fh > sd { sd = (vh + fh - 1) / fh; }
+    }
+    var dw: i64 = vw * su / sd;
+    var dh: i64 = vh * su / sd;
+    fb_fillrect(0, 0, fw, fh, 0);
+    var y: i64 = 0;
+    while y < dh {
+        var vy: i64 = y * vh / dh;
+        if vy >= vh { vy = vh - 1; }
+        var x: i64 = 0;
+        while x < dw {
+            var vx: i64 = x * vw / dw;
+            if vx >= vw { vx = vw - 1; }
+            // Where the pixel seen at (vx, vy) is stored
+            var ix: i64 = vx;
+            var iy: i64 = vy;
+            if pic_turn == 2 { ix = pic_w - 1 - vx; }
+            if pic_turn == 3 {
+                ix = pic_w - 1 - vx;
+                iy = vh - 1 - vy;
+            }
+            if pic_turn == 4 { iy = pic_h - 1 - vy; }
+            if pic_turn == 5 {
+                ix = vy;
+                iy = vx;
+            }
+            if pic_turn == 6 {
+                ix = vy;
+                iy = vw - 1 - vx;
+            }
+            if pic_turn == 7 {
+                ix = vh - 1 - vy;
+                iy = vw - 1 - vx;
+            }
+            if pic_turn == 8 {
+                ix = vh - 1 - vy;
+                iy = vx;
+            }
+            var at: i64 = pic_rgb + (iy * pic_w + ix) * 3;
+            var color: i64 = (p_mem_read8(at) << 16) | (p_mem_read8(at + 1) << 8) | p_mem_read8(at + 2);
+            p_mem_write32(fa + ((fh - dh) / 2 + y) * pitch + ((fw - dw) / 2 + x) * 4, color);
+            x = x + 1;
+        }
+        fb_mark((fw - dw) / 2, (fh - dh) / 2 + y, dw, 1);
+        y = y + 1;
+    }
+}
+
+// The image's size as text for a line: what was stored, and as it is seen
+// when a turn stands between
+fn vw_say_size() -> void {
+    print_dec(pic_w);
+    con_putc(120);
+    print_dec(pic_h);
+    if pic_turn >= 5 {
+        con_puts(" (shown as ");
+        print_dec(pic_h);
+        con_putc(120);
+        print_dec(pic_w);
+        con_puts(": the camera's note of which way is up)");
+        return;
+    }
+    if pic_turn != 1 { con_puts(" (turned, as the camera's note says)"); }
+}
+
+// A file's image decoded and shown, with its line said (`digest`: the
+// pixels' digest printed, as `view` does; a slide is shown without it).
+// 0, or -1
+fn vw_view_file(path: i64, plen: i64, label: i64, llen: i64, digest: i64) -> i64 {
+    con_putn(label, llen);
+    con_puts(": ");
+    con_flush();
+    // The disk is read under the system-call lock; the image is decoded without it
+    user_lock = 1;
+    var kind: i64 = fs_lookup(path, plen);
+    var len: i64 = -1;
+    if kind == FS_NONE || kind == FS_PROC {
+        user_lock = 0;
+        con_puts("no such file\n");
+        return -1;
+    }
+    len = vw_read_file(kind, p_mem_read64(LM_FS_REF), p_mem_read64(LM_FS_SIZE));
+    user_lock = 0;
+    if len < 0 { return -1; }
+    if pic_decode(vw_data, len) != 0 {
+        pic_say_why();
+        con_putc(10);
+        return -1;
+    }
+    if pic_cut != 0 {
+        con_puts("the data ends early: the rest is shown grey, ");
+    }
+    vw_say_size();
+    con_puts(" from ");
+    print_dec(len);
+    con_puts(" bytes");
+    if digest == 0 {
+        con_putc(10);
+        vw_show();
+        return 0;
+    }
+    con_puts("; the pixels' digest ");
+    var hex: i64 = VW_NAME + 300;
+    cr_sha_buf(pic_rgb, pic_w * pic_h * 3, VW_NAME + 256);
+    cr_hex(VW_NAME + 256, 32, hex);
+    con_putn(hex, 64);
+    con_putc(10);
+    vw_show();
+    return 0;
+}
+
+// `view <file>`: a JPEG or PNG image on the screen
+pub fn cmd_view(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = 5;
+    while s < input_len && input_get(s) == 32 { s = s + 1; }
+    if s >= input_len {
+        con_puts("view <file>: a JPEG or PNG image on the screen\n");
+        return;
+    }
+    var path: i64 = INPUT_BUF_ADDR + s;
+    var plen: i64 = input_len - s;
+    var i: i64 = 0;
+    while i < plen && i < 240 {
+        p_mem_write8(VW_NAME + i, p_mem_read8(path + i));
+        i = i + 1;
+    }
+    vw_view_file(VW_NAME, i, VW_NAME, i, 1);
+}
+
+// Whether a name of `n` letters fits after a folder's path of `plen`
+// (a slash between): the path buffer is 512 bytes, the last a 0
+fn at2_room(path: i64, plen: i64, n: i64) -> i64 {
+    if n < 1 || n > 255 { return 0; }
+    var need: i64 = n + 1;
+    if plen > 0 { need = need + 1; }
+    if plen + need > 512 { return 0; }
+    return 1;
+}
+
+// Whether a name ends in .jpg or .jpeg, either case
+fn vw_is_jpg(name: i64, len: i64) -> i64 {
+    if len < 4 { return 0; }
+    var at: i64 = name + len - 4;
+    var a: i64 = p_mem_read8(at + 1);
+    var b: i64 = p_mem_read8(at + 2);
+    var c: i64 = p_mem_read8(at + 3);
+    if a >= 97 && a <= 122 { a = a - 32; }
+    if b >= 97 && b <= 122 { b = b - 32; }
+    if c >= 97 && c <= 122 { c = c - 32; }
+    if p_mem_read8(at) == 46 && a == 74 && b == 80 && c == 71 { return 1; }
+    if len >= 5 {
+        a = p_mem_read8(name + len - 4);
+        b = p_mem_read8(name + len - 3);
+        c = p_mem_read8(name + len - 2);
+        var d: i64 = p_mem_read8(name + len - 1);
+        if a >= 97 && a <= 122 { a = a - 32; }
+        if b >= 97 && b <= 122 { b = b - 32; }
+        if c >= 97 && c <= 122 { c = c - 32; }
+        if d >= 97 && d <= 122 { d = d - 32; }
+        if p_mem_read8(name + len - 5) == 46 && a == 74 && b == 80 && c == 69 && d == 71 { return 1; }
+    }
+    return 0;
+}
+
+// Whether a name ends in .png, either case
+fn vw_is_png(name: i64, len: i64) -> i64 {
+    if len < 4 { return 0; }
+    var at: i64 = name + len - 4;
+    var a: i64 = p_mem_read8(at + 1);
+    var b: i64 = p_mem_read8(at + 2);
+    var c: i64 = p_mem_read8(at + 3);
+    if a >= 97 && a <= 122 { a = a - 32; }
+    if b >= 97 && b <= 122 { b = b - 32; }
+    if c >= 97 && c <= 122 { c = c - 32; }
+    if p_mem_read8(at) == 46 && a == 80 && b == 78 && c == 71 { return 1; }
+    return 0;
+}
+
+// `slideshow [folder] [seconds]`: every JPEG and PNG of the folder on the screen in
+// turn, each for so many seconds (5); a key goes on to the next, Esc ends.
+// The names are taken first: showing an image reads the disk, and a
+// listing does not survive that.
+pub fn cmd_slideshow(input_len: i64) -> void {
+    con_putc(10);
+    var secs: i64 = 5;
+    var folder: i64 = 0;
+    var flen: i64 = 0;
+    // The words after the command
+    var at: i64 = 9;
+    while at < input_len {
+        while at < input_len && input_get(at) == 32 { at = at + 1; }
+        if at < input_len {
+            var s: i64 = at;
+            while at < input_len && input_get(at) != 32 { at = at + 1; }
+            var n: i64 = at - s;
+            var digits: i64 = 1;
+            var v: i64 = 0;
+            var i: i64 = 0;
+            while i < n {
+                var c: i64 = input_get(s + i);
+                if c < 48 || c > 57 { digits = 0; }
+                v = v * 10 + c - 48;
+                i = i + 1;
+            }
+            if digits == 1 && n < 4 && v >= 1 && v <= 3600 {
+                secs = v;
+            } else {
+                folder = INPUT_BUF_ADDR + s;
+                flen = n;
+            }
+        }
+    }
+    if folder != 0 {
+        con_puts("slideshow of ");
+        con_putn(folder, flen);
+    } else {
+        con_puts("slideshow of the current folder");
+    }
+    con_puts(", ");
+    print_dec(secs);
+    con_puts(" s each (a key: the next; Esc: the end)\n");
+    // The folder's path without what may end it, at VW_NAME
+    var path: i64 = VW_NAME;
+    var plen: i64 = 0;
+    while plen < flen && plen < 240 {
+        p_mem_write8(path + plen, p_mem_read8(folder + plen));
+        plen = plen + 1;
+    }
+    // What is listed: the folder's path, or "." for the current one
+    var open: i64 = "." as i64;
+    var olen: i64 = 1;
+    if plen > 0 {
+        while plen > 0 && p_mem_read8(path + plen - 1) == 47 { plen = plen - 1; }
+        if plen == 0 {
+            // Only slashes: the root
+            p_mem_write8(path, 47);
+            plen = 1;
+            open = path;
+            olen = 1;
+        } else {
+            open = path;
+            olen = plen;
+        }
+    }
+    user_lock = 1;
+    var opened: i64 = fs_dir_open(open, olen);
+    user_lock = 0;
+    if opened != 0 {
+        con_puts("the folder's names could not be read\n");
+        return;
+    }
+    if vw_list == 0 { vw_list = vm_alloc_pages(16); }
+    if vw_list == 0 {
+        con_puts("no pages for the names\n");
+        return;
+    }
+    // The images' names, one by one
+    var count: i64 = 0;
+    var full: i64 = 0;
+    var broke: i64 = 0;
+    var keep: i64 = vw_list;
+    while full == 0 && broke == 0 {
+        user_lock = 1;
+        var n: i64 = fs_dir_next(VW_NAME + 400);
+        var isdir: i64 = fs_entry_dir();
+        user_lock = 0;
+        if n < 0 {
+            broke = 1;
+        } else {
+            if n == 0 {
+                full = 1;
+            } else {
+                if isdir == 0 && (vw_is_jpg(VW_NAME + 400, n) == 1 || vw_is_png(VW_NAME + 400, n) == 1) {
+                    if keep + 2 + n > vw_list + 65536 || plen + 1 + n > 500 {
+                        // The rest does not fit: said below
+                        full = 1;
+                        broke = 2;
+                    } else {
+                        p_mem_write8(keep, n);
+                        var i: i64 = 0;
+                        while i < n {
+                            p_mem_write8(keep + 1 + i, p_mem_read8(VW_NAME + 400 + i));
+                            i = i + 1;
+                        }
+                        keep = keep + 1 + n;
+                        count = count + 1;
+                    }
+                }
+            }
+        }
+    }
+    if broke == 1 { con_puts("(the listing broke)\n"); }
+    if broke == 2 { con_puts("(the rest of the folder is more than the list holds)\n"); }
+    // Each shown, and the pause, or a key
+    var at2: i64 = vw_list;
+    var shown: i64 = 0;
+    var stop: i64 = 0;
+    while stop == 0 && at2 < keep && shown < count {
+        var n: i64 = p_mem_read8(at2);
+        var name_at: i64 = at2 + 1;
+        // The folder's path, a slash, the name
+        var end: i64 = plen;
+        if plen > 0 {
+            p_mem_write8(path + end, 47);
+            end = end + 1;
+        }
+        var i: i64 = 0;
+        while i < n {
+            p_mem_write8(path + end + i, p_mem_read8(name_at + i));
+            i = i + 1;
+        }
+        // The name, after the path, for the line said
+        var line_name: i64 = path + end;
+        if vw_view_file(path, end + n, line_name, n, 0) == 0 { shown = shown + 1; }
+        var t0: i64 = timer_ticks32();
+        var go: i64 = 1;
+        while go == 1 && timer_ticks32() - t0 < secs * 1000 {
+            var sc: i64 = kbd_poll_scancode();
+            if sc == 0x01 {
+                go = 0;
+                stop = 1;
+            } else {
+                if sc >= 0 { go = 0; }
+            }
+            con_flush();
+            p_hlt();
+        }
+        con_flush();
+        at2 = at2 + 1 + n;
+    }
+    con_putc(10);
+    con_puts("slideshow: ");
+    print_dec(shown);
+    con_puts(" images shown");
+    if count > shown {
+        con_puts(" of ");
+        print_dec(count);
+    }
+    con_putc(10);
+}

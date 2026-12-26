@@ -1,5 +1,5 @@
-"""tls_ske_vectors.py <a.key> <kernel/tlsvec.fd> -- writes the TLS 1.2
-ServerKeyExchange vectors of kernel/tlsvec.fd again (s12_n, s12_e, s12_msg,
+"""tls_ske_vectors.py <a.key> <services/secure/tlsvec.fd> -- writes the TLS 1.2
+ServerKeyExchange vectors of services/secure/tlsvec.fd again (s12_n, s12_e, s12_msg,
 s12_msgbad, s12_msgswap, s12_msgpss, s12_len) for the kernel's `tls test`:
 a ServerKeyExchange whose point is a real one of secp256r1 (04 || X || Y,
 65 bytes: RFC 8448's server point), signed by the test chain's own key with
@@ -8,7 +8,7 @@ has it: PKCS #1 v1.5 (0x0401) for the first three, RSA-PSS (0x0804, the salt
 as long as the digest) for the last. Each signature is checked here in pure
 Python before it is written. Run it when the vectors must be made again:
 
-    python -I -B scripts/tests/tls_ske_vectors.py scripts/tests/tlspki/a.key kernel/tlsvec.fd
+    python -I -B scripts/tests/tls_ske_vectors.py scripts/tests/tlspki/a.key services/secure/tlsvec.fd
 
 (a.key is scripts/mktlspki.py's; written on December 17, 2026, when the
 vector's point had no 04 and its signature held over nothing)"""

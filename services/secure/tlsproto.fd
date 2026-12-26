@@ -1,0 +1,2596 @@
+// services/secure/tlsproto.fd — TLS 1.3 and TLS 1.2: a client's side of a
+// connection, in ring 3
+//
+// Until December 24, 2026 this was in kernel/tlsclient.fd, in ring 0: what a
+// server sends was opened and read with the kernel's own powers. The code
+// below is that code; what it asks of the world — bytes of the stream, bytes
+// sent, a line said — goes through gate.fd to the kernel, which keeps the
+// stream and reads nothing of what is in it. What the client can do:
+//
+//   - TLS 1.3: X25519 (curve.fd) and secp256r1 (ecdsa.fd's ECDH) key
+//     exchange, and three cipher suites, ChaCha20-Poly1305 (crypt.fd),
+//     AES-128-GCM and AES-256-GCM-SHA384 (aesgcm.fd); a HelloRetryRequest
+//     answered once, with a secp256r1 share (nothing else is retried); no
+//     session resumption, no 0-RTT, no client certificate;
+//   - TLS 1.2 (tl12_* here): ECDHE with X25519 or secp256r1 and the AEAD
+//     suites ECDHE-RSA/ECDSA with AES-128-GCM or ChaCha20-Poly1305
+//     (RFC 5289, RFC 7905), extended master secret (RFC 7627) or the plain
+//     master secret of RFC 5246, SHA-256's PRF only; a TLS 1.2 answer to our
+//     TLS 1.3 that carries the downgrade mark of RFC 8446 4.1.3 is refused;
+//     no renegotiation, no CBC, no compression, no session resumption, no
+//     client certificate;
+//   - the key schedule of RFC 8446 with HKDF over SHA-256 (crypt.fd);
+//   - the server's certificates checked to a root in ROOTS.PEM on the boot
+//     volume, its name checked against them (chain.fd, x509.fd), and its signatures in
+//     the handshake checked (rsa.fd, ecdsa.fd);
+//
+// `tls test` checks each part against the vectors tlsvec.fd holds.
+
+module tlsproto;
+
+use aesgcm with { PhysMem };
+use bignum with { PhysMem };
+use console with { PhysMem };
+use crypt with { PhysMem };
+use sha384 with { PhysMem };
+use ecdsa with { PhysMem };
+use curve with { PhysMem };
+use layout with { PhysMem };
+use rsa with { PhysMem };
+use tcpstream with { PhysMem };
+use tlsvec with { PhysMem };
+use vm with { PhysMem };
+use x509 with { PhysMem };
+use chain with { PhysMem };
+
+// ─── LM_TLS ───────────────────────────────────────────────────────────────
+
+const T_STATE: i64 = 0;           // 4 KB: the connection's state
+const T_RX: i64 = 0x1000;          // 16648 bytes: a record as it comes
+const T_TX: i64 = 0x5200;          // 16648 bytes: a record as it goes, and (from +600) a record's content while the body is taken from it
+const T_HS: i64 = 0x9400;          // 24576 bytes: a handshake message (the certificates' among them), a line of the response
+
+// The state, from T_STATE
+const S_SID: i64 = 0;
+const S_HOST: i64 = 8;             // 64 bytes: the name asked for
+const S_HOSTLEN: i64 = 72;
+const S_IP: i64 = 80;              // 4 bytes: the address, as on the wire
+const S_PORT: i64 = 88;
+const S_SUITE: i64 = 96;           // 0x1303 ChaCha20-Poly1305, 0x1301 AES-128-GCM
+const S_PRIV: i64 = 104;           // 32 bytes: our X25519 secret
+const S_PUB: i64 = 136;            // 32 bytes: our X25519 public
+const S_SHARED: i64 = 168;         // 32 bytes: what came out of the exchange
+const S_TH: i64 = 200;             // 144 bytes: the handshake's running hash
+const S_EARLY: i64 = 344;          // the secrets of the key schedule
+const S_DERIVED: i64 = 376;
+const S_MASTER: i64 = 408;
+const S_CHS: i64 = 440;            // our traffic secret (of the handshake, then of the application)
+const S_SHS: i64 = 472;            // the server's
+const S_CKEY: i64 = 504;           // 32 bytes: our key (16 for AES, 32 for ChaCha20)
+const S_SKEY: i64 = 536;
+const S_CIV: i64 = 568;            // 12 bytes
+const S_SIV: i64 = 580;
+const S_CSEQ: i64 = 592;           // the numbers of our records
+const S_SSEQ: i64 = 600;
+const S_ENC: i64 = 608;            // 1: the server's records are under the keys
+const S_ENC_C: i64 = 616;          // 1: ours are
+const S_RXLEN: i64 = 624;          // the record's length in the clear
+const S_RXAT: i64 = 632;           // how much of it is used
+const S_KIND: i64 = 640;           // what it holds (20 to 23)
+const S_HSHAVE: i64 = 648;         // the handshake message: how much is here
+const S_HSWANT: i64 = 656;         // and its whole length
+const S_LIST: i64 = 664;           // 8 + 8 × 16: the certificates as sent
+const S_WHY: i64 = 3072;           // 256 bytes: what went wrong (it had 96 in the kernel, less than the longest of the reasons)
+const S_CLOSED: i64 = 904;         // 1: the server said the stream is over
+const S_BODY: i64 = 912;           // 1 while a body is read (the stream's end is then no error)
+const S_ALERT: i64 = 920;          // the alert's two bytes, when one came
+const S_TMP: i64 = 1024;           // 512 bytes: scratch
+const S_CTX: i64 = 1536;           // 144 bytes: a copy of the running hash's context
+const S_DIGEST: i64 = 1680;        // 32 bytes
+const S_FINKEY: i64 = 1712;        // 32 bytes
+// What the retry of the handshake (RFC 8446 4.1.4) and TLS 1.2 keep, in the
+// free room from 2112 to 4096 of the state's page
+const S12_MODE: i64 = 2112;        // 0: TLS 1.3 as before, 1: TLS 1.2
+const S12_MASTER: i64 = 2120;      // 48 bytes: TLS 1.2's master secret
+const S12_CR: i64 = 2168;          // 32 bytes: our random of the hello
+const S12_SR: i64 = 2200;          // 32 bytes: the server's random
+const S12_PUB: i64 = 2232;         // 65 bytes: our point on P-256 (a retry,
+                                   // or TLS 1.2); an X25519 share is its 32 first bytes
+const S12_FLAGS: i64 = 2297;       // 1 the server asked for a certificate,
+                                   // 2 it echoed extended_master_secret, 4 we answered a retry
+const S12_D256: i64 = 2305;        // 32 bytes: the first hello's hash, SHA-256
+const S12_D384: i64 = 2337;        // 48 bytes: the same, SHA-384
+const S12_SID: i64 = 2385;         // 1 + 32 bytes: the session id the retry carried
+const S12_KLEN: i64 = 2418;        // the cipher's key length (16 or 32)
+const S12_CURVE: i64 = 2426;       // the group the server's key exchange used
+// free from 2434 to 3072
+
+// Extra page for SHA-384 handshake state/secrets
+var tls_x: i64 = 0;
+const TX_TH384: i64 = 0;           // 256 B: running SHA-384 handshake context
+const TX_CTX384: i64 = 256;        // 256 B: snapshot copy of SHA-384 context
+const TX_EARLY: i64 = 512;         // 48 B: suite-sized secrets (32 or 48 B)
+const TX_DERIVED: i64 = 560;       // 48 B
+const TX_MASTER: i64 = 608;        // 48 B
+const TX_CHS: i64 = 656;           // 48 B
+const TX_SHS: i64 = 704;           // 48 B
+const TX_DIGEST: i64 = 752;        // 48 B
+const TX_FINKEY: i64 = 800;        // 48 B
+const TX_ZERO: i64 = 848;          // 48 B
+const TX_EMPTY: i64 = 896;         // 48 B
+const TX_CAP: i64 = 944;           // 48 B
+const TX_SAP: i64 = 992;           // 48 B
+
+pub var tls_clock: i64 = 0;        // 1: it was refused for its dates
+
+fn tls_x_ready() -> i64 {
+    if tls_x != 0 { return 0; }
+    tls_x = vm_alloc_page();
+    if tls_x == 0 { return -1; }
+    cr_zero(tls_x, 4096);
+    return 0;
+}
+
+fn tls_is384() -> i64 {
+    if p_mem_read64(LM_TLS + T_STATE + S_SUITE) == 0x1302 { return 1; }
+    return 0;
+}
+
+fn tls_hlen() -> i64 {
+    if tls_is384() == 1 { return 48; }
+    return 32;
+}
+
+// ─── Small things ─────────────────────────────────────────────────────────
+
+// A word of 16 bits at `at`, as the protocols write it
+fn tls_r16(at: i64) -> i64 {
+    return (p_mem_read8(at) << 8) | p_mem_read8(at + 1);
+}
+
+// A word of 24 bits
+fn tls_r24(at: i64) -> i64 {
+    return (p_mem_read8(at) << 16) | (p_mem_read8(at + 1) << 8) | p_mem_read8(at + 2);
+}
+
+fn tls_w16(at: i64, v: i64) -> void {
+    p_mem_write8(at, (v >> 8) & 0xFF);
+    p_mem_write8(at + 1, v & 0xFF);
+}
+
+// The text at `text` as what went wrong; -1. The first reason stands: a
+// later, wider one does not replace it
+fn tls_why(text: str) -> i64 {
+    if p_mem_read8(LM_TLS + T_STATE + S_WHY) != 0 { return -1; }
+    cr_word(LM_TLS + T_STATE + S_WHY, text);
+    return -1;
+}
+
+// ─── HKDF over SHA-256 (RFC 5869), with TLS's labels (RFC 8446, 7.1) ──────
+
+// HKDF-Extract of a 32-byte secret with a 32-byte salt
+fn tls_extract(salt: i64, secret: i64, out: i64) -> void {
+    cr_hmac(salt, 32, secret, 32, out);
+}
+
+// HKDF-Expand-Label: `length` bytes (32 at most) from the secret, a label
+// and a context
+fn tls_label(secret: i64, label: i64, labellen: i64, context: i64, ctxlen: i64, length: i64, out: i64) -> void {
+    var info: i64 = LM_TLS + T_STATE + S_TMP;
+    var p: i64 = info;
+    p_mem_write8(p, (length >> 8) & 0xFF);
+    p_mem_write8(p + 1, length & 0xFF);
+    p_mem_write8(p + 2, labellen + 6);
+    cr_copy("tls13 " as i64, p + 3, 6);
+    cr_copy(label, p + 9, labellen);
+    p = p + 9 + labellen;
+    p_mem_write8(p, ctxlen);
+    cr_copy(context, p + 1, ctxlen);
+    p_mem_write8(p + 1 + ctxlen, 1);
+    // The whole digest is made apart from `out`: only the length asked for
+    // goes there (an iv is twelve bytes, and the ten after it are not its)
+    cr_hmac(secret, 32, info, 11 + labellen + ctxlen, info + 400);
+    cr_copy(info + 400, out, length);
+}
+
+// Suite-aware HKDF-Extract (SHA-256 for 0x1301/0x1303, SHA-384 for 0x1302)
+fn tls_extract_s(salt: i64, secret: i64, slen: i64, out: i64) -> void {
+    if tls_is384() == 1 {
+        hmac_sha384(salt, 48, secret, slen, out);
+    } else {
+        cr_hmac(salt, 32, secret, slen, out);
+    }
+}
+
+// Suite-aware HKDF-Expand-Label (`length` <= 48)
+fn tls_label_s(secret: i64, label: i64, labellen: i64, context: i64, ctxlen: i64, length: i64, out: i64) -> void {
+    var info: i64 = LM_TLS + T_STATE + S_TMP;
+    var p: i64 = info;
+    p_mem_write8(p, (length >> 8) & 0xFF);
+    p_mem_write8(p + 1, length & 0xFF);
+    p_mem_write8(p + 2, labellen + 6);
+    cr_copy("tls13 " as i64, p + 3, 6);
+    cr_copy(label, p + 9, labellen);
+    p = p + 9 + labellen;
+    p_mem_write8(p, ctxlen);
+    cr_copy(context, p + 1, ctxlen);
+    p_mem_write8(p + 1 + ctxlen, 1);
+    if tls_is384() == 1 {
+        hmac_sha384(secret, 48, info, 11 + labellen + ctxlen, info + 400);
+    } else {
+        cr_hmac(secret, 32, info, 11 + labellen + ctxlen, info + 400);
+    }
+    cr_copy(info + 400, out, length);
+}
+
+// Suite-aware HMAC over `len` bytes
+fn tls_hmac_s(key: i64, m: i64, mlen: i64, out: i64) -> void {
+    if tls_is384() == 1 {
+        hmac_sha384(key, 48, m, mlen, out);
+    } else {
+        cr_hmac(key, 32, m, mlen, out);
+    }
+}
+
+// The handshake's running hash as it stands (32 bytes for SHA-256, 48 for SHA-384)
+fn tls_th(out: i64) -> void {
+    var st: i64 = LM_TLS + T_STATE;
+    if tls_is384() == 1 && tls_x != 0 {
+        cr_copy(tls_x + TX_TH384, tls_x + TX_CTX384, 256);
+        sha384_end(tls_x + TX_CTX384, out);
+    } else {
+        cr_copy(st + S_TH, st + S_CTX, 144);
+        cr_sha_end(st + S_CTX, out);
+    }
+}
+
+// The cipher's key and the iv of a traffic secret: with no context (RFC
+// 8446, 7.3: the transcript's hash makes the secret, not these)
+fn tls_traffic(secret: i64, th: i64, key: i64, iv: i64) -> void {
+    var suite: i64 = p_mem_read64(LM_TLS + T_STATE + S_SUITE);
+    var klen: i64 = 16;
+    if suite == 0x1303 || suite == 0x1302 { klen = 32; }
+    tls_label_s(secret, "key" as i64, 3, th, 0, klen, key);
+    tls_label_s(secret, "iv" as i64, 2, th, 0, 12, iv);
+}
+
+// ─── Records ──────────────────────────────────────────────────────────────
+
+// The nonce of a record: the iv with the record's number in its last 8 bytes
+fn tls_nonce(iv: i64, seq: i64, out: i64) -> void {
+    cr_copy(iv, out, 12);
+    var i: i64 = 0;
+    while i < 8 {
+        p_mem_write8(out + 4 + i, p_mem_read8(out + 4 + i) ^ ((seq >> (56 - i * 8)) & 0xFF));
+        i = i + 1;
+    }
+}
+
+// `n` bytes at `data` out on the stream: 0, or -1
+fn tls_send_pieces(sid: i64, data: i64, n: i64) -> i64 {
+    if ts_send(sid, data, n) < 0 {
+        return tls_why("nothing went out: the stream ended");
+    }
+    return 0;
+}
+
+// A record sent: `len` bytes of `content` of the kind `kind` (22, 20, 23),
+// under our keys once there are any: then the content goes sealed with its
+// kind behind it (TLSInnerPlaintext, RFC 8446, 5.2), the record itself of
+// the kind "application data". 0, or -1.
+pub fn tls_send_record(kind: i64, content: i64, len: i64) -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var tx: i64 = LM_TLS + T_TX;
+    var wire: i64 = kind;
+    var n: i64 = len;
+    var sealed: i64 = len;
+    if p_mem_read64(st + S_ENC_C) == 1 {
+        if p_mem_read64(st + S12_MODE) == 1 {
+            return tl12_send_sealed(kind, content, len);
+        }
+            wire = 23;
+            sealed = len + 1;
+            n = sealed + 16;
+        }
+    p_mem_write8(tx, wire);
+    p_mem_write8(tx + 1, 3);
+    p_mem_write8(tx + 2, 3);
+    tls_w16(tx + 3, n);
+    cr_copy(content, tx + 5, len);
+    if p_mem_read64(st + S_ENC_C) == 1 {
+        p_mem_write8(tx + 5 + len, kind);
+        tls_nonce(st + S_CIV, p_mem_read64(st + S_CSEQ), st + S_TMP);
+        var suite: i64 = p_mem_read64(st + S_SUITE);
+        if suite == 0x1303 {
+            cr_seal(st + S_CKEY, st + S_TMP, tx, 5, tx + 5, sealed, tx + 5 + sealed);
+        } else if suite == 0x1302 {
+            gcm256_seal(st + S_CKEY, st + S_TMP, tx, 5, tx + 5, sealed, tx + 5 + sealed);
+        } else {
+            gcm_seal(st + S_CKEY, st + S_TMP, tx, 5, tx + 5, sealed, tx + 5 + sealed);
+        }
+        p_mem_write64(st + S_CSEQ, p_mem_read64(st + S_CSEQ) + 1);
+    }
+    return tls_send_pieces(p_mem_read64(st + S_SID), tx, 5 + n);
+}
+
+// A record read whole into T_RX: its type as sent (20 to 23), or -1
+fn tls_get_record() -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var rx: i64 = LM_TLS + T_RX;
+    var sid: i64 = p_mem_read64(st + S_SID);
+    if ts_read_exact(sid, rx, 5, 15000) != 5 {
+        return tls_why("the stream ended, or nothing came in fifteen seconds");
+    }
+    var len: i64 = tls_r16(rx + 3);
+    if len > 16640 {
+        return tls_why("a record longer than the protocol's");
+    }
+    var at: i64 = 0;
+    while at < len {
+        var piece: i64 = len - at;
+        if piece > 8192 { piece = 8192; }
+        if ts_read_exact(sid, rx + 5 + at, piece, 15000) != piece {
+            return tls_why("a record came cut short");
+        }
+        at = at + piece;
+    }
+    p_mem_write64(st + S_RXLEN, len);
+    p_mem_write64(st + S_RXAT, 0);
+    return p_mem_read8(rx);
+}
+
+// The record in the clear: for one under the server's keys (sent as
+// application data), what it holds; the others as they are. Its content is
+// then T_RX + 5, S_RXLEN bytes. -1 when its tag is wrong.
+fn tls_open_record(kind: i64) -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var rx: i64 = LM_TLS + T_RX;
+    // (A ChangeCipherSpec is the one record that still comes in the clear once
+    // there are keys: RFC 8446, 5. Until December 24, 2026 any other was taken
+    // too, so that whoever stood on the way could end the stream with an alert
+    // of their own)
+    if p_mem_read64(st + S_ENC) == 0 || kind == 20 { return kind; }
+    if kind != 23 { return tls_why("a record in the clear where the server's are sealed"); }
+    var len: i64 = p_mem_read64(st + S_RXLEN);
+    if len < 17 {
+        return tls_why("a record too short to be sealed");
+    }
+    tls_nonce(st + S_SIV, p_mem_read64(st + S_SSEQ), st + S_TMP);
+    var r: i64 = 0;
+    var suite: i64 = p_mem_read64(st + S_SUITE);
+    if suite == 0x1303 {
+        r = cr_open(st + S_SKEY, st + S_TMP, rx, 5, rx + 5, len - 16, rx + 5 + len - 16);
+    } else if suite == 0x1302 {
+        r = gcm256_open(st + S_SKEY, st + S_TMP, rx, 5, rx + 5, len - 16, rx + 5 + len - 16);
+    } else {
+        r = gcm_open(st + S_SKEY, st + S_TMP, rx, 5, rx + 5, len - 16, rx + 5 + len - 16);
+    }
+    if r != 0 {
+        var dn: i64 = len + 5;
+        if dn > 37 { dn = 37; }
+        tls_dump("record that would not open (header, the first bytes)", rx, dn);
+        return tls_why("a record's tag is wrong");
+    }
+    p_mem_write64(st + S_SSEQ, p_mem_read64(st + S_SSEQ) + 1);
+    // The type is the last byte that is not 0 (the padding's)
+    var at: i64 = len - 17;
+    while at > 0 && p_mem_read8(rx + 5 + at) == 0 {
+        at = at - 1;
+    }
+    p_mem_write64(st + S_RXLEN, at);
+    return p_mem_read8(rx + 5 + at);
+}
+
+// ─── The handshake ────────────────────────────────────────────────────────
+
+// A handshake message of ours: its four bytes of header written, the running
+// hash taken over it, and it sent
+fn tls_send_hs(kind: i64, body_len: i64) -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var hs: i64 = LM_TLS + T_HS;
+    p_mem_write8(hs, kind);
+    p_mem_write8(hs + 1, (body_len >> 16) & 0xFF);
+    p_mem_write8(hs + 2, (body_len >> 8) & 0xFF);
+    p_mem_write8(hs + 3, body_len & 0xFF);
+    cr_sha_update(st + S_TH, hs, 4 + body_len);
+    if tls_x != 0 { sha384_update(tls_x + TX_TH384, hs, 4 + body_len); }
+    return tls_send_record(22, hs, 4 + body_len);
+}
+
+// The next handshake message, whole at T_HS: its type, or -1. Its whole
+// length is then S_HSWANT, header included.
+fn tls_next_hs() -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var hs: i64 = LM_TLS + T_HS;
+    while 1 == 1 {
+        var have: i64 = p_mem_read64(st + S_HSHAVE);
+        if have >= 4 && have == p_mem_read64(st + S_HSWANT) {
+            return p_mem_read8(hs);
+        }
+        if p_mem_read64(st + S_RXAT) >= p_mem_read64(st + S_RXLEN) {
+            var kind: i64 = tls_get_record();
+            if kind < 0 { return -1; }
+            kind = tls_open_record(kind);
+            if kind < 0 { return -1; }
+            p_mem_write64(st + S_KIND, kind);
+            p_mem_write64(st + S_RXAT, 0);
+            if kind == 20 {
+                // ChangeCipherSpec: a byte the old versions left in
+                p_mem_write64(st + S_RXAT, p_mem_read64(st + S_RXLEN));
+                continue;
+            }
+            if kind == 21 {
+                p_mem_write64(st + S_ALERT, (p_mem_read8(LM_TLS + T_RX + 5) << 8) | p_mem_read8(LM_TLS + T_RX + 6));
+                return tls_why("the server sent an alert");
+            }
+            if kind != 22 {
+                return tls_why("a record that is not the handshake's");
+            }
+        }
+        // What the record holds of the message
+        var want: i64 = 4 - have;
+        if have >= 4 {
+            want = p_mem_read64(st + S_HSWANT) - have;
+        }
+        var avail: i64 = p_mem_read64(st + S_RXLEN) - p_mem_read64(st + S_RXAT);
+        if want > avail { want = avail; }
+        cr_copy(LM_TLS + T_RX + 5 + p_mem_read64(st + S_RXAT), hs + have, want);
+        have = have + want;
+        p_mem_write64(st + S_HSHAVE, have);
+        p_mem_write64(st + S_RXAT, p_mem_read64(st + S_RXAT) + want);
+        if have == 4 {
+            var whole: i64 = 4 + tls_r24(hs + 1);
+            if whole > 24576 {
+                return tls_why("a handshake message too long for this kernel");
+            }
+            p_mem_write64(st + S_HSWANT, whole);
+        }
+    }
+    return -1;
+}
+
+// A handshake message dealt with: the running hash over it, and the buffer
+// free for the next
+fn tls_hs_done() -> void {
+    var st: i64 = LM_TLS + T_STATE;
+    var w: i64 = p_mem_read64(st + S_HSWANT);
+    cr_sha_update(st + S_TH, LM_TLS + T_HS, w);
+    if tls_x != 0 { sha384_update(tls_x + TX_TH384, LM_TLS + T_HS, w); }
+    p_mem_write64(st + S_HSHAVE, 0);
+    p_mem_write64(st + S_HSWANT, 4);
+}
+
+// The group a HelloRetryRequest asks for: 0 when it is secp256r1, the one
+// this kernel can answer; -1 with the reason said (the group's number in it)
+// for every other group. The refusal of a second retry is tl13_hrr_twice.
+fn tl13_hrr_group_ok(group: i64) -> i64 {
+    if group == 0x17 { return 0; }
+    if group == 0x1D {
+        return tls_why("the server asked for x25519 (29) again, though our hello already carried a key for it");
+    }
+    if group == 0x18 {
+        return tls_why("the server asked for a group we do not have (24: secp384r1; x25519 (29) and secp256r1 (23) are here)");
+    }
+    if group == 0x19 {
+        return tls_why("the server asked for a group we do not have (25: secp521r1; x25519 (29) and secp256r1 (23) are here)");
+    }
+    if group == 0x1E {
+        return tls_why("the server asked for a group we do not have (30: x448; x25519 (29) and secp256r1 (23) are here)");
+    }
+    return tls_why("the server asked for a group we do not have (x25519 (29) and secp256r1 (23) are here)");
+}
+
+// Whether a retry has been answered already (the flag of the state): then a
+// second one is refused
+fn tl13_hrr_twice(flags: i64) -> i64 {
+    if ((flags & 4) >> 2) == 1 { return 1; }
+    return 0;
+}
+
+// What the ServerHello's key share asks for: 1 x25519, 2 secp256r1, 0 none
+// of the two; -1 with the reason said when it must be refused: the group a
+// retry replaced, or one of the wrong shape
+fn tl13_share_kind(sgroup: i64, slen: i64, inner: i64, retried: i64) -> i64 {
+    if sgroup == 0x1D {
+        if retried == 1 {
+            return tls_why("the server answered x25519 (29) after asking us for a secp256r1 (23) key");
+        }
+        if slen != 36 || inner != 32 {
+            return tls_why("the server's x25519 key share is not the shape of one");
+        }
+        return 1;
+    }
+    if sgroup == 0x17 {
+        if retried == 0 {
+            return tls_why("the server picked secp256r1 (23) though our hello sent no key for it");
+        }
+        if slen != 69 || inner != 65 {
+            return tls_why("the server's secp256r1 key share is not the shape of one");
+        }
+        return 2;
+    }
+    return 0;
+}
+
+// The running hashes restarted after a HelloRetryRequest (RFC 8446 4.4.1):
+// what stands in them becomes Hash(0xFE 0x00 0x00 <hash length> ||
+// Hash(first ClientHello) || HelloRetryRequest), each hash over its own
+// digest. digest256 is the 32-byte SHA-256 of the first hello as sent,
+// digest384 the 48-byte SHA-384 of it (0 when the extra page is not there).
+// The retry's handshake message is at hrr, hrrlen bytes, its 4-byte header
+// included. snap384 is 256 bytes of scratch for the SHA-384 context.
+fn tl13_hrr_transcript(digest256: i64, digest384: i64, hrr: i64, hrrlen: i64, snap384: i64) -> void {
+    var st: i64 = LM_TLS + T_STATE;
+    p_mem_write8(st + S_TMP, 0xFE);
+    p_mem_write8(st + S_TMP + 1, 0);
+    p_mem_write8(st + S_TMP + 2, 0);
+    p_mem_write8(st + S_TMP + 3, 32);
+    cr_sha_begin(st + S_TH);
+    cr_sha_update(st + S_TH, st + S_TMP, 4);
+    cr_sha_update(st + S_TH, digest256, 32);
+    cr_sha_update(st + S_TH, hrr, hrrlen);
+    if digest384 != 0 && tls_x != 0 {
+        p_mem_write8(st + S_TMP + 3, 48);
+        sha384_begin(snap384);
+        sha384_update(snap384, st + S_TMP, 4);
+        sha384_update(snap384, digest384, 48);
+        sha384_update(snap384, hrr, hrrlen);
+        cr_copy(snap384, tls_x + TX_TH384, 256);
+    }
+}
+
+// Our ClientHello, into T_HS: the body's length. The first hello of a
+// connection has a key_share of X25519 alone (so that a server with only
+// secp256r1 must ask again with a HelloRetryRequest); after such a retry
+// (p256 = 1) it carries only the secp256r1 share made for it (65 bytes,
+// S12_PUB), and the session id the retry carried (S12_SID). The TLS 1.2
+// suites and the extensions a TLS 1.2 server needs (extended_master_secret,
+// renegotiation_info, ec_point_formats) go out in both.
+fn tls_client_hello(p256: i64) -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var hs: i64 = LM_TLS + T_HS;
+    var p: i64 = hs + 4;
+    var hlen: i64 = p_mem_read64(st + S_HOSTLEN);
+    p_mem_write8(p, 3);
+    p_mem_write8(p + 1, 3);
+    cr_random(p + 2, 32);
+    cr_copy(p + 2, st + S12_CR, 32);
+    p = p + 34;
+    // the session id: none the first time, what the retry carried the second
+    var sidlen: i64 = 0;
+    if p256 == 1 { sidlen = p_mem_read8(st + S12_SID); }
+    if sidlen > 32 { sidlen = 32; }
+    p_mem_write8(p, sidlen);
+    var i: i64 = 0;
+    while i < sidlen {
+        p_mem_write8(p + 1 + i, p_mem_read8(st + S12_SID + 1 + i));
+        i = i + 1;
+    }
+    p = p + 1 + sidlen;
+    // the cipher suites' length in two bytes, as the protocol has it (until
+    // December 17, 2026 it was written in one, and no server read the hello)
+    p_mem_write8(p, 0);
+    p_mem_write8(p + 1, 14);                              // 7 cipher suites
+    p_mem_write8(p + 2, 0x13);                            // TLS 1.3 ChaCha20-Poly1305-SHA256
+    p_mem_write8(p + 3, 0x03);
+    p_mem_write8(p + 4, 0x13);                            // TLS 1.3 AES-128-GCM-SHA256
+    p_mem_write8(p + 5, 0x01);
+    p_mem_write8(p + 6, 0x13);                            // TLS 1.3 AES-256-GCM-SHA384
+    p_mem_write8(p + 7, 0x02);
+    p_mem_write8(p + 8, 0xC0);                            // TLS 1.2 ECDHE-RSA-AES128-GCM-SHA256
+    p_mem_write8(p + 9, 0x2F);
+    p_mem_write8(p + 10, 0xC0);                           // TLS 1.2 ECDHE-ECDSA-AES128-GCM-SHA256
+    p_mem_write8(p + 11, 0x2B);
+    // (The two AES-256 ones of SHA-384, 0xC030 and 0xC02C, are not offered:
+    // their PRF is P_SHA384, and tl12_prf has P_SHA256 alone. Until December
+    // 17, 2026 they were offered, and a server that picked one failed.)
+    p_mem_write8(p + 12, 0xCC);                           // TLS 1.2 ECDHE-RSA-CHACHA20-POLY1305-SHA256
+    p_mem_write8(p + 13, 0xA8);
+    p_mem_write8(p + 14, 0xCC);                           // TLS 1.2 ECDHE-ECDSA-CHACHA20-POLY1305-SHA256
+    p_mem_write8(p + 15, 0xA9);
+    p_mem_write8(p + 16, 1);                              // no compression
+    p_mem_write8(p + 17, 0);
+    p = p + 18;
+    // 94 bytes of extensions (127 with a secp256r1 share, whose key_share is
+    // 33 bytes longer), and server_name (9 bytes and the name) when there is
+    // a name
+    var extlen: i64 = 94;
+    if p256 == 1 { extlen = 127; }
+    if hlen > 0 { extlen = extlen + 9 + hlen; }
+    tls_w16(p, extlen);
+    p = p + 2;
+    if hlen > 0 {
+        // server_name: the one name asked for
+        tls_w16(p, 0);
+        tls_w16(p + 2, hlen + 5);
+        tls_w16(p + 4, hlen + 3);
+        p_mem_write8(p + 6, 0);
+        tls_w16(p + 7, hlen);
+        cr_copy(st + S_HOST, p + 9, hlen);
+        p = p + 9 + hlen;
+    }
+    // supported_versions: a list (its length in BYTES: 4) holding TLS 1.3,
+    // then TLS 1.2. A server of TLS 1.2 alone reads the list too, and refuses
+    // a hello that has none it speaks (until December 17, 2026 only TLS 1.3
+    // was in it, and such a server said "unsupported protocol")
+    tls_w16(p, 43);
+    tls_w16(p + 2, 5);
+    p_mem_write8(p + 4, 4);
+    p_mem_write8(p + 5, 3);
+    p_mem_write8(p + 6, 4);
+    p_mem_write8(p + 7, 3);
+    p_mem_write8(p + 8, 3);
+    p = p + 9;
+    // supported_groups: X25519, then secp256r1 (the list's length in bytes,
+    // then the two groups)
+    tls_w16(p, 10);
+    tls_w16(p + 2, 6);
+    tls_w16(p + 4, 4);
+    tls_w16(p + 6, 0x1D);
+    tls_w16(p + 8, 0x17);
+    p = p + 10;
+    // key_share: a list of one share: X25519 (36 bytes) the first time, or
+    // the secp256r1 point (69) after a retry
+    if p256 == 0 {
+        tls_w16(p, 51);
+        tls_w16(p + 2, 38);
+        tls_w16(p + 4, 36);
+        tls_w16(p + 6, 0x1D);
+        tls_w16(p + 8, 32);
+        cr_copy(st + S_PUB, p + 10, 32);
+        p = p + 42;
+    } else {
+        tls_w16(p, 51);
+        tls_w16(p + 2, 71);
+        tls_w16(p + 4, 69);
+        tls_w16(p + 6, 0x17);
+        tls_w16(p + 8, 65);
+        cr_copy(st + S12_PUB, p + 10, 65);
+        p = p + 75;
+    }
+    // signature_algorithms: ECDSA P-256/P-384 + RSA-PSS/PKCS1 SHA-256/SHA-384
+    // (in TLS 1.2 only the 0x0401/0x0501/0x0403/0x0503 of these are used)
+    tls_w16(p, 13);
+    tls_w16(p + 2, 14);
+    tls_w16(p + 4, 12);
+    tls_w16(p + 6, 0x0403);                             // ecdsa_secp256r1_sha256
+    tls_w16(p + 8, 0x0503);                             // ecdsa_secp384r1_sha384
+    tls_w16(p + 10, 0x0804);                            // rsa_pss_rsae_sha256
+    tls_w16(p + 12, 0x0805);                            // rsa_pss_rsae_sha384
+    tls_w16(p + 14, 0x0401);                            // rsa_pkcs1_sha256
+    tls_w16(p + 16, 0x0501);                            // rsa_pkcs1_sha384
+    p = p + 18;
+    // renegotiation_info (0xFF01): empty, the record of a first hello
+    tls_w16(p, 0xFF01);
+    tls_w16(p + 2, 1);
+    p_mem_write8(p + 4, 0);
+    p = p + 5;
+    // extended_master_secret (0x0017): an offer, nothing in it
+    tls_w16(p, 0x17);
+    tls_w16(p + 2, 0);
+    p = p + 4;
+    // ec_point_formats (0x000B): uncompressed
+    tls_w16(p, 11);
+    tls_w16(p + 2, 2);
+    p_mem_write8(p + 4, 1);
+    p_mem_write8(p + 5, 0);
+    p = p + 6;
+    return p - (hs + 4);
+}
+
+// The ServerHello just read at T_HS (whole bytes), walked once: its fields
+// into `outs` (56 bytes of scratch, a slot of 8 bytes each): the cipher
+// suite at +0, the value of supported_versions at +8 (0 when the extension
+// is not there), the key share's group at +16 (0 when none), the share's
+// data at +24, its length at +32, the group of a retry's key_share (0x0033)
+// at +40 (0 when none), and 1 at +48 when the server echoed
+// extended_master_secret. 0, or -1 with the reason said.
+fn tl13_sh_parse(hs: i64, whole: i64, outs: i64) -> i64 {
+    p_mem_write64(outs + 8, 0);
+    p_mem_write64(outs + 16, 0);
+    p_mem_write64(outs + 24, 0);
+    p_mem_write64(outs + 32, 0);
+    p_mem_write64(outs + 40, 0);
+    p_mem_write64(outs + 48, 0);
+    var p: i64 = hs + 4 + 34;
+    p = p + 1 + p_mem_read8(p);
+    if p + 3 > hs + whole {
+        return tls_why("a ServerHello cut short");
+    }
+    p_mem_write64(outs, tls_r16(p));
+    if p_mem_read8(p + 2) != 0 {
+        return tls_why("compression, which TLS does not have");
+    }
+    p = p + 3;
+    if p + 2 > hs + whole {
+        return tls_why("a ServerHello cut short");
+    }
+    var end: i64 = p + 2 + tls_r16(p);
+    p = p + 2;
+    if end > hs + whole {
+        return tls_why("the ServerHello's extensions run past it");
+    }
+    while p + 4 <= end {
+        var t: i64 = tls_r16(p);
+        var l: i64 = tls_r16(p + 2);
+        var d: i64 = p + 4;
+        if d + l > end {
+            return tls_why("the ServerHello's extensions run past it");
+        }
+        if t == 43 && l == 2 {
+            p_mem_write64(outs + 8, tls_r16(d));
+        }
+        if t == 51 && l >= 4 {
+            p_mem_write64(outs + 16, tls_r16(d));
+            p_mem_write64(outs + 24, d);
+            p_mem_write64(outs + 32, l);
+        }
+        if t == 0x33 && l >= 2 {
+            p_mem_write64(outs + 40, tls_r16(d));
+        }
+        if t == 0x17 {
+            p_mem_write64(outs + 48, 1);
+        }
+        p = d + l;
+    }
+    return 0;
+}
+
+// Whether the ServerHello just read at T_HS is a HelloRetryRequest: its
+// random is the fixed one of RFC 8446 4.1.4 (CF21AD74...8A8339C, read as
+// eight four-byte words, the bytes of each the other way round, so that no
+// comparison goes past the 63 bits a signed word holds) AND it carries the
+// key_share extension of a retry (0x0033, whose data begins with the
+// selected group). 1 or 0.
+fn tl13_sh_is_hrr(hs: i64) -> i64 {
+    if p_mem_read32(hs + 6) != 0x74AD21CF { return 0; }
+    if p_mem_read32(hs + 10) != 0x11619AE5 { return 0; }
+    if p_mem_read32(hs + 14) != 0x028C1DBE { return 0; }
+    if p_mem_read32(hs + 18) != 0x91B8651E { return 0; }
+    if p_mem_read32(hs + 22) != 0x1611A2C2 { return 0; }
+    if p_mem_read32(hs + 26) != 0x5E8CBB7A { return 0; }
+    if p_mem_read32(hs + 30) != 0xE2099E07 { return 0; }
+    if p_mem_read32(hs + 34) != 0x9C33A8C8 { return 0; }
+    return 1;
+}
+
+// The ServerHello at T_HS: what was chosen, and the shared secret of the key
+// exchange. 0 a ServerHello taken, 1 a HelloRetryRequest (its group is then
+// at S_TMP + 40, and nothing is chosen yet), -1 with the reason said.
+fn tls_server_hello() -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var hs: i64 = LM_TLS + T_HS;
+    var whole: i64 = p_mem_read64(st + S_HSWANT);
+    if whole < 42 {
+        return tls_why("a ServerHello too short");
+    }
+    var o: i64 = st + S_TMP;
+    if tl13_sh_parse(hs, whole, o) != 0 { return -1; }
+    var suite: i64 = p_mem_read64(o);
+    var ver: i64 = p_mem_read64(o + 8);
+    var sgroup: i64 = p_mem_read64(o + 16);
+    var sat: i64 = p_mem_read64(o + 24);
+    var slen: i64 = p_mem_read64(o + 32);
+    if tl13_sh_is_hrr(hs) == 1 && p_mem_read64(o + 40) != 0 {
+        // a retry: it must say TLS 1.3 and pick a suite we offered
+        if ver != 0x0304 {
+            return tls_why("the retry says no TLS 1.3 in its supported_versions");
+        }
+        if suite != 0x1303 && suite != 0x1301 && suite != 0x1302 {
+            return tls_why("the retry picks a cipher suite we did not offer");
+        }
+        return 1;
+    }
+    if ver == 0x0304 {
+        // TLS 1.3, the ServerHello that closes the exchange
+        if suite != 0x1303 && suite != 0x1301 && suite != 0x1302 {
+            return tls_why("a cipher suite this kernel does not have (ChaCha20-Poly1305, AES-128-GCM, or AES-256-GCM-SHA384)");
+        }
+        // (None at all: until December 24, 2026 its length was then read at
+        // address 2)
+        if sat == 0 { return tls_why("the server sent no key share"); }
+        p_mem_write64(st + S_SUITE, suite);
+        var retried: i64 = (p_mem_read64(st + S12_FLAGS) & 4) >> 2;
+        var kind: i64 = tl13_share_kind(sgroup, slen, tls_r16(sat + 2), retried);
+        if kind == 1 {
+            if x25519(st + S_PRIV, sat + 4, st + S_SHARED, LM_X25519) != 0 {
+                return tls_why("the server's key share is not a point of the curve (all zeroes came out)");
+            }
+            return 0;
+        }
+        if kind == 2 {
+            if ec_dh_peer(st + S_PRIV, 32, sat + 4, 65, st + S_SHARED) != 0 {
+                return tls_why("the server's key share is not a point of the curve (secp256r1)");
+            }
+            return 0;
+        }
+        if kind < 0 { return -1; }
+        return tls_why("the server sent no key share for x25519 or secp256r1");
+    }
+    // No supported_versions saying 1.3: a TLS 1.2 ServerHello (RFC 5246)
+    if p_mem_read8(hs + 4) != 3 || p_mem_read8(hs + 5) != 3 {
+        return tls_why("the server speaks an older TLS than 1.2 (no supported_versions saying 1.3, and not 0x0303)");
+    }
+    // Our hello offered TLS 1.3 and this says 1.2: the server's random must
+    // not end in the mark a TLS 1.3 server puts there when its hello was
+    // cut down to 1.2 (RFC 8446 4.1.3: "DOWNGRD" then 1), which says that
+    // ours was changed on the way
+    if p_mem_read32(hs + 30) == 0x4E574F44 && p_mem_read32(hs + 34) == 0x01445247 {
+        return tls_why("the server's answer to our TLS 1.3 is a TLS 1.2 carrying the mark of a hello cut down on the way (a downgrade)");
+    }
+    if suite == 0xC02F || suite == 0xC02B || suite == 0xCCA8 || suite == 0xCCA9 {
+        p_mem_write64(st + S_SUITE, suite);
+        var klen: i64 = 16;
+        if suite == 0xCCA8 || suite == 0xCCA9 { klen = 32; }
+        p_mem_write64(st + S12_KLEN, klen);
+        p_mem_write64(st + S12_MODE, 1);
+        cr_copy(hs + 6, st + S12_SR, 32);
+        if p_mem_read64(o + 48) == 1 {
+            p_mem_write64(st + S12_FLAGS, p_mem_read64(st + S12_FLAGS) | 2);
+        }
+        return 0;
+    }
+    return tls_why("the server picked a cipher suite this kernel does not have (the ECDHE ones with AES-GCM or ChaCha20-Poly1305 are here)");
+}
+
+// The Certificate message at T_HS: the certificates as sent, into the list
+// x509.fd reads. 0, or -1
+fn tls_cert_list() -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var hs: i64 = LM_TLS + T_HS;
+    var p: i64 = hs + 4;
+    if p_mem_read8(p) != 0 {
+        return tls_why("a certificate request (this kernel has none to send)");
+    }
+    var end: i64 = p + 4 + tls_r24(p + 1);
+    if end > hs + p_mem_read64(st + S_HSWANT) {
+        return tls_why("the certificates run past their message");
+    }
+    p = p + 4;
+    var count: i64 = 0;
+    while p < end {
+        if p + 3 > end || count >= 8 {
+            return tls_why("the certificates' list is not well formed, or too long");
+        }
+        var clen: i64 = tls_r24(p);
+        p = p + 3;
+        if p + clen > end {
+            return tls_why("the certificates' list is not well formed");
+        }
+        // Its place from LM_TLS (x509.fd reads the list that way)
+        p_mem_write64(st + S_LIST + 8 + count * 16, p - LM_TLS);
+        p_mem_write64(st + S_LIST + 16 + count * 16, clen);
+        count = count + 1;
+        p = p + clen;
+        if p + 2 > end {
+            return tls_why("the certificates' list is not well formed");
+        }
+        p = p + 2 + tls_r16(p);
+        if p > end {
+            return tls_why("the certificates' list is not well formed");
+        }
+    }
+    p_mem_write64(st + S_LIST, count);
+    if tls_verbose == 1 {
+        con_puts("  [tls] certificates in the list: ");
+        print_dec(count);
+        con_putc(10);
+    }
+    if count == 0 {
+        return tls_why("the server sent no certificate");
+    }
+    return 0;
+}
+
+// Whether the kernel gave roots (main.fd, op 3): 0, or -1
+fn tls_roots() -> i64 {
+    if x509_roots > 0 { return 0; }
+    return tls_why("no certificate is trusted here (ROOTS.PEM)");
+}
+
+// What x509_verify_chain said, as the line that says it
+fn tls_chain_why(r: i64) -> i64 {
+    if r == X509_BAD { return tls_why("a certificate is not one this kernel can read"); }
+    if r == X509_UNSUPPORTED { return tls_why("a key or signature algorithm not checked here (RSA/ECDSA P-256/P-384 with SHA-256/SHA-384 are)"); }
+    if r == X509_SIG { return tls_why("a certificate's signature is not its signer's"); }
+    if r == X509_TIME {
+        // (The kernel says what the clock says: the day is what failed the certificate)
+        tls_clock = 1;
+        return tls_why("a certificate is not yet valid, or no more");
+    }
+    if r == X509_HOST { return tls_why("the certificate is not for the name asked for"); }
+    if r == X509_ORDER { return tls_why("a certificate is not signed by the next one in the list"); }
+    return tls_why("the chain ends at nobody in ROOTS.PEM");
+}
+
+// The CertificateVerify message at T_HS, against the server's own key. 0, or -1
+fn tls_cert_verify() -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var hs: i64 = LM_TLS + T_HS;
+    var whole: i64 = p_mem_read64(st + S_HSWANT);
+    if whole < 36 || 8 + tls_r16(hs + 6) != whole {
+        return tls_why("a CertificateVerify cut short");
+    }
+    var alg: i64 = tls_r16(hs + 4);
+    var slen: i64 = tls_r16(hs + 6);
+    var key: i64 = st + S_TMP + 240;
+    var kkind: i64 = p_mem_read64(key + 32);
+    // What is signed: 64 spaces, the string of RFC 8446, a zero, the transcript hash (32 or 48 B)
+    var content: i64 = LM_TLS + T_TX;
+    var i: i64 = 0;
+    while i < 64 {
+        p_mem_write8(content + i, 0x20);
+        i = i + 1;
+    }
+    cr_copy("TLS 1.3, server CertificateVerify" as i64, content + 64, 33);
+    p_mem_write8(content + 97, 0);
+    var hlen: i64 = tls_hlen();
+    tls_th(content + 98);
+    var clen: i64 = 98 + hlen;
+    var r: i64 = 0;
+    if alg == 0x0403 {
+        if kkind != 1 { return tls_why("CertificateVerify ecdsa_secp256r1_sha256 does not match certificate key"); }
+        cr_sha_buf(content, clen, st + S_TMP + 64);
+        r = ecdsa_verify(1, p_mem_read64(key), p_mem_read64(key + 8), st + S_TMP + 64, 32, hs + 8, slen);
+    } else if alg == 0x0503 {
+        if kkind != 2 { return tls_why("CertificateVerify ecdsa_secp384r1_sha384 does not match certificate key"); }
+        sha384_buf(content, clen, st + S_TMP + 64);
+        r = ecdsa_verify(2, p_mem_read64(key), p_mem_read64(key + 8), st + S_TMP + 64, 48, hs + 8, slen);
+    } else if alg == 0x0804 {
+        if kkind != 0 { return tls_why("CertificateVerify RSA does not match certificate key"); }
+        r = rsa_pss_ok(p_mem_read64(key), p_mem_read64(key + 8), p_mem_read64(key + 16), p_mem_read64(key + 24),
+                       hs + 8, slen, content, clen);
+    } else if alg == 0x0805 {
+        if kkind != 0 { return tls_why("CertificateVerify RSA does not match certificate key"); }
+        r = rsa_pss_sha384_ok(p_mem_read64(key), p_mem_read64(key + 8), p_mem_read64(key + 16), p_mem_read64(key + 24),
+                              hs + 8, slen, content, clen);
+    } else if alg == 0x0401 {
+        if kkind != 0 { return tls_why("CertificateVerify RSA does not match certificate key"); }
+        cr_sha_buf(content, clen, st + S_TMP + 64);
+        r = rsa_pkcs1_ok(p_mem_read64(key), p_mem_read64(key + 8), p_mem_read64(key + 16), p_mem_read64(key + 24),
+                         hs + 8, slen, st + S_TMP + 64);
+    } else if alg == 0x0501 {
+        if kkind != 0 { return tls_why("CertificateVerify RSA does not match certificate key"); }
+        sha384_buf(content, clen, st + S_TMP + 64);
+        r = rsa_pkcs1_sha384_ok(p_mem_read64(key), p_mem_read64(key + 8), p_mem_read64(key + 16), p_mem_read64(key + 24),
+                                hs + 8, slen, st + S_TMP + 64);
+    } else {
+        return tls_why("a signature algorithm not checked here (ECDSA P-256/P-384 and RSA PSS/PKCS1 SHA-256/SHA-384 are)");
+    }
+    if r != 1 {
+        return tls_why("the server's signature is not the one of its certificate's key");
+    }
+    return 0;
+}
+
+// The server's Finished at T_HS: 0, or -1
+fn tls_finished_ok() -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var hs: i64 = LM_TLS + T_HS;
+    var hlen: i64 = tls_hlen();
+    if p_mem_read64(st + S_HSWANT) < 4 + hlen {
+        return tls_why("a Finished message too short");
+    }
+    tls_label_s(tls_x + TX_SHS, "finished" as i64, 8, st + S_TMP, 0, hlen, tls_x + TX_FINKEY);
+    tls_th(tls_x + TX_DIGEST);
+    tls_hmac_s(tls_x + TX_FINKEY, tls_x + TX_DIGEST, hlen, st + S_TMP);
+    if cr_eq_n(hs + 4, st + S_TMP, hlen) == 0 {
+        return tls_why("the server's Finished is not the right one");
+    }
+    return 0;
+}
+
+// The handshake (RFC 8446, 4), on the stream S_SID: 0 when the keys of the
+// application are in place, -1 with S_WHY saying why
+pub fn tls_handshake() -> i64 {
+    if tls_x_ready() != 0 { return tls_why("out of memory for TLS state"); }
+    var st: i64 = LM_TLS + T_STATE;
+    var hs: i64 = LM_TLS + T_HS;
+    p_mem_write64(st + S_ENC, 0);
+    p_mem_write64(st + S_ENC_C, 0);
+    p_mem_write64(st + S_CSEQ, 0);
+    p_mem_write64(st + S_SSEQ, 0);
+    p_mem_write64(st + S_HSHAVE, 0);
+    p_mem_write64(st + S_HSWANT, 4);
+    p_mem_write64(st + S_RXAT, 0);
+    p_mem_write64(st + S_RXLEN, 0);
+    p_mem_write64(st + S_CLOSED, 0);
+    p_mem_write64(st + S12_MODE, 0);
+    p_mem_write64(st + S12_FLAGS, 0);
+    p_mem_write64(st + S12_SID, 0);
+    p_mem_write8(st + S_WHY, 0);
+    tls_clock = 0;
+    cr_sha_begin(st + S_TH);
+    sha384_begin(tls_x + TX_TH384);
+    // Our X25519 key: the base point (9) times a secret
+    cr_random(st + S_PRIV, 32);
+    cr_zero(st + S_TMP, 32);
+    p_mem_write8(st + S_TMP, 9);
+    if x25519(st + S_PRIV, st + S_TMP, st + S_PUB, LM_X25519) != 0 {
+        return tls_why("our X25519 key could not be made");
+    }
+    var hl: i64 = tls_client_hello(0);
+    if tls_send_hs(1, hl) != 0 { return -1; }
+    // The first hello's hash, kept for a retry (RFC 8446 4.1.4: the
+    // transcript goes on from Hash(message_hash || first hello) || the retry)
+    cr_copy(st + S_TH, st + S_CTX, 144);
+    cr_sha_end(st + S_CTX, st + S12_D256);
+    if tls_x != 0 {
+        cr_copy(tls_x + TX_TH384, LM_TLS + T_TX + 4096, 256);
+        sha384_end(LM_TLS + T_TX + 4096, st + S12_D384);
+    }
+    if tls_next_hs() != 2 {
+        return tls_why("the first message back is not a ServerHello");
+    }
+
+    var r: i64 = tls_server_hello();
+    if r < 0 { return -1; }
+    if r == 1 {
+        // A HelloRetryRequest: refused when we have answered one already,
+        // refused for any group but secp256r1 (what the RFC lets a server
+        // ask for that this kernel does not have), taken once
+        var hg: i64 = p_mem_read64(st + S_TMP + 40);
+        if tl13_hrr_twice(p_mem_read64(st + S12_FLAGS)) == 1 {
+            return tls_why("the server sent a second HelloRetryRequest");
+        }
+        if tl13_hrr_group_ok(hg) != 0 { return -1; }
+        // The transcript: Hash(message_hash(Hash(first hello)) || the retry)
+        tl13_hrr_transcript(st + S12_D256, st + S12_D384, LM_TLS + T_HS,
+                            p_mem_read64(st + S_HSWANT), LM_TLS + T_TX + 4096);
+        // The retry's message is dealt with: the buffer is free for our second
+        // hello (it is not hashed as the others are: the transcript above is
+        // the whole of it). Until December 17, 2026 it was left in place, and
+        // the reader then took our own hello for the server's next message
+        p_mem_write64(st + S_HSHAVE, 0);
+        p_mem_write64(st + S_HSWANT, 4);
+        // A key pair for secp256r1
+        var tries: i64 = 0;
+        while tries < 8 {
+            cr_random(st + S_PRIV, 32);
+            if ec_dh_base(st + S_PRIV, 32, st + S12_PUB) == 0 { tries = 100; }
+            tries = tries + 1;
+        }
+        if tries <= 8 {
+            return tls_why("our secp256r1 key could not be made");
+        }
+        p_mem_write64(st + S12_FLAGS, p_mem_read64(st + S12_FLAGS) | 4);
+        // The session id the retry carried goes into our second hello
+        var sl: i64 = p_mem_read8(LM_TLS + T_HS + 38);
+        if sl > 32 { sl = 32; }
+        p_mem_write8(st + S12_SID, sl);
+        cr_copy(LM_TLS + T_HS + 39, st + S12_SID + 1, sl);
+        hl = tls_client_hello(1);
+        if tls_send_hs(1, hl) != 0 { return -1; }
+        if tls_next_hs() != 2 {
+            return tls_why("after the retry, the message back is not a ServerHello");
+        }
+        r = tls_server_hello();
+        if r < 0 { return -1; }
+        if r == 1 {
+            return tls_why("the server sent a second HelloRetryRequest");
+        }
+    }
+    if p_mem_read64(st + S12_MODE) == 1 {
+        return tl12_handshake_rest();
+    }
+    // The ServerHello into the running hash, then the secrets of the
+    // handshake, over the hash of the two hellos (32 B for SHA-256, 48 B for SHA-384)
+    tls_hs_done();
+    var hlen: i64 = tls_hlen();
+    tls_th(tls_x + TX_DIGEST);
+    tls_dump("shared", st + S_SHARED, 32);
+    tls_dump("transcript (two hellos)", tls_x + TX_DIGEST, hlen);
+    cr_zero(tls_x + TX_ZERO, 48);
+    if hlen == 48 {
+        sha384_buf(tls_x + TX_ZERO, 0, tls_x + TX_EMPTY);
+    } else {
+        cr_sha_buf(tls_x + TX_ZERO, 0, tls_x + TX_EMPTY);
+    }
+    tls_extract_s(tls_x + TX_ZERO, tls_x + TX_ZERO, hlen, tls_x + TX_EARLY);
+    tls_label_s(tls_x + TX_EARLY, "derived" as i64, 7, tls_x + TX_EMPTY, hlen, hlen, tls_x + TX_DERIVED);
+    tls_extract_s(tls_x + TX_DERIVED, st + S_SHARED, 32, tls_x + TX_MASTER);
+    tls_label_s(tls_x + TX_MASTER, "c hs traffic" as i64, 12, tls_x + TX_DIGEST, hlen, hlen, tls_x + TX_CHS);
+    tls_label_s(tls_x + TX_MASTER, "s hs traffic" as i64, 12, tls_x + TX_DIGEST, hlen, hlen, tls_x + TX_SHS);
+    tls_traffic(tls_x + TX_CHS, tls_x + TX_DIGEST, st + S_CKEY, st + S_CIV);
+    tls_traffic(tls_x + TX_SHS, tls_x + TX_DIGEST, st + S_SKEY, st + S_SIV);
+    tls_dump("suite", st + S_SUITE, 8);
+    tls_dump("server hs traffic secret", tls_x + TX_SHS, hlen);
+    tls_dump("server key", st + S_SKEY, 32);
+    tls_dump("server iv", st + S_SIV, 12);
+    tls_dump("client hs traffic secret", tls_x + TX_CHS, hlen);
+    tls_dump("client key", st + S_CKEY, 32);
+    tls_dump("client iv", st + S_CIV, 12);
+    p_mem_write64(st + S_ENC, 1);
+    if tls_next_hs() != 8 {
+        return tls_why("no EncryptedExtensions (or its record would not open)");
+    }
+    tls_hs_done();
+    if tls_next_hs() != 11 {
+        return tls_why("no Certificate message");
+    }
+    if tls_cert_list() != 0 { return -1; }
+    if tls_roots() != 0 { return -1; }
+    var chain: i64 = x509_verify_chain(st + S_LIST, st + S_HOST, p_mem_read64(st + S_HOSTLEN), st + S_IP);
+    if chain != X509_OK { return tls_chain_why(chain); }
+    // The server's own key, while its certificate is still in the buffer
+    var leaf: i64 = st + S_TMP + 240;
+    if x509_leaf_key(st + S_LIST, leaf) != 0 {
+        return tls_why("the server's certificate has no supported key (RSA, P-256 or P-384)");
+    }
+    var ncopy: i64 = LM_TLS + T_TX + 2048;
+    cr_copy(p_mem_read64(leaf), ncopy, p_mem_read64(leaf + 8));
+    if p_mem_read64(leaf + 24) > 0 {
+        cr_copy(p_mem_read64(leaf + 16), ncopy + 520, p_mem_read64(leaf + 24));
+    }
+    p_mem_write64(leaf, ncopy);
+    p_mem_write64(leaf + 16, ncopy + 520);
+    tls_hs_done();
+    if tls_next_hs() != 15 {
+        return tls_why("no CertificateVerify message");
+    }
+    if tls_cert_verify() != 0 { return -1; }
+    tls_hs_done();
+    if tls_next_hs() != 20 {
+        return tls_why("no Finished message");
+    }
+    if tls_finished_ok() != 0 { return -1; }
+    tls_hs_done();
+    // Ours: the secrets of the application over the hash up to the server's
+    // Finished, then our Finished under the keys of the handshake, then
+    // those keys give way to the application's
+    tls_th(tls_x + TX_DIGEST);
+    tls_label_s(tls_x + TX_CHS, "finished" as i64, 8, st + S_TMP, 0, hlen, tls_x + TX_FINKEY);
+    tls_hmac_s(tls_x + TX_FINKEY, tls_x + TX_DIGEST, hlen, hs + 4);
+    tls_label_s(tls_x + TX_MASTER, "derived" as i64, 7, tls_x + TX_EMPTY, hlen, hlen, tls_x + TX_DERIVED);
+    tls_extract_s(tls_x + TX_DERIVED, tls_x + TX_ZERO, hlen, tls_x + TX_MASTER);
+    tls_label_s(tls_x + TX_MASTER, "c ap traffic" as i64, 12, tls_x + TX_DIGEST, hlen, hlen, tls_x + TX_CAP);
+    tls_label_s(tls_x + TX_MASTER, "s ap traffic" as i64, 12, tls_x + TX_DIGEST, hlen, hlen, tls_x + TX_SAP);
+    p_mem_write64(st + S_ENC_C, 1);
+    if tls_send_hs(20, hlen) != 0 { return -1; }
+    cr_copy(tls_x + TX_CAP, tls_x + TX_CHS, hlen);
+    cr_copy(tls_x + TX_SAP, tls_x + TX_SHS, hlen);
+    tls_traffic(tls_x + TX_CHS, tls_x + TX_DIGEST, st + S_CKEY, st + S_CIV);
+    tls_traffic(tls_x + TX_SHS, tls_x + TX_DIGEST, st + S_SKEY, st + S_SIV);
+    tls_dump("transcript (to the server's Finished)", tls_x + TX_DIGEST, hlen);
+    tls_dump("master", tls_x + TX_MASTER, hlen);
+    tls_dump("client application traffic secret", tls_x + TX_CHS, hlen);
+    tls_dump("server application traffic secret", tls_x + TX_SHS, hlen);
+    tls_dump("client application key", st + S_CKEY, 32);
+    tls_dump("client application iv", st + S_CIV, 12);
+    tls_dump("server application key", st + S_SKEY, 32);
+    tls_dump("server application iv", st + S_SIV, 12);
+    p_mem_write64(st + S_CSEQ, 0);
+    p_mem_write64(st + S_SSEQ, 0);
+    p_mem_write64(st + S_HSHAVE, 0);
+    // The secrets that will not be needed again
+    cr_zero(st + S_PRIV, 32);
+    cr_zero(st + S_SHARED, 32);
+    cr_zero(st + S_EARLY, 160);
+    cr_zero(st + S_FINKEY, 32);
+    cr_zero(st + S12_PUB, 65);
+    cr_zero(tls_x + TX_EARLY, 528);
+    cr_zero(LM_X25519, 1024);
+    return 0;
+}
+
+// ─── TLS 1.2 (RFC 5246; RFC 5289's ECDHE + AEAD suites, RFC 7627's extended
+// master secret, RFC 7905's ChaCha20-Poly1305) ─────────────────────────────
+// A TLS 1.2 connection is S12_MODE 1: the ServerHello said no
+// supported_versions and picked one of the suites below. The running hash at
+// S_TH is then SHA-256 over the handshake messages alone (no CCS), the keys
+// come from the PRF below, and a sealed record keeps its kind outside, signed
+// with its tag (22 a handshake message, 21 an alert, 23 a page).
+
+// The cipher of a TLS 1.2 suite: 1 AES-GCM, 2 ChaCha20-Poly1305. 0 for a
+// suite that is not ours
+fn tl12_cipher_kind(suite: i64) -> i64 {
+    if suite == 0xC02F || suite == 0xC02B { return 1; }
+    if suite == 0xCCA8 || suite == 0xCCA9 { return 2; }
+    return 0;
+}
+
+// A record's number as its 8 bytes, at `out`
+fn tl12_seq_bytes(at: i64, out: i64) -> void {
+    var hi: i64 = p_mem_read32(at);
+    var lo: i64 = p_mem_read32(at + 4);
+    var i: i64 = 0;
+    while i < 4 {
+        p_mem_write8(out + i, (hi >> (24 - i * 8)) & 0xFF);
+        p_mem_write8(out + 4 + i, (lo >> (24 - i * 8)) & 0xFF);
+        i = i + 1;
+    }
+}
+
+// The number of the next record: one more, the 64 bits turning round (they
+// are kept as two masked 32-bit halves, the adding of the whole would halt)
+fn tl12_seq_inc(at: i64) -> void {
+    var lo: i64 = (p_mem_read32(at + 4) + 1) & 0xFFFFFFFF;
+    if lo == 0 {
+        p_mem_write32(at, (p_mem_read32(at) + 1) & 0xFFFFFFFF);
+    }
+    p_mem_write32(at + 4, lo);
+}
+
+// The nonce of a TLS 1.2 record, 12 bytes at `out`: AES-GCM's is the 4-byte
+// write IV, then the record's number, which the record carries in the clear
+// (RFC 5289 9); ChaCha20-Poly1305's is the 12-byte write salt with the
+// record's number, behind four zeroes, put over it byte for byte (RFC 7905 2)
+fn tl12_nonce(iv: i64, seqat: i64, out: i64) -> void {
+    var scratch: i64 = LM_TLS + T_STATE + S_TMP + 200;
+    if tl12_cipher_kind(p_mem_read64(LM_TLS + T_STATE + S_SUITE)) != 2 {
+        cr_copy(iv, out, 4);
+        tl12_seq_bytes(seqat, out + 4);
+        return;
+    }
+    cr_zero(scratch, 12);
+    tl12_seq_bytes(seqat, scratch + 4);
+    cr_copy(iv, out, 12);
+    var i: i64 = 0;
+    while i < 12 {
+        p_mem_write8(out + i, p_mem_read8(out + i) ^ p_mem_read8(scratch + i));
+        i = i + 1;
+    }
+}
+
+// The data a record's tag signs: the record's number, its kind, the version
+// and the length of the text (13 bytes at `out`; RFC 5246 6.2.3.3)
+fn tl12_aad(seqat: i64, kind: i64, len: i64, out: i64) -> void {
+    tl12_seq_bytes(seqat, out);
+    p_mem_write8(out + 8, kind);
+    p_mem_write8(out + 9, 3);
+    p_mem_write8(out + 10, 3);
+    p_mem_write8(out + 11, (len >> 8) & 0xFF);
+    p_mem_write8(out + 12, len & 0xFF);
+}
+
+// A record sealed the TLS 1.2 way: AES-GCM carries the record's number in
+// the clear before the text, ChaCha20-Poly1305 does not. The caller has made
+// sure S_ENC_C is 1 and S12_MODE is 1. 0, or -1
+fn tl12_send_sealed(kind: i64, content: i64, len: i64) -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var tx: i64 = LM_TLS + T_TX;
+    var ct: i64 = tx + 5;
+    var n: i64 = len + 16;
+    tl12_nonce(st + S_CIV, st + S_CSEQ, st + S_TMP);
+    tl12_aad(st + S_CSEQ, kind, len, st + S_TMP + 16);
+    var kindc: i64 = tl12_cipher_kind(p_mem_read64(st + S_SUITE));
+    if kindc == 1 {
+        ct = tx + 13;
+        n = len + 24;
+        tl12_seq_bytes(st + S_CSEQ, tx + 5);
+    }
+    // The record keeps its kind outside in TLS 1.2 (22 for our Finished, 21
+    // for an alert, 23 for a page): it is signed with the tag. (Until
+    // December 17, 2026 every sealed record went out as application data,
+    // TLS 1.3's way, and no server opened it.)
+    p_mem_write8(tx, kind);
+    p_mem_write8(tx + 1, 3);
+    p_mem_write8(tx + 2, 3);
+    tls_w16(tx + 3, n);
+    cr_copy(content, ct, len);
+    if kindc == 1 {
+        gcm_seal(st + S_CKEY, st + S_TMP, st + S_TMP + 16, 13, ct, len, ct + len);
+    } else {
+        cr_seal(st + S_CKEY, st + S_TMP, st + S_TMP + 16, 13, ct, len, ct + len);
+    }
+    tl12_seq_inc(st + S_CSEQ);
+    return tls_send_pieces(p_mem_read64(st + S_SID), tx, 5 + n);
+}
+
+// A record opened the TLS 1.2 way, its tag taken with `aadkind` in the
+// signed data (the kind the record came as). The content is then T_RX + 5,
+// S_RXLEN bytes. 23 the content, 21 an alert (its bytes are in S_ALERT,
+// close_notify says S_CLOSED), -1 when the tag is wrong or the record is too
+// short. An alert is what was sealed as one: until December 24, 2026 any two
+// bytes that began with 0, 1 or 2 were taken for one, a page's too, and
+// ended the page there.
+fn tl12_open_try(kind: i64, aadkind: i64) -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var rx: i64 = LM_TLS + T_RX;
+    var len: i64 = p_mem_read64(st + S_RXLEN);
+    var kindc: i64 = tl12_cipher_kind(p_mem_read64(st + S_SUITE));
+    var ct: i64 = rx + 5;
+    var ctlen: i64 = len - 16;
+    if kindc == 1 {
+        if len < 25 {
+            return -1;
+        }
+        ct = rx + 13;
+        ctlen = len - 24;
+        // AES-GCM's nonce: our 4-byte IV, then the 8 bytes the record carries
+        // (RFC 5289 3: the sender chooses them; a server need not have put
+        // the record's number there, as this kernel does)
+        cr_copy(st + S_SIV, st + S_TMP, 4);
+        cr_copy(rx + 5, st + S_TMP + 4, 8);
+    } else {
+        if len < 17 {
+            return -1;
+        }
+        tl12_nonce(st + S_SIV, st + S_SSEQ, st + S_TMP);
+    }
+    tl12_aad(st + S_SSEQ, aadkind, ctlen, st + S_TMP + 16);
+    var r: i64 = 0;
+    if kindc == 1 {
+        r = gcm_open(st + S_SKEY, st + S_TMP, st + S_TMP + 16, 13, ct, ctlen, rx + 5 + len - 16);
+    } else {
+        r = cr_open(st + S_SKEY, st + S_TMP, st + S_TMP + 16, 13, ct, ctlen, rx + 5 + len - 16);
+    }
+    if r != 0 {
+        return -1;
+    }
+    if kindc == 1 {
+        // AES-GCM's text comes out behind the 8 bytes of the nonce in the
+        // clear: brought to where every reader takes a record's content
+        // (until December 17, 2026 it was left 8 bytes on, and the server's
+        // Finished read as a message too long for this kernel)
+        cr_copy(ct, rx + 5, ctlen);
+    }
+    tl12_seq_inc(st + S_SSEQ);
+    p_mem_write64(st + S_RXLEN, ctlen);
+    if aadkind == 21 {
+        // (Its two bytes: a level and a number)
+        var desc: i64 = 10;
+        if ctlen == 2 { desc = p_mem_read8(rx + 6); }
+        if desc == 0 {
+            p_mem_write64(st + S_CLOSED, 1);
+        } else {
+            p_mem_write64(st + S_ALERT, (p_mem_read8(rx + 5) << 8) | desc);
+        }
+        return 21;
+    }
+    return 23;
+}
+
+fn tl12_open_record(kind: i64, expect: i64) -> i64 {
+    var r: i64 = tl12_open_try(kind, expect);
+    if r == -1 {
+        var dn: i64 = p_mem_read64(LM_TLS + T_STATE + S_RXLEN) + 5;
+        if dn > 37 { dn = 37; }
+        tls_dump("record that would not open (header, the first bytes)", LM_TLS + T_RX, dn);
+        return tls_why("a record's tag is wrong");
+    }
+    return r;
+}
+
+// Why a server's alert is there, its number in it
+fn tl12_alert_why(d: i64) -> i64 {
+    if d == 10 { return tls_why("the server calls a message of ours unexpected (alert 10)"); }
+    if d == 20 { return tls_why("a record's MAC is wrong (alert 20)"); }
+    if d == 40 { return tls_why("the server refused our handshake (alert 40: handshake_failure)"); }
+    if d == 42 { return tls_why("the certificate is not one the server accepts (alert 42)"); }
+    if d == 47 { return tls_why("a parameter is not one the server takes (alert 47: illegal_parameter)"); }
+    if d == 51 { return tls_why("a record would not open (alert 51: decrypt_error)"); }
+    if d == 70 { return tls_why("the server does not speak our protocol versions (alert 70: protocol_version)"); }
+    if d == 80 { return tls_why("something went wrong at the server (alert 80: internal_error)"); }
+    if d == 112 { return tls_why("the server does not know the name asked for (alert 112: unrecognized_name)"); }
+    return tls_why("the server sent an alert");
+}
+
+// The next handshake message of a TLS 1.2 handshake, whole at T_HS: its
+// type, or -1. The reassembly is the one of TLS 1.3 (tls_next_hs); a record
+// under the keys opens with the handshake's kind in its signed data.
+fn tl12_next_hs() -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var hs: i64 = LM_TLS + T_HS;
+    while 1 == 1 {
+        var have: i64 = p_mem_read64(st + S_HSHAVE);
+        if have >= 4 && have == p_mem_read64(st + S_HSWANT) {
+            return p_mem_read8(hs);
+        }
+        if p_mem_read64(st + S_RXAT) >= p_mem_read64(st + S_RXLEN) {
+            var kind: i64 = tls_get_record();
+            if kind < 0 { return -1; }
+            if kind == 20 {
+                // ChangeCipherSpec: the server has switched its keys on.
+                // Before ours, that is not the protocol's order: refused.
+                if p_mem_read64(st + S_ENC) == 1 {
+                    p_mem_write64(st + S_RXAT, p_mem_read64(st + S_RXLEN));
+                    continue;
+                }
+                if p_mem_read64(st + S_ENC_C) == 0 {
+                    return tls_why("a ChangeCipherSpec before ours");
+                }
+                p_mem_write64(st + S_ENC, 1);
+                // the records under the new keys are numbered from 0 again
+                // (each connection state has its own count: RFC 5246 6.1, 7.1)
+                p_mem_write64(st + S_SSEQ, 0);
+                p_mem_write64(st + S_RXAT, p_mem_read64(st + S_RXLEN));
+                continue;
+            }
+            if p_mem_read64(st + S_ENC) == 1 && (kind == 22 || kind == 21) {
+                // Under the server's keys: a record's kind is signed with its
+                // tag, so it opens with the kind it came as (its Finished
+                // comes as 22, an alert as 21)
+                kind = tl12_open_record(kind, kind);
+                if kind < 0 { return -1; }
+                if kind == 21 {
+                    return tls_why("the server sent an alert instead of finishing");
+                }
+                p_mem_write64(st + S_KIND, 22);
+                p_mem_write64(st + S_RXAT, 0);
+            } else if kind == 21 {
+                var desc: i64 = p_mem_read8(LM_TLS + T_RX + 6);
+                p_mem_write64(st + S_ALERT, (p_mem_read8(LM_TLS + T_RX + 5) << 8) | desc);
+                return tl12_alert_why(desc);
+            } else if kind == 22 {
+                p_mem_write64(st + S_KIND, 22);
+                p_mem_write64(st + S_RXAT, 0);
+            } else {
+                return tls_why("a record that is not the handshake's");
+            }
+        }
+        // What the record holds of the message
+        var want: i64 = 4 - have;
+        if have >= 4 {
+            want = p_mem_read64(st + S_HSWANT) - have;
+        }
+        var avail: i64 = p_mem_read64(st + S_RXLEN) - p_mem_read64(st + S_RXAT);
+        if want > avail { want = avail; }
+        cr_copy(LM_TLS + T_RX + 5 + p_mem_read64(st + S_RXAT), hs + have, want);
+        have = have + want;
+        p_mem_write64(st + S_HSHAVE, have);
+        p_mem_write64(st + S_RXAT, p_mem_read64(st + S_RXAT) + want);
+        if have == 4 {
+            var whole: i64 = 4 + tls_r24(hs + 1);
+            if whole > 24576 {
+                return tls_why("a handshake message too long for this kernel");
+            }
+            p_mem_write64(st + S_HSWANT, whole);
+        }
+    }
+    return -1;
+}
+
+// Up to `max` bytes of what the server sent into `buf`: how many (0: the
+// stream is over), or -1. The reader of a TLS 1.2 connection; a handshake
+// message here is the beginning of a renegotiation, and is refused.
+fn tl12_read_some(buf: i64, max: i64) -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var rx: i64 = LM_TLS + T_RX;
+    while 1 == 1 {
+        var at: i64 = p_mem_read64(st + S_RXAT);
+        var len: i64 = p_mem_read64(st + S_RXLEN);
+        if at < len && p_mem_read64(st + S_KIND) == 23 {
+            var n: i64 = len - at;
+            if n > max { n = max; }
+            cr_copy(rx + 5 + at, buf, n);
+            p_mem_write64(st + S_RXAT, at + n);
+            return n;
+        }
+        p_mem_write64(st + S_RXAT, len);
+        if p_mem_read64(st + S_CLOSED) == 1 { return 0; }
+        var kind: i64 = tls_get_record();
+        if kind < 0 {
+            if p_mem_read64(st + S_BODY) == 1 {
+                p_mem_write64(st + S_CLOSED, 1);
+                p_mem_write8(st + S_WHY, 0);
+                return 0;
+            }
+            return -1;
+        }
+        if p_mem_read64(st + S_ENC) == 1 && (kind == 23 || kind == 21) {
+            // a page, or an alert: each opens with the kind it came as
+            kind = tl12_open_record(kind, kind);
+            if kind < 0 { return -1; }
+            p_mem_write64(st + S_KIND, kind);
+            p_mem_write64(st + S_RXAT, 0);
+            if kind == 21 {
+                if p_mem_read64(st + S_CLOSED) == 1 { return 0; }
+                return tls_why("the server sent an alert");
+            }
+            continue;
+        }
+        if kind == 21 {
+            var desc: i64 = p_mem_read8(rx + 6);
+            if desc == 0 {
+                p_mem_write64(st + S_CLOSED, 1);
+                return 0;
+            }
+            p_mem_write64(st + S_ALERT, (p_mem_read8(rx + 5) << 8) | desc);
+            return tl12_alert_why(desc);
+        }
+        if kind == 20 || kind == 22 {
+            // a ChangeCipherSpec or a handshake message now: the server
+            // wants to take the keys up again (a HelloRequest is one of these)
+            p_mem_write64(st + S_RXAT, p_mem_read64(st + S_RXLEN));
+            return tls_why("the server tried to renegotiate (this kernel does not)");
+        }
+        return tls_why("a record that is neither a page nor an alert");
+    }
+    return -1;
+}
+
+// A handshake message of ours in TLS 1.2: its header written, the running
+// hash taken over it, and it sent (sealed once our keys are on; until
+// December 17, 2026 our Finished went in the clear, and no server opened it)
+fn tl12_send_hs(kind: i64, body_len: i64) -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var hs: i64 = LM_TLS + T_HS;
+    p_mem_write8(hs, kind);
+    p_mem_write8(hs + 1, (body_len >> 16) & 0xFF);
+    p_mem_write8(hs + 2, (body_len >> 8) & 0xFF);
+    p_mem_write8(hs + 3, body_len & 0xFF);
+    cr_sha_update(st + S_TH, hs, 4 + body_len);
+    if p_mem_read64(st + S_ENC_C) == 1 {
+        return tl12_send_sealed(22, hs, 4 + body_len);
+    }
+    return tls_send_record(22, hs, 4 + body_len);
+}
+
+// A handshake message of the server's dealt with: the running hash over it,
+// and the buffer free for the next
+fn tls_hs_done12() -> void {
+    var st: i64 = LM_TLS + T_STATE;
+    var w: i64 = p_mem_read64(st + S_HSWANT);
+    cr_sha_update(st + S_TH, LM_TLS + T_HS, w);
+    p_mem_write64(st + S_HSHAVE, 0);
+    p_mem_write64(st + S_HSWANT, 4);
+}
+
+// The handshake's hash as it stands (32 bytes at `out`); the context at S_TH
+// is left as it is, a copy of it is ended
+fn tl12_th(out: i64) -> void {
+    var st: i64 = LM_TLS + T_STATE;
+    cr_copy(st + S_TH, st + S_CTX, 144);
+    cr_sha_end(st + S_CTX, out);
+}
+
+// The Certificate message of TLS 1.2 at T_HS (RFC 5246 7.4.2): no request
+// context (that is TLS 1.3's), and behind each certificate no length of
+// extensions (that is TLS 1.3's too; until December 17, 2026 it was read as
+// if there were one, and every list was "not well formed"); the certificates
+// as sent into the list x509.fd reads. 0, or -1
+fn tl12_cert_list() -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var hs: i64 = LM_TLS + T_HS;
+    var p: i64 = hs + 4;
+    var end: i64 = p + 3 + tls_r24(p);
+    if end > hs + p_mem_read64(st + S_HSWANT) {
+        return tls_why("the certificates run past their message");
+    }
+    p = p + 3;
+    var count: i64 = 0;
+    while p < end {
+        if p + 3 > end || count >= 8 {
+            return tls_why("the certificates' list is not well formed, or too long");
+        }
+        var clen: i64 = tls_r24(p);
+        p = p + 3;
+        if p + clen > end {
+            return tls_why("the certificates' list is not well formed");
+        }
+        // Its place from LM_TLS (x509.fd reads the list that way)
+        p_mem_write64(st + S_LIST + 8 + count * 16, p - LM_TLS);
+        p_mem_write64(st + S_LIST + 16 + count * 16, clen);
+        count = count + 1;
+        p = p + clen;
+    }
+    p_mem_write64(st + S_LIST, count);
+    if tls_verbose == 1 {
+        con_puts("  [tls] certificates in the list: ");
+        print_dec(count);
+        con_putc(10);
+    }
+    if count == 0 {
+        return tls_why("the server sent no certificate");
+    }
+    return 0;
+}
+
+// The ServerKeyExchange of TLS 1.2 at T_HS (RFC 5246 7.4.3): a named curve
+// (3), the point, and a signature over the two randoms and the parameters,
+// made with the server certificate's key. Our point goes to S12_PUB, the
+// shared secret to S_SHARED, the group to S12_CURVE. `leaf` is the server's
+// own key (x509.fd's record, already copied out of the handshake buffer).
+// 0, or -1
+fn tl12_ske(leaf: i64) -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var hs: i64 = LM_TLS + T_HS;
+    var whole: i64 = p_mem_read64(st + S_HSWANT);
+    var p: i64 = hs + 4;
+    if p + 4 > hs + whole || p_mem_read8(p) != 3 {
+        return tls_why("a ServerKeyExchange that is not a named curve's");
+    }
+    var g: i64 = tls_r16(p + 1);
+    if g != 0x17 && g != 0x1D {
+        return tls_why("the server offers a key exchange on a curve we do not have (x25519 (29) and secp256r1 (23) are here)");
+    }
+    var plen: i64 = p_mem_read8(p + 3);
+    if g == 0x17 && plen != 65 { return tls_why("the server's point is not the length of a secp256r1 one"); }
+    if g == 0x1D && plen != 32 { return tls_why("the server's point is not the length of an x25519 one"); }
+    if p + 4 + plen > hs + whole {
+        return tls_why("the server's point runs past its message");
+    }
+    var point: i64 = p + 4;
+    if g == 0x17 {
+        // the point is checked before anything is done with it
+        if ec_dh_point_ok(point, plen) != 1 {
+            return tls_why("the server's point is not one of secp256r1");
+        }
+    }
+    var alg: i64 = tls_r16(point + plen);
+    var slen2: i64 = tls_r16(point + plen + 2);
+    var sig: i64 = point + plen + 4;
+    if sig + slen2 > hs + whole {
+        return tls_why("the signature runs past its message");
+    }
+    // what is signed: our random, the server's, then the parameters (from
+    // curve_type to the end of the point)
+    var content: i64 = LM_TLS + T_TX + 3000;
+    cr_copy(st + S12_CR, content, 32);
+    cr_copy(st + S12_SR, content + 32, 32);
+    var pl: i64 = 4 + plen;
+    cr_copy(p, content + 64, pl);
+    var kkind: i64 = p_mem_read64(leaf + 32);
+    var r: i64 = 0;
+    // (rsa_pss_rsae of SHA-256 and SHA-384 are checked too: a server that has
+    // them in our hello's list may sign with them in TLS 1.2, as OpenSSL does
+    // first; until December 17, 2026 they were refused here)
+    if alg == 0x0401 {
+        if kkind != 0 { return tls_why("the ServerKeyExchange's signature is RSA's, the certificate's key is not"); }
+        cr_sha_buf(content, 64 + pl, st + S_TMP + 64);
+        r = rsa_pkcs1_ok(p_mem_read64(leaf), p_mem_read64(leaf + 8), p_mem_read64(leaf + 16), p_mem_read64(leaf + 24),
+                         sig, slen2, st + S_TMP + 64);
+    } else if alg == 0x0804 {
+        if kkind != 0 { return tls_why("the ServerKeyExchange's signature is RSA's, the certificate's key is not"); }
+        r = rsa_pss_ok(p_mem_read64(leaf), p_mem_read64(leaf + 8), p_mem_read64(leaf + 16), p_mem_read64(leaf + 24),
+                       sig, slen2, content, 64 + pl);
+    } else if alg == 0x0501 {
+        if kkind != 0 { return tls_why("the ServerKeyExchange's signature is RSA's, the certificate's key is not"); }
+        sha384_buf(content, 64 + pl, st + S_TMP + 64);
+        r = rsa_pkcs1_sha384_ok(p_mem_read64(leaf), p_mem_read64(leaf + 8), p_mem_read64(leaf + 16), p_mem_read64(leaf + 24),
+                                sig, slen2, st + S_TMP + 64);
+    } else if alg == 0x0805 {
+        if kkind != 0 { return tls_why("the ServerKeyExchange's signature is RSA's, the certificate's key is not"); }
+        r = rsa_pss_sha384_ok(p_mem_read64(leaf), p_mem_read64(leaf + 8), p_mem_read64(leaf + 16), p_mem_read64(leaf + 24),
+                              sig, slen2, content, 64 + pl);
+    } else if alg == 0x0403 {
+        if kkind != 1 { return tls_why("the ServerKeyExchange's signature is ECDSA's, the certificate's key is not"); }
+        cr_sha_buf(content, 64 + pl, st + S_TMP + 64);
+        r = ecdsa_verify(1, p_mem_read64(leaf), p_mem_read64(leaf + 8), st + S_TMP + 64, 32, sig, slen2);
+    } else if alg == 0x0503 {
+        if kkind != 2 { return tls_why("the ServerKeyExchange's signature is ECDSA's, the certificate's key is not"); }
+        sha384_buf(content, 64 + pl, st + S_TMP + 64);
+        r = ecdsa_verify(2, p_mem_read64(leaf), p_mem_read64(leaf + 8), st + S_TMP + 64, 48, sig, slen2);
+    } else {
+        return tls_why("a signature algorithm not checked here in TLS 1.2 (RSA PKCS1 and PSS, ECDSA, with SHA-256 or SHA-384)");
+    }
+    if r != 1 {
+        return tls_why("the server's proof of its key exchange is not the one of its certificate's key");
+    }
+    // our key, and the shared secret
+    p_mem_write64(st + S12_CURVE, g);
+    if g == 0x17 {
+        var tries: i64 = 0;
+        while tries < 8 {
+            cr_random(st + S_PRIV, 32);
+            if ec_dh_base(st + S_PRIV, 32, st + S12_PUB) == 0 { tries = 100; }
+            tries = tries + 1;
+        }
+        if tries <= 8 {
+            return tls_why("our secp256r1 key could not be made");
+        }
+        if ec_dh_peer(st + S_PRIV, 32, point, plen, st + S_SHARED) != 0 {
+            return tls_why("the exchange with the server's point would not come out");
+        }
+    } else {
+        cr_random(st + S_PRIV, 32);
+        cr_zero(st + S_TMP, 32);
+        p_mem_write8(st + S_TMP, 9);
+        if x25519(st + S_PRIV, st + S_TMP, st + S12_PUB, LM_X25519) != 0 {
+            return tls_why("our x25519 key could not be made");
+        }
+        if x25519(st + S_PRIV, point, st + S_SHARED, LM_X25519) != 0 {
+            return tls_why("the server's point is not one of the curve (all zeroes came out)");
+        }
+    }
+    return 0;
+}
+
+// PRF(secret, label, seed) of RFC 5246 5, which with these suites is
+// P_SHA256: `want` bytes at `out`. `scratch` is 288 bytes.
+fn tl12_prf(secret: i64, slen: i64, label: i64, labellen: i64, seed: i64, seedlen: i64, want: i64, out: i64, scratch: i64) -> void {
+    cr_copy(label, scratch + 64, labellen);
+    cr_copy(seed, scratch + 64 + labellen, seedlen);
+    var lsl: i64 = labellen + seedlen;
+    cr_hmac(secret, slen, scratch + 64, lsl, scratch);
+    var made: i64 = 0;
+    while made < want {
+        cr_copy(scratch, scratch + 32, 32);
+        cr_hmac(secret, slen, scratch + 32, 32 + lsl, scratch + 192);
+        var take: i64 = want - made;
+        if take > 32 { take = 32; }
+        cr_copy(scratch + 192, out + made, take);
+        made = made + take;
+        if made < want {
+            cr_hmac(secret, slen, scratch, 32, scratch + 224);
+            cr_copy(scratch + 224, scratch, 32);
+        }
+    }
+}
+
+// The keys of TLS 1.2 from the pre-master (S_SHARED): the master secret, the
+// extended one of RFC 7627 when the server echoed the extension and the one
+// of RFC 5246 when it did not, then the key block: our key, the server's,
+// and the two 4-byte write IVs (RFC 5289 9). 0, or -1
+fn tl12_keys() -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var w: i64 = LM_TLS + T_TX + 4096;
+    var klen: i64 = p_mem_read64(st + S12_KLEN);
+    if (p_mem_read64(st + S12_FLAGS) & 2) == 2 {
+        tl12_th(w);
+        tl12_prf(st + S_SHARED, 32, "extended master secret" as i64, 22, w, 32, 48, st + S12_MASTER, LM_TLS + T_TX + 4400);
+    } else {
+        cr_copy(st + S12_CR, w + 40, 32);
+        cr_copy(st + S12_SR, w + 72, 32);
+        tl12_prf(st + S_SHARED, 32, "master secret" as i64, 13, w + 40, 64, 48, st + S12_MASTER, LM_TLS + T_TX + 4400);
+    }
+    // the key block, the server's random first: our key, the server's, and
+    // the two write IVs, 4 bytes for AES-GCM (RFC 5289 9), 12-byte salts for
+    // ChaCha20-Poly1305 (RFC 7905 2; until December 17, 2026 they were cut to
+    // 4 here too, and such a record could not have been opened by a server)
+    cr_copy(st + S12_SR, w + 40, 32);
+    cr_copy(st + S12_CR, w + 72, 32);
+    var ivlen: i64 = 4;
+    if tl12_cipher_kind(p_mem_read64(st + S_SUITE)) == 2 { ivlen = 12; }
+    tl12_prf(st + S12_MASTER, 48, "key expansion" as i64, 13, w + 40, 64, 2 * klen + 2 * ivlen, w + 112, LM_TLS + T_TX + 4400);
+    cr_copy(w + 112, st + S_CKEY, klen);
+    cr_copy(w + 112 + klen, st + S_SKEY, klen);
+    cr_copy(w + 112 + 2 * klen, st + S_CIV, ivlen);
+    cr_copy(w + 112 + 2 * klen + ivlen, st + S_SIV, ivlen);
+    // what a server's key log can be set against (fetchv)
+    tls_dump("TLS 1.2 our random", st + S12_CR, 32);
+    tls_dump("TLS 1.2 the server's random", st + S12_SR, 32);
+    tls_dump("TLS 1.2 pre-master", st + S_SHARED, 32);
+    if (p_mem_read64(st + S12_FLAGS) & 2) == 2 {
+        tls_dump("TLS 1.2 the session hash", w, 32);
+    }
+    tls_dump("TLS 1.2 master", st + S12_MASTER, 48);
+    tls_dump("TLS 1.2 our key", st + S_CKEY, klen);
+    tls_dump("TLS 1.2 the server's key", st + S_SKEY, klen);
+    tls_dump("TLS 1.2 our iv", st + S_CIV, ivlen);
+    tls_dump("TLS 1.2 the server's iv", st + S_SIV, ivlen);
+    return 0;
+}
+
+// The rest of a TLS 1.2 handshake: the certificates, the server's proof of
+// its key exchange, our answer, and the two Finished messages. The
+// ServerHello is taken (S12_MODE 1, its random in S12_SR). 0 when the keys
+// of the application are in place, -1 with S_WHY saying why.
+fn tl12_handshake_rest() -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var hs: i64 = LM_TLS + T_HS;
+    // the ServerHello into the running hash (the dispatch came here before
+    // the 1.3 path's tls_hs_done could), and the buffer free for the next
+    tls_hs_done12();
+    var r: i64 = tl12_next_hs();
+    if r != 11 {
+        return tls_why("no Certificate message (TLS 1.2)");
+    }
+    if tl12_cert_list() != 0 { return -1; }
+    if tls_roots() != 0 { return -1; }
+    var chain: i64 = x509_verify_chain(st + S_LIST, st + S_HOST, p_mem_read64(st + S_HOSTLEN), st + S_IP);
+    if chain != X509_OK { return tls_chain_why(chain); }
+    // The server's own key, while its certificate is still in the buffer
+    var leaf: i64 = st + S_TMP + 240;
+    if x509_leaf_key(st + S_LIST, leaf) != 0 {
+        return tls_why("the server's certificate has no supported key (RSA, P-256 or P-384)");
+    }
+    var ncopy: i64 = LM_TLS + T_TX + 2048;
+    cr_copy(p_mem_read64(leaf), ncopy, p_mem_read64(leaf + 8));
+    if p_mem_read64(leaf + 24) > 0 {
+        cr_copy(p_mem_read64(leaf + 16), ncopy + 520, p_mem_read64(leaf + 24));
+    }
+    p_mem_write64(leaf, ncopy);
+    p_mem_write64(leaf + 16, ncopy + 520);
+    tls_hs_done12();
+    // ServerKeyExchange (all the suites we offer are ECDHE's), then a
+    // CertificateRequest if the server has one, then ServerHelloDone
+    r = tl12_next_hs();
+    if r == 13 {
+        p_mem_write64(st + S12_FLAGS, p_mem_read64(st + S12_FLAGS) | 1);
+        tls_hs_done12();
+        r = tl12_next_hs();
+    }
+    if r != 12 {
+        return tls_why("no ServerKeyExchange message (TLS 1.2)");
+    }
+    if tl12_ske(leaf) != 0 { return -1; }
+    tls_hs_done12();
+    r = tl12_next_hs();
+    if r != 14 {
+        return tls_why("no ServerHelloDone message (TLS 1.2)");
+    }
+    tls_hs_done12();
+    // our answer: an empty Certificate when one was asked for (this kernel
+    // has no certificate to give)
+    if (p_mem_read64(st + S12_FLAGS) & 1) == 1 {
+        p_mem_write8(hs + 4, 0);
+        p_mem_write8(hs + 5, 0);
+        p_mem_write8(hs + 6, 0);
+        if tl12_send_hs(11, 3) != 0 { return -1; }
+    }
+    // ClientKeyExchange: our public point
+    var g: i64 = p_mem_read64(st + S12_CURVE);
+    var plen: i64 = 32;
+    if g == 0x17 { plen = 65; }
+    p_mem_write8(hs + 4, plen);
+    cr_copy(st + S12_PUB, hs + 5, plen);
+    if tl12_send_hs(16, 1 + plen) != 0 { return -1; }
+    // the keys, then our ChangeCipherSpec and our Finished under them
+    if tl12_keys() != 0 { return -1; }
+    p_mem_write8(hs + 4, 1);
+    if tls_send_record(20, hs + 4, 1) != 0 { return -1; }
+    p_mem_write64(st + S_ENC_C, 1);
+    // our records under the new keys are numbered from 0 again (RFC 5246 6.1)
+    p_mem_write64(st + S_CSEQ, 0);
+    tl12_th(st + S_TMP + 400);
+    tl12_prf(st + S12_MASTER, 48, "client finished" as i64, 15, st + S_TMP + 400, 32, 12, hs + 4, LM_TLS + T_TX + 4400);
+    if tl12_send_hs(20, 12) != 0 { return -1; }
+    p_mem_write64(st + S_HSHAVE, 0);
+    p_mem_write64(st + S_HSWANT, 4);
+    // the server: its ChangeCipherSpec, then its Finished under the keys
+    var kind: i64 = tls_get_record();
+    if kind != 20 {
+        return tls_why("no ChangeCipherSpec from the server (TLS 1.2)");
+    }
+    p_mem_write64(st + S_ENC, 1);
+    p_mem_write64(st + S_SSEQ, 0);
+    p_mem_write64(st + S_RXAT, p_mem_read64(st + S_RXLEN));
+    r = tl12_next_hs();
+    if r != 20 {
+        return tls_why("no Finished message from the server (TLS 1.2)");
+    }
+    if p_mem_read64(st + S_HSWANT) < 16 {
+        return tls_why("a Finished message too short (TLS 1.2)");
+    }
+    tl12_th(st + S_TMP + 400);
+    tl12_prf(st + S12_MASTER, 48, "server finished" as i64, 15, st + S_TMP + 400, 32, 12, st + S_TMP + 440, LM_TLS + T_TX + 4400);
+    if cr_eq_n(hs + 4, st + S_TMP + 440, 12) == 0 {
+        return tls_why("the server's Finished is not the right one");
+    }
+    tls_hs_done12();
+    p_mem_write64(st + S_HSHAVE, 0);
+    p_mem_write64(st + S_HSWANT, 4);
+    // The secrets that will not be needed again
+    cr_zero(st + S_PRIV, 32);
+    cr_zero(st + S_SHARED, 32);
+    cr_zero(st + S12_MASTER, 48);
+    cr_zero(st + S12_PUB, 65);
+    cr_zero(LM_X25519, 1024);
+    return 0;
+}
+
+// ─── Application data ─────────────────────────────────────────────────────
+
+// Up to `max` bytes of what the server sent into `buf`: how many (0: the
+// stream is over), or -1. S_BODY says whether the stream's end is no error.
+pub fn tls_read_some(buf: i64, max: i64) -> i64 {
+    if p_mem_read64(LM_TLS + T_STATE + S12_MODE) == 1 {
+        return tl12_read_some(buf, max);
+    }
+    var st: i64 = LM_TLS + T_STATE;
+    var rx: i64 = LM_TLS + T_RX;
+    while 1 == 1 {
+        var at: i64 = p_mem_read64(st + S_RXAT);
+        var len: i64 = p_mem_read64(st + S_RXLEN);
+        if at < len && p_mem_read64(st + S_KIND) == 23 {
+            var n: i64 = len - at;
+            if n > max { n = max; }
+            cr_copy(rx + 5 + at, buf, n);
+            p_mem_write64(st + S_RXAT, at + n);
+            return n;
+        }
+        p_mem_write64(st + S_RXAT, len);
+        if p_mem_read64(st + S_CLOSED) == 1 { return 0; }
+        var kind: i64 = tls_get_record();
+        if kind < 0 {
+            if p_mem_read64(st + S_BODY) == 1 {
+                p_mem_write64(st + S_CLOSED, 1);
+                p_mem_write8(st + S_WHY, 0);
+                return 0;
+            }
+            return -1;
+        }
+        kind = tls_open_record(kind);
+        if kind < 0 { return -1; }
+        p_mem_write64(st + S_KIND, kind);
+        p_mem_write64(st + S_RXAT, 0);
+        if kind == 21 {
+            var desc: i64 = p_mem_read8(rx + 6);
+            if desc == 0 {
+                // close_notify: the server ended the stream well
+                p_mem_write64(st + S_CLOSED, 1);
+                return 0;
+            }
+            p_mem_write64(st + S_ALERT, (p_mem_read8(rx + 5) << 8) | desc);
+            return tls_why("the server sent an alert");
+        }
+        if kind != 23 {
+            // NewSessionTicket and the like: not taken up again
+            p_mem_write64(st + S_RXAT, p_mem_read64(st + S_RXLEN));
+        }
+    }
+    return -1;
+}
+
+// ─── Verbose ──────────────────────────────────────────────────────────────
+// With `tls_verbose` set (the command "fetchv ..."), what the handshake
+// derives is printed, to be compared with a server's key log
+
+pub var tls_verbose: i64 = 0;
+
+fn tls_dump(what: str, at: i64, n: i64) -> void {
+    if tls_verbose == 0 { return; }
+    con_puts("  [tls] ");
+    con_puts(what);
+    con_putc(32);
+    var i: i64 = 0;
+    while i < n {
+        print_hex8(p_mem_read8(at + i));
+        i = i + 1;
+    }
+    con_putc(10);
+}
+
+// ─── The tests ────────────────────────────────────────────────────────────
+
+// The vector `v` (a text of hexadecimal digits) decoded at `out`: how many bytes
+fn tv_dec(v: i64, out: i64) -> i64 {
+    var n: i64 = 0;
+    while p_mem_read8(v + n * 2) != 0 {
+        var hi: i64 = p_mem_read8(v + n * 2);
+        var lo: i64 = p_mem_read8(v + n * 2 + 1);
+        if hi >= 97 { hi = hi - 87; } else { hi = hi - 48; }
+        if lo >= 97 { lo = lo - 87; } else { lo = lo - 48; }
+        p_mem_write8(out + n, hi * 16 + lo);
+        n = n + 1;
+    }
+    return n;
+}
+
+// One test: said, and counted
+var tv_pass: i64 = 0;
+var tv_all: i64 = 0;
+
+fn tv_check(name: str, ok: i64) -> void {
+    con_puts("  ");
+    con_puts(name);
+    if ok == 1 {
+        con_puts(": right\n");
+        tv_pass = tv_pass + 1;
+    } else {
+        con_puts(": WRONG\n");
+    }
+    tv_all = tv_all + 1;
+}
+
+// Big numbers: a * b and a^x, modulo m (all eight bytes)
+fn tv_bn(mh: i64, ah: i64, bh: i64, xh: i64, rh: i64, ph: i64) -> i64 {
+    var b: i64 = LM_TLS + T_TX;
+    tv_dec(mh, b);
+    tv_dec(ah, b + 16);
+    tv_dec(bh, b + 32);
+    tv_dec(xh, b + 48);
+    tv_dec(rh, b + 64);
+    tv_dec(ph, b + 80);
+    bn_from_be(b, 8, b + 96);
+    bn_mulmod(b + 16, 8, b + 32, 8, b + 96, 4, b + 112, LM_TLS_BN);
+    var ok: i64 = cr_eq_n(b + 112, b + 64, 8);
+    bn_pow(b + 16, 8, b + 48, 8, b + 96, 4, b + 200, LM_TLS_BN);
+    bn_to_be(b + 200, 4, 8, b + 112);
+    if cr_eq_n(b + 112, b + 80, 8) == 0 { ok = 0; }
+    return ok;
+}
+
+
+// X25519: the secret, the other side's point, what must come out
+fn tv_x(sh: i64, uh: i64, oh: i64) -> i64 {
+    var b: i64 = LM_TLS + T_TX;
+    tv_dec(sh, b);
+    tv_dec(uh, b + 32);
+    tv_dec(oh, b + 64);
+    if x25519(b, b + 32, b + 96, LM_X25519) != 0 { return 0; }
+    return cr_eq_n(b + 96, b + 64, 32);
+}
+
+// AES-128-GCM: sealed, opened again, and a changed tag refused
+fn tv_gcm(kh: i64, vh: i64, ah: i64, ph: i64, ch: i64, th: i64) -> i64 {
+    var b: i64 = LM_TLS + T_TX;
+    var alen: i64 = tv_dec(ah, b + 64);
+    var plen: i64 = tv_dec(ph, b + 432);
+    tv_dec(kh, b);
+    tv_dec(vh, b + 16);
+    tv_dec(ch, b + 256);
+    tv_dec(th, b + 384);
+    // Sealed: the text and the tag must be NIST's
+    cr_copy(b + 432, b + 128, plen);
+    gcm_seal(b, b + 16, b + 64, alen, b + 128, plen, b + 400);
+    var ok: i64 = cr_eq_n(b + 128, b + 256, plen) & cr_eq_n(b + 400, b + 384, 16);
+    // Opened with the tag that came out: the text again
+    if gcm_open(b, b + 16, b + 64, alen, b + 128, plen, b + 400) != 0 { ok = 0; }
+    if cr_eq_n(b + 128, b + 432, plen) == 0 { ok = 0; }
+    // Sealed again, opened with a tag that is wrong: refused, and nothing in the clear
+    gcm_seal(b, b + 16, b + 64, alen, b + 128, plen, b + 400);
+    var tag: i64 = b + 416;
+    cr_copy(b + 400, tag, 16);
+    p_mem_write8(tag, p_mem_read8(tag) ^ 1);
+    if gcm_open(b, b + 16, b + 64, alen, b + 128, plen, tag) == 0 { ok = 0; }
+    if cr_eq_n(b + 128, b + 256, plen) == 0 { ok = 0; }
+    return ok;
+}
+
+// HKDF-Extract: the salt, the secret (ilen bytes), what must come out
+fn tv_hkdf(sh: i64, ih: i64, ilen: i64, oh: i64) -> i64 {
+    var b: i64 = LM_TLS + T_TX;
+    tv_dec(sh, b);
+    tv_dec(ih, b + 32);
+    tv_dec(oh, b + 128);
+    cr_hmac(b, 32, b + 32, ilen, b + 160);
+    return cr_eq_n(b + 160, b + 128, 32);
+}
+
+// HKDF-Expand-Label: the secret, a label as text, a context (ctxlen bytes),
+// what must come out (length bytes)
+fn tv_label(eh: i64, label: i64, labellen: i64, ch: i64, ctxlen: i64, dh: i64, length: i64) -> i64 {
+    var b: i64 = LM_TLS + T_TX;
+    tv_dec(eh, b);
+    tv_dec(ch, b + 32);
+    tv_dec(dh, b + 128);
+    tls_label(b, label, labellen, b + 32, ctxlen, length, b + 160);
+    return cr_eq_n(b + 160, b + 128, length);
+}
+
+// The key schedule of RFC 8448 (its simple 1-RTT handshake), step by step as
+// the client does it: from the shared secret to every secret and key
+fn tv_schedule() -> i64 {
+    var b: i64 = LM_TLS + T_TX;
+    var st: i64 = LM_TLS + T_STATE;
+    tv_dec(k_ikm(), b);
+    tv_dec(k_hs(), b + 64);
+    tv_dec(k_h2(), b + 128);
+    tv_dec(k_chs(), b + 192);
+    tv_dec(k_shs(), b + 256);
+    tv_dec(k_dm(), b + 320);
+    tv_dec(k_master(), b + 384);
+    tv_dec(k_h6(), b + 448);
+    tv_dec(k_caps(), b + 512);
+    tv_dec(k_saps(), b + 576);
+    tv_dec(k_finkey(), b + 640);
+    tv_dec(k_skey(), b + 704);
+    tv_dec(k_siv(), b + 736);
+    tv_dec(k_sckey(), b + 768);
+    tv_dec(k_sciv(), b + 800);
+    var w: i64 = b + 2000;
+    var ok: i64 = 1;
+    cr_zero(w, 32);
+    cr_sha_buf(w, 0, w + 32);
+    tls_extract(w, w, w + 64);
+    tls_label(w + 64, "derived" as i64, 7, w + 32, 32, 32, w + 96);
+    tls_extract(w + 96, b, w + 128);
+    ok = ok & cr_eq_n(w + 128, b + 64, 32);
+    tls_label(w + 128, "c hs traffic" as i64, 12, b + 128, 32, 32, w + 160);
+    ok = ok & cr_eq_n(w + 160, b + 192, 32);
+    tls_label(w + 128, "s hs traffic" as i64, 12, b + 128, 32, 32, w + 192);
+    ok = ok & cr_eq_n(w + 192, b + 256, 32);
+    tls_label(w + 192, "finished" as i64, 8, w, 0, 32, w + 224);
+    ok = ok & cr_eq_n(w + 224, b + 640, 32);
+    // (the suite says AES-128-GCM here: keys of 16 bytes)
+    p_mem_write64(st + S_SUITE, 0x1301);
+    tls_traffic(w + 192, w, w + 256, w + 288);
+    ok = ok & cr_eq_n(w + 256, b + 768, 16);
+    ok = ok & cr_eq_n(w + 288, b + 800, 12);
+    tls_label(w + 128, "derived" as i64, 7, w + 32, 32, 32, w + 320);
+    ok = ok & cr_eq_n(w + 320, b + 320, 32);
+    cr_zero(w + 352, 32);
+    tls_extract(w + 320, w + 352, w + 384);
+    ok = ok & cr_eq_n(w + 384, b + 384, 32);
+    tls_label(w + 384, "c ap traffic" as i64, 12, b + 448, 32, 32, w + 416);
+    ok = ok & cr_eq_n(w + 416, b + 512, 32);
+    tls_label(w + 384, "s ap traffic" as i64, 12, b + 448, 32, 32, w + 448);
+    ok = ok & cr_eq_n(w + 448, b + 576, 32);
+    tls_traffic(w + 448, w, w + 480, w + 512);
+    ok = ok & cr_eq_n(w + 480, b + 704, 16);
+    ok = ok & cr_eq_n(w + 512, b + 736, 12);
+    return ok;
+}
+
+// ECDH on secp256r1: the scalar at `d` (32 bytes, decoded) times the base
+// point must give the point at (xh, yh)
+fn tv_p2mul(d: i64, xh: i64, yh: i64) -> i64 {
+    var b: i64 = LM_TLS + T_TX;
+    if ec_dh_base(d, 32, b + 2000) != 0 { return 0; }
+    tv_dec(xh, b + 2100);
+    tv_dec(yh, b + 2132);
+    return cr_eq_n(b + 2001, b + 2100, 64);
+}
+
+// The shared secret of RFC 8448, 5: its client key times the server's point
+fn tv_p2dh(d: i64, qx: i64, zh: i64) -> i64 {
+    var b: i64 = LM_TLS + T_TX;
+    p_mem_write8(b + 32, 4);
+    tv_dec(qx, b + 33);
+    tv_dec(zh, b + 128);
+    if ec_dh_peer(d, 32, b + 32, 65, b + 200) != 0 { return 0; }
+    return cr_eq_n(b + 200, b + 128, 32);
+}
+
+// The public key that goes with the scalar at `d` must be the point at `spk`
+// (a vector of 65 bytes as they travel)
+fn tv_p2pub(d: i64, spk: i64) -> i64 {
+    var b: i64 = LM_TLS + T_TX;
+    tv_dec(spk, b + 2200);
+    if ec_dh_base(d, 32, b + 2000) != 0 { return 0; }
+    return cr_eq_n(b + 2001, b + 2201, 64);
+}
+
+// A point's encoding: 04 || xh || yh built, ec_dh_point_ok asked: want
+fn tv_p2ok(xh: i64, yh: i64, first: i64, want: i64) -> i64 {
+    var b: i64 = LM_TLS + T_TX;
+    p_mem_write8(b, first);
+    var nx: i64 = tv_dec(xh, b + 1);
+    tv_dec(yh, b + 1 + nx);
+    if ec_dh_point_ok(b, 1 + 2 * nx) == 1 {
+        return want;
+    }
+    return 1 - want;
+}
+
+// The transcript of a retry (RFC 8446 4.4.1) from bytes put together here:
+// ch1 the first hello's bytes, hrr the retry's message (its header
+// included); what comes out must be the digest at th
+fn tv_hrr(ch1: i64, ch1len: i64, hrr: i64, hrrlen: i64, th: i64) -> i64 {
+    var b: i64 = LM_TLS + T_TX;
+    var st: i64 = LM_TLS + T_STATE;
+    var snap: i64 = LM_TLS + T_TX + 4096;
+    cr_sha_begin(st + S_TH);
+    cr_sha_update(st + S_TH, ch1, ch1len);
+    cr_copy(st + S_TH, st + S_CTX, 144);
+    cr_sha_end(st + S_CTX, b);
+    tl13_hrr_transcript(b, 0, hrr, hrrlen, snap);
+    cr_copy(st + S_TH, st + S_CTX, 144);
+    cr_sha_end(st + S_CTX, b + 64);
+    tv_dec(th, b + 128);
+    return cr_eq_n(b + 64, b + 128, 32);
+}
+
+// The ServerHello just built at T_HS (whole bytes): the group its retry asks
+// for must be `want` (0: no retry, whether by its random or for want of the
+// key_share of a retry). 1 when it is so, 0 otherwise
+fn tv_hrr_group_is(want: i64) -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var o: i64 = st + S_TMP + 64;
+    var hg: i64 = -1;
+    if tl13_sh_parse(LM_TLS + T_HS, p_mem_read64(st + S_HSWANT), o) == 0 {
+        hg = 0;
+        if tl13_sh_is_hrr(LM_TLS + T_HS) == 1 {
+            hg = p_mem_read64(o + 40);
+        }
+    }
+    if hg == want { return 1; }
+    return 0;
+}
+
+// ─── The TLS 1.2 pieces, against Python's answers ──────────────────────────
+
+// The PRF of TLS 1.2 (P_SHA256): a 32-byte secret and a 64-byte seed, the
+// label as text, what must come out (olen bytes)
+fn tv_12prf(sech: i64, seedh: i64, label: i64, labellen: i64, oh: i64, olen: i64) -> i64 {
+    var b: i64 = LM_TLS + T_TX;
+    tv_dec(sech, b);
+    tv_dec(seedh, b + 64);
+    tv_dec(oh, b + 400);
+    tl12_prf(b, 32, label, labellen, b + 64, 64, olen, b + 200, LM_TLS + T_TX + 3000);
+    return cr_eq_n(b + 200, b + 400, olen);
+}
+
+// The keys from a pre-master: the master secret and the whole key block laid
+// out (our key, the server's, the two 4-byte IVs). The transcript to hash is
+// at T_TX + 2500 (100 bytes) for the extended master secret
+fn tv_12keys(pmh: i64, ems: i64, klen: i64, mh: i64, kbh: i64) -> i64 {
+    var b: i64 = LM_TLS + T_TX;
+    var st: i64 = LM_TLS + T_STATE;
+    tv_dec(pmh, b);
+    cr_copy(b, st + S_SHARED, 32);
+    tv_dec(f_cr(), st + S12_CR);
+    tv_dec(f_sr(), st + S12_SR);
+    p_mem_write64(st + S12_MODE, 1);
+    p_mem_write64(st + S12_KLEN, klen);
+    // the cipher of that key length: AES-128-GCM (IVs of 4) or ChaCha20-
+    // Poly1305 (salts of 12)
+    var ivlen: i64 = 4;
+    p_mem_write64(st + S_SUITE, 0xC02F);
+    if klen == 32 {
+        ivlen = 12;
+        p_mem_write64(st + S_SUITE, 0xCCA8);
+    }
+    var flags: i64 = 0;
+    if ems == 1 {
+        cr_sha_begin(st + S_TH);
+        cr_sha_update(st + S_TH, LM_TLS + T_TX + 2500, 100);
+        flags = 2;
+    }
+    p_mem_write64(st + S12_FLAGS, flags);
+    if tl12_keys() != 0 { return 0; }
+    tv_dec(mh, b + 300);
+    var ok: i64 = cr_eq_n(st + S12_MASTER, b + 300, 48);
+    tv_dec(kbh, b + 400);
+    if cr_eq_n(st + S_CKEY, b + 400, klen) == 0 { ok = 0; }
+    if cr_eq_n(st + S_SKEY, b + 400 + klen, klen) == 0 { ok = 0; }
+    if cr_eq_n(st + S_CIV, b + 400 + 2 * klen, ivlen) == 0 { ok = 0; }
+    if cr_eq_n(st + S_SIV, b + 400 + 2 * klen + ivlen, ivlen) == 0 { ok = 0; }
+    p_mem_write64(st + S12_MODE, 0);
+    return ok;
+}
+
+// A Finished's verify_data: a 48-byte master secret, the label as text, a
+// 32-byte digest, the 12 bytes that must come out
+fn tv_12fin(mh: i64, label: i64, labellen: i64, dh: i64, oh: i64) -> i64 {
+    var b: i64 = LM_TLS + T_TX;
+    tv_dec(mh, b);
+    tv_dec(dh, b + 64);
+    tv_dec(oh, b + 200);
+    tl12_prf(b, 48, label, labellen, b + 64, 32, 12, b + 100, LM_TLS + T_TX + 3000);
+    return cr_eq_n(b + 100, b + 200, 12);
+}
+
+// The record's number set from its 8 bytes at `seqh`, then the signed data
+// and the nonce of a record read back
+fn tv_12seq(seqh: i64, ivh: i64, kind: i64, len: i64, aadh: i64) -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var b: i64 = LM_TLS + T_TX;
+    tv_dec(seqh, b + 64);
+    tv_dec(ivh, b + 96);
+    var hi: i64 = (p_mem_read8(b + 64) << 24) | (p_mem_read8(b + 65) << 16) | (p_mem_read8(b + 66) << 8) | p_mem_read8(b + 67);
+    var lo: i64 = (p_mem_read8(b + 68) << 24) | (p_mem_read8(b + 69) << 16) | (p_mem_read8(b + 70) << 8) | p_mem_read8(b + 71);
+    p_mem_write32(st + S_CSEQ, hi);
+    p_mem_write32(st + S_CSEQ + 4, lo);
+    cr_copy(b + 96, st + S_CIV, 4);
+    // AES-GCM's nonce: the IV, then the number
+    p_mem_write64(st + S_SUITE, 0xC02F);
+    tl12_aad(st + S_CSEQ, kind, len, b + 100);
+    tv_dec(aadh, b + 200);
+    var ok: i64 = cr_eq_n(b + 100, b + 200, 13);
+    tl12_nonce(st + S_CIV, st + S_CSEQ, b + 300);
+    cr_copy(b + 96, b + 360, 4);
+    cr_copy(b + 64, b + 364, 8);
+    if cr_eq_n(b + 300, b + 360, 12) == 0 { ok = 0; }
+    // ChaCha20-Poly1305's nonce (RFC 7905 2): the salt of 12 bytes (here the
+    // IV's four bytes, three times) with the number, behind four zeroes, put
+    // over it byte for byte
+    p_mem_write64(st + S_SUITE, 0xCCA8);
+    cr_copy(b + 96, st + S_CIV + 4, 4);
+    cr_copy(b + 96, st + S_CIV + 8, 4);
+    tl12_nonce(st + S_CIV, st + S_CSEQ, b + 300);
+    cr_copy(st + S_CIV, b + 360, 12);
+    var k: i64 = 0;
+    while k < 8 {
+        p_mem_write8(b + 364 + k, p_mem_read8(b + 364 + k) ^ p_mem_read8(b + 64 + k));
+        k = k + 1;
+    }
+    if cr_eq_n(b + 300, b + 360, 12) == 0 { ok = 0; }
+    p_mem_write64(st + S_SUITE, 0xC02F);
+    // the record's number as the reader builds it again
+    tl12_seq_bytes(st + S_CSEQ, b + 400);
+    if cr_eq_n(b + 400, b + 64, 8) == 0 { ok = 0; }
+    // one more, then the turning round at the top
+    tl12_seq_inc(st + S_CSEQ);
+    p_mem_write32(st + S_CSEQ, 0xFFFFFFFF);
+    p_mem_write32(st + S_CSEQ + 4, 0xFFFFFFFF);
+    tl12_seq_inc(st + S_CSEQ);
+    if p_mem_read32(st + S_CSEQ) != 0 || p_mem_read32(st + S_CSEQ + 4) != 0 { ok = 0; }
+    tl12_seq_inc(st + S_CSEQ);
+    if p_mem_read32(st + S_CSEQ + 4) != 1 { ok = 0; }
+    return ok;
+}
+
+// The ServerKeyExchange of TLS 1.2 with an RSA signature (openssl made the
+// signature, Python checked it first): the message at `msgh` is laid where
+// the reader of a handshake message looks, the key record is built from the
+// modulus, and tl12_ske is asked. want 1: it must be taken; want 0: refused
+fn tv_12ske(msgh: i64, mlen: i64, want: i64) -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var b: i64 = LM_TLS + T_TX;
+    var n: i64 = tv_dec(msgh, LM_TLS + T_HS);
+    p_mem_write64(st + S_HSWANT, mlen);
+    tv_dec(f_cr(), st + S12_CR);
+    tv_dec(f_sr(), st + S12_SR);
+    var leaf: i64 = st + S_TMP + 240;
+    var nlen: i64 = tv_dec(s12_n(), b + 2000);
+    var elen: i64 = tv_dec(s12_e(), b + 2300);
+    p_mem_write64(leaf, b + 2000);
+    p_mem_write64(leaf + 8, nlen);
+    p_mem_write64(leaf + 16, b + 2300);
+    p_mem_write64(leaf + 24, elen);
+    p_mem_write64(leaf + 32, 0);
+    var r: i64 = tl12_ske(leaf) + 1;
+    if want == 1 { return r; }
+    return 1 - r;
+}
+
+// A record sealed as the sender seals it and opened by tl12_open_try: the
+// text comes back, a flipped bit of the tag is refused, and the numbers
+// move. suite is 0xC02F (AES-GCM, an explicit nonce) or 0xCCA8 (ChaCha20)
+fn tv_12rec(suite: i64) -> i64 {
+    var st: i64 = LM_TLS + T_STATE;
+    var b: i64 = LM_TLS + T_TX;
+    p_mem_write64(st + S12_MODE, 1);
+    p_mem_write64(st + S_SUITE, suite);
+    p_mem_write64(st + S_ENC, 1);
+    p_mem_write64(st + S_ENC_C, 1);
+    p_mem_write64(st + S_CSEQ, 0);
+    p_mem_write64(st + S_SSEQ, 0);
+    tv_dec(f_k(), b + 600);
+    cr_copy(b + 600, st + S_CKEY, 32);
+    cr_copy(b + 600, st + S_SKEY, 32);
+    tv_dec(f_iv(), b + 700);
+    cr_copy(b + 700, st + S_CIV, 4);
+    cr_copy(b + 700, st + S_SIV, 4);
+    // the salts of ChaCha20 are 12 bytes: the IV's four, three times, in both
+    cr_copy(b + 700, st + S_CIV + 4, 4);
+    cr_copy(b + 700, st + S_CIV + 8, 4);
+    cr_copy(b + 700, st + S_SIV + 4, 4);
+    cr_copy(b + 700, st + S_SIV + 8, 4);
+    var content: i64 = b + 64;
+    var i: i64 = 0;
+    while i < 10 {
+        p_mem_write8(content + i, i + 1);
+        i = i + 1;
+    }
+    // the text as it is, kept: sealing goes over it where it lies
+    cr_copy(content, b + 800, 10);
+    tl12_nonce(st + S_CIV, st + S_CSEQ, st + S_TMP);
+    tl12_aad(st + S_CSEQ, 22, 10, st + S_TMP + 16);
+    var rec: i64 = b + 300;
+    var ok: i64 = 1;
+    var ct: i64 = rec + 5;
+    var paylen: i64 = 26;
+    if suite == 0xC02F {
+        tl12_seq_bytes(st + S_CSEQ, b + 720);
+        gcm_seal(st + S_CKEY, st + S_TMP, st + S_TMP + 16, 13, content, 10, content + 10);
+        ct = rec + 13;
+        paylen = 34;
+        cr_copy(b + 720, rec + 5, 8);
+    } else {
+        cr_seal(st + S_CKEY, st + S_TMP, st + S_TMP + 16, 13, content, 10, content + 10);
+    }
+    p_mem_write8(rec, 23);
+    p_mem_write8(rec + 1, 3);
+    p_mem_write8(rec + 2, 3);
+    tls_w16(rec + 3, paylen);
+    cr_copy(content, ct, 26);
+    cr_copy(rec, LM_TLS + T_RX, 5 + paylen);
+    p_mem_write64(st + S_RXLEN, paylen);
+    var k: i64 = tl12_open_try(23, 22);
+    if k != 23 { ok = 0; }
+    // the text comes back, to where a record's content is read (behind the
+    // nonce in the clear for AES-GCM, it is brought from there). (Until
+    // December 17, 2026 the text was compared with its own sealed copy,
+    // which said nothing)
+    if cr_eq_n(LM_TLS + T_RX + 5, b + 800, 10) == 0 { ok = 0; }
+    if p_mem_read32(st + S_SSEQ + 4) != 1 { ok = 0; }
+    // a flipped bit of the tag: refused
+    p_mem_write8(rec + 3 + paylen, p_mem_read8(rec + 3 + paylen) ^ 1);
+    cr_copy(rec, LM_TLS + T_RX, 5 + paylen);
+    p_mem_write64(st + S_RXLEN, paylen);
+    p_mem_write64(st + S_SSEQ, 0);
+    if tl12_open_try(23, 22) != -1 { ok = 0; }
+    // and a changed text behind a good tag: refused too
+    p_mem_write8(rec + 3 + paylen, p_mem_read8(rec + 3 + paylen) ^ 1);
+    p_mem_write8(ct, p_mem_read8(ct) ^ 1);
+    cr_copy(rec, LM_TLS + T_RX, 5 + paylen);
+    p_mem_write64(st + S_RXLEN, paylen);
+    if tl12_open_try(23, 22) != -1 { ok = 0; }
+    p_mem_write64(st + S12_MODE, 0);
+    p_mem_write64(st + S_ENC, 0);
+    p_mem_write64(st + S_ENC_C, 0);
+    return ok;
+}
+
+// "tls test": each part of the client against vectors made elsewhere
+pub fn tls_test() -> void {
+    var b: i64 = LM_TLS + T_TX;
+    tv_pass = 0;
+    tv_all = 0;
+    con_puts("The parts of the TLS client, against the vectors of services/secure/tlsvec.fd:\n");
+    con_puts("Big numbers (a * b and a^x modulo m, three moduli):\n");
+    tv_check("modulus 1", tv_bn(b_m0(), b_a0(), b_b0(), b_x0(), b_r0(), b_p0()));
+    tv_check("modulus 2", tv_bn(b_m1(), b_a1(), b_b1(), b_x1(), b_r1(), b_p1()));
+    tv_check("modulus 3", tv_bn(b_m2(), b_a2(), b_b2(), b_x2(), b_r2(), b_p2()));
+    con_puts("X25519 (RFC 7748's vectors, and keys Python made):\n");
+    tv_check("vector 1", tv_x(x_s0(), x_u0(), x_o0()));
+    tv_check("vector 2", tv_x(x_s1(), x_u1(), x_o1()));
+    tv_check("the base point", tv_x(x_s2(), x_u2(), x_o2()));
+    tv_check("a shared secret", tv_x(x_s3(), x_u3(), x_o3()));
+    tv_check("the same, the other way round", tv_x(x_s4(), x_u4(), x_o4()));
+    tv_dec(x_u9(), b);
+    tv_check("the point that is nothing is refused", 0 - x25519(x_s0(), b, b + 32, LM_X25519));
+    con_puts("ECDH on secp256r1 (RFC 8448's retry handshake, and the curve's points):\n");
+    var st: i64 = LM_TLS + T_STATE;
+    cr_zero(b + 3000, 32);
+    p_mem_write8(b + 3031, 1);
+    tv_check("1 times G is G", tv_p2mul(b + 3000, p2_g1x(), p2_g1y()));
+    cr_zero(b + 3000, 32);
+    p_mem_write8(b + 3031, 2);
+    tv_check("2 times G", tv_p2mul(b + 3000, p2_g2x(), p2_g2y()));
+    tv_dec(p2_d(), b + 3000);
+    tv_check("the public key that goes with it", tv_p2pub(b + 3000, p2_spk()));
+    tv_check("RFC 8448's retry: the shared secret", tv_p2dh(b + 3000, p2_qx(), p2_z()));
+    tv_check("a point of the curve is taken", tv_p2ok(p2_g1x(), p2_g1y(), 4, 1));
+    tv_check("x = p-1 with another y is refused", tv_p2ok(p2_pmx(), p2_g1y(), 4, 0));
+    tv_check("x at p or over is refused", tv_p2ok(p2_overx(), p2_g1y(), 4, 0));
+    tv_check("the point that is nothing is refused", tv_p2ok(p2_zero(), p2_zero(), 4, 0));
+    tv_check("a compressed point is refused", tv_p2ok(p2_g1x(), p2_g1y(), 2, 0));
+    tv_check("a hybrid point is refused", tv_p2ok(p2_g1x(), p2_g1y(), 6, 0));
+    // the retry's transcript, from the bytes a Python script hashed too
+    tv_dec(p2_ch1(), b + 2200);
+    tv_dec(p2_hrr(), b + 2400);
+    cr_sha_begin(st + S_TH);
+    cr_sha_update(st + S_TH, b + 2200, 154);
+    cr_sha_end(st + S_TH, b + 2600);
+    tv_dec(p2_ch1h(), b + 2660);
+    tv_check("the first hello's hash", cr_eq_n(b + 2600, b + 2660, 32));
+    cr_sha_begin(st + S_TH);
+    cr_sha_update(st + S_TH, b + 2400, 56);
+    cr_sha_end(st + S_TH, b + 2600);
+    tv_dec(p2_hrrh(), b + 2660);
+    tv_check("the retry's hash", cr_eq_n(b + 2600, b + 2660, 32));
+    tv_check("the transcript of a retry (message_hash || the retry)", tv_hrr(b + 2200, 154, b + 2400, 56, p2_hrrth()));
+    // the retry read: a ServerHello of the retry's shape, then its group refused
+    var hmlen: i64 = (p_mem_read8(b + 2401) << 16) | (p_mem_read8(b + 2402) << 8) | p_mem_read8(b + 2403);
+    cr_copy(b + 2400, LM_TLS + T_HS, 4 + hmlen);
+    p_mem_write64(st + S_HSWANT, 4 + hmlen);
+    tv_check("a retry with secp256r1 in it is known", tv_hrr_group_is(0x17));
+    p_mem_write8(LM_TLS + T_HS + 55, 0x1D);
+    tv_check("a retry asking for x25519 again is known", tv_hrr_group_is(0x1D));
+    p_mem_write8(LM_TLS + T_HS + 55, 0x18);
+    tv_check("a retry asking for secp384r1 is known", tv_hrr_group_is(0x18));
+    p_mem_write8(LM_TLS + T_HS + 55, 0x1E);
+    tv_check("a retry asking for x448 is known", tv_hrr_group_is(0x1E));
+    p_mem_write8(LM_TLS + T_HS + 55, 0x17);
+    cr_zero(LM_TLS + T_HS + 6, 32);
+    tv_check("a ServerHello that is no retry is not taken for one", tv_hrr_group_is(0));
+    var gok: i64 = 0;
+    if tl13_hrr_group_ok(0x17) == 0 { gok = 1; }
+    tv_check("the group we have is taken", gok);
+    p_mem_write8(st + S_WHY, 0);
+    tv_check("x25519 again is refused", 0 - tl13_hrr_group_ok(0x1D));
+    p_mem_write8(st + S_WHY, 0);
+    tv_check("secp384r1 is refused", 0 - tl13_hrr_group_ok(0x18));
+    p_mem_write8(st + S_WHY, 0);
+    tv_check("x448 is refused", 0 - tl13_hrr_group_ok(0x1E));
+    p_mem_write8(st + S_WHY, 0);
+    tv_check("a group out of the list is refused", 0 - tl13_hrr_group_ok(0x100));
+    // the hello a retry asks for: secp256r1's point in its key_share, the
+    // session id the retry carried behind it
+    p_mem_write64(st + S12_SID, 0);
+    tv_dec(p2_spk(), st + S12_PUB);
+    p_mem_write8(st + S12_SID + 1, 4);
+    p_mem_write8(st + S12_SID + 2, 0xAB);
+    p_mem_write8(st + S12_SID + 3, 0xCD);
+    p_mem_write8(st + S12_SID + 4, 0xEF);
+    p_mem_write8(st + S12_SID + 5, 0x12);
+    p_mem_write8(st + S12_SID, 4);
+    var hl1: i64 = tls_client_hello(0);
+    var hl2: i64 = tls_client_hello(1);
+    var olen: i64 = 0;
+    // (the lengths as the hello goes on the wire: 55 bytes before the
+    // extensions, the session id and the extensions behind them)
+    if hl1 == 149 { olen = 1; }
+    tv_check("the first hello's body is 149 bytes", olen);
+    var olen2: i64 = 0;
+    if hl2 == 186 { olen2 = 1; }
+    tv_check("the second hello's body (186)", olen2);
+    var okks: i64 = 0;
+    if tls_r16(LM_TLS + T_HS + 4 + 84) == 0x17 {
+        if tls_r16(LM_TLS + T_HS + 4 + 86) == 65 {
+            okks = cr_eq_n(st + S12_PUB, LM_TLS + T_HS + 4 + 88, 65);
+        }
+    }
+    tv_check("the second hello's key_share is secp256r1's", okks);
+    var oksid: i64 = 0;
+    if p_mem_read8(LM_TLS + T_HS + 4 + 34) == 4 {
+        oksid = cr_eq_n(st + S12_SID + 1, LM_TLS + T_HS + 4 + 35, 4);
+    }
+    tv_check("the second hello carries the session id the retry had", oksid);
+    // the first hello again, in the buffer: its key_share was x25519's
+    var okks0: i64 = 0;
+    if tls_client_hello(0) == 149 {
+        if tls_r16(LM_TLS + T_HS + 4 + 78) == 0x24 {
+            if tls_r16(LM_TLS + T_HS + 4 + 80) == 0x1D { okks0 = 1; }
+        }
+    }
+    tv_check("the first hello's key_share was x25519's", okks0);
+    p_mem_write64(st + S12_SID, 0);
+    con_puts("TLS 1.2 (the PRF, the keys, a record; Python made the answers):\n");
+    tv_check("the PRF, two blocks and a piece", tv_12prf(f_sec(), f_seed(), "key expansion" as i64, 13, f_prf(), 96));
+    tv_dec(f_thbuf(), LM_TLS + T_TX + 2500);
+    tv_check("the master secret, the extended way", tv_12keys(f_pre(), 1, 32, f_ms_ems(), f_kb_ems()));
+    tv_check("the master secret, the plain way (a 16-byte cipher)", tv_12keys(f_pre(), 0, 16, f_ms_leg(), f_kb_leg()));
+    tv_check("our Finished's verify_data", tv_12fin(f_master(), "client finished" as i64, 15, f_th(), f_fin_c()));
+    tv_check("the server's Finished's verify_data", tv_12fin(f_master(), "server finished" as i64, 15, f_th(), f_fin_s()));
+    tv_check("the signed data, the nonce and the turning numbers", tv_12seq(f_seq(), f_iv(), 23, 256, f_aad()));
+    tv_check("a record sealed and opened (AES-GCM)", tv_12rec(0xC02F));
+    tv_check("a record sealed and opened (ChaCha20-Poly1305)", tv_12rec(0xCCA8));
+    p_mem_write8(st + S_WHY, 0);
+    tv_check("a ServerKeyExchange signed by RSA (a signature openssl made)", tv_12ske(s12_msg(), s12_len(), 1));
+    p_mem_write8(st + S_WHY, 0);
+    tv_check("a ServerKeyExchange signed with RSA-PSS (openssl made it too)", tv_12ske(s12_msgpss(), s12_len(), 1));
+    p_mem_write8(st + S_WHY, 0);
+    tv_check("one flipped bit of it refused", tv_12ske(s12_msgbad(), s12_len(), 0));
+    p_mem_write8(st + S_WHY, 0);
+    tv_check("a signature over the randoms the other way round refused", tv_12ske(s12_msgswap(), s12_len(), 0));
+    con_puts("AES-128-GCM (FIPS 197, NIST's cases):\n");
+    tv_dec(a_k(), b);
+    tv_dec(a_b(), b + 16);
+    tv_dec(a_c(), b + 32);
+    ag_expand(b, LM_AESGCM + 0x1600);
+    ag_encrypt(LM_AESGCM + 0x1600, b + 16, b + 48);
+    tv_check("one block (FIPS 197)", cr_eq_n(b + 48, b + 32, 16));
+    tv_check("case 1: nothing", tv_gcm(g_k0(), g_v0(), g_a0(), g_p0(), g_c0(), g_t0()));
+    tv_check("case 2: zeroes", tv_gcm(g_k1(), g_v1(), g_a1(), g_p1(), g_c1(), g_t1()));
+    tv_check("case 3: NIST's fourth", tv_gcm(g_k2(), g_v2(), g_a2(), g_p2(), g_c2(), g_t2()));
+    tv_check("case 4: 71 bytes, 5 signed", tv_gcm(g_k3(), g_v3(), g_a3(), g_p3(), g_c3(), g_t3()));
+    con_puts("The key schedule (HKDF: RFC 8448's answers, and OpenSSL's):\n");
+    tv_check("extract, nothing from nothing", tv_hkdf(h_s0(), h_i0(), 32, h_o0()));
+    tv_check("extract, 48 bytes", tv_hkdf(h_s1(), h_i1(), 48, h_o1()));
+    tv_check("label 'derived'", tv_label(h_e0(), h_l0(), 7, h_c0(), 32, h_d0(), 32));
+    tv_check("label 'c hs traffic'", tv_label(h_e1(), h_l1(), 12, h_c1(), 32, h_d1(), 32));
+    tv_check("label 'key'", tv_label(h_e2(), h_l2(), 3, h_c2(), 32, h_d2(), 16));
+    tv_check("label 'iv'", tv_label(h_e3(), h_l3(), 2, h_c3(), 32, h_d3(), 12));
+    tv_check("the key schedule, step by step (RFC 8448)", tv_schedule());
+    con_puts("RSA (a key of 2048 bits; its signatures OpenSSL checked):\n");
+    tv_dec(r_n(), b);
+    var elen: i64 = tv_dec(r_e(), b + 512);
+    tv_dec(r_m(), b + 520);
+    tv_dec(r_p1(), b + 552);
+    tv_dec(r_ps(), b + 808);
+    tv_dec(r_bad(), b + 1064);
+    tv_dec(r_wm(), b + 1320);
+    tv_check("PKCS #1 v1.5", rsa_pkcs1_ok(b, 256, b + 512, elen, b + 552, 256, b + 520));
+    tv_check("v1.5 with one bit changed", 1 - rsa_pkcs1_ok(b, 256, b + 512, elen, b + 1064, 256, b + 520));
+    tv_check("v1.5 of another text", 1 - rsa_pkcs1_ok(b, 256, b + 512, elen, b + 552, 256, b + 1320));
+    tv_check("PSS", rsa_pss_ok(b, 256, b + 512, elen, b + 808, 256, "Fides OS" as i64, 8));
+    tv_check("PSS refuses the v1.5 form", 1 - rsa_pss_ok(b, 256, b + 512, elen, b + 552, 256, "Fides OS" as i64, 8));
+    con_puts("TLS test: ");
+    print_dec(tv_pass);
+    con_puts(" of ");
+    print_dec(tv_all);
+    if tv_pass == tv_all {
+        con_puts(" right\n");
+    } else {
+        con_puts(": some are WRONG\n");
+    }
+}
+
+// ─── What main.fd asks ────────────────────────────────────────────────────
+
+// The peer, before the handshake: a name of hlen characters (0: an address,
+// the four bytes at `ip`), and nothing of a connection before
+pub fn tls_peer(host: i64, hlen: i64, ip: i64) -> void {
+    var st: i64 = LM_TLS + T_STATE;
+    cr_zero(st, 4096);
+    cr_copy(host, st + S_HOST, hlen);
+    p_mem_write64(st + S_HOSTLEN, hlen);
+    cr_copy(ip, st + S_IP, 4);
+}
+
+// Whether the stream's end is no error (a body with no length said ends so)
+pub fn tls_body(on: i64) -> void { p_mem_write64(LM_TLS + T_STATE + S_BODY, on); }
+
+// What the last record held beyond the answer's end is left out: the next
+// request's answer does not begin with it
+pub fn tls_drop() -> void {
+    var st: i64 = LM_TLS + T_STATE;
+    p_mem_write64(st + S_RXAT, p_mem_read64(st + S_RXLEN));
+    p_mem_write64(st + S_BODY, 0);
+    p_mem_write8(st + S_WHY, 0);
+}
+
+pub fn tls_why_at() -> i64 { return LM_TLS + T_STATE + S_WHY; }
+pub fn tls_suite() -> i64 { return p_mem_read64(LM_TLS + T_STATE + S_SUITE); }
+pub fn tls_mode() -> i64 { return p_mem_read64(LM_TLS + T_STATE + S12_MODE); }
+pub fn tls_curve() -> i64 { return p_mem_read64(LM_TLS + T_STATE + S12_CURVE); }
+pub fn tls_flags() -> i64 { return p_mem_read64(LM_TLS + T_STATE + S12_FLAGS); }
+pub fn tls_alert() -> i64 { return p_mem_read64(LM_TLS + T_STATE + S_ALERT); }
+pub fn tls_test_wrong() -> i64 { return tv_all - tv_pass; }

@@ -325,7 +325,7 @@ def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     rnd = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else 20261201)
-    src.append('// kernel/tlsvec.fd — the vectors of `tls test` (kernel/tlsclient.fd), written by\n'
+    src.append('// services/secure/tlsvec.fd — the vectors of `tls test` (kernel/tlsclient.fd), written by\n'
                '// scripts/tests/tls_vectors.py: do not edit here.\n'
                '//\n'
                '// Each function gives the address of a text of hexadecimal digits (two\n'

@@ -1,0 +1,291 @@
+// kernel/pictures.fd — PNG and JPEG pictures: the kernel's side of the
+// picture reader (December 24, 2026). A picture is bytes anyone may have
+// written; until this day the kernel read them itself (kernel/png.fd and
+// kernel/jpeg.fd, in ring 0). Now a program in ring 3 does
+// (services/pictures/, its bytes in pictures_program.fd): started for the
+// picture, given the file, asked for the pixels, ended (service.fd, "A
+// reader"). A picture that ends it, or holds it, is one picture not shown.
+//
+// Who wants a picture calls pic_decode with the file in memory, and finds
+// the pixels at pic_rgb (three bytes each), pic_w by pic_h, pic_turn (how
+// the camera held it, 1 to 8: 1 as stored) and, when pic_want_alpha is 1,
+// the alpha of each pixel at pic_alpha. They are there until the next one.
+//
+// What the reader says is bounded here: a size of 1 to 16 million pixels, a
+// turn of 1 to 8, and as many pixels as that size is, taken for colours. The
+// reader has a time for each piece of its work (PIC_STEP and more for a wide
+// picture), then it is ended.
+//
+// This module holds no memory grant (scripts/physmem-grants.txt).
+
+module pictures;
+
+use console;
+use vm;
+use user;
+use service;
+use pictures_program;
+
+const PIC_MAX_FILE: i64 = 16777216;
+const PIC_MAX_PIXELS: i64 = 16777216;
+const PIC_STEP: i64 = 5000;          // ticks a piece of its work may take, and one more for each pixel of a row, up to PIC_STEP_WIDE
+const PIC_STEP_WIDE: i64 = 25000;
+
+// (services/pictures/main.fd writes them twice)
+const PIC_BLOCK: i64 = 262144;
+const PIC_ALPHA_AT: i64 = 196608;
+const PIC_OP_BEGIN: i64 = 1;
+const PIC_OP_PIECE: i64 = 2;
+const PIC_OP_LOOK: i64 = 3;
+const PIC_OP_PIXELS: i64 = 4;
+const PIC_REFUSED: i64 = -100;
+const PIC_NO_ROOM: i64 = 5;          // what it exits with when the kernel had no page for it
+
+pub var pic_w: i64 = 0;
+pub var pic_h: i64 = 0;
+pub var pic_turn: i64 = 1;
+pub var pic_rgb: i64 = 0;
+pub var pic_alpha: i64 = 0;          // 0: not asked for
+pub var pic_cut: i64 = 0;            // 1: the file ended early, the rest of the picture is grey (a JPEG)
+pub var pic_want_alpha: i64 = 0;     // 1: the alpha of each pixel kept apart, for who puts the picture over a colour of its own
+pub var pic_keep: i64 = 0;           // 1: the reader is kept for the next picture, one of the same source (a video's frames): pic_rest ends it
+
+var pic_rgb_pages: i64 = 0;
+var pic_alpha_pages: i64 = 0;
+var pic_why: i64 = 0;                // why it was not read: a JPEG's 1 to 5, a PNG's 11 to 14, then PIC_W_...
+var pic_ready: i64 = 0;              // the program is in its pages
+var pic_running: i64 = 0;            // a reader waits for a picture,
+var pic_r: i64 = -1;                 // of this number (service.fd)
+
+const PIC_W_PAGES: i64 = 20;
+const PIC_W_DIED: i64 = 21;
+const PIC_W_LATE: i64 = 22;
+const PIC_W_START: i64 = 23;
+const PIC_W_LONG: i64 = 24;
+
+fn pic_free(at: i64, pages: i64) -> void {
+    var i: i64 = 0;
+    while i < pages {
+        vm_free_page(at + i * 4096);
+        i = i + 1;
+    }
+}
+
+pub fn pic_alpha_free() -> void {
+    if pic_alpha != 0 { pic_free(pic_alpha, pic_alpha_pages); }
+    pic_alpha = 0;
+    pic_alpha_pages = 0;
+}
+
+// The reader's program into its pages, once
+fn pic_load() -> i64 {
+    var n: i64 = 0;
+    while n * 4096 < PICTURES_BYTES {
+        var len: i64 = PICTURES_BYTES - n * 4096;
+        if len > 4096 { len = 4096; }
+        if sv_reader_keep(RD_PICTURES, n, pictures_page(n), len) != 0 { return -1; }
+        n = n + 1;
+    }
+    pic_ready = 1;
+    return 0;
+}
+
+fn pic_start() -> i64 {
+    if pic_running == 1 { return 0; }
+    if pic_ready == 0 {
+        if pic_load() != 0 { return -1; }
+    }
+    pic_r = sv_reader_start(RD_PICTURES, "pictures" as i64, 8, PICTURES_BYTES);
+    if pic_r < 0 { return -1; }
+    pic_running = 1;
+    return 0;
+}
+
+// The reader ended (pic_keep: whoever kept it calls this)
+pub fn pic_rest() -> void {
+    pic_keep = 0;
+    if pic_running == 0 { return; }
+    pic_running = 0;
+    var held: i64 = user_lock;
+    user_lock = 0;
+    sv_reader_end(pic_r);
+    user_lock = held;
+}
+
+// An answer that is not what was hoped for: pic_why made of it. -1
+fn pic_refused(r: i64) -> i64 {
+    if rd_how != RD_FINE {
+        pic_running = 0;
+        pic_why = PIC_W_DIED;
+        if rd_how == RD_LATE { pic_why = PIC_W_LATE; }
+        if rd_how == RD_DIED && rd_code == PIC_NO_ROOM { pic_why = PIC_W_PAGES; }
+        return -1;
+    }
+    pic_why = 2;
+    if r >= PIC_REFUSED - 14 && r < PIC_REFUSED { pic_why = PIC_REFUSED - r; }
+    return -1;
+}
+
+fn pic_read(data: i64, len: i64) -> i64 {
+    var r: i64 = sv_reader_ask(pic_r, PIC_OP_BEGIN, len, PIC_STEP);
+    if r != 0 { return pic_refused(r); }
+    var at: i64 = 0;
+    while at < len {
+        var n: i64 = len - at;
+        if n > PIC_BLOCK { n = PIC_BLOCK; }
+        sv_reader_put(pic_r, 0, data + at, n);
+        r = sv_reader_ask(pic_r, PIC_OP_PIECE, n, PIC_STEP);
+        if r != 0 { return pic_refused(r); }
+        at = at + n;
+    }
+    r = sv_reader_ask(pic_r, PIC_OP_LOOK, 0, PIC_STEP);
+    if r != 1 && r != 2 { return pic_refused(r); }
+    // Its words, each read once and bounded
+    var w: i64 = sv_reader_word(pic_r, 64);
+    var h: i64 = sv_reader_word(pic_r, 72);
+    var turn: i64 = sv_reader_word(pic_r, 80);
+    if w < 1 || h < 1 || w > PIC_MAX_PIXELS || h > PIC_MAX_PIXELS { return pic_refused(0); }
+    if w * h > PIC_MAX_PIXELS { return pic_refused(0); }
+    if turn < 1 || turn > 8 { turn = 1; }
+    var all: i64 = w * h;
+    var pages: i64 = (all * 3 + 4095) / 4096;
+    if pages > pic_rgb_pages {
+        if pic_rgb != 0 { pic_free(pic_rgb, pic_rgb_pages); }
+        pic_rgb_pages = 0;
+        pic_w = 0;
+        pic_h = 0;
+        pic_rgb = vm_alloc_pages(pages);
+        if pic_rgb == 0 {
+            pic_why = PIC_W_PAGES;
+            return -1;
+        }
+        pic_rgb_pages = pages;
+    }
+    if pic_want_alpha == 1 && r == 2 {
+        pages = (all + 4095) / 4096;
+        pic_alpha = vm_alloc_pages(pages);
+        if pic_alpha == 0 {
+            pic_why = PIC_W_PAGES;
+            return -1;
+        }
+        pic_alpha_pages = pages;
+    }
+    pic_w = w;
+    pic_h = h;
+    pic_turn = turn;
+    var step: i64 = w;
+    if step > PIC_STEP_WIDE { step = PIC_STEP_WIDE; }
+    var done: i64 = 0;
+    while done < all {
+        var n: i64 = all - done;
+        if n > PIC_BLOCK / 4 { n = PIC_BLOCK / 4; }
+        r = sv_reader_ask(pic_r, PIC_OP_PIXELS, n, PIC_STEP + step);
+        if r != n { return pic_refused(r); }
+        sv_reader_take(pic_r, 0, pic_rgb + done * 3, n * 3);
+        if pic_alpha != 0 { sv_reader_take(pic_r, PIC_ALPHA_AT, pic_alpha + done, n); }
+        done = done + n;
+    }
+    if sv_reader_word(pic_r, 88) != 0 { pic_cut = 1; }
+    return 0;
+}
+
+// The PNG or JPEG file at `data` (`len` bytes) read: 0, or -1 (pic_say_why)
+pub fn pic_decode(data: i64, len: i64) -> i64 {
+    pic_alpha_free();
+    pic_why = 0;
+    pic_cut = 0;
+    pic_turn = 1;
+    if len < 4 {
+        pic_why = 1;
+        return -1;
+    }
+    if len > PIC_MAX_FILE {
+        pic_why = PIC_W_LONG;
+        return -1;
+    }
+    // (The reader's calls take the lock of the system calls: it is let go
+    // meanwhile, as every wait of a call lets it)
+    var held: i64 = user_lock;
+    user_lock = 0;
+    var r: i64 = -1;
+    if pic_start() == 0 {
+        r = pic_read(data, len);
+        if pic_keep == 0 && pic_running == 1 {
+            pic_running = 0;
+            sv_reader_end(pic_r);
+        }
+    } else {
+        pic_why = PIC_W_START;
+    }
+    user_lock = held;
+    if r != 0 { pic_alpha_free(); }
+    return r;
+}
+
+pub fn pic_say_why() -> void {
+    if pic_why == 1 { con_puts("not a JPEG file, nor a PNG"); return; }
+    if pic_why == 2 { con_puts("a picture with a part that is broken, or one too large"); return; }
+    if pic_why == 3 { con_puts("a JPEG of a form not read here (progressive, arithmetic coding, a precision other than 8 bits, a 16-bit table)"); return; }
+    if pic_why == 5 { con_puts("a JPEG whose scan is not of every component at once"); return; }
+    if pic_why == 11 { con_puts("not a PNG file, or one with no pixels in it"); return; }
+    if pic_why == 12 { con_puts("a PNG with a broken chunk, or pixel data that is broken or ends early, or an image too large"); return; }
+    if pic_why == 13 { con_puts("a PNG of a form not read here (its bit depth, its colour type, its filters, or a dictionary in its data)"); return; }
+    if pic_why == 14 { con_puts("an interlaced PNG"); return; }
+    if pic_why == PIC_W_PAGES { con_puts("no pages of the pool for an image this large"); return; }
+    if pic_why == PIC_W_DIED { con_puts("it ended the program that reads pictures, and nothing else"); return; }
+    if pic_why == PIC_W_LATE { con_puts("the program that reads pictures did not finish it in time, and was ended"); return; }
+    if pic_why == PIC_W_START { con_puts("the program that reads pictures could not be started"); return; }
+    if pic_why == PIC_W_LONG { con_puts("more than 16 MB"); return; }
+    con_puts("not read");
+}
+
+// ─── The command ──────────────────────────────────────────────────────────
+
+fn pic_word(s: i64, input_len: i64, c0: i64, c1: i64) -> i64 {
+    if s + 1 < input_len && input_get(s) == c0 && input_get(s + 1) == c1 { return 1; }
+    return 0;
+}
+
+// `pictures`: how the reader did since the start. `pictures crash write|div|
+// loop|exit`: one is started and asked to end so (the tests: it is its own end)
+pub fn pic_cmd(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = 9;
+    if s < input_len {
+        var op: i64 = 0;
+        if pic_word(s, input_len, 99, 114) == 1 && s + 6 < input_len {
+            s = s + 6;
+            if pic_word(s, input_len, 119, 114) == 1 { op = 101; }
+            if pic_word(s, input_len, 100, 105) == 1 { op = 102; }
+            if pic_word(s, input_len, 108, 111) == 1 { op = 105; }
+            if pic_word(s, input_len, 101, 120) == 1 { op = 106; }
+        }
+        if op == 0 {
+            con_puts("pictures | pictures crash write|div|loop|exit\n");
+            return;
+        }
+        if pic_start() != 0 {
+            con_puts("pictures: the reader could not be started\n");
+            return;
+        }
+        var r: i64 = sv_reader_ask(pic_r, op, 0, 500);
+        pic_running = 0;
+        if rd_how == RD_FINE {
+            sv_reader_end(pic_r);
+            con_puts("pictures: the reader answered ");
+            print_dec(r);
+            con_puts(": it was to end\n");
+            return;
+        }
+        con_puts("pictures: the reader ");
+        if rd_how == RD_LATE { con_puts("did not answer in 500 ms, and was ended"); } else { con_puts("ended"); }
+        con_puts(": the kernel goes on\n");
+    }
+    con_puts("The reader of pictures (PNG, JPEG): a program in ring 3, started for each and ended after it.\n  started ");
+    print_dec(sv_reader_starts(RD_PICTURES));
+    con_puts(" times since the start of the system; ended midway ");
+    print_dec(sv_reader_deaths(RD_PICTURES));
+    con_puts(", ended for being late ");
+    print_dec(sv_reader_lates(RD_PICTURES));
+    con_putc(10);
+}

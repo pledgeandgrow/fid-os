@@ -1,0 +1,353 @@
+// kernel/answers.fd — the answers of web servers: the kernel's side of the
+// program that reads them (December 25, 2026)
+//
+// What a web server answers is bytes a stranger wrote: a head, cookies, a
+// body in chunks, in gzip. Until this day webget.fd, zip.fd and tlsclient.fd
+// read them in ring 0. Now a program in ring 3 does (services/answers/, its
+// bytes in answers_program.fd): started for the answer, given what comes on
+// the stream, ended with it (service.fd, "A reader").
+//
+// Who waits for an answer has the stream, and goes from one thing to the next:
+//
+//   an_begin(cookies, field, n)  the program started; `field` (`n` letters, small):
+//                               a field of the head whose value is wanted (0: none)
+//   an_next()                   what comes next:
+//     AN_MORE     bytes of the stream are wanted: read them to an_room (at
+//                 most AN_PIECE), and an_give(how many; 0: there are no more)
+//     AN_COOKIE   a cookie (an_cookie_to)
+//     AN_HEAD     the head is read: an_status and the others say it.
+//                 an_body() then asks for the body, or an_close() ends it
+//     AN_BYTES    an_n bytes of the body (an_take); an_close() when no more is wanted
+//     AN_DONE     the body came whole
+//     AN_FAILED   an_code: 5 it is no answer, 13 it is cut off, 16 its gzip is
+//                 broken, 19 it ended the program (or held it), 20 there is
+//                 no program
+//   an_close()                  the program ended (after AN_FAILED it is already)
+//
+// What the program says is bounded here: numbers to what they can be, texts
+// to their room and to what can be printed; a body that is not in gzip is no
+// longer than what was given to it. One answer is read at a time.
+//
+// This module holds no memory grant (scripts/physmem-grants.txt).
+
+module answers;
+
+use console;
+use vm;
+use user;
+use tcpstream;
+use service;
+use sched;
+use answers_program;
+
+pub const AN_MORE: i64 = 1;
+pub const AN_COOKIE: i64 = 2;
+pub const AN_HEAD: i64 = 3;
+pub const AN_BYTES: i64 = 4;
+pub const AN_DONE: i64 = 5;
+pub const AN_FAILED: i64 = 6;
+
+pub const AN_PIECE: i64 = 8192;
+const AN_STEP: i64 = 20000;          // ticks a piece of its work may take
+const AN_COOKIES: i64 = 1024;        // an answer of more cookies is none (head.fd: LINES)
+const AN_HEAD_MOST: i64 = 1048576;   // bytes: a head that goes on past this is none
+const AN_HELD: i64 = 60000;          // ticks: how long another thread's answer is left alone
+
+// (services/answers/ and services/secure/gate.fd write them twice)
+const AN_OP_HEAD: i64 = 1;
+const AN_OP_BODY: i64 = 2;
+const AN_OP_COOKIE: i64 = 3;
+const AN_OP_GO: i64 = 9;
+const AN_Q_NEED: i64 = 0x10000001;
+const AN_Q_COOKIE: i64 = 0x10000004;
+const AN_Q_BODY: i64 = 0x10000005;
+const AN_W_N: i64 = 64;
+const AN_W_STATUS: i64 = 72;
+const AN_W_LENGTH: i64 = 80;
+const AN_W_HOW: i64 = 88;
+const AN_W_ENC: i64 = 96;
+const AN_W_CLOSES: i64 = 104;
+const AN_W_FRESH: i64 = 112;
+const AN_W_DATE: i64 = 120;
+const AN_W_LOC: i64 = 128;
+const AN_W_ACAO: i64 = 136;
+const AN_W_LINE: i64 = 144;
+const AN_W_VAL: i64 = 152;
+const AN_W_LEFT: i64 = 160;
+const AN_IN_AT: i64 = 0;
+const AN_OUT_AT: i64 = 65536;
+const AN_OUT_SIZE: i64 = 65536;
+pub const AN_LOC: i64 = 135168;      // the texts (an_text): where it sends one on to, 2047 at most
+pub const AN_ACAO: i64 = 137216;     // Access-Control-Allow-Origin, 200
+pub const AN_LINE: i64 = 137472;     // the words behind the status, 200
+pub const AN_VAL: i64 = 137728;      // the value of the field wanted, 500
+const AN_WANT_AT: i64 = 138240;
+const AN_COOKIE_AT: i64 = 139264;
+pub const AN_COOKIE_BYTES: i64 = 2304;
+
+pub var an_status: i64 = 0;          // 100 to 999
+pub var an_length: i64 = -1;         // of the body, as the head says; -1: it does not
+pub var an_how: i64 = 0;             // 0 by its length, 1 in chunks, 2 to the stream's end
+pub var an_enc: i64 = 0;             // 0 as it is, 1 in gzip, -1 in a way not asked for
+pub var an_closes: i64 = 0;          // 1: the server closes the connection behind it
+pub var an_fresh: i64 = 0;           // seconds it is fresh, a day at most
+pub var an_date: i64 = -1;           // its Date, in seconds since 1970; -1: none
+pub var an_loc_n: i64 = 0;           // how long each text is
+pub var an_acao_n: i64 = 0;
+pub var an_line_n: i64 = 0;
+pub var an_val_n: i64 = -1;          // -1: no such field came
+pub var an_left: i64 = 0;            // after the head, and the body: how much of the last piece was not read (an_left_at)
+pub var an_n: i64 = 0;
+pub var an_code: i64 = 0;
+pub var an_room: i64 = 0;            // where a piece of the stream is read to
+
+var an_ready: i64 = 0;               // the program is in its pages
+var an_r: i64 = -1;                  // the program that runs (service.fd); -1: none
+var an_op: i64 = 0;                  // what is asked next
+var an_a: i64 = 0;
+var an_in_body: i64 = 0;
+var an_last: i64 = 0;                // how long the last piece was
+var an_given: i64 = 0;               // of the body: bytes given to the program (what the head left among them),
+var an_made: i64 = 0;                // and got from it
+var an_asks: i64 = 0;                // how often it asked for more behind the end
+var an_cookies: i64 = 0;
+var an_who: i64 = 0;                 // the thread whose answer it is, and when it last asked: what
+var an_when: i64 = 0;                // another thread's server sends never goes into this one's program
+
+// Requests take the lock of the system calls when a command has it: it is
+// let go meanwhile, as every wait of a call lets it (tlsclient.fd, tl_start)
+fn an_start() -> i64 {
+    if an_r >= 0 && an_who != sched_fp_current() && ((ts_ticks() - an_when) & 0xFFFFFFFF) < AN_HELD { return -1; }
+    an_who = sched_fp_current();
+    an_when = ts_ticks();
+    an_close();
+    if an_room == 0 { an_room = vm_alloc_pages(AN_PIECE / 4096); }
+    if an_room == 0 { return -1; }
+    var n: i64 = 0;
+    while an_ready == 0 && n * 4096 < ANSWERS_BYTES {
+        var len: i64 = ANSWERS_BYTES - n * 4096;
+        if len > 4096 { len = 4096; }
+        if sv_reader_keep(RD_ANSWERS, n, answers_page(n), len) != 0 { return -1; }
+        n = n + 1;
+    }
+    an_ready = 1;
+    var held: i64 = user_lock;
+    user_lock = 0;
+    an_r = sv_reader_start(RD_ANSWERS, "answers" as i64, 7, ANSWERS_BYTES);
+    user_lock = held;
+    if an_r < 0 { return -1; }
+    return 0;
+}
+
+pub fn an_close() -> void {
+    if an_r < 0 || an_who != sched_fp_current() { return; }
+    var held: i64 = user_lock;
+    user_lock = 0;
+    sv_reader_end(an_r);
+    user_lock = held;
+    an_r = -1;
+}
+
+fn an_ask(op: i64, a: i64, within: i64) -> i64 {
+    an_when = ts_ticks();
+    var held: i64 = user_lock;
+    user_lock = 0;
+    var r: i64 = sv_reader_ask(an_r, op, a, within);
+    user_lock = held;
+    if rd_how != RD_FINE { an_r = -1; }
+    return r;
+}
+
+// 0, or -1 with an_code said
+pub fn an_begin(cookies: i64, field: i64, n: i64) -> i64 {
+    an_code = 20;
+    if an_start() != 0 { return -1; }
+    // (The block is zero where nothing was put: the name ends there)
+    if field != 0 && n < 64 { sv_reader_put(an_r, AN_WANT_AT, field, n); }
+    an_op = AN_OP_HEAD;
+    an_a = cookies;
+    an_in_body = 0;
+    an_last = 0;
+    an_given = 0;
+    an_made = 0;
+    an_asks = 0;
+    an_cookies = 0;
+    an_status = 0;
+    return 0;
+}
+
+pub fn an_body() -> void {
+    an_op = AN_OP_BODY;
+    an_a = 0;
+    an_in_body = 1;
+    an_given = an_left;
+    an_made = 0;
+}
+
+fn an_fail(code: i64) -> i64 {
+    an_close();
+    an_code = code;
+    return AN_FAILED;
+}
+
+fn an_word(off: i64, least: i64, most: i64) -> i64 {
+    var v: i64 = sv_reader_word(an_r, off);
+    if v < least { return least; }
+    if v > most { return most; }
+    return v;
+}
+
+pub fn an_next() -> i64 {
+    if an_r < 0 || an_who != sched_fp_current() { return an_fail(20); }
+    var r: i64 = an_ask(an_op, an_a, AN_STEP);
+    if rd_how == RD_NONE { return an_fail(20); }
+    if rd_how != RD_FINE { return an_fail(19); }
+    an_op = AN_OP_GO;
+    an_a = 0;
+    if r == AN_Q_NEED {
+        if an_in_body == 0 && an_given > AN_HEAD_MOST { return an_fail(13); }
+        an_a = -1;
+        return AN_MORE;
+    }
+    if r == AN_Q_COOKIE && an_in_body == 0 {
+        an_cookies = an_cookies + 1;
+        if an_cookies > AN_COOKIES { return an_fail(19); }
+        return AN_COOKIE;
+    }
+    if r == AN_Q_BODY && an_in_body == 1 {
+        an_n = sv_reader_word(an_r, AN_W_N);
+        if an_n < 1 || an_n > AN_OUT_SIZE { return an_fail(19); }
+        an_made = an_made + an_n;
+        if an_enc != 1 && an_made > an_given { return an_fail(19); }
+        return AN_BYTES;
+    }
+    if r != 0 {
+        if r == -5 && an_in_body == 0 { return an_fail(5); }
+        if r == -13 { return an_fail(13); }
+        if r == -16 && an_in_body == 1 { return an_fail(16); }
+        return an_fail(19);
+    }
+    an_left = an_word(AN_W_LEFT, 0, an_last);
+    if an_in_body == 1 { return AN_DONE; }
+    an_status = an_word(AN_W_STATUS, 100, 999);
+    an_length = an_word(AN_W_LENGTH, -1, 10000000000000);
+    an_how = an_word(AN_W_HOW, 0, 2);
+    if an_how == 0 && an_length < 0 { an_how = 2; }
+    if an_how != 0 { an_length = -1; }
+    an_enc = an_word(AN_W_ENC, -1, 1);
+    an_closes = an_word(AN_W_CLOSES, 0, 1);
+    an_fresh = an_word(AN_W_FRESH, 0, 86400);
+    an_date = an_word(AN_W_DATE, -1, 253402300799);
+    an_loc_n = an_word(AN_W_LOC, 0, 2047);
+    an_acao_n = an_word(AN_W_ACAO, 0, 200);
+    an_line_n = an_word(AN_W_LINE, 0, 200);
+    an_val_n = an_word(AN_W_VAL, -1, 500);
+    return AN_HEAD;
+}
+
+// `n` bytes of the stream are at an_room; 0 or less: no more come
+pub fn an_give(n: i64) -> void {
+    an_last = 0;
+    if n < 1 || n > AN_PIECE {
+        an_a = 0;
+        return;
+    }
+    sv_reader_put(an_r, AN_IN_AT, an_room, n);
+    an_last = n;
+    an_given = an_given + n;
+    an_a = n;
+}
+
+// Where what was left of the last piece is (an_left bytes)
+pub fn an_left_at() -> i64 { return an_room + an_last - an_left; }
+
+// `n` bytes of the an_n that are there, from `from` on
+pub fn an_take(to: i64, from: i64, n: i64) -> void {
+    if n < 1 || from < 0 || from + n > an_n { return; }
+    sv_reader_take(an_r, AN_OUT_AT + from, to, n);
+}
+
+pub fn an_cookie_to(to: i64) -> void { sv_reader_take(an_r, AN_COOKIE_AT, to, AN_COOKIE_BYTES); }
+
+// `n` letters of one of the texts to `to`: how many of them were no letters
+// (a control character, which a "?" stands for)
+pub fn an_text(which: i64, to: i64, n: i64) -> i64 { return sv_reader_text(an_r, which, to, n); }
+
+// A cookie as a page's script writes it: 1, and it is there (an_cookie_to,
+// then an_close), or 0
+pub fn an_script_cookie(val: i64, n: i64) -> i64 {
+    if n < 1 || n > AN_OUT_SIZE { return 0; }
+    if an_start() != 0 { return 0; }
+    sv_reader_put(an_r, AN_IN_AT, val, n);
+    if an_ask(AN_OP_COOKIE, n, AN_STEP) == 1 && rd_how == RD_FINE { return 1; }
+    an_close();
+    return 0;
+}
+
+// The whole of an answer on a plain stream: its head, and with `max` above 0
+// that much of its body at `to`. How long that is, or -1 (an_code). Each wait
+// for the stream: `wait` ticks. (tlsclient.fd, tls_answer: the same on a
+// secure connection)
+pub fn an_plain(sid: i64, to: i64, max: i64, wait: i64) -> i64 {
+    if an_begin(0, 0, 0) != 0 { return -1; }
+    var got: i64 = 0;
+    while true {
+        var ev: i64 = an_next();
+        if ev == AN_MORE { an_give(ts_read(sid, an_room, AN_PIECE, wait)); }
+        if ev == AN_HEAD {
+            if max < 1 || an_enc < 0 { break; }
+            an_body();
+        }
+        if ev == AN_BYTES {
+            got = an_got(to, got, max);
+            if got == max { break; }
+        }
+        if ev == AN_DONE { break; }
+        if ev == AN_FAILED { return -1; }
+    }
+    an_close();
+    return got;
+}
+
+// What came of the body put at `to` behind the `got` bytes there, up to
+// `max`: how many are there then
+pub fn an_got(to: i64, got: i64, max: i64) -> i64 {
+    var n: i64 = an_n;
+    if n > max - got { n = max - got; }
+    an_take(to + got, 0, n);
+    return got + n;
+}
+
+// ─── The command ──────────────────────────────────────────────────────────
+
+pub fn an_say() -> void {
+    con_puts("Answers of web servers: each is read by a program in ring 3, started for it and ended with it.\n  started ");
+    print_dec(sv_reader_starts(RD_ANSWERS));
+    con_puts(" times since the start of the system; ended midway ");
+    print_dec(sv_reader_deaths(RD_ANSWERS));
+    con_puts(", ended for being late ");
+    print_dec(sv_reader_lates(RD_ANSWERS));
+    con_putc(10);
+}
+
+// `answers crash write|div|loop|exit`: one is started and asked to end so
+// (the tests). `op`: 101, 102, 105, 106; 0 says how they did
+pub fn an_cmd(op: i64) -> void {
+    con_putc(10);
+    if op != 0 {
+        if an_start() != 0 {
+            con_puts("answers: the program could not be started\n");
+            return;
+        }
+        an_ask(op, 0, 500);
+        if rd_how == RD_FINE {
+            an_close();
+            con_puts("answers: the program answered: it was to end\n");
+            return;
+        }
+        con_puts("answers: the program ");
+        if rd_how == RD_LATE { con_puts("did not answer in 500 ms, and was ended"); } else { con_puts("ended"); }
+        con_puts(": the kernel goes on\n");
+    }
+    an_say();
+}

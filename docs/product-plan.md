@@ -36,7 +36,7 @@ none of them, and its picture can come from the display the firmware sets up.
 | Refuses a changed system | Signed start with the project's own key ran in the emulator |
 | Updates | One signed kernel file can replace another. No automatic update, no return to the previous version |
 | Forgets a session | `toram`, and the choice to keep or discard, ran in the emulator |
-| Linux programs | Shell tools, threads, signals and pipes run, and since Dec 24 the network (curl, wget). **No display**, 24 programs, 62 threads, one processor |
+| Linux programs | Shell tools, threads, signals and pipes run, and since Dec 24 the network (curl, wget). Their threads run on up to 8 processors. **No display**, 24 programs, 62 threads |
 | A modern browser engine | Never started |
 | Trust | A threat model and a security policy exist. No outside review, no address to report a fault to |
 

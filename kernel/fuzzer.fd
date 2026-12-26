@@ -4,16 +4,17 @@
 //   fuzzread                   the targets
 //   fuzzread <target> <file>   ten thousand rounds: a seed changed, and the
 //                              reader asked to read it, again and again
-//   fuzzread <target> <file> <rounds> <first> [v]
+//   fuzzread <target> <file> <rounds> <first> [v|r]
 //
 // Targets, each a reader the kernel offers to bytes it did not make:
 //   frame     an Ethernet frame as the card brings it (net.fd: ARP, IPv4,
 //             ICMP, UDP, TCP; and IPv6)
-//   tcp       a TCP segment (net.fd)
+//   tcp       a TCP segment: both by the packet program (packets.fd)
 //   html      a page (webdoc.fd)          css      a style sheet (webdoc.fd)
-//   jpeg      an image (jpeg.fd)          png      an image (png.fd)
-//   x509      a certificate (x509.fd)     elf, elf2  a program's first and
-//             second loadable segment (elf.fd)
+//   jpeg      an image, png an image: both by the picture reader (pictures.fd)
+//   x509      a certificate, tlsrec what a server sends on a secure connection:
+//             both by the program that holds one (tlsclient.fd)
+//   elf, elf2  a program's first and second loadable segment (elf.fd)
 //   inflate   a deflated stream (zip.fd)
 //
 // The seed file is a container: records of four bytes (a length, big-endian)
@@ -38,21 +39,21 @@ use layout;
 use console;
 use vm;
 use fs;
-use jpeg;
-use png;
-use x509;
+use pictures;
+use tlsclient;
 use zip;
 use webdoc;
-use webget;
+use answers;
 use wav;
 use net;
+use packets;
 use elf;
 
 const FZ_MAX: i64 = 262144;        // the most a seed may be
 const FZ_SLACK: i64 = 256;         // how much longer a round may make it
 const FZ_MARK: i64 = 0xA5;         // the guard bytes
 const FZ_FILE: i64 = 4194304;      // the most the container may be
-const FZ_RECS: i64 = 64;           // the most records a container holds
+const FZ_RECS: i64 = 4096;         // the most records a container holds
 const FZ_OUT: i64 = 65536;         // what inflate may write at most
 
 var fz_file: i64 = 0;              // the container
@@ -69,6 +70,7 @@ var fz_s: i64 = 1;                 // the generator's state
 var fz_at: i64 = 0;                // where the changed input starts
 var fz_len: i64 = 0;               // and how long it is
 var fz_which: i64 = 0;             // the target of the run
+var fz_verbose: i64 = 0;           // 1: `v` was said
 var fz_accepted: i64 = 0;          // rounds whose reader said 0
 
 // ─── The generator ────────────────────────────────────────────────────────
@@ -115,7 +117,7 @@ fn fz_fill(at: i64, len: i64) -> void {
 fn fz_pages() -> i64 {
     if fz_data != 0 { return 0; }
     fz_file = vm_alloc_pages(FZ_FILE / 4096);
-    fz_recs = vm_alloc_page();
+    fz_recs = vm_alloc_pages(FZ_RECS * 16 / 4096);
     fz_info = vm_alloc_page();
     fz_scratch = vm_alloc_pages(2);
     fz_bytes = vm_alloc_page();
@@ -423,24 +425,129 @@ fn fz_read(which: i64) -> i64 {
         wd_css_parse(fz_at, fz_len);
         return 0;
     }
-    if which == 5 { return jpeg_decode(fz_at, fz_len); }
-    if which == 6 { return png_decode(fz_at, fz_len); }
-    if which == 7 { return x509_parse(fz_at, fz_len, fz_info); }
+    if which == 5 { return pic_decode(fz_at, fz_len); }
+    if which == 6 {
+        // (One reader for all the rounds, as a video's frames have: pictures.fd.
+        // A JPEG has a reader of its own each time)
+        pic_keep = 1;
+        return pic_decode(fz_at, fz_len);
+    }
+    if which == 7 { return tls_fuzz_cert(fz_at, fz_len); }
     if which == 8 { return elf_load_segment(fz_at, fz_len, 0, fz_info); }
     if which == 9 { return elf_load_segment(fz_at, fz_len, 1, fz_info); }
     if which == 10 { return z_inflate(fz_at, fz_len, fz_out, FZ_OUT, fz_scratch); }
-    if which == 11 { return wg_fuzz_http(fz_at, fz_len); }
+    if which == 11 { return fz_http(); }
     if which == 12 { return wav_parse_buf(fz_at, fz_len); }
-    // 13: TLS 1.3 record + handshake framing validator
-    if fz_len < 5 { return -1; }
-    var rtype: i64 = p_mem_read8(fz_at);
-    var rlen: i64 = (p_mem_read8(fz_at + 3) << 8) | p_mem_read8(fz_at + 4);
-    if rlen > 16384 + 256 || 5 + rlen > fz_len { return -1; }
-    if rtype == 22 && rlen >= 4 {
-        var hlen: i64 = (p_mem_read8(fz_at + 6) << 16) | (p_mem_read8(fz_at + 7) << 8) | p_mem_read8(fz_at + 8);
-        if 4 + hlen > rlen { return -1; }
+    // 13: all a server ever sent
+    return tls_fuzz_stream(fz_at, fz_len);
+}
+
+// The input as all a web server ever answered: read by the program that reads
+// answers (answers.fd), as webget.fd and the others have it read. 0, or the
+// reason less than 0. With `v`, a line of all that was made of it, which
+// scripts/tests/http_answers.py has too
+pub var fz_http_ends: i64 = 0;
+var fz_pk_ends: i64 = 0;           // how often the packet program was ended before the run
+fn fz_fold(x: i64, at: i64, n: i64) -> i64 {
+    var i: i64 = 0;
+    while i < n {
+        x = (x * 31 + p_mem_read8(at + i)) & 0xFFFFFFFF;
+        i = i + 1;
     }
-    return 0;
+    return x;
+}
+fn fz_http() -> i64 {
+    var sum: i64 = 0;
+    var made: i64 = 0;
+    var cookies: i64 = 0;
+    var csum: i64 = 0;
+    var pos: i64 = 0;
+    // The pieces it comes in: of one length for one input, from 1 byte to 8 KB
+    var step: i64 = AN_PIECE;
+    if fz_len % 4 == 1 { step = 1 + fz_len % 97; }
+    if fz_len % 4 == 2 { step = 1400; }
+    var ends: i64 = 0;
+    var ev: i64 = AN_FAILED;
+    if an_begin(1, "x-wanted" as i64, 8) == 0 { ev = an_next(); }
+    while ev != AN_FAILED && ev != AN_DONE {
+        if ev == AN_MORE {
+            var n: i64 = fz_len - pos;
+            if n > step { n = step; }
+            var i: i64 = 0;
+            while i < n {
+                p_mem_write8(an_room + i, p_mem_read8(fz_at + pos + i));
+                i = i + 1;
+            }
+            pos = pos + n;
+            an_give(n);
+        }
+        if ev == AN_COOKIE {
+            cookies = cookies + 1;
+            an_cookie_to(fz_out);
+            csum = fz_fold(csum, fz_out, AN_COOKIE_BYTES);
+        }
+        if ev == AN_HEAD {
+            if fz_verbose == 1 {
+                con_puts("    status ");
+                print_dec(an_status);
+                con_puts(" how ");
+                print_dec(an_how);
+                con_puts(" length ");
+                print_dec(an_length + 1);
+                con_puts(" enc ");
+                print_dec(an_enc + 1);
+                con_puts(" closes ");
+                print_dec(an_closes);
+                con_puts(" fresh ");
+                print_dec(an_fresh);
+                con_puts(" date ");
+                print_dec(an_date + 1);
+                con_puts(" texts ");
+                an_text(AN_LOC, fz_out, an_loc_n);
+                print_dec(fz_fold(1, fz_out, an_loc_n));
+                con_putc(32);
+                an_text(AN_ACAO, fz_out, an_acao_n);
+                print_dec(fz_fold(1, fz_out, an_acao_n));
+                con_putc(32);
+                var v: i64 = 0;
+                if an_val_n >= 0 {
+                    an_text(AN_VAL, fz_out, an_val_n);
+                    v = fz_fold(1, fz_out, an_val_n);
+                }
+                print_dec(v);
+                con_puts(" cookies ");
+                print_dec(cookies);
+                con_putc(32);
+                print_dec(csum);
+                con_putc(10);
+            }
+            if an_enc < 0 { break; }
+            an_body();
+        }
+        if ev == AN_BYTES {
+            an_take(fz_out, 0, an_n);
+            sum = fz_fold(sum, fz_out, an_n);
+            made = made + an_n;
+        }
+        ev = an_next();
+    }
+    var r: i64 = 0;
+    if ev == AN_FAILED {
+        r = 0 - an_code;
+        if an_code >= 19 {
+            fz_http_ends = fz_http_ends + 1;
+            con_puts("  the bytes ended the program that reads answers\n");
+        }
+    }
+    an_close();
+    if fz_verbose == 1 {
+        con_puts("    body ");
+        print_dec(made);
+        con_putc(32);
+        print_dec(sum);
+        con_putc(10);
+    }
+    return r;
 }
 
 fn fz_eq(at: i64, len: i64, word: i64) -> i64 {
@@ -538,15 +645,15 @@ pub fn cmd_fuzz(input_len: i64) -> void {
     var s: i64 = fz_word_start(fz_word_len(0, input_len), input_len);
     var l: i64 = fz_word_len(s, input_len);
     if l == 0 {
-        con_puts("fuzzread <target> <container of seeds> [rounds] [first] [v]: a seed changed, a reader asked\n");
+        con_puts("fuzzread <target> <container of seeds> [rounds] [first] [v|r]: a seed changed, a reader asked\n");
         con_puts("  frame    an Ethernet frame as the card brings it (ARP, IPv4, ICMP, UDP, TCP, IPv6)\n");
         con_puts("  tcp      a TCP segment\n");
         con_puts("  html     a page            css      a style sheet\n");
         con_puts("  jpeg     an image          png      an image\n");
         con_puts("  x509     a certificate     elf, elf2  a program's loadable segments\n");
         con_puts("  inflate  a deflated stream\n");
-        con_puts("  http     HTTP/1.x response headers    wav     WAV audio header\n");
-        con_puts("  tlsrec   TLS 1.3 record/handshake framing\n");
+        con_puts("  http     all a web server answers    wav     WAV audio header\n");
+        con_puts("  tlsrec   what a server sends on a secure connection\n");
         con_puts("The container: records of a four-byte length (big-endian) and that many bytes.\n");
         con_puts("A kernel fault ends the command: play the round again alone with `1 <round>`, `v` to\n");
         con_puts("see each round start. Without `v` a line comes every 64 rounds.\n");
@@ -590,8 +697,12 @@ pub fn cmd_fuzz(input_len: i64) -> void {
     var s5: i64 = fz_word_start(s4 + l4, input_len);
     var verbose: i64 = 0;
     if s5 < input_len && (input_get(s5) == 118 || input_get(s5) == 86) { verbose = 1; }
+    if s5 < input_len && input_get(s5) == 114 { verbose = 2; }
     fz_which = which;
     fz_accepted = 0;
+    fz_verbose = verbose;
+    fz_http_ends = 0;
+    fz_pk_ends = pk_ends;
     con_puts("fuzzread ");
     fz_say_which(which);
     con_puts(": ");
@@ -603,9 +714,26 @@ pub fn cmd_fuzz(input_len: i64) -> void {
         con_puts(", unchanged\n");
         con_flush();
         var seed: i64 = 0;
+        var t0: i64 = p_mem_read32(LM_SCHED_STATE + 20);
+        // (`0 1 v`: for tlsrec, with what the client sends; `0 1 r`: those
+        // refused, and why)
+        tls_fuzz_show = verbose;
         while seed < n {
             fz_take_seed(seed);
             var r: i64 = fz_read(which);
+            // (Many: how many were read is said, and not each)
+            if (n > 64 && verbose == 0) || (verbose == 2 && r == 0) {
+                if r == 0 { fz_accepted = fz_accepted + 1; }
+                seed = seed + 1;
+                // (Said every sixteen, or a long file is silent for minutes)
+                if verbose == 0 && seed % 16 == 0 && seed < n {
+                    con_puts("  ");
+                    print_dec(seed);
+                    con_puts(" seeds\n");
+                    con_flush();
+                }
+                continue;
+            }
             con_puts("  seed ");
             print_dec(seed + 1);
             con_puts(" (");
@@ -615,9 +743,23 @@ pub fn cmd_fuzz(input_len: i64) -> void {
             con_putc(10);
             if which == 6 && r != 0 {
                 con_puts("    ");
-                png_say_why();
+                pic_say_why();
             }
             seed = seed + 1;
+        }
+        tls_fuzz_show = 0;
+        if (n > 64 && verbose == 0) || verbose == 2 {
+            con_puts("fuzzread ");
+            fz_say_which(which);
+            con_puts(": ");
+            print_dec(n);
+            con_puts(" seeds, ");
+            print_dec(fz_accepted);
+            con_puts(" read without a refusal, ");
+            print_dec(tls_fuzz_ends + fz_http_ends + pk_ends - fz_pk_ends);
+            con_puts(" ended the program, ");
+            print_dec(p_mem_read32(LM_SCHED_STATE + 20) - t0);
+            con_puts(" ms\n");
         }
         return;
     }
@@ -629,6 +771,8 @@ pub fn cmd_fuzz(input_len: i64) -> void {
     con_flush();
     var round: i64 = first;
     var done: i64 = 0;
+    // (A call that was ended is said by the run itself, with its round)
+    if which <= 2 { pk_quiet = 1; }
     var stop: i64 = 0;
     while done < rounds && stop == 0 {
         fz_srand(round);
@@ -645,6 +789,7 @@ pub fn cmd_fuzz(input_len: i64) -> void {
             con_flush();
         }
         var before: i64 = fz_guard_sum();
+        var ended: i64 = pk_ends;
         var r: i64 = fz_read(which);
         if verbose == 1 {
             con_puts("  answered ");
@@ -652,6 +797,11 @@ pub fn cmd_fuzz(input_len: i64) -> void {
             con_putc(10);
         }
         if r == 0 { fz_accepted = fz_accepted + 1; }
+        if which <= 2 && pk_ends != ended {
+            con_puts("round ");
+            print_dec(round);
+            con_puts(": the bytes ended the packet program\n");
+        }
         if fz_guard_sum() != before {
             fz_guard_say(which, round, before);
             stop = 1;
@@ -679,5 +829,12 @@ pub fn cmd_fuzz(input_len: i64) -> void {
     print_dec(round - 1);
     con_puts(", ");
     print_dec(fz_accepted);
-    con_puts(" read without a refusal\n");
+    con_puts(" read without a refusal");
+    if which <= 2 {
+        pk_quiet = 0;
+        con_puts(", ");
+        print_dec(pk_ends - fz_pk_ends);
+        con_puts(" ended the program");
+    }
+    con_putc(10);
 }

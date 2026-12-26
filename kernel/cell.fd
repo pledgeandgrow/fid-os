@@ -1,0 +1,308 @@
+// kernel/cell.fd — a part of the kernel that runs in ring 3 (December 25, 2026)
+//
+// A service (service.fd) is a thread: who asks it something waits for the
+// scheduler. The network's packets do not have that time: a segment is taken
+// in with switching held off, in the middle of a call. So this is the other
+// way for code that reads what strangers send: a call. The kernel calls into
+// ring 3 and has the answer when the call returns, on its own stack, on the
+// one processor that runs the kernel.
+//
+// The program has an address space of its own: the kernel's memory for ring 0
+// only, and at CELL_AT its code (read, executed), its data and its stack
+// (read, written), and the pages its owner shares with it. It has no call to
+// make of the kernel, no port, no floating point (the registers hold the state
+// of whatever program runs), and leaves by interrupt 0x82 alone.
+//
+// What ends a call against its will: a fault of any kind, another interrupt or
+// `syscall`, and CELL_LATE ticks. Its code and data are then as at the start
+// (cell_renew), and its owner begins again.
+//
+// The two ways through are machine code (cell_make: its source is told there).
+// Every register is empty on the way in; none but the kernel's own comes back.
+
+module cell;
+
+use layout;
+use console;
+use vm with { PhysMem };
+use kstack;
+
+pub const CELL_AT: i64 = 0x7E0000000000;       // entry 252 of its table: nothing of the kernel's or of a Linux program's is there
+const CELL_TOP: i64 = 252;
+pub const CELL_STACK_TOP: i64 = 0x7E0020000000;
+const CELL_STACK_PAGES: i64 = 16;
+const CELL_LATE: i64 = 1000;         // ticks of the timer that find it at work
+const CELL_IDT: i64 = 0x1000;
+const CELL_VECTOR: i64 = 0x82;
+
+// The words the machine code knows
+const CX_RSP: i64 = 0;               // the kernel's stack, while the program runs
+const CX_TABLE: i64 = 24;            // the program's table
+const CX_ENTRY: i64 = 32;
+const CX_STACK: i64 = 40;
+const CX_RSP0: i64 = 48;             // where the task segment keeps ring 0's stack
+const CX_CALL: i64 = 56;             // where the way in of `syscall` keeps it (linux.fd); or CX_NONE
+const CX_WHY: i64 = 72;
+const CX_NONE: i64 = 80;
+const CELL_ABORT: i64 = 0xA0;        // in the code: where a frame is sent that ends the call
+
+pub var cell_in: i64 = 0;            // 1: from before the call to after it
+pub var cell_call_word: i64 = 0;     // linux.fd: the word of the way in of `syscall`
+pub var cell_calls: i64 = 0;
+pub var cell_where: i64 = 0;         // the last call that was ended: at which instruction, and the address of a page fault
+pub var cell_addr: i64 = 0;
+var cell_ticks: i64 = 0;
+var cell_cx: i64 = 0;
+var cell_code: i64 = 0;
+var cell_table: i64 = 0;
+var cell_file: i64 = 0;              // the program's file as it is
+var cell_file_len: i64 = 0;
+var cell_data: i64 = 0;              // its data in use
+var cell_data_len: i64 = 0;          // (with its heap)
+var cell_data_from: i64 = 0;         // in the file
+var cell_data_file: i64 = 0;
+var cell_stack: i64 = 0;
+
+fn cl_bytes(at: i64, hex: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        var a: i64 = p_mem_read8(hex + i * 2) - 48;
+        var b: i64 = p_mem_read8(hex + i * 2 + 1) - 48;
+        if a > 9 { a = a - 39; }
+        if b > 9 { b = b - 39; }
+        p_mem_write8(at + i, (a << 4) | b);
+        i = i + 1;
+    }
+}
+
+fn cl_step(table: i64, n: i64) -> i64 {
+    var e: i64 = p_mem_read64(table + n * 8);
+    if (e & PTE_PRESENT) != 0 { return e & PTE_ADDR; }
+    var t: i64 = vm_table_alloc();
+    if t == 0 { return 0; }
+    p_mem_write64(table + n * 8, t | PTE_PRESENT | PTE_WRITE | PTE_USER);
+    return t;
+}
+
+// The page at `frame` is the program's at `va`; how: 0 read, 1 written too, 2
+// executed. `frame` 0: nothing is there any more. 0, or -1 (no page for a table)
+pub fn cell_map(va: i64, frame: i64, how: i64) -> i64 {
+    if ((va >> 39) & 0x1FF) != CELL_TOP { return -1; }
+    var t: i64 = cl_step(cell_table, CELL_TOP);
+    if t != 0 { t = cl_step(t, (va >> 30) & 0x1FF); }
+    if t != 0 { t = cl_step(t, (va >> 21) & 0x1FF); }
+    if t == 0 { return -1; }
+    var e: i64 = 0;
+    if frame != 0 {
+        e = frame | PTE_PRESENT | PTE_USER;
+        if how == 1 { e = e | PTE_WRITE; }
+        if how != 2 { e = e | (1 << 63); }
+    }
+    // (The table is loaded anew at every call: no old entry is left)
+    p_mem_write64(t + ((va >> 12) & 0x1FF) * 8, e);
+    return 0;
+}
+
+// Room for the file of a program, `len` bytes, and page `n` of it, two
+// hexadecimal digits a byte. 0, or -1
+pub fn cell_file_room(len: i64) -> i64 {
+    if cell_file == 0 { cell_file = vm_alloc_pages((len + 4095) / 4096); }
+    cell_file_len = len;
+    if cell_file == 0 { return -1; }
+    return 0;
+}
+
+pub fn cell_file_page(n: i64, hex: i64, len: i64) -> void {
+    if n < 0 || len < 0 || n * 4096 + len > cell_file_len { return; }
+    cl_bytes(cell_file + n * 4096, hex, len);
+}
+
+// The way in and the way out, made once. The source, for nasm:
+//
+//   enter:  push rbx, rbp, rsi, rdi, r12..r15, the flags; cli
+//           [rdx] = rsp; [rdx+8] = cr3
+//           [rdx+16] = [[rdx+48]], [[rdx+48]] = rsp     (the task segment's rsp0)
+//           [rdx+64] = [[rdx+56]], [[rdx+56]] = rsp     (the way in of `syscall`)
+//           cr0 |= 8                                    (no floating point)
+//           push 0x23, [rdx+40], 0x202, 0x1B, [rdx+32]  (ring 3's frame)
+//           cr3 = [rdx+24]; every register = 0; iretq
+//   +0x80:  (interrupt 0x82) push rax, rdx; rdx = the words
+//           if cr3 != [rdx+24]: pop rdx, rax; iretq     (another program's: nothing)
+//           jump to out
+//   +0xA0:  rdx = the words
+//   out:    cr3 = [rdx+8]; clts; [[rdx+48]] = [rdx+16]; [[rdx+56]] = [rdx+64]
+//           rsp = [rdx]; what was pushed popped; cld; ret
+fn cl_code() -> void {
+    cl_bytes(cell_code, "5355565741544155415641579cfa4889220f20d848894208488b5a30488b0348894210488923488b5a38488b03488942404889230f20c083c8080f22c06a23ff722868020200006a1bff7220488b42180f22d831c031db31c931d231f631ff31ed4531c04531c94531d24531db4531e44531ed4531f64531ff48cf9090909090505248ba88776655443322110f20d8483b421874155a5848cf9090909090909048ba8877665544332211488b42080f22d80f06488b5a30488b4210488903488b5a38488b4240488903488b229d415f415e415d415c5f5e5d5bfcc3" as i64, 219);
+    p_mem_write64(cell_code + 0x84, cell_cx);
+    p_mem_write64(cell_code + 0xA2, cell_cx);
+    var gate: i64 = CELL_IDT + CELL_VECTOR * 16;
+    var to: i64 = cell_code + 0x80;
+    p_mem_write32(gate + 8, (to >> 32) & 0xFFFFFFFF);
+    p_mem_write32(gate + 12, 0);
+    p_mem_write32(gate + 4, (to & 0xFFFF0000) | 0xEE00);
+    p_mem_write32(gate, (to & 0xFFFF) | (8 << 16));
+}
+
+fn cl_u64(at: i64) -> i64 { return p_mem_read64(cell_file + at); }
+
+// The program whose file was given, in its place. The file is of
+// scripts/mkfidprog.py, out of the kernel's own image: the code is its first
+// segment and the data its second, each whole pages. 0, or -1 (no page left)
+pub fn cell_make() -> i64 {
+    if cell_table != 0 { return 0; }
+    if cell_file == 0 || cell_file_len < 4096 { return -1; }
+    cell_cx = vm_alloc_page();
+    cell_code = vm_alloc_page();
+    cell_stack = vm_alloc_pages(CELL_STACK_PAGES);
+    var table: i64 = vm_table_alloc();
+    if cell_cx == 0 || cell_code == 0 || cell_stack == 0 || table == 0 { return -1; }
+    // The kernel's own tables below it, which ring 3 may not use: what the
+    // kernel maps later is there too
+    var i: i64 = 0;
+    while i < 512 {
+        p_mem_write64(table + i * 8, p_mem_read64(KERNEL_PML4 + i * 8) & ~PTE_USER);
+        i = i + 1;
+    }
+    p_mem_write64(table + CELL_TOP * 8, 0);
+    cell_table = table;
+    // The headers: file offset, address, bytes in the file, bytes in memory
+    var code_off: i64 = cl_u64(64 + 8);
+    var code_va: i64 = cl_u64(64 + 16);
+    var code_len: i64 = cl_u64(64 + 32);
+    cell_data_from = cl_u64(120 + 8);
+    var data_va: i64 = cl_u64(120 + 16);
+    cell_data_file = cl_u64(120 + 32);
+    cell_data_len = (cl_u64(120 + 40) + 4095) & (0 - 4096);
+    cell_data = vm_alloc_pages(cell_data_len / 4096);
+    var bad: i64 = 0;
+    if cell_data == 0 { bad = 1; }
+    i = 0;
+    while i < code_len && bad == 0 {
+        if cell_map(code_va + i, cell_file + code_off + i, 2) != 0 { bad = 1; }
+        i = i + 4096;
+    }
+    i = 0;
+    while i < cell_data_len && bad == 0 {
+        if cell_map(data_va + i, cell_data + i, 1) != 0 { bad = 1; }
+        i = i + 4096;
+    }
+    i = 0;
+    while i < CELL_STACK_PAGES && bad == 0 {
+        if cell_map(CELL_STACK_TOP - (i + 1) * 4096, cell_stack + i * 4096, 1) != 0 { bad = 1; }
+        i = i + 1;
+    }
+    if bad == 1 { cell_table = 0; return -1; }
+    p_mem_write64(cell_cx + CX_TABLE, table);
+    p_mem_write64(cell_cx + CX_ENTRY, cl_u64(24));
+    p_mem_write64(cell_cx + CX_STACK, CELL_STACK_TOP - 8);
+    cl_code();
+    cell_renew();
+    return 0;
+}
+
+// Its data as the file has it, its heap and its stack empty
+pub fn cell_renew() -> void {
+    var i: i64 = 0;
+    while i < cell_data_len {
+        var v: i64 = 0;
+        if i < cell_data_file { v = p_mem_read64(cell_file + cell_data_from + i); }
+        p_mem_write64(cell_data + i, v);
+        i = i + 8;
+    }
+    i = 0;
+    while i < CELL_STACK_PAGES * 4096 {
+        p_mem_write64(cell_stack + i, 0);
+        i = i + 8;
+    }
+}
+
+// The program called, once: from its entry to its interrupt 0x82. What is
+// asked and answered is in the pages shared with it, and whoever calls holds
+// switching off from the asking to the answer (net.fd: net_hold). 0: it came
+// back; -1: there is no program, or it is at work; else what ended the call:
+// 1 it was late, 256 + the interrupt
+pub fn cell_call() -> i64 {
+    if cell_table == 0 || cell_in != 0 { return -1; }
+    // Where ring 0's stack is kept (both places can have moved), and no port,
+    // whatever program the kernel is at work for
+    var seg: i64 = kstack_tss();
+    p_mem_write64(cell_cx + CX_RSP0, seg + 4);
+    if cell_call_word != 0 { p_mem_write64(cell_cx + CX_CALL, cell_call_word); }
+    else { p_mem_write64(cell_cx + CX_CALL, cell_cx + CX_NONE); }
+    var ports: i64 = p_mem_read16(seg + 0x66);
+    p_mem_write16(seg + 0x66, 0xFFFF);
+    p_mem_write64(cell_cx + CX_WHY, 0);
+    cell_ticks = 0;
+    cell_calls = cell_calls + 1;
+    cell_in = 1;
+    var to: i64 = cell_code;
+    var cx: i64 = cell_cx;
+    unsafe { asm!("call rcx", in("rcx") to, in("rdx") cx); }
+    cell_in = 0;
+    p_mem_write16(seg + 0x66, ports);
+    return p_mem_read64(cell_cx + CX_WHY);
+}
+
+// The interrupt frame at `hbp`, of the program, made to end the call
+fn cl_end(hbp: i64, why: i64) -> void {
+    p_mem_write64(cell_cx + CX_WHY, why);
+    cell_where = p_mem_read64(hbp + 120);
+    p_mem_write64(hbp + 120, cell_code + CELL_ABORT);
+    p_mem_write64(hbp + 128, 8);
+    p_mem_write64(hbp + 136, 2);
+    p_mem_write64(hbp + 144, p_mem_read64(cell_cx + CX_RSP));
+    p_mem_write64(hbp + 152, 0x10);
+}
+
+// Whether the frame at `hbp` is the program's
+fn cl_mine(hbp: i64) -> i64 {
+    if (p_mem_read64(hbp + 128) & 3) == 0 { return 0; }
+    if p_cr3_read() != cell_table { return 0; }
+    return 1;
+}
+
+// Asked by every exception and by the calls of ring 3 while cell_in is not 0
+// (isr.fd, user.fd, linux.fd). 1: it was the program's, the call is over
+pub fn cell_fault(hbp: i64, vector: i64, addr: i64) -> i64 {
+    if cl_mine(hbp) == 1 {
+        cell_addr = addr;
+        cl_end(hbp, 256 + vector);
+        return 1;
+    }
+    // An interrupt that came meanwhile uses the floating point
+    if vector == 7 {
+        p_cr0_write(p_cr0_read() & ~8);
+        return 1;
+    }
+    return 0;
+}
+
+// Asked by the timer while cell_in is not 0
+pub fn cell_tick(hbp: i64) -> void {
+    cell_ticks = cell_ticks + 1;
+    if cell_ticks > CELL_LATE && cl_mine(hbp) == 1 { cl_end(hbp, 1); }
+}
+
+// The kernel faulted while cell_in was not 0 and gives up what it was at
+// (isr.fd, kernel_fault): its own table again
+pub fn cell_drop() -> void {
+    if cell_in == 0 { return; }
+    if p_cr3_read() == cell_table { p_cr3_write(KERNEL_PML4); }
+    cell_in = 0;
+}
+
+// What ended a call, in words
+pub fn cell_say(why: i64) -> void {
+    if why == 1 { con_puts("it did not come back"); return; }
+    var v: i64 = why - 256;
+    if v == 14 {
+        con_puts("a page fault at ");
+        print_hex(cell_addr);
+    } else if v == 13 { con_puts("a general protection fault"); }
+    else if v == 6 { con_puts("an invalid instruction"); }
+    else if v == 0 { con_puts("a division by zero"); }
+    else if v == 7 { con_puts("floating point"); }
+    else if v == 128 || v == 129 { con_puts("a call of the kernel"); }
+    else { con_puts("exception "); print_dec(v); }
+}

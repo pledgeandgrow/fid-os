@@ -154,11 +154,29 @@ KEPT_HEAD = """\
 """
 
 
+# An array that belongs to a module (`var name: [i64; 5] = [...]` outside a
+# function) is built on the stack of the kernel's start, and the name keeps its
+# address: once the start has returned, others write over it. (Found December
+# 25, 2026.) A place of kernel/layout.fd is used instead.
+ARRAY = re.compile(r"^(?:pub )?var (\w+)\s*:\s*\[", re.M)
+
+
+def arrays():
+    bad = 0
+    for p in sorted(glob.glob(os.path.join(ROOT, "kernel", "*.fd"))):
+        for m in ARRAY.finditer(code(p)):
+            print("capability-audit: %s: `%s` is an array that belongs to a module: its place is on the "
+                  "stack of the kernel's start, which others write over; give it one in kernel/layout.fd" % (
+                      os.path.basename(p), m.group(1)))
+            bad = 1
+    return bad
+
+
 def main(argv):
     g = grants()
     modules = sorted(os.path.basename(p)[:-3] for p in glob.glob(os.path.join(ROOT, "kernel", "*.fd")))
     if "--check" in argv:
-        return check(False)
+        return check(False) | arrays()
     if "--write" in argv:
         return check(True)
     if "--memory" in argv:

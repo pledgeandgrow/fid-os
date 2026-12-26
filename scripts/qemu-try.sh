@@ -48,6 +48,7 @@ if [ "$BUILD" = 1 ]; then
   # The hole only shrinks: no module gains the memory grant (scripts/physmem-grants.txt)
   case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) PY="${PYTHON:-python}" ;; *) PY="${PYTHON:-python3}" ;; esac
   "$PY" -B scripts/capability-audit.py --check || { echo "error: the kernel was not built (the memory grant: scripts/physmem-grants.txt)"; exit 1; }
+  "$PY" -B scripts/gen-service-program.py --check || { echo "error: the kernel was not built (a program in it is not of its sources)"; exit 1; }
   "$FID" emit kernel/shell.fd --boot --load 0x1000000 -o "$WORK/kernel.bin" > "$WORK/shell.build.log" 2>&1 \
     || { grep -v '^\[' "$WORK/shell.build.log" | head -20; exit 1; }
   # The image fits where it goes (scripts/kernel-size.sh)
@@ -89,6 +90,7 @@ if [ "$HOST" = windows ] && ! command -v "$QEMU" > /dev/null 2>&1; then
   QPRE=(wsl ${WSL_DISTRO:+-d "$WSL_DISTRO"} -e)
 fi
 wslp() { local p d; p=$(cygpath -m -a "$1"); d=$(printf '%s' "${p:0:1}" | tr 'A-Z' 'a-z'); echo "/mnt/$d${p:2}"; }
+winp() { if [ "$1" = none ]; then echo none; else cygpath -m -a "$1"; fi; }
 hostp() { if [ "$1" = none ]; then echo none; elif [ ${#QPRE[@]} -gt 0 ]; then wslp "$1"; else echo "$1"; fi; }
 
 # One boot. In WSL the scripts go by their path (scripts/wsl-run.sh), not
@@ -113,8 +115,15 @@ run_once() {
       "$(hostp "$BIN")" "$(hostp "$LOG")" "$BOOT_Q" "$SETTLE_Q" "$(hostp "$CMDS_FILE")" "$TOTAL_Q" $ARGS
   else
     # shellcheck disable=SC2086
-    tr -d '\r' < scripts/qemu-typer.sh | sh -s -- \
-      "$BIN" "$LOG" "$BOOT_Q" "$SETTLE_Q" "$CMDS_FILE" "$TOTAL_Q" $ARGS
+    # (By whole names: the typer goes to the log's directory. Git Bash is not
+    # to make names of what only looks like one to it in QEMU's arguments)
+    if [ "$HOST" = windows ]; then
+      tr -d '\r' < scripts/qemu-typer.sh | MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' sh -s -- \
+        "$(winp "$BIN")" "$(winp "$LOG")" "$BOOT_Q" "$SETTLE_Q" "$(winp "$CMDS_FILE")" "$TOTAL_Q" $ARGS
+    else
+      tr -d '\r' < scripts/qemu-typer.sh | sh -s -- \
+        "$BIN" "$LOG" "$BOOT_Q" "$SETTLE_Q" "$CMDS_FILE" "$TOTAL_Q" $ARGS
+    fi
   fi
 }
 

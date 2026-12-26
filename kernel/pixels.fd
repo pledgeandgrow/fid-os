@@ -1,0 +1,448 @@
+// kernel/pixels.fd — the work on many pixels, done by the processors' own
+// instructions, and by several processors when there is enough of it
+//
+// What the desktop, the browser, the games and the console do with rectangles
+// of pixels: fill, copy, show what changed, writing through a mask. The work
+// itself is kernel/pixels.asm, 1.5 KB of code in a page of its own, which is
+// told what to do by a block of numbers and knows nothing of the kernel. Until
+// December 25, 2026 each module had loops of its own, a pixel or two at a time.
+//
+// Large rectangles are cut into bands of rows. The other processors are told
+// (smp.fd, job 4), and each that comes takes the next band that nobody has;
+// so does this one, which is never kept waiting for one that does not come: a
+// processor that runs a program goes on running it. What is waited for is
+// a band somebody has begun, and that ends (nothing in the code can wait).
+//
+// Every rectangle must lie inside its memory: whoever calls has cut it.
+
+module pixels;
+
+use layout;
+use console;
+use vm;
+use wait;
+use smp;
+use pixels_code;
+
+const PXB: i64 = 4096;              // a block: a page
+const PX_BLOCKS: i64 = 4;
+const PX_BANDS: i64 = 64;
+const PX_GONE: i64 = 0x40000000;    // the next band of a block with nothing to do
+
+var px_at: i64 = 0;                 // the code; 0: not there yet
+var px_blk: i64 = 0;                // the blocks, after a page with their marks
+pub var px_most: i64 = 7;           // how many other processors are told
+pub var px_least: i64 = 65536;      // how many pixels are worth telling them
+pub var px_shared: i64 = 0;         // how often they were
+// What the last px_show changed (nothing: px_y1 is 0)
+pub var px_x0: i64 = 0;
+pub var px_y0: i64 = 0;
+pub var px_x1: i64 = 0;
+pub var px_y1: i64 = 0;
+
+fn px_hex(c: i64) -> i64 {
+    if c >= 97 { return c - 87; }
+    return c - 48;
+}
+
+// The code put where it runs. 1 when it is there; 0 without memory for it
+pub fn px_ready() -> i64 {
+    if px_at != 0 { return 1; }
+    var at: i64 = vm_alloc_pages(2 + PX_BLOCKS);
+    if at == 0 { return 0; }
+    var src: i64 = PIXELS_BYTES as i64;
+    var i: i64 = 0;
+    while i < PIXELS_SIZE {
+        p_mem_write8(at + i, px_hex(p_mem_read8(src + i * 2)) * 16 + px_hex(p_mem_read8(src + i * 2 + 1)));
+        i = i + 1;
+    }
+    i = 0;
+    while i < PX_BLOCKS {
+        p_mem_write64(at + 8192 + i * PXB + 88, PX_GONE);
+        i = i + 1;
+    }
+    px_blk = at + 4096;
+    px_at = at;
+    return 1;
+}
+
+// What a processor does with a block (smp.fd's job 4 too)
+pub fn px_go(b: i64) -> i64 {
+    if px_at == 0 || b == 0 { return 0; }
+    var at: i64 = px_at;
+    var r: i64 = 0;
+    unsafe { r = asm!("call rcx", in("rcx") at, in("rdx") b, out("rax") r); }
+    return r;
+}
+
+// A block nobody has: 0 when every one is in use (a thread that draws was
+// stopped in the middle of it), or the code is not there
+fn px_take() -> i64 {
+    if px_at == 0 { return 0; }
+    var i: i64 = 0;
+    while i < PX_BLOCKS {
+        if p_atomic_xchg32(px_blk + i * 8, 1) == 0 { return px_blk + 4096 + i * PXB; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn px_give(b: i64) -> void {
+    p_mem_write64(b + 88, PX_GONE);
+    p_atomic_xchg32(px_blk + (b - px_blk - 4096) / PXB * 8, 0);
+}
+
+// A command was dropped in the middle of what it did (shell.fd): the blocks
+// are nobody's
+pub fn px_reset() -> void {
+    if px_blk == 0 { return; }
+    var i: i64 = 0;
+    while i < PX_BLOCKS { px_give(px_blk + 4096 + i * PXB); i = i + 1; }
+}
+
+fn px_dst(b: i64, op: i64, dst: i64, dp: i64, w: i64, h: i64, col: i64) -> void {
+    p_mem_write64(b, op);
+    p_mem_write64(b + 8, dst);
+    p_mem_write64(b + 16, dp);
+    p_mem_write64(b + 40, w);
+    p_mem_write64(b + 48, h);
+    p_mem_write64(b + 56, col & 0xFFFFFFFF);
+    p_mem_write64(b + 120, 0);
+}
+
+fn px_src(b: i64, src: i64, sp: i64) -> void {
+    p_mem_write64(b + 24, src);
+    p_mem_write64(b + 32, sp);
+}
+
+fn px_third(b: i64, at: i64, p: i64) -> void {
+    p_mem_write64(b + 64, at);
+    p_mem_write64(b + 72, p);
+}
+
+// The block done, by this processor and whoever comes: how many bands it was
+fn px_run(b: i64) -> i64 {
+    var h: i64 = p_mem_read64(b + 48);
+    var bands: i64 = 1;
+    var others: i64 = cpu_count - 1;
+    if others > px_most { others = px_most; }
+    if others > 0 && h >= 32 && h * p_mem_read64(b + 40) >= px_least {
+        bands = (others + 1) * 4;
+        if bands > PX_BANDS { bands = PX_BANDS; }
+        if bands > h / 8 { bands = h / 8; }
+    }
+    var rows: i64 = (h + bands - 1) / bands;
+    p_mem_write64(b + 104, rows);
+    p_mem_write64(b + 96, 0);
+    p_mem_write64(b + 80, bands);
+    // (From here on it can be taken from: the last word written)
+    p_mem_write64(b + 88, 0);
+    if bands > 1 {
+        px_shared = px_shared + 1;
+        var i: i64 = 1;
+        while i <= others { smp_job(i, 4, b); i = i + 1; }
+    }
+    px_go(b);
+    if bands > 1 && p_mem_read64(b + 96) != bands {
+        var dl: i64 = wait_begin(2000);
+        while p_mem_read64(b + 96) != bands {
+            unsafe { asm!("pause"); }
+            // (A processor gone in the middle of a band: none is told again)
+            if wait_past(dl) == 1 { px_most = 0; break; }
+        }
+    }
+    return bands;
+}
+
+pub fn px_fill(dst: i64, dp: i64, w: i64, h: i64, col: i64) -> void {
+    if w <= 0 || h <= 0 { return; }
+    var b: i64 = 0;
+    if w * h >= 24 { b = px_take(); }
+    if b != 0 {
+        px_dst(b, 1, dst, dp, w, h, col);
+        px_run(b);
+        px_give(b);
+        return;
+    }
+    var r: i64 = 0;
+    while r < h {
+        var c: i64 = 0;
+        while c < w { p_mem_write32(dst + r * dp + c * 4, col); c = c + 1; }
+        r = r + 1;
+    }
+}
+
+// Rows from one place to another that does not overlap it, or lies after it
+// (the console going up: those go one band at a time, `one` 1)
+pub fn px_copy(dst: i64, dp: i64, src: i64, sp: i64, w: i64, h: i64, one: i64) -> void {
+    if w <= 0 || h <= 0 { return; }
+    var b: i64 = px_take();
+    if b != 0 {
+        px_dst(b, 2, dst, dp, w, h, 0);
+        px_src(b, src, sp);
+        if one == 1 {
+            p_mem_write64(b + 104, h);
+            p_mem_write64(b + 96, 0);
+            p_mem_write64(b + 80, 1);
+            p_mem_write64(b + 88, 0);
+            px_go(b);
+        } else {
+            px_run(b);
+        }
+        px_give(b);
+        return;
+    }
+    var r: i64 = 0;
+    while r < h {
+        var c: i64 = 0;
+        while c < w { p_mem_write32(dst + r * dp + c * 4, p_mem_read32(src + r * sp + c * 4)); c = c + 1; }
+        r = r + 1;
+    }
+}
+
+// What of `src` differs from `front` (what the screen has) written to both the
+// screen and `front`; all of it with `all` 1. `twice` 1: each pixel is two by
+// two of the screen's. What changed: px_x0 .. px_y1
+pub fn px_show(dst: i64, dp: i64, src: i64, sp: i64, front: i64, fp: i64, w: i64, h: i64, twice: i64, all: i64) -> void {
+    px_x0 = 0;
+    px_y0 = 0;
+    px_x1 = 0;
+    px_y1 = 0;
+    if w <= 0 || h <= 0 { return; }
+    var b: i64 = px_take();
+    if b == 0 { return; }
+    if twice == 1 { px_dst(b, 4, dst, dp * 2, w, h, 0); } else { px_dst(b, 3, dst, dp, w, h, 0); }
+    px_src(b, src, sp);
+    px_third(b, front, fp);
+    p_mem_write64(b + 120, all);
+    var bands: i64 = px_run(b);
+    var i: i64 = 0;
+    while i < bands {
+        var o: i64 = b + 512 + i * 32;
+        if i * p_mem_read64(b + 104) < h && p_mem_read64(o + 24) != 0 {
+            if px_y1 == 0 || p_mem_read64(o) < px_x0 { px_x0 = p_mem_read64(o); }
+            if px_y1 == 0 { px_y0 = p_mem_read64(o + 8); }
+            if p_mem_read64(o + 16) > px_x1 { px_x1 = p_mem_read64(o + 16); }
+            px_y1 = p_mem_read64(o + 24);
+        }
+        i = i + 1;
+    }
+    if px_x1 > w { px_x1 = w; }
+    px_give(b);
+}
+
+// A colour through a mask of bytes: 0 leaves what is there, 255 is the colour
+pub fn px_mask(dst: i64, dp: i64, mask: i64, mp: i64, w: i64, h: i64, col: i64) -> void {
+    if w <= 0 || h <= 0 { return; }
+    var b: i64 = px_take();
+    if b == 0 { return; }
+    px_dst(b, 5, dst, dp, w, h, col);
+    px_third(b, mask, mp);
+    px_run(b);
+    px_give(b);
+}
+
+// `a` of 256 of a colour over a rectangle
+pub fn px_shade(dst: i64, dp: i64, w: i64, h: i64, col: i64, a: i64) -> void {
+    if w <= 0 || h <= 0 || a <= 0 { return; }
+    var b: i64 = px_take();
+    if b == 0 { return; }
+    px_dst(b, 6, dst, dp, w, h, col);
+    px_third(b, a, 0);
+    px_run(b);
+    px_give(b);
+}
+
+// An image of three bytes a pixel, red first, as it is
+pub fn px_three(dst: i64, dp: i64, src: i64, sp: i64, w: i64, h: i64) -> void {
+    if w <= 0 || h <= 0 { return; }
+    var b: i64 = px_take();
+    if b == 0 { return; }
+    px_dst(b, 7, dst, dp, w, h, 0);
+    px_src(b, src, sp);
+    px_run(b);
+    px_give(b);
+}
+
+// The same, sw by sh pixels made w by h: of each the nearest
+pub fn px_scaled(dst: i64, dp: i64, w: i64, h: i64, src: i64, sw: i64, sh: i64) -> void {
+    if w <= 0 || h <= 0 || sw <= 0 || sh <= 0 || sw > 65535 || sh > 65535 || w > 65535 || h > 65535 { return; }
+    var b: i64 = px_take();
+    if b == 0 { return; }
+    px_dst(b, 8, dst, dp, w, h, 0);
+    px_src(b, src, sw * 3);
+    // (One more than the division gives: x * sw / w comes out as it is)
+    p_mem_write64(b + 128, (sw << 32) / w + 1);
+    p_mem_write64(b + 136, (sh << 32) / h + 1);
+    px_run(b);
+    px_give(b);
+}
+
+// ─── `fb test` ────────────────────────────────────────────────────────────
+// Each kind of work on rectangles of any size and place, by the code and by
+// loops that are easy to read: the two pictures must be the same, what is
+// around the rectangle included. Returns how many differed, -1 without memory
+
+var px_seed: i64 = 0;
+
+fn px_rnd(n: i64) -> i64 {
+    px_seed = (px_seed * 1103515245 + 12345) & 0x7FFFFFFF;
+    return (px_seed >> 8) % n;
+}
+
+fn px_part(a: i64, b: i64, c: i64, sh: i64) -> i64 {
+    // The nearest of (a * c + b * (255 - c)) / 255, for the byte at `sh`
+    return ((((a >> sh) & 255) * c + ((b >> sh) & 255) * (255 - c) + 127) / 255) << sh;
+}
+
+const PT_W: i64 = 400;
+const PT_BYTES: i64 = 0xA0000;      // 400 by 400 pixels, and room to spare
+
+// What a pixel should be: what is there, `o`; its place in the rectangle
+fn px_want(op: i64, o: i64, src: i64, sp: i64, c: i64, r: i64, col: i64, w: i64, h: i64, sw: i64, sh: i64) -> i64 {
+    if op == 1 { return col; }
+    if op == 2 || op == 3 || op == 9 { return p_mem_read32(src + r * sp + c * 4); }
+    if op == 4 { return p_mem_read32(src + (r / 2) * sp + (c / 2) * 4); }
+    if op == 5 {
+        var m: i64 = p_mem_read8(src + r * sp + c);
+        return px_part(col, o, m, 16) | px_part(col, o, m, 8) | px_part(col, o, m, 0);
+    }
+    if op == 6 {
+        var am: i64 = sw;
+        return (((((col >> 16) & 255) * am + ((o >> 16) & 255) * (256 - am)) >> 8) << 16) |
+               (((((col >> 8) & 255) * am + ((o >> 8) & 255) * (256 - am)) >> 8) << 8) |
+               (((col & 255) * am + (o & 255) * (256 - am)) >> 8);
+    }
+    var at: i64 = src + r * sp + c * 3;
+    if op == 8 { at = src + (r * sh / h) * sw * 3 + (c * sw / w) * 3; }
+    return (p_mem_read8(at) << 16) | (p_mem_read8(at + 1) << 8) | p_mem_read8(at + 2);
+}
+
+pub fn px_test(rounds: i64) -> i64 {
+    if px_ready() == 0 { return -1; }
+    var m: i64 = vm_alloc_pages(PT_BYTES * 4 / 4096);
+    if m == 0 { return -1; }
+    var got: i64 = m;
+    var want: i64 = m + PT_BYTES;
+    var src: i64 = m + PT_BYTES * 2;
+    var front: i64 = m + PT_BYTES * 3;
+    var bad: i64 = 0;
+    var least: i64 = px_least;
+    px_seed = wait_now() + 1;
+    var i: i64 = 0;
+    while i < PT_BYTES / 8 {
+        p_mem_write64(src + i * 8, px_rnd(0x400000) | (px_rnd(0x400000) << 22) | (px_rnd(0x40000) << 44));
+        i = i + 1;
+    }
+    var round: i64 = 0;
+    while round < rounds {
+        var op: i64 = 1 + round % 9;
+        // (Small and large, alone and shared)
+        px_least = 1 + px_rnd(2) * 100000;
+        var w: i64 = 1 + px_rnd(PT_W - 40);
+        var h: i64 = 1 + px_rnd(360);
+        if px_rnd(3) == 0 { w = 1 + px_rnd(12); }
+        if op == 4 { w = w - w % 2 + 2; h = h - h % 2 + 2; }
+        var x: i64 = px_rnd(PT_W - w);
+        var y: i64 = px_rnd(380 - h);
+        var dp: i64 = PT_W * 4;
+        var sp: i64 = PT_W * 4;
+        if op == 5 { sp = w + px_rnd(5); }
+        if op == 7 { sp = w * 3 + px_rnd(5); }
+        var col: i64 = px_rnd(0x1000000);
+        var sw: i64 = 1 + px_rnd(300);
+        var sh: i64 = 1 + px_rnd(300);
+        var s: i64 = src + px_rnd(64) * 4;
+        i = 0;
+        while i < PT_W * 380 {
+            var v: i64 = p_mem_read32(src + 0x20000 + i * 3);
+            p_mem_write32(got + i * 4, v & 0xFFFFFF);
+            p_mem_write32(want + i * 4, v & 0xFFFFFF);
+            // What the screen has: here and there what is wanted already
+            p_mem_write32(front + i * 4, p_mem_read32(s + i * 4) ^ ((i / 37) & 1));
+            i = i + 1;
+        }
+        var at: i64 = got + (y * PT_W + x) * 4;
+        if op == 1 { px_fill(at, dp, w, h, col); }
+        if op == 2 { px_copy(at, dp, s, sp, w, h, 0); }
+        if op == 3 { px_show(at, dp, s, sp, front, sp, w, h, 0, 1); }
+        if op == 4 { px_show(at, dp, s, sp, front, sp, w / 2, h / 2, 1, 1); }
+        if op == 5 { px_mask(at, dp, s, sp, w, h, col); }
+        if op == 6 { px_shade(at, dp, w, h, col, sw % 257); sw = sw % 257; }
+        if op == 7 { px_three(at, dp, s, sp, w, h); }
+        if op == 8 { px_scaled(at, dp, w, h, s, sw, sh); }
+        // Only what changed: what the screen has is on the screen before
+        var x0: i64 = w;
+        var x1: i64 = 0;
+        var y0: i64 = h;
+        var y1: i64 = 0;
+        var r: i64 = 0;
+        if op == 9 {
+            while r < h {
+                var c: i64 = 0;
+                while c < w {
+                    var f: i64 = p_mem_read32(front + r * sp + c * 4);
+                    p_mem_write32(at + (r * PT_W + c) * 4, f);
+                    // (Pairs from an even column are looked at together)
+                    if f != p_mem_read32(s + r * sp + c * 4) {
+                        if c - (c & 1) < x0 { x0 = c - (c & 1); }
+                        if (c | 1) + 1 > x1 { x1 = (c | 1) + 1; }
+                        if r < y0 { y0 = r; }
+                        y1 = r + 1;
+                    }
+                    c = c + 1;
+                }
+                r = r + 1;
+            }
+            if x1 > w { x1 = w; }
+            px_show(at, dp, s, sp, front, sp, w, h, 0, 0);
+            if y1 != px_y1 || (y1 != 0 && (x0 != px_x0 || x1 != px_x1 || y0 != px_y0)) { bad = bad + 1; }
+        }
+        r = 0;
+        while r < h {
+            var c2: i64 = 0;
+            while c2 < w {
+                var t: i64 = want + ((y + r) * PT_W + x + c2) * 4;
+                p_mem_write32(t, px_want(op, p_mem_read32(t), s, sp, c2, r, col, w, h, sw, sh));
+                c2 = c2 + 1;
+            }
+            r = r + 1;
+        }
+        var wrong: i64 = 0;
+        i = 0;
+        while i < PT_W * 380 {
+            if p_mem_read32(got + i * 4) != p_mem_read32(want + i * 4) { wrong = wrong + 1; }
+            i = i + 1;
+        }
+        // And what is kept of the screen is what is wanted, all over
+        if op == 3 || op == 9 {
+            r = 0;
+            while r < h {
+                i = 0;
+                while i < w {
+                    if p_mem_read32(front + r * sp + i * 4) != p_mem_read32(s + r * sp + i * 4) { wrong = wrong + 1; }
+                    i = i + 1;
+                }
+                r = r + 1;
+            }
+        }
+        if wrong > 0 {
+            bad = bad + 1;
+            if bad < 6 {
+                con_puts("\npixels: work ");
+                print_dec(op);
+                con_puts(", ");
+                print_dec(w);
+                con_puts(" by ");
+                print_dec(h);
+                con_puts(": pixels that differ: ");
+                print_dec(wrong);
+            }
+        }
+        round = round + 1;
+    }
+    px_least = least;
+    i = 0;
+    while i < PT_BYTES * 4 / 4096 { vm_free_page(m + i * 4096); i = i + 1; }
+    return bad;
+}

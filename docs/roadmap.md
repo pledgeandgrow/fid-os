@@ -70,7 +70,7 @@ Three levels, and every line below says which:
 | The technician's stick | `disktool.fd`, `memtest.fd` | run | `memtest`, `identify`, `smart`, `diskhash`, `clone`, `wipe`, NVMe `erase`; ATA security erase never run (no emulator model) |
 | The start-up file | `shell.fd` | run | `STARTUP.TXT`: the menu, its timeout and default; the kiosk loop; the watchdog ending an `elf` process at 5 s and it coming back (`startup`) |
 | The vault | `vault.fd` | run | two generations in two files; a wrong passphrase refused; a file of three chunks out again with its digest (`vault`) |
-| JPEG images | `jpeg.fd` | run | eight images made with ffmpeg, the pixels' digests as `scripts/jpegref.py` gives them (`jpeg`); `view`, `slideshow` |
+| JPEG images | `services/pictures/jpeg.fd`, `view.fd` | run | eight images made with ffmpeg, the pixels' digests as `scripts/jpegref.py` gives them (`jpeg`); `view`, `slideshow` |
 | Disks and their partitions | `block.fd` | run | ATA, SATA, NVMe and USB the same from here up; MBR and EFI tables; the first FAT volume mounted at boot |
 | NVMe disk | `nvme.fd` | run | QEMU's NVMe device; reads and writes |
 | SATA disk (AHCI) | `ahci.fd` | run | QEMU's AHCI on the `q35` machine; reads and writes |
@@ -143,7 +143,7 @@ the stick, into memory, leaving no trace. In that order:
    (`compiler-patch/`); the kernel's real paths must go through the
    tables instead of around them.
 4. **Keep the regression honest.** `scripts/qemu-regress.sh` (written on
-   November 29) types thirty-six cases, one boot each. Still verified by
+   November 29) types eighty-five cases, one boot each. Still verified by
    hand: the sound recording, and each driver on the second boot path.
    A case for each new feature, and all of them before a release. The six
    added in the evening of the 29th: all eight pass, and in the one whole run of the final tree 28 of 29 cases do (the other is another session's `socks`, in progress)

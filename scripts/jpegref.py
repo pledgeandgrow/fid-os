@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # jpegref.py — a baseline JPEG decoder written from the specification
-# (ITU T.81), the oracle for the kernel's (`kernel/jpeg.fd`): it reads a
+# (ITU T.81), the oracle for the picture reader's (`services/pictures/jpeg.fd`): it reads a
 # JPEG file the way the kernel does — the same integer inverse cosine
 # transform, the same upsampling by repetition, the same colour change —
 # and prints the digest of the pixels it makes, as the kernel's `view`

@@ -14,6 +14,8 @@ use layout;
 use console;
 use vm;
 use wait;
+use pixels;
+use virtiogpu;
 
 pub const FB_ADDR: i64 = LM_FB_INFO;    // framebuffer physical address
 pub const FB_WIDTH: i64 = LM_FB_INFO + 8;   // width in pixels
@@ -35,6 +37,19 @@ pub fn fb_read64(addr: i64) -> i64 {
 pub fn fb_write64(addr: i64, val: i64) {
     p_mem_write32(addr, val & 0xFFFFFFFF);
     p_mem_write32(addr + 4, (val >> 32) & 0xFFFFFFFF);
+}
+
+// A few words kept for the modules that lay out what is on the screens and hold
+// no grant of the memory (screens.fd 0..19, desktop.fd 20..24). Not an array of
+// the language: one that belongs to a module is built on the stack of the
+// kernel's start, which others write over (found December 25, 2026).
+pub fn fb_cell(i: i64) -> i64 {
+    if i < 0 || i >= 64 { return 0; }
+    return p_mem_read64(LM_FB_CELLS + i * 8);
+}
+pub fn fb_cell_put(i: i64, v: i64) -> void {
+    if i < 0 || i >= 64 { return; }
+    p_mem_write64(LM_FB_CELLS + i * 8, v);
 }
 
 // The compiler's boot code (fid emit --boot) saves the boot loader's magic
@@ -263,6 +278,15 @@ pub fn fb_active() -> i64 {
     return result;
 }
 
+// The display is a picture in the machine's memory, screen fb_soft - 1 of
+// virtiogpu.fd (0: it is a card's own memory, and what is written is seen):
+// whoever writes to it says which rectangle, and the timer sends it
+pub var fb_soft: i64 = 0;
+
+pub fn fb_mark(x: i64, y: i64, w: i64, h: i64) -> void {
+    if fb_soft != 0 { vg_mark(fb_soft - 1, x, y, w, h); }
+}
+
 // Set a single pixel on the framebuffer
 pub fn fb_putpixel(x: i64, y: i64, color: i64) {
     var addr: i64 = fb_read64(FB_ADDR);
@@ -271,6 +295,7 @@ pub fn fb_putpixel(x: i64, y: i64, color: i64) {
     if addr == 0 || bpp == 0 { return; }
     var offset: i64 = y * pitch + x * (bpp / 8);
     p_mem_write32(addr + offset, color);
+    fb_mark(x, y, 1, 1);
 }
 
 // Fill a rectangle with a solid color. Fast path for 32 bpp: one write
@@ -281,16 +306,8 @@ pub fn fb_fillrect(x: i64, y: i64, w: i64, h: i64, color: i64) {
     var bpp: i64 = fb_read64(FB_BPP);
     if addr == 0 { return; }
     if bpp == 32 {
-        var i: i64 = 0;
-        while i < h {
-            var row: i64 = addr + (y + i) * pitch + x * 4;
-            var j: i64 = 0;
-            while j < w {
-                p_mem_write32(row + j * 4, color);
-                j = j + 1;
-            }
-            i = i + 1;
-        }
+        px_fill(addr + y * pitch + x * 4, pitch, w, h, color);
+        fb_mark(x, y, w, h);
     }
     if bpp != 32 {
         if bpp != 0 {
@@ -803,6 +820,7 @@ pub fn fb_draw_char(x: i64, y: i64, c: i64, fg: i64, bg: i64) {
     var row: i64 = 0;
     if bpp == 32 {
         var line: i64 = addr + y * pitch + x * 4;
+        fb_mark(x, y, 8, 16);
         while row < 16 {
             var bits: i64 = p_mem_read8(font_off + row);
             if bits == 0 {
@@ -852,17 +870,8 @@ pub fn fb_scroll() {
     if addr == 0 || w == 0 || h <= 16 { return; }
     fb_scrolls = fb_scrolls + 1;
 
-    var bytes: i64 = (h - 16) * pitch;
-    var src: i64 = addr + 16 * pitch;
-    var i: i64 = 0;
-    while i + 8 <= bytes {
-        p_mem_write64(addr + i, p_mem_read64(src + i));
-        i = i + 8;
-    }
-    while i < bytes {
-        p_mem_write32(addr + i, p_mem_read32(src + i));
-        i = i + 4;
-    }
+    px_copy(addr, pitch, addr + 16 * pitch, pitch, pitch / 4, h - 16, 1);
+    fb_mark(0, 0, w, h);
     // Clear bottom 16 rows
     fb_fillrect(0, h - 16, w, 16, fb_bg_now);
 }
@@ -1019,6 +1028,8 @@ pub fn fb_clear() {
 
 // Set framebuffer info (called from multiboot2 parsing if available)
 pub fn fb_set_info(addr: i64, width: i64, height: i64, bpp: i64, pitch: i64) {
+    // (A back buffer of a smaller display is not this one's)
+    if bb_pool != 0 && width * height * 4 > bb_pool_bytes { bb_pool = 0; }
     fb_write64(FB_ADDR, addr);
     fb_write64(FB_WIDTH, width);
     fb_write64(FB_HEIGHT, height);
@@ -1067,44 +1078,13 @@ pub fn fb_backbuf_bytes() -> i64 {
     return bb_pool_bytes;
 }
 
-// Copy the whole back buffer to the linear framebuffer. BGA modes are
-// packed (pitch == width × 4), so the common case is one flat copy of
-// qwords; a boot-loader framebuffer with padding takes the row loop.
+// The whole back buffer to the display
 pub fn fb_present() {
-    var lfb: i64 = fb_read64(FB_ADDR);
-    if lfb == 0 { return; }
-    var bb: i64 = fb_backbuf();
-    if bb == 0 { return; }
-    var w: i64 = p_mem_read32(FB_WIDTH);
-    var h: i64 = p_mem_read32(FB_HEIGHT);
-    var pitch: i64 = p_mem_read32(FB_PITCH);
-    var rowbytes: i64 = w * 4;
-    if pitch == rowbytes {
-        var qwords: i64 = (rowbytes * h) / 8;
-        var i: i64 = 0;
-        while i < qwords {
-            p_mem_write64(lfb + i * 8, p_mem_read64(bb + i * 8));
-            i = i + 1;
-        }
-    }
-    if pitch != rowbytes {
-        var y: i64 = 0;
-        while y < h {
-            var dst: i64 = lfb + y * pitch;
-            var src: i64 = bb + y * rowbytes;
-            var i2: i64 = 0;
-            while i2 < rowbytes {
-                p_mem_write32(dst + i2, p_mem_read32(src + i2));
-                i2 = i2 + 4;
-            }
-            y = y + 1;
-        }
-    }
-    vm_wc_flush();
+    fb_present_rows(0, p_mem_read32(FB_HEIGHT));
 }
 
-// Copy rows [y0, y0 + rows) from the back buffer to the linear framebuffer
-// (used by prompt bars so typing does not copy the whole screen per key)
+// Rows [y0, y0 + rows) of it (used by prompt bars so typing does not copy
+// the whole screen per key)
 pub fn fb_present_rows(y0: i64, rows: i64) {
     var lfb: i64 = fb_read64(FB_ADDR);
     if lfb == 0 { return; }
@@ -1116,28 +1096,8 @@ pub fn fb_present_rows(y0: i64, rows: i64) {
     if y0 < 0 { rows = rows + y0; y0 = 0; }
     if y0 >= h || rows <= 0 { return; }
     if y0 + rows > h { rows = h - y0; }
-    var rowbytes: i64 = w * 4;
-    if pitch == rowbytes {
-        var off: i64 = y0 * rowbytes;
-        var qwords: i64 = (rowbytes * rows) / 8;
-        var i: i64 = 0;
-        while i < qwords {
-            p_mem_write64(lfb + off + i * 8, p_mem_read64(bb + off + i * 8));
-            i = i + 1;
-        }
-    } else {
-        var y: i64 = y0;
-        while y < y0 + rows {
-            var dst: i64 = lfb + y * pitch;
-            var src: i64 = bb + y * rowbytes;
-            var i2: i64 = 0;
-            while i2 < rowbytes {
-                p_mem_write32(dst + i2, p_mem_read32(src + i2));
-                i2 = i2 + 4;
-            }
-            y = y + 1;
-        }
-    }
+    px_copy(lfb + y0 * pitch, pitch, bb + y0 * w * 4, w * 4, w, rows, 0);
+    fb_mark(0, y0, w, rows);
     vm_wc_flush();
 }
 
@@ -1148,14 +1108,7 @@ pub fn bb_clear(color: i64) {
     var h: i64 = p_mem_read32(FB_HEIGHT);
     var bb: i64 = fb_backbuf();
     if bb == 0 { return; }
-    var total: i64 = w * h;
-    var wide: i64 = (color & 0xFFFFFFFF) * 0x100000000 + (color & 0xFFFFFFFF);
-    var pairs: i64 = total / 2;
-    var i: i64 = 0;
-    while i < pairs {
-        p_mem_write64(bb + i * 8, wide);
-        i = i + 1;
-    }
+    px_fill(bb, w * 4, w, h, color);
 }
 
 // One clipped pixel in the back buffer
@@ -1190,17 +1143,7 @@ pub fn bb_rect(x: i64, y: i64, rw: i64, rh: i64, color: i64) {
     if y1 > height { y1 = height; }
     if x1 > x0 {
         if y1 > y0 {
-            var row: i64 = y0;
-            while row < y1 {
-                var base: i64 = bb + (row * width + x0) * 4;
-                var col: i64 = x0;
-                while col < x1 {
-                    p_mem_write32(base, color);
-                    base = base + 4;
-                    col = col + 1;
-                }
-                row = row + 1;
-            }
+            px_fill(bb + (y0 * width + x0) * 4, width * 4, x1 - x0, y1 - y0, color);
         }
     }
 }
@@ -1301,7 +1244,9 @@ pub fn cmd_fb() -> void {
         con_putc(32);
         print_dec(fb_read64(FB_BPP));
         con_puts("\nwrite-combining: ");
-        if vm_wc_bytes > 0 && vm_wc_now == 0 {
+        if fb_soft != 0 {
+            con_puts("not needed (a picture in memory, sent to a virtio card: `screens`)");
+        } else if vm_wc_bytes > 0 && vm_wc_now == 0 {
             con_puts("off (`fb uc`; `fb wc` turns it on)");
         } else if vm_wc_bytes > 0 {
             con_puts("on, ");
@@ -1323,12 +1268,61 @@ pub fn cmd_fb() -> void {
 // firmware left them (uncached): to compare the two with `fb bench`, or to
 // take back write-combining on a machine whose screen it does not suit
 pub fn cmd_fb_wc(on: i64) -> void {
+    if fb_soft != 0 { con_puts("\nfb: the display is a picture in memory (`screens`): nothing to change\n"); return; }
     var mark: i64 = 0;
     if on == 1 { mark = PTE_PWT; }
     var n: i64 = vm_wc_mark(p_mem_read64(FB_ADDR), p_mem_read32(FB_PITCH) * p_mem_read32(FB_HEIGHT), mark);
     con_puts("\nfb: the display's pages ");
     if n == 0 { con_puts("could not be changed (no page attribute table, or below 1 GB)\n"); return; }
     if on == 1 { con_puts("write-combined\n"); } else { con_puts("uncached, as the firmware left them\n"); }
+}
+
+// `fb test`: the machine code that does the drawing against plain loops
+pub fn cmd_fb_test() -> void {
+    var shared: i64 = px_shared;
+    var bad: i64 = px_test(180);
+    if bad < 0 { con_puts("\nfb test: no memory\n"); return; }
+    con_puts("\nfb test: 180 rectangles drawn, ");
+    print_dec(px_shared - shared);
+    con_puts(" of them by more than one processor; wrong: ");
+    print_dec(bad);
+    con_putc(10);
+}
+
+// The work on a picture of 1920 by 1080 in memory, by this processor and then
+// by all that come: microseconds each, for a fill, a copy, a comparison that
+// finds nothing, a colour through a mask
+fn fb_bench_shared() -> void {
+    var pages: i64 = 2025;
+    var a: i64 = vm_alloc_pages(pages * 2);
+    if a == 0 { return; }
+    var b: i64 = a + pages * 4096;
+    var most: i64 = px_most;
+    var round: i64 = 0;
+    con_puts("1920 by 1080 in memory (us: fill, copy, compare, mask):");
+    while round < 2 {
+        if round == 0 { px_most = 0; con_puts(" one processor"); } else { px_most = most; con_puts("; shared"); }
+        var what: i64 = 0;
+        while what < 4 {
+            var t0: i64 = wait_now();
+            var n: i64 = 0;
+            while wait_now() - t0 < 300 || n < 3 {
+                if what == 0 { px_fill(a, 7680, 1920, 1080, 0x336699); }
+                if what == 1 { px_copy(b, 7680, a, 7680, 1920, 1080, 0); }
+                if what == 2 { px_show(b, 7680, a, 7680, b, 7680, 1920, 1080, 0, 0); }
+                if what == 3 { px_mask(b, 7680, a, 1920, 1920, 1080, 0x112233); }
+                n = n + 1;
+            }
+            con_putc(32);
+            print_dec((wait_now() - t0) * 1000 / n);
+            what = what + 1;
+        }
+        round = round + 1;
+    }
+    con_putc(10);
+    px_most = most;
+    var p: i64 = 0;
+    while p < pages * 2 { vm_free_page(a + p * 4096); p = p + 1; }
 }
 
 // `fb bench`: what the screen shows, copied to a buffer, then written back
@@ -1343,14 +1337,11 @@ pub fn cmd_fb_bench() -> void {
     var pages: i64 = (bytes + 4095) / 4096;
     var buf: i64 = vm_alloc_pages(pages);
     if buf == 0 { con_puts("\nfb bench: no memory for a copy of the screen\n"); return; }
-    var q: i64 = bytes / 8;
-    var i: i64 = 0;
-    while i < q { p_mem_write64(buf + i * 8, p_mem_read64(lfb + i * 8)); i = i + 1; }
+    px_copy(buf, pitch, lfb, pitch, pitch / 4, h, 0);
     var t0: i64 = wait_now();
     var frames: i64 = 0;
     while wait_now() - t0 < 1000 || frames < 3 {
-        i = 0;
-        while i < q { p_mem_write64(lfb + i * 8, p_mem_read64(buf + i * 8)); i = i + 1; }
+        px_copy(lfb, pitch, buf, pitch, pitch / 4, h, 0);
         vm_wc_flush();
         frames = frames + 1;
         if frames >= 2000 { break; }
@@ -1366,6 +1357,10 @@ pub fn cmd_fb_bench() -> void {
     print_dec(ms10 / 10);
     con_putc(46);
     print_dec(ms10 % 10);
-    con_puts(" ms each (write-combining ");
-    if vm_wc_now == 1 { con_puts("on)\n"); } else { con_puts("off)\n"); }
+    con_puts(" ms each (");
+    if fb_soft != 0 { con_puts("a picture in memory)\n"); }
+    else { con_puts("write-combining "); }
+    if fb_soft != 0 { }
+    else if vm_wc_now == 1 { con_puts("on)\n"); } else { con_puts("off)\n"); }
+    if px_ready() == 1 { fb_bench_shared(); }
 }

@@ -21,7 +21,8 @@ gcc -O1 -static-pie -o "$r/usr/bin/hello-static" "$src/hello.c"
 gcc -O1 -no-pie -o "$r/usr/bin/hello-fixed" "$src/hello.c"
 gcc -O1 -w -o "$r/usr/bin/signals" "$src/signals.c"
 gcc -O1 -w -pthread -o "$r/usr/bin/threads" "$src/threads.c"
-for t in sockets events inet hostile; do gcc -O1 -w -pthread -o "$r/usr/bin/$t" "$src/$t.c"; done
+for t in sockets events inet hostile manycores; do gcc -O1 -w -pthread -o "$r/usr/bin/$t" "$src/$t.c"; done
+gcc -O1 -w -static-pie -o "$r/usr/bin/traps" "$src/traps.c"
 for b in "$r"/usr/bin/*; do ldd "$b" 2>/dev/null | grep -o '/[^ ]*' || true; done | sort -u |
   while read -r l; do cp -L "$l" "$lib/"; done
 echo 'root:x:0:0:root:/:/bin/sh' > "$r/etc/passwd"

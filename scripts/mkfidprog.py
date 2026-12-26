@@ -11,6 +11,10 @@
 #       --load   where its code is linked (0x10000000 by default: above all
 #                the kernel's own memory, below the heap's ceiling and the
 #                pages mmap hands out)
+#       --at     where it runs, when that is not where it is linked (the
+#                compiler links below 4 GB): its code names every place by the
+#                distance from the instruction, but the heap's, which is
+#                written in (kernel/cell.fd)
 #       --heap   the room its records and p_malloc have (2 MB by default:
 #                the loader maps every page of it as the program starts)
 #
@@ -194,7 +198,7 @@ def analyse(img):
     return entry, data, heaps[0]
 
 
-def build(out, load, heap, main, with_files):
+def build(out, load, heap, main, with_files, at=None):
     if load <= 0 or load % PAGE != 0:
         die('--load is an address the size of a page makes (0x%x)' % load)
     work = tempfile.mkdtemp(prefix='mkfidprog-')
@@ -225,6 +229,7 @@ def build(out, load, heap, main, with_files):
         with open(image, 'rb') as f:
             img = bytearray(f.read())
         entry, data, heap_at = analyse(img)
+        load = load if at is None else at
         ends = patch_runtime(img)
 
         # The heap: after the image, in the data segment's room beyond the file
@@ -495,6 +500,7 @@ def main():
     out = None
     load = LOAD_DEFAULT
     heap = HEAP_DEFAULT
+    at = None
     mainfd = None
     with_files = []
     a = a[1:]
@@ -505,6 +511,8 @@ def main():
                 die('%s wants a value' % a[i])
             if a[i] == '--load':
                 load = int(a[i + 1], 0)
+            elif a[i] == '--at':
+                at = int(a[i + 1], 0)
             elif a[i] == '--heap':
                 heap = int(a[i + 1], 0)
             elif a[i] == '--main':
@@ -525,7 +533,7 @@ def main():
     for p in [mainfd] + with_files:
         if not os.path.exists(p):
             die('no such file: ' + p)
-    build(os.path.abspath(out), load, heap, os.path.abspath(mainfd), [os.path.abspath(p) for p in with_files])
+    build(os.path.abspath(out), load, heap, os.path.abspath(mainfd), [os.path.abspath(p) for p in with_files], at)
     return 0
 
 

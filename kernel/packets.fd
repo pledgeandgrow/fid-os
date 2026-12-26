@@ -1,0 +1,815 @@
+// kernel/packets.fd — the packets of the network: the kernel's side of the
+// program that reads and builds them (December 25, 2026)
+//
+// Until this day every frame a card brought was taken apart in ring 0: ARP,
+// IPv4, ICMP, UDP, TCP, IPv6 (net.fd, ipv6.fd). Now a program in ring 3 does
+// it (services/packets/, its bytes in packets_program.fd). It is called, not
+// started (cell.fd): some three microseconds there and back, for each frame
+// that came, each packet to be sent, and when a clock runs out.
+//
+// The kernel keeps the cards (net.fd and the drivers), the wait for an answer,
+// the firewall, the tunnel and the capture. What it does here:
+//
+//   a frame in     copied to a page of the program's (pk_frame), at the very end of
+//                  it: nothing is mapped behind
+//   a frame out    looked at whole before a card has it (pk_let): an ARP
+//                  packet, an IPv4 packet without options and not in pieces, or an
+//                  IPv6 packet, as long as it says, from an address of ours, that
+//                  the firewall lets go. Its own MAC address is written into it by
+//                  the driver. A packet of the tunnel's goes to wireguard.fd
+//   memory         the rings of a connection (192 KB) are given and taken here
+//                  (pk_rings), as the program says it needs them
+//   its numbers    are read from the shared pages as numbers a stranger may
+//                  have written: bounded, and never used as an address
+//
+// A call that breaks a rule (a page it has not, a division by zero, a call of
+// the kernel) or does not come back in a second is ended, and the program begins
+// anew (pk_reset): the connections are ended with a reset, ports that wait for
+// connections go on waiting, addresses are asked for again.
+//
+// Whoever calls holds net_hold (net.fd) from the question to the answer; the
+// functions here do that themselves. All of it runs on the first processor.
+
+module packets;
+
+use layout;
+use console;
+use vm with { PhysMem };
+use cell;
+use net;
+use netfilter;
+use wireguard;
+use rng;
+use wait;
+use isr;
+use apic;
+use sched;
+use packets_program;
+
+const PK_SHARED: i64 = 0x7E0030000000;       // (services/packets/room.fd writes all of these twice)
+const PK_LAST_PAGE: i64 = 0x7E0031000000;
+const PK_RING_AT: i64 = 0x7E0040000000;
+const PK_RING_STEP: i64 = 0x40000;
+const PK_RING_TX: i64 = 0x20000;
+const PK_DRING_AT: i64 = 0x7E0050000000;
+const PK_PAGES: i64 = 91;
+const PK_SAID: i64 = 0x060;
+const PK_MORE: i64 = 0x0A0;
+const PK_WANT: i64 = 0x0A8;
+const PK_DROPS: i64 = 0x0B0;
+const PK_OUT_HEAD: i64 = 0x0C0;
+const PK_OUT_N: i64 = 0x0C8;
+const PK_DUE_ON: i64 = 0x0D0;
+const PK_DUE: i64 = 0x0D8;
+const PK_LOOP_N: i64 = 0x0E0;
+const PK_N_SENT: i64 = 0x0E8;
+const PK_N_AGAIN: i64 = 0x0F0;
+const PK_N_BAD: i64 = 0x0F8;
+const PK_ICMP: i64 = 0x100;
+const PK_TUNNEL: i64 = 0x128;
+const PK_RND_USED: i64 = 0x138;
+const PK_UDP_N: i64 = 0x140;
+const PK_CX: i64 = 0x200;
+const PK_RANDOM: i64 = 0x280;
+const PK_RINGS: i64 = 0x400;
+const PK_DATA: i64 = 0x1000;
+pub const PK_DATA_MAX: i64 = 0x3000;
+const PK_OUTS: i64 = 0x4000;
+const PK_OUT_MAX: i64 = 64;
+const PK_OUT_BYTES: i64 = 2048;
+const PK_OUT_FRAME: i64 = 18;
+const PK_CONNS: i64 = 0x44000;
+const PK_DGRAMS: i64 = 0x54000;
+pub const PK_CONN_BYTES: i64 = 512;
+pub const PK_DGRAM_BYTES: i64 = 128;
+const PK_CONN_MAX: i64 = 128;
+const PK_DGRAM_MAX: i64 = 64;
+
+var pk_at: i64 = 0;                  // the shared block; 0: the program was never needed
+var pk_last: i64 = 0;                // the page a frame that came ends with
+// The kernel's own of each connection: [the ring of what comes][of what goes]
+// [a program has it], and behind the 128 of each socket of datagrams [its ring]
+// [a program has it]
+var pk_own: i64 = 0;
+const PK_OWN_DGRAMS: i64 = 3072;
+var pk_head: i64 = 0;                // the first of the frames that wait
+var pk_more: i64 = 0;
+var pk_sending: i64 = 0;             // 1: frames are being let out
+pub var pk_r1: i64 = 0;              // the second and the third word of an answer
+pub var pk_r2: i64 = 0;
+pub var pk_asked: i64 = 0;           // calls; frames let out; refused by the firewall or the card; that no stack would build; ends
+pub var pk_let_n: i64 = 0;
+pub var pk_refused: i64 = 0;
+pub var pk_forged: i64 = 0;
+pub var pk_ends: i64 = 0;
+var pk_said_at: i64 = 0;
+pub var pk_quiet: i64 = 0;           // 1: a call that was ended is counted and not said (fuzzer.fd)
+
+fn pk_w(at: i64, v: i64) -> void { p_mem_write64(pk_at + at, v); }
+fn pk_r(at: i64) -> i64 { return p_mem_read64(pk_at + at); }
+fn pk_be16(a: i64) -> i64 { return (p_mem_read8(a) << 8) | p_mem_read8(a + 1); }
+fn pk_be32(a: i64) -> i64 { return (pk_be16(a) << 16) | pk_be16(a + 2); }
+
+pub fn pk_copy(from: i64, to: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i + 8 <= n { p_mem_write64(to + i, p_mem_read64(from + i)); i = i + 8; }
+    while i < n { p_mem_write8(to + i, p_mem_read8(from + i)); i = i + 1; }
+}
+
+// ─── The program ─────────────────────────────────────────────────────────
+
+pub fn pk_here() -> i64 { if pk_at != 0 { return 1; } return 0; }
+
+fn pk_map(va: i64, frame: i64, pages: i64) -> i64 {
+    var i: i64 = 0;
+    while i < pages {
+        if cell_map(va + i * 4096, frame + i * 4096, 1) != 0 { return -1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The program in its pages and its memory shared, the first time: 0, or -1
+pub fn pk_begin() -> i64 {
+    if pk_at != 0 { return 0; }
+    if cell_file_room(PACKETS_BYTES) != 0 { return -1; }
+    var n: i64 = 0;
+    while n * 4096 < PACKETS_BYTES {
+        var len: i64 = PACKETS_BYTES - n * 4096;
+        if len > 4096 { len = 4096; }
+        cell_file_page(n, packets_page(n), len);
+        n = n + 1;
+    }
+    if cell_make() != 0 { return -1; }
+    if pk_own == 0 { pk_own = vm_alloc_page(); }
+    if pk_last == 0 { pk_last = vm_alloc_page(); }
+    var block: i64 = vm_alloc_pages(PK_PAGES);
+    if pk_own == 0 || pk_last == 0 || block == 0 { return -1; }
+    var bad: i64 = pk_map(PK_SHARED, block, PK_PAGES) | pk_map(PK_LAST_PAGE, pk_last, 1);
+    // Pages of low memory that hold the network's state and nothing else
+    // (layout.fd): the tables, the kernel's own sockets' bytes, IPv6
+    bad = bad | pk_map(PK_SHARED + 0x1AE000, 0x1AE000, 2);
+    bad = bad | pk_map(PK_SHARED + LM_TCP_RECV_BUF, LM_TCP_RECV_BUF, 4);
+    bad = bad | pk_map(PK_SHARED + LM_IP6, LM_IP6, 8);
+    // The tables of the pages where rings will be, once and for all: what a
+    // connection takes is back to the last page when it is gone
+    var at: i64 = 0;
+    while at < PK_CONN_MAX * PK_RING_STEP {
+        bad = bad | pk_map(PK_RING_AT + at, pk_last, 1);
+        pk_unmap(PK_RING_AT + at, 1);
+        at = at + 0x200000;
+    }
+    at = 0;
+    while at < PK_DGRAM_MAX * 65536 {
+        bad = bad | pk_map(PK_DRING_AT + at, pk_last, 1);
+        pk_unmap(PK_DRING_AT + at, 1);
+        at = at + 0x200000;
+    }
+    if bad != 0 { return -1; }
+    pk_at = block;
+    pk_random();
+    return 0;
+}
+
+fn pk_random() -> void {
+    var i: i64 = 0;
+    while i < 16 { pk_w(PK_RANDOM + i * 8, random64()); i = i + 1; }
+    pk_w(PK_RND_USED, 0);
+}
+
+// What the program is told at every call: the time, the addresses, the tunnel
+fn pk_context() -> void {
+    pk_w(PK_CX, p_mem_read32(TICKS32) & 0xFFFFFFFF);
+    pk_w(PK_CX + 0x08, timer_get_ticks());
+    pk_w(PK_CX + 0x10, OUR_IP);
+    pk_w(PK_CX + 0x18, NETMASK);
+    pk_w(PK_CX + 0x20, GATEWAY_IP);
+    pk_w(PK_CX + 0x28, ip_ttl_out);
+    pk_w(PK_CX + 0x30, wgq_route(0));
+    pk_w(PK_CX + 0x38, wgq_route(1));
+    pk_w(PK_CX + 0x40, wgq_route(2));
+    pk_w(PK_CX + 0x48, wgq_route(3));
+    pk_w(PK_CX + 0x50, WGQ_PORT);
+    pk_w(PK_CX + 0x58, nc_lose);
+    p_mem_write32(pk_at + PK_CX + 0x60, p_mem_read32(LM_NET_MAC));
+    p_mem_write32(pk_at + PK_CX + 0x64, p_mem_read32(LM_NET_MAC + 4) & 0xFFFF);
+    pk_w(PK_OUT_HEAD, pk_head);
+    if pk_r(PK_RND_USED) != 0 { pk_random(); }
+}
+
+pub fn pk_arg(k: i64, v: i64) -> void { pk_w(8 + k * 8, v); }
+
+// `n` bytes for the program to send, or to read: 0, or -1 when they are too many
+pub fn pk_data(from: i64, n: i64) -> i64 {
+    if n < 0 || n > PK_DATA_MAX { return -1; }
+    pk_copy(from, pk_at + PK_DATA, n);
+    return 0;
+}
+
+// What it handed over: `n` bytes of it (at most as many as there is room for)
+pub fn pk_data_take(to: i64, n: i64) -> void {
+    if n > 0 && n <= PK_DATA_MAX { pk_copy(pk_at + PK_DATA, to, n); }
+}
+
+// The k-th word of its last answer, as a number of 32 bits
+pub fn pk_said(k: i64) -> i64 { return pk_r(PK_SAID + (k & 7) * 8) & 0xFFFFFFFF; }
+
+// One call. 0, or -1: the program was ended, and begins anew
+fn pk_once(op: i64) -> i64 {
+    pk_context();
+    pk_w(0, op);
+    pk_w(PK_MORE, 0);
+    pk_w(PK_WANT, 0);
+    pk_asked = pk_asked + 1;
+    var w: i64 = cell_call();
+    if w != 0 {
+        if w > 0 { pk_fell(w); }
+        return -1;
+    }
+    nc_sent = pk_r(PK_N_SENT) & 0xFFFFFFFF;
+    nc_again = pk_r(PK_N_AGAIN) & 0xFFFFFFFF;
+    nc_bad = pk_r(PK_N_BAD) & 0xFFFFFFFF;
+    if pk_r(PK_ICMP) != 0 {
+        pk_w(PK_ICMP, 0);
+        icmp_last_type = pk_r(PK_ICMP + 8) & 0xFF;
+        icmp_last_src = pk_r(PK_ICMP + 16) & 0xFFFFFFFF;
+        icmp_last_seq = pk_r(PK_ICMP + 24) & 0xFFFF;
+        icmp_last_tick = pk_r(PK_ICMP + 32) & 0xFFFFFFFF;
+    }
+    if (pk_r(PK_DROPS) | pk_r(PK_DROPS + 8)) != 0 { pk_rings_dropped(); }
+    if pk_r(PK_MORE) != 0 { pk_more = 1; }
+    var want: i64 = pk_r(PK_WANT);
+    if want >= 1 && want <= PK_CONN_MAX { pk_rings(want - 1); }
+    return 0;
+}
+
+// The program asked for `op` (its words written with pk_arg before, under
+// net_hold): its answer, with the frames that come of it let out. -1 when there
+// is no program, or it was ended
+pub fn pk_go(op: i64) -> i64 {
+    var held: i64 = net_hold;
+    net_hold = 1;
+    var r: i64 = -1;
+    if pk_begin() == 0 && pk_once(op) == 0 {
+        r = pk_r(PK_SAID);
+        if r < 0 - 0x7FFFFFFF || r > 0xFFFFFFFF { r = -1; }
+        var a: i64 = pk_r(PK_SAID + 8) & 0xFFFFFFFF;
+        var b: i64 = pk_r(PK_SAID + 16) & 0xFFFFFFFF;
+        // (Asked again by the tunnel while frames are let out: whoever lets
+        // them out goes on with what this one adds)
+        if pk_sending == 0 {
+            var rounds: i64 = 0;
+            var start: i64 = p_mem_read32(TICKS32) & 0xFFFFFFFF;
+            pk_flush();
+            // (What is left after a tenth of a second waits for the next call)
+            while pk_more == 1 && rounds < 64 && (((p_mem_read32(TICKS32) & 0xFFFFFFFF) - start) & 0xFFFFFFFF) < 100 {
+                pk_more = 0;
+                if pk_once(3) != 0 { break; }
+                pk_flush();
+                rounds = rounds + 1;
+            }
+            pk_more = 0;
+        }
+        pk_r1 = a;
+        pk_r2 = b;
+    }
+    net_hold = held;
+    return r;
+}
+
+// The same for a packet to be sent: -1 too when a frame of it was not let out
+pub fn pk_send(op: i64) -> i64 {
+    var was: i64 = pk_refused + pk_forged;
+    var r: i64 = pk_go(op);
+    if pk_refused + pk_forged != was { return -1; }
+    return r;
+}
+
+// ─── Frames ──────────────────────────────────────────────────────────────
+
+// The frames that wait, to the card. One is out of the queue before anything
+// else is done with it: the tunnel's own datagrams come behind those that wait
+fn pk_flush() -> void {
+    pk_sending = 1;
+    var most: i64 = 4096;
+    var n: i64 = pk_r(PK_OUT_N);
+    while n > 0 && n <= PK_OUT_MAX && most > 0 {
+        var e: i64 = PK_OUTS + pk_head * PK_OUT_BYTES;
+        pk_head = (pk_head + 1) & (PK_OUT_MAX - 1);
+        pk_w(PK_OUT_HEAD, pk_head);
+        pk_w(PK_OUT_N, n - 1);
+        var len: i64 = pk_r(e);
+        if len >= 42 && len <= PK_OUT_BYTES - PK_OUT_FRAME { pk_let(pk_at + e + PK_OUT_FRAME, len); }
+        else { pk_forged = pk_forged + 1; }
+        n = pk_r(PK_OUT_N);
+        most = most - 1;
+    }
+    if n != 0 { pk_w(PK_OUT_N, 0); }
+    pk_sending = 0;
+}
+
+// Whether the frame at `f` is one this machine's stack would send: the reading
+// is of fixed places, and what is not exactly so is not sent. 0 it is not; 1 it
+// is; 2 it is, and the firewall says no
+fn pk_fit(f: i64, len: i64) -> i64 {
+    var kind: i64 = pk_be16(f + 12);
+    if kind == 0x0806 {
+        // ARP for Ethernet and IPv4: from our two addresses
+        if len != 42 || pk_be32(f + 14) != 0x00010800 || pk_be16(f + 18) != 0x0604 { return 0; }
+        var i: i64 = 0;
+        while i < 6 {
+            if p_mem_read8(f + 22 + i) != p_mem_read8(LM_NET_MAC + i) { return 0; }
+            i = i + 1;
+        }
+        if pk_be32(f + 28) != OUR_IP { return 0; }
+        var what: i64 = pk_be16(f + 20);
+        if what == 2 { return 1; }
+        if what != 1 { return 0; }
+        // (With a proxy set to carry everything no other is asked for)
+        if nf_arp_ok(pk_be32(f + 38), net_next_hop(nf_only_ip)) == 0 { return 2; }
+        return 1;
+    }
+    if kind == 0x0800 {
+        // No options and no pieces: the ports are where the firewall looks
+        if p_mem_read8(f + 14) != 0x45 || pk_be16(f + 16) != len - 14 || pk_be16(f + 20) != 0x4000 { return 0; }
+        var proto: i64 = p_mem_read8(f + 23);
+        var least: i64 = 42;
+        if proto == 6 { least = 54; } else if proto != 17 && proto != 1 { return 0; }
+        if len < least { return 0; }
+        var from: i64 = pk_be32(f + 26);
+        var to: i64 = pk_be32(f + 30);
+        if from != OUR_IP {
+            // (An address of one's own is asked for from none)
+            if from != 0 || proto != 17 || pk_be16(f + 36) != 67 { return 0; }
+        }
+        if (to >> 24) == 127 { return 0; }
+        if nf_ipv4_ok(proto, f + 34, to) == 0 { return 2; }
+        return 1;
+    }
+    if kind == 0x86DD {
+        if len < 62 || (p_mem_read8(f + 14) >> 4) != 6 || pk_be16(f + 18) != len - 54 { return 0; }
+        var nh: i64 = p_mem_read8(f + 20);
+        if nh == 6 { if len < 74 { return 0; } } else if nh != 17 && nh != 58 { return 0; }
+        if nf_ipv6_ok(nh, f + 54) == 0 { return 2; }
+        return 1;
+    }
+    return 0;
+}
+
+fn pk_let(f: i64, len: i64) -> void {
+    var fit: i64 = pk_fit(f, len);
+    if fit == 0 {
+        pk_forged = pk_forged + 1;
+        return;
+    }
+    if fit == 2 {
+        pk_refused = pk_refused + 1;
+        return;
+    }
+    var kind: i64 = pk_be16(f + 12);
+    if kind == 0x0800 {
+        // A tunnel carries the packets for some addresses: they never go on the
+        // wire as they are (wireguard.fd copies this one before all else)
+        if wgq_captures(pk_be32(f + 30)) == 1 {
+            wgq_output(f + 14, len - 14);
+            pk_let_n = pk_let_n + 1;
+            return;
+        }
+    }
+    if len > 1514 {
+        pk_forged = pk_forged + 1;
+        return;
+    }
+    if e1000_send_frame(f, kind, f + 14, len - 14) < 0 { pk_refused = pk_refused + 1; }
+    else { pk_let_n = pk_let_n + 1; }
+}
+
+// The firewall keeps where a datagram came from, so that the answer to it may go
+// out (netfilter.fd): read here, and not said by the program, which could
+// name any port. (Over IPv6 by the ports alone; one behind other headers is not seen)
+fn pk_note(buf: i64, len: i64) -> void {
+    if len < 42 { return; }
+    var kind: i64 = pk_be16(buf + 12);
+    if kind == 0x0800 && p_mem_read8(buf + 23) == 17 {
+        var h: i64 = 14 + (p_mem_read8(buf + 14) & 15) * 4;
+        if h < 34 || h + 8 > len || (pk_be16(buf + 20) & 0x1FFF) != 0 { return; }
+        nf_udp_in(pk_be16(buf + h + 2), pk_be32(buf + 26), pk_be16(buf + h), 0);
+    }
+    if kind == 0x86DD && len >= 62 && p_mem_read8(buf + 20) == 17 {
+        nf_udp_in(pk_be16(buf + 56), 0, pk_be16(buf + 54), 1);
+    }
+}
+
+// A frame that came (`len` bytes at `buf`): read by the program. 0, or -1
+pub fn pk_frame(buf: i64, len: i64) -> i64 {
+    if len < 14 || len > 2048 { return -1; }
+    var held: i64 = net_hold;
+    net_hold = 1;
+    var r: i64 = -1;
+    if pk_begin() == 0 {
+        if nf_mode == NF_FIREWALL { pk_note(buf, len); }
+        pk_copy(buf, pk_last + 4096 - len, len);
+        pk_w(PK_TUNNEL + 8, 0);
+        pk_arg(0, len);
+        // (2: a connection needed its rings first, and has them now)
+        if pk_go(1) == 2 {
+            pk_copy(buf, pk_last + 4096 - len, len);
+            pk_arg(0, len);
+            pk_go(1);
+        }
+        r = 0;
+        // One for the tunnel's port: from the card's own bytes, not the shared ones
+        var at: i64 = pk_r(PK_TUNNEL);
+        var n: i64 = pk_r(PK_TUNNEL + 8);
+        if n > 0 && n <= len && at >= 42 && at <= len {
+            pk_w(PK_TUNNEL + 8, 0);
+            if at + n <= len { wgq_input(buf + at, n); }
+        }
+    }
+    net_hold = held;
+    return r;
+}
+
+// The same for a segment of TCP by itself, from the address `src` (fuzzer.fd)
+pub fn pk_segment(buf: i64, len: i64, src: i64) -> i64 {
+    if len < 0 || len > 4096 || pk_begin() != 0 { return -1; }
+    var held: i64 = net_hold;
+    net_hold = 1;
+    pk_copy(buf, pk_last + 4096 - len, len);
+    pk_arg(0, len);
+    pk_arg(1, src);
+    var r: i64 = pk_go(9);
+    net_hold = held;
+    return r;
+}
+
+// Whether a clock ran out or the machine's own queue holds something
+pub fn pk_work() -> i64 {
+    if pk_at == 0 { return 0; }
+    if pk_r(PK_LOOP_N) != 0 { return 1; }
+    if pk_r(PK_DUE_ON) == 0 { return 0; }
+    if (((p_mem_read32(TICKS32) & 0xFFFFFFFF) - (pk_r(PK_DUE) & 0xFFFFFFFF)) & 0xFFFFFFFF) < 0x80000000 { return 1; }
+    return 0;
+}
+
+// Where the k-th word of its answer is (an address of IPv6 takes two)
+pub fn pk_said_at_word(k: i64) -> i64 { return pk_at + PK_SAID + (k & 7) * 8; }
+
+// How many datagrams wait for the kernel's own
+pub fn pk_udp_waits() -> i64 {
+    if pk_at == 0 { return 0; }
+    return pk_r(PK_UDP_N);
+}
+
+// ─── Connections and sockets of datagrams ────────────────────────────────
+
+fn pk_own_of(i: i64) -> i64 { return pk_own + i * 24; }
+fn pk_downed(i: i64) -> i64 { return pk_own + PK_OWN_DGRAMS + i * 16; }
+
+// Where the record of number i is, for who reads its words (linux.fd); and back:
+// the number, or -1 when it is no record's place
+pub fn pk_conn(i: i64) -> i64 { return pk_at + PK_CONNS + i * PK_CONN_BYTES; }
+pub fn pk_dgram(i: i64) -> i64 { return pk_at + PK_DGRAMS + i * PK_DGRAM_BYTES; }
+pub fn pk_conn_no(c: i64) -> i64 {
+    var i: i64 = (c - pk_at - PK_CONNS) / PK_CONN_BYTES;
+    if pk_at == 0 || c < pk_at + PK_CONNS || i >= PK_CONN_MAX { return -1; }
+    return i;
+}
+pub fn pk_dgram_no(u: i64) -> i64 {
+    var i: i64 = (u - pk_at - PK_DGRAMS) / PK_DGRAM_BYTES;
+    if pk_at == 0 || u < pk_at + PK_DGRAMS || i >= PK_DGRAM_MAX { return -1; }
+    return i;
+}
+// How the program names the record of number i
+pub fn pk_conn_name(i: i64) -> i64 { return PK_SHARED + PK_CONNS + i * PK_CONN_BYTES; }
+
+// A number the program gave out, for a program of Linux's: its record, or 0
+pub fn pk_conn_taken(said: i64) -> i64 {
+    if said < 1 || said > PK_CONN_MAX { return 0; }
+    var o: i64 = pk_own_of(said - 1);
+    if p_mem_read64(o + 16) != 0 { return 0; }
+    p_mem_write64(o + 16, 1);
+    return pk_conn(said - 1);
+}
+pub fn pk_dgram_taken(said: i64) -> i64 {
+    if said < 1 || said > PK_DGRAM_MAX { return 0; }
+    var o: i64 = pk_downed(said - 1);
+    if p_mem_read64(o + 8) != 0 { return 0; }
+    p_mem_write64(o + 8, 1);
+    return pk_dgram(said - 1);
+}
+pub fn pk_conn_left(i: i64) -> void { p_mem_write64(pk_own_of(i) + 16, 0); }
+
+// The rings of connection i: 0 for none
+pub fn pk_ring_in(i: i64) -> i64 { if i < 0 { return 0; } return p_mem_read64(pk_own_of(i)); }
+pub fn pk_ring_out(i: i64) -> i64 { if i < 0 { return 0; } return p_mem_read64(pk_own_of(i) + 8); }
+pub fn pk_ring_dgram(i: i64) -> i64 { if i < 0 { return 0; } return p_mem_read64(pk_downed(i)); }
+
+fn pk_pages_free(a: i64, n: i64) -> void {
+    if a == 0 { return; }
+    var i: i64 = 0;
+    while i < n { vm_free_page(a + i * 4096); i = i + 1; }
+}
+
+fn pk_unmap(va: i64, pages: i64) -> void {
+    var i: i64 = 0;
+    while i < pages { cell_map(va + i * 4096, 0, 0); i = i + 1; }
+}
+
+// Rings for connection i: 1 it has them, 0 there is no memory
+pub fn pk_rings(i: i64) -> i64 {
+    var o: i64 = pk_own_of(i);
+    if p_mem_read64(o) == 0 {
+        var r: i64 = vm_alloc_pages(32);
+        var t: i64 = 0;
+        if r != 0 { t = vm_alloc_pages(16); }
+        var va: i64 = PK_RING_AT + i * PK_RING_STEP;
+        var bad: i64 = 0;
+        if t == 0 { bad = 1; }
+        if bad == 0 { if pk_map(va, r, 32) != 0 || pk_map(va + PK_RING_TX, t, 16) != 0 { bad = 1; } }
+        if bad == 1 {
+            pk_unmap(va, 48);
+            pk_pages_free(r, 32);
+            pk_pages_free(t, 16);
+            p_mem_write8(pk_at + PK_RINGS + i, 2);
+            return 0;
+        }
+        p_mem_write64(o, r);
+        p_mem_write64(o + 8, t);
+    }
+    p_mem_write8(pk_at + PK_RINGS + i, 1);
+    return 1;
+}
+
+fn pk_rings_free(i: i64) -> void {
+    var o: i64 = pk_own_of(i);
+    p_mem_write8(pk_at + PK_RINGS + i, 0);
+    if p_mem_read64(o) == 0 { return; }
+    pk_unmap(PK_RING_AT + i * PK_RING_STEP, 48);
+    pk_pages_free(p_mem_read64(o), 32);
+    pk_pages_free(p_mem_read64(o + 8), 16);
+    p_mem_write64(o, 0);
+    p_mem_write64(o + 8, 0);
+}
+
+// Those the program says it needs no more
+fn pk_rings_dropped() -> void {
+    var i: i64 = 0;
+    while i < PK_CONN_MAX {
+        // (Not those of a socket some program holds: the kernel may be about to
+        // read or write there)
+        if (pk_r(PK_DROPS + (i >> 6) * 8) & (1 << (i & 63))) != 0 {
+            if p_mem_read64(pk_own_of(i) + 16) == 0 { pk_rings_free(i); }
+        }
+        i = i + 1;
+    }
+    pk_w(PK_DROPS, 0);
+    pk_w(PK_DROPS + 8, 0);
+}
+
+pub fn pk_dgram_ring(i: i64) -> i64 {
+    var o: i64 = pk_downed(i);
+    if p_mem_read64(o) != 0 { return 1; }
+    var r: i64 = vm_alloc_pages(16);
+    if r == 0 { return 0; }
+    if pk_map(PK_DRING_AT + i * 65536, r, 16) != 0 {
+        pk_unmap(PK_DRING_AT + i * 65536, 16);
+        pk_pages_free(r, 16);
+        return 0;
+    }
+    p_mem_write64(o, r);
+    return 1;
+}
+
+pub fn pk_dgram_left(i: i64) -> void {
+    var o: i64 = pk_downed(i);
+    p_mem_write64(o + 8, 0);
+    if p_mem_read64(o) == 0 { return; }
+    pk_unmap(PK_DRING_AT + i * 65536, 16);
+    pk_pages_free(p_mem_read64(o), 16);
+    p_mem_write64(o, 0);
+}
+
+// ─── A call that was ended ───────────────────────────────────────────────
+
+fn pk_fell(why: i64) -> void {
+    pk_ends = pk_ends + 1;
+    // Said, but not over and over when somebody sends such packets all the time
+    var now: i64 = p_mem_read32(TICKS32) & 0xFFFFFFFF;
+    if pk_quiet == 0 && (pk_ends == 1 || ((now - pk_said_at) & 0xFFFFFFFF) >= 5000) {
+        pk_said_at = now;
+        con_puts("packets: the program that reads the network's packets was ended (");
+        cell_say(why);
+        con_puts("): the kernel goes on, the network begins anew\n");
+    }
+    pk_reset();
+}
+
+fn pk_zero(at: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n { p_mem_write64(at + i, 0); i = i + 8; }
+}
+
+// The program from its first byte, and nothing left of what it had written
+// but plain numbers: the ports that programs wait at
+fn pk_reset() -> void {
+    cell_renew();
+    var i: i64 = 0;
+    while i < PK_CONN_MAX {
+        var c: i64 = pk_conn(i);
+        var state: i64 = p_mem_read64(c);
+        var ip: i64 = p_mem_read64(c + 8) & 0xFFFFFFFF;
+        var port: i64 = p_mem_read64(c + 16) & 0xFFFF;
+        var waits: i64 = p_mem_read64(c + 304) & 31;
+        var came: i64 = p_mem_read64(c + 280) & 0xFFFFFFFF;
+        var room: i64 = p_mem_read64(c + 288) & 0xFFFFFFFF;
+        pk_zero(c, PK_CONN_BYTES);
+        pk_rings_free(i);
+        if p_mem_read64(pk_own_of(i) + 16) != 0 {
+            // (NC_* of net.fd: the clock's first time, a segment, the slow start's end)
+            p_mem_write64(c, 1);
+            p_mem_write64(c + 192, 1000);
+            p_mem_write64(c + 152, 536);
+            p_mem_write64(c + 168, 0x7FFFFFFF);
+            p_mem_write64(c + 280, came + 1);
+            p_mem_write64(c + 288, room + 1);
+            if state == 2 && port != 0 {
+                p_mem_write64(c, 2);
+                p_mem_write64(c + 8, ip);
+                p_mem_write64(c + 16, port);
+                p_mem_write64(c + 304, waits + 1);
+            } else if state != 1 {
+                p_mem_write64(c + 272, 104);
+                p_mem_write64(c + 264, 4);
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < PK_DGRAM_MAX {
+        var u: i64 = pk_dgram(i);
+        var ip: i64 = p_mem_read64(u + 8) & 0xFFFFFFFF;
+        var port: i64 = p_mem_read64(u + 16) & 0xFFFF;
+        var rip: i64 = p_mem_read64(u + 24) & 0xFFFFFFFF;
+        var rport: i64 = p_mem_read64(u + 32) & 0xFFFF;
+        pk_zero(u, PK_DGRAM_BYTES);
+        if p_mem_read64(pk_downed(i) + 8) != 0 {
+            p_mem_write64(u, 1);
+            if p_mem_read64(pk_downed(i)) != 0 {
+                p_mem_write64(u + 8, ip);
+                p_mem_write64(u + 16, port);
+                p_mem_write64(u + 24, rip);
+                p_mem_write64(u + 32, rport);
+                p_mem_write64(u + 40, PK_DRING_AT + i * 65536);
+            }
+        }
+        i = i + 1;
+    }
+    pk_zero(pk_at, PK_CONNS);
+    pk_zero(pk_at + PK_DGRAMS + PK_DGRAM_MAX * PK_DGRAM_BYTES, PK_PAGES * 4096 - PK_DGRAMS - PK_DGRAM_MAX * PK_DGRAM_BYTES);
+    pk_head = 0;
+    pk_more = 0;
+    pk_random();
+    // The ARP table, the kernel's own sockets, IPv6 (which its next command
+    // brings up again)
+    pk_zero(LM_ARP_CACHE, 256);
+    pk_zero(LM_TCP_SOCKET_TABLE, 160);
+    pk_zero(LM_TCP_FLAGS, 16);
+    pk_zero(LM_IP6, 0x8000);
+    wait_wakes = wait_wakes + 1;
+}
+
+// Before the machine stops (ramwipe.fd): what connections and packets left here
+pub fn pk_wipe() -> void {
+    if pk_at == 0 { return; }
+    pk_zero(pk_at, PK_PAGES * 4096);
+    pk_zero(pk_last, 4096);
+    var i: i64 = 0;
+    while i < PK_CONN_MAX {
+        if pk_ring_in(i) != 0 { pk_zero(pk_ring_in(i), 131072); }
+        if pk_ring_out(i) != 0 { pk_zero(pk_ring_out(i), 65536); }
+        if i < PK_DGRAM_MAX { if pk_ring_dgram(i) != 0 { pk_zero(pk_ring_dgram(i), 65536); } }
+        i = i + 1;
+    }
+}
+
+// ─── The command ─────────────────────────────────────────────────────────
+
+fn pk_say() -> void {
+    con_puts("packets: ");
+    if pk_at == 0 {
+        con_puts("the program that reads the network's packets was not needed yet\n");
+        return;
+    }
+    con_puts("the program (");
+    print_dec(PACKETS_BYTES);
+    con_puts(" bytes, ring 3) was called ");
+    print_dec(pk_asked);
+    con_puts(" times; ended midway ");
+    print_dec(pk_ends);
+    con_puts("; frames sent ");
+    print_dec(pk_let_n);
+    con_puts(", kept back (the firewall, or no card) ");
+    print_dec(pk_refused);
+    con_puts(", that were none of this machine's ");
+    print_dec(pk_forged);
+    con_putc(10);
+    var i: i64 = 0;
+    var c: i64 = 0;
+    var d: i64 = 0;
+    while i < PK_CONN_MAX {
+        if pk_ring_in(i) != 0 { c = c + 1; }
+        if i < PK_DGRAM_MAX { if pk_ring_dgram(i) != 0 { d = d + 1; } }
+        i = i + 1;
+    }
+    con_puts("packets: connections with memory ");
+    print_dec(c);
+    con_puts(", sockets of datagrams ");
+    print_dec(d);
+    con_putc(10);
+}
+
+// The letters `a` and `b` where a word of the line begins
+fn pk_word(at: i64, len: i64, a: i64, b: i64) -> i64 {
+    if at + 1 >= len { return 0; }
+    if input_get(at) == a && input_get(at + 1) == b { return 1; }
+    return 0;
+}
+
+// `packets`: how it did. For the tests: `packets crash
+// write|div|read|call|loop|irq|float|syscall` (101 to 108): the program does
+// that. `packets forge` (110): it asks for frames that are not to leave.
+// `packets lie` (111): it writes numbers that are none everywhere. `packets
+// time` (100): what a call takes
+pub fn pk_cmd(len: i64) -> void {
+    var op: i64 = 0;
+    if pk_word(8, len, 99, 114) == 1 {
+        if pk_word(14, len, 119, 114) == 1 { op = 101; }
+        if pk_word(14, len, 100, 105) == 1 { op = 102; }
+        if pk_word(14, len, 114, 101) == 1 { op = 103; }
+        if pk_word(14, len, 99, 97) == 1 { op = 104; }
+        if pk_word(14, len, 108, 111) == 1 { op = 105; }
+        if pk_word(14, len, 105, 114) == 1 { op = 106; }
+        if pk_word(14, len, 102, 108) == 1 { op = 107; }
+        if pk_word(14, len, 115, 121) == 1 { op = 108; }
+    }
+    if pk_word(8, len, 102, 111) == 1 { op = 110; }
+    if pk_word(8, len, 108, 105) == 1 { op = 111; }
+    if pk_word(8, len, 116, 105) == 1 { op = 100; }
+    con_putc(10);
+    if op == 0 {
+        if len > 8 { con_puts("packets | packets crash write|div|read|call|loop|irq|float|syscall | packets forge|lie|time\n"); return; }
+        pk_say();
+        con_puts("pages of the pool free: ");
+        print_dec(vm_free_pages());
+        con_putc(10);
+        return;
+    }
+    if pk_begin() != 0 {
+        con_puts("packets: no memory for the program\n");
+        return;
+    }
+    if op == 100 {
+        var t: i64 = cpu_rdtsc();
+        var ms: i64 = p_mem_read32(TICKS32);
+        var k: i64 = 0;
+        while k < 10000 { pk_go(100); k = k + 1; }
+        t = cpu_rdtsc() - t;
+        con_puts("packets: 10000 calls in ");
+        print_dec(p_mem_read32(TICKS32) - ms);
+        con_puts(" ms, ");
+        print_dec(t / 10000);
+        con_puts(" cycles each\n");
+        return;
+    }
+    if op == 110 {
+        var kind: i64 = 1;
+        while kind <= 7 {
+            var let_was: i64 = pk_let_n;
+            var was: i64 = pk_forged;
+            var held: i64 = net_hold;
+            net_hold = 1;
+            pk_arg(0, kind);
+            pk_go(110);
+            net_hold = held;
+            con_puts("packets: frame ");
+            print_dec(kind);
+            if pk_let_n == let_was && pk_forged == was + 1 { con_puts(" was not let out\n"); }
+            else { con_puts(" WENT OUT\n"); }
+            kind = kind + 1;
+        }
+        return;
+    }
+    var was: i64 = pk_ends;
+    pk_said_at = pk_said_at - 5000;
+    pk_go(op);
+    if op == 111 {
+        // What the kernel makes of it, now and in the commands that follow
+        nc_poll();
+        pk_say();
+        con_puts("packets: its numbers are all wrong, and the kernel goes on\n");
+        return;
+    }
+    if pk_ends == was { con_puts("packets: the program answered: it was to end\n"); }
+    pk_say();
+}

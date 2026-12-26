@@ -41,7 +41,11 @@ if [ "$bin" != none ]; then cd "$(dirname "$bin")" || exit 1; fi
 # name, and every byte of the log is a write over it. So the kernel and the
 # files the arguments name are copied here first.
 # (No argument holds spaces: the list goes through a file, one a line.)
-local_dir=$(mktemp -d) || exit 1
+# (QEMU for Windows, run from Git Bash where there is no WSL, does not know
+# that shell's names: C:/... is a name to both)
+np() { if command -v cygpath > /dev/null 2>&1; then cygpath -m -a "$1"; else printf '%s\n' "$1"; fi; }
+hostlog=$(np "$hostlog")
+local_dir=$(np "$(mktemp -d)") || exit 1
 # A file made on the Windows side just now can be "missing" by name for a
 # moment when it is looked up from this side: a few tries
 copy_in() {
@@ -67,7 +71,7 @@ for arg in "$@"; do
       rest=${path#*,}
       path=${path%%,*}
       case "$path" in
-        /*) ;;
+        /*|[A-Z]:/*) ;;
         *) if copy_in "$path" "$local_dir/"; then
              arg="file=$local_dir/$(basename "$path")"
              if [ "$rest" != "$path" ]; then arg="$arg,$rest"; fi
@@ -79,9 +83,16 @@ for arg in "$@"; do
   printf '%s\n' "$arg" >> "$argfile"
 done
 set -- $(cat "$argfile")
-log=$(mktemp); qlog=$(mktemp)
+log=$(np "$(mktemp)"); qlog=$(np "$(mktemp)")
 rm -f "$hostlog" "$hostlog.qemu" "$hostlog.clients"
 fifo=$(mktemp -u); mkfifo "$fifo" || exit 1
+# Where QEMU puts the pictures it is asked for (@BUILD): a folder on this side,
+# copied out at the end. QEMU does nothing else while it writes one, and what
+# is typed meanwhile comes all at once after it: written straight to the
+# Windows disk of a busy machine a picture took up to 4.5 seconds, and the
+# picture after a key was taken before the kernel had seen the key.
+# (Measured December 25, 2026.)
+shots=$(mktemp -d)
 # QEMU gone (the guest reset with -no-reboot): writing to it must not end
 # this script before the log is copied out
 trap "" PIPE
@@ -107,6 +118,16 @@ if [ "$bin" = none ]; then
     -m 256 -display none -no-reboot \
     -serial "file:$log" -device isa-debug-exit,iobase=0xf4,iosize=0x01 \
     $start "$@" -monitor stdio < "$fifo" > "$qlog" 2>&1 &
+elif command -v cygpath > /dev/null 2>&1; then
+  # (QEMU for Windows cannot read Git Bash's fifo; a pipe it can. And Windows
+  # counts at once the gigabyte it sets aside for the code it makes. The
+  # guest's clock goes by the instructions it ran: by the host's clock it
+  # loses most of the kernel's thousand ticks a second there, and a case that
+  # waits for the guest by the clock may fail still)
+  case " $* " in *' -accel '*|*' -enable-kvm '*) ;; *) set -- -accel tcg,tb-size=192 -icount shift=auto,sleep=on "$@" ;; esac
+  cat "$fifo" | qemu-system-x86_64 -kernel "$bin" -m 256 -display none -no-reboot \
+    -serial "file:$log" -device isa-debug-exit,iobase=0xf4,iosize=0x01 \
+    $start "$@" -monitor stdio > "$qlog" 2>&1 &
 else
   qemu-system-x86_64 -kernel "$bin" -m 256 -display none -no-reboot \
     -serial "file:$log" -device isa-debug-exit,iobase=0xf4,iosize=0x01 \
@@ -260,7 +281,7 @@ type_line() {
       case "$cmd" in
         *'@BUILD'*)
           pre=${cmd%%@BUILD*}; post=${cmd#*@BUILD}
-          cmd="$pre$(dirname "$hostlog")$post" ;;
+          cmd="$pre$(np "$shots")$post" ;;
       esac
       case "$line" in
         '@sleep '*) sleep "${line#@sleep }" ;;
@@ -285,6 +306,8 @@ type_line() {
           # line after it waits until the program has ended (the kernel's
           # answer is what it waits for)
           # (cmd is the line without its "@" and with @BUILD replaced)
+          # (The pictures there are so far, for one that reads them)
+          cp -u "$shots"/* "$(dirname "$hostlog")/" 2>/dev/null
           QEMU_LOG=$log sh -c "${cmd#run }" </dev/null >> "$hostlog.clients" 2>&1 &
           cpid=$!
           while alive && kill -0 $cpid 2>/dev/null; do sleep 0.25; done
@@ -324,6 +347,8 @@ rm -f "$fifo"
 # output) after this script ends
 cp "$log" "$hostlog" 2>/dev/null
 cp "$qlog" "$hostlog.qemu" 2>/dev/null
+cp "$shots"/* "$(dirname "$hostlog")/" 2>/dev/null
+rm -rf "${shots:?}"
 if [ -f "$hostlog.clients" ]; then
   {
     echo

@@ -13,7 +13,7 @@
 # is: a comment, which the kernel passes over (it reads a certificate only
 # between its BEGIN and END lines).
 #
-# `check`: the file against the limits of kernel/x509.fd, read from its
+# `check`: the file against the limits of kernel/x509.fd and services/secure/chain.fd, read from their
 # source: how many a stick may trust (XR_MAX), how long a name may be
 # (XR_NLEN - XR_SUBJ), how long a certificate may be (X_INFO - X_DER), and
 # the keys taken (RSA, ECDSA on P-256 and P-384). Exit 1 when one would be
@@ -131,13 +131,15 @@ def certificates(text):
 # ─── The kernel's limits ───────────────────────────────────────────────────
 
 def limits():
-    """XR_MAX, XR_NLEN - XR_SUBJ and X_INFO - X_DER as kernel/x509.fd has them"""
-    src = open(os.path.join(HERE, '..', 'kernel', 'x509.fd'), encoding='utf-8', errors='replace').read()
+    """XR_MAX and XR_NLEN - XR_SUBJ as services/secure/chain.fd has them, X_INFO -
+    X_DER as kernel/x509.fd does"""
+    src = ''.join(open(os.path.join(HERE, '..', *p.split('/')), encoding='utf-8', errors='replace').read()
+                  for p in ('kernel/x509.fd', 'services/secure/chain.fd'))
 
     def const(name):
         m = re.search(r'const %s: i64 = (0x[0-9A-Fa-f]+|\d+);' % re.escape(name), src)
         if not m:
-            sys.stderr.write('mkroots: %s not found in kernel/x509.fd\n' % name)
+            sys.stderr.write('mkroots: %s not found in kernel/x509.fd or services/secure/chain.fd\n' % name)
             sys.exit(2)
         return int(m.group(1), 0)
     return const('XR_MAX'), const('XR_NLEN') - const('XR_SUBJ'), const('X_INFO') - const('X_DER')
@@ -148,7 +150,7 @@ def limits():
 def write(path, certs, source):
     out = ['# Root certificates Fides OS trusts: the stores every browser trusts by default,',
            '# as %s.' % source,
-           '# Made by scripts/mkroots.py; kernel/x509.fd reads it (ROOTS.PEM of the stick).',
+           '# Made by scripts/mkroots.py; services/secure/chain.fd reads it (ROOTS.PEM of the stick).',
            '# The lines between the certificates say whose each is; the kernel passes over them.',
            '']
     for der, r in certs:

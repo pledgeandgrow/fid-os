@@ -1,0 +1,875 @@
+// services/packets/ether.fd — Ethernet, ARP, IPv4, ICMP, UDP, and the TCP of
+// the kernel's own sockets
+//
+// Until December 25, 2026 this was kernel/net.fd, in ring 0; the functions
+// have the names they had there. What comes is read here (frame_in), and what
+// goes is built here and put in the queue of room.fd: the kernel looks at each
+// frame (its firewall, its tunnel, whose address it says it is from) and gives
+// it to the card.
+
+module ether;
+
+use room with { PhysMem };
+use conns with { PhysMem };
+use six with { PhysMem };
+
+const BCAST_IP: i64 = 0xFFFFFFFF;
+
+// ─── ARP ─────────────────────────────────────────────────────────────────
+// The table: 16 entries of 16 bytes, [address:4][MAC:6][pad:6]
+
+pub fn arp_cache_find(ip: i64) -> i64 {
+    var i: i64 = 0;
+    while i < 16 {
+        var entry: i64 = LM_ARP_CACHE + i * 16;
+        var entry_ip: i64 = p_mem_read32(entry);
+        if entry_ip == ip { return entry; }
+        i = i + 1;
+    }
+    return 0;  // not found
+}
+
+pub fn arp_cache_add(ip: i64, mac_addr: i64) {
+    // Find empty slot or reuse
+    var i: i64 = 0;
+    while i < 16 {
+        var entry: i64 = LM_ARP_CACHE + i * 16;
+        if p_mem_read32(entry) == 0 || p_mem_read32(entry) == ip {
+            p_mem_write32(entry, ip);
+            var j: i64 = 0;
+            while j < 6 {
+                p_mem_write8(entry + 4 + j, p_mem_read8(mac_addr + j));
+                j = j + 1;
+            }
+            return;
+        }
+        i = i + 1;
+    }
+}
+
+// A request for the address `ip`, to everyone
+pub fn arp_request(ip: i64) -> i64 {
+    // Build ARP packet (28 bytes):
+    // [hw_type:2=1][proto_type:2=0x0800][hw_len:1=6][proto_len:1=4]
+    // [opcode:2=1(request)][sender_mac:6][sender_ip:4][target_mac:6=0][target_ip:4]
+    var pkt: i64 = ARP_BUF;
+    // hw_type = 0x0001 (big-endian)
+    p_mem_write8(pkt, 0); p_mem_write8(pkt + 1, 1);
+    // proto_type = 0x0800 (big-endian). Until December 25, 2026 the two bytes
+    // were the wrong way round, here and in the answer below: QEMU's own network
+    // does not look at them, a router or a Linux machine drops such a packet
+    p_mem_write8(pkt + 2, 0x08); p_mem_write8(pkt + 3, 0);
+    p_mem_write8(pkt + 4, 6);        // hw_len = 6
+    p_mem_write8(pkt + 5, 4);        // proto_len = 4
+    // opcode = 0x0001 (request, big-endian)
+    p_mem_write8(pkt + 6, 0); p_mem_write8(pkt + 7, 1);
+    // Sender MAC (our MAC)
+    var i: i64 = 0;
+    while i < 6 {
+        p_mem_write8(pkt + 8 + i, p_mem_read8(OUR_MAC + i));
+        i = i + 1;
+    }
+    // Sender IP (our IP, big-endian)
+    p_mem_write8(pkt + 14, (our_ip() >> 24) & 0xFF);
+    p_mem_write8(pkt + 15, (our_ip() >> 16) & 0xFF);
+    p_mem_write8(pkt + 16, (our_ip() >> 8) & 0xFF);
+    p_mem_write8(pkt + 17, our_ip() & 0xFF);
+    // Target MAC = 00:00:00:00:00:00
+    i = 0;
+    while i < 6 {
+        p_mem_write8(pkt + 18 + i, 0);
+        i = i + 1;
+    }
+    // Target IP (big-endian)
+    p_mem_write8(pkt + 24, (ip >> 24) & 0xFF);
+    p_mem_write8(pkt + 25, (ip >> 16) & 0xFF);
+    p_mem_write8(pkt + 26, (ip >> 8) & 0xFF);
+    p_mem_write8(pkt + 27, ip & 0xFF);
+
+    // Broadcast MAC
+    var bcast: i64 = DST_MAC;
+    i = 0;
+    while i < 6 {
+        p_mem_write8(bcast + i, 0xFF);
+        i = i + 1;
+    }
+
+    return frame_out(bcast, 0x0806, pkt, 28);
+}
+
+// Process received ARP packet
+fn arp_handle(buf: i64, len: i64) -> i64 {
+    if len < 42 { return 0; }
+    // Skip Ethernet header (14 bytes)
+    var arp: i64 = buf + 14;
+    // ARP format: [hw_type:2][proto_type:2][hw_len:1][proto_len:1][opcode:2]
+    //             [sender_mac:6][sender_ip:4][target_mac:6][target_ip:4]
+    var opcode: i64 = (p_mem_read8(arp + 6) << 8) | p_mem_read8(arp + 7);
+
+    if opcode == 2 {
+        // ARP reply — add to cache
+        var sender_ip: i64 = (p_mem_read8(arp + 14) << 24) | (p_mem_read8(arp + 15) << 16) |
+                            (p_mem_read8(arp + 16) << 8) | p_mem_read8(arp + 17);
+        arp_cache_add(sender_ip, arp + 8);  // sender MAC at arp+8
+        return 0;
+    }
+
+    if opcode == 1 {
+        // Who asks is worth remembering: the next packet to them needs no
+        // question first (a connection coming in is answered at once)
+        var asker_ip: i64 = (p_mem_read8(arp + 14) << 24) | (p_mem_read8(arp + 15) << 16) |
+                            (p_mem_read8(arp + 16) << 8) | p_mem_read8(arp + 17);
+        if asker_ip != 0 {
+            if arp_cache_find(asker_ip) == 0 { arp_cache_add(asker_ip, arp + 8); }
+        }
+        // Check if target IP is ours
+        var target_ip: i64 = (p_mem_read8(arp + 24) << 24) | (p_mem_read8(arp + 25) << 16) |
+                            (p_mem_read8(arp + 26) << 8) | p_mem_read8(arp + 27);
+        if target_ip == our_ip() {
+            // Send ARP reply
+            var pkt: i64 = ARP_BUF;
+            p_mem_write8(pkt, 0); p_mem_write8(pkt + 1, 1);  // hw_type
+            p_mem_write8(pkt + 2, 0x08); p_mem_write8(pkt + 3, 0);  // proto_type
+            p_mem_write8(pkt + 4, 6);  // hw_len
+            p_mem_write8(pkt + 5, 4);  // proto_len
+            p_mem_write8(pkt + 6, 0); p_mem_write8(pkt + 7, 2);  // opcode = reply
+            // Sender MAC (our MAC)
+            var i: i64 = 0;
+            while i < 6 {
+                p_mem_write8(pkt + 8 + i, p_mem_read8(OUR_MAC + i));
+                i = i + 1;
+            }
+            // Sender IP (our IP)
+            p_mem_write8(pkt + 14, (our_ip() >> 24) & 0xFF);
+            p_mem_write8(pkt + 15, (our_ip() >> 16) & 0xFF);
+            p_mem_write8(pkt + 16, (our_ip() >> 8) & 0xFF);
+            p_mem_write8(pkt + 17, our_ip() & 0xFF);
+            // Target MAC (requester's MAC from ARP request)
+            i = 0;
+            while i < 6 {
+                p_mem_write8(pkt + 18 + i, p_mem_read8(arp + 8 + i));
+                i = i + 1;
+            }
+            // Target IP (requester's IP)
+            p_mem_write8(pkt + 24, (p_mem_read8(arp + 14)));
+            p_mem_write8(pkt + 25, (p_mem_read8(arp + 15)));
+            p_mem_write8(pkt + 26, (p_mem_read8(arp + 16)));
+            p_mem_write8(pkt + 27, (p_mem_read8(arp + 17)));
+            // Send to requester's MAC (from Ethernet header)
+            return frame_out(buf + 6, 0x0806, pkt, 28);
+        }
+    }
+
+    return 0;
+}
+
+// ─── IPv4 ────────────────────────────────────────────────────────────────
+
+// Compute IPv4 header checksum (one's complement of one's complement sum)
+pub fn ipv4_checksum(hdr: i64, len: i64) -> i64 {
+    var sum: i64 = 0;
+    var i: i64 = 0;
+    while i < len {
+        var word: i64 = p_mem_read8(hdr + i) << 8;
+        if i + 1 < len { word = word | p_mem_read8(hdr + i + 1); }
+        sum = sum + word;
+        i = i + 2;
+    }
+    // Fold carries
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    return (~sum) & 0xFFFF;
+}
+
+// A packet of protocol `proto`
+pub fn ipv4_send(dst_ip: i64, proto: i64, data: i64, data_len: i64) -> i64 {
+    return ipv4_send_from(our_ip(), dst_ip, proto, data, data_len);
+}
+
+// The same with the source address given (a DHCP exchange starts from no
+// address at all). Returns its length, or -1: it did not go (the address of
+// the next hop is asked for then)
+pub fn ipv4_send_from(src_ip: i64, dst_ip: i64, proto: i64, data: i64, data_len: i64) -> i64 {
+    if data_len < 0 || data_len > OUT_BYTES - 64 { return -1; }
+    // A tunnel carries the packets for some addresses (wireguard.fd): the
+    // kernel gives them to it, and no MAC is asked for them
+    var tun: i64 = tunneled(dst_ip);
+    // The destination MAC: broadcast for a broadcast address; else the ARP
+    // cache's entry for the address that gets the packet next — the
+    // destination itself when it is on our network, the gateway when it
+    // is not. With no entry an ARP request goes out and the caller is told
+    // the packet was not sent (-1).
+    var dst_mac_entry: i64 = arp_cache_find(next_hop(dst_ip));
+    var dst_mac: i64 = DST_MAC;
+    var i: i64 = 0;
+    if tun == 1 {
+        while i < 6 {
+            p_mem_write8(dst_mac + i, 0);
+            i = i + 1;
+        }
+    } else if dst_ip == BCAST_IP {
+        while i < 6 {
+            p_mem_write8(dst_mac + i, 0xFF);
+            i = i + 1;
+        }
+    } else {
+        if dst_mac_entry == 0 {
+            arp_request(next_hop(dst_ip));
+            return -1;
+        }
+        while i < 6 {
+            p_mem_write8(dst_mac + i, p_mem_read8(dst_mac_entry + 4 + i));
+            i = i + 1;
+        }
+    }
+
+    // Build the IPv4 header
+    var hdr: i64 = IP_BUF;
+    p_mem_write8(hdr, 0x45);  // version 4, IHL 5 (20 bytes)
+    p_mem_write8(hdr + 1, 0);  // TOS
+    var total_len: i64 = 20 + data_len;
+    p_mem_write8(hdr + 2, (total_len >> 8) & 0xFF);  // total length (big-endian)
+    p_mem_write8(hdr + 3, total_len & 0xFF);
+    p_mem_write8(hdr + 4, 0); p_mem_write8(hdr + 5, 0);  // ID
+    p_mem_write8(hdr + 6, 0x40); p_mem_write8(hdr + 7, 0);  // flags: don't fragment
+    p_mem_write8(hdr + 8, our_ttl());  // TTL (64, or what traceroute asks for)
+    p_mem_write8(hdr + 9, proto);  // protocol
+    p_mem_write8(hdr + 10, 0); p_mem_write8(hdr + 11, 0);  // checksum (fill later)
+    // Source IP (big-endian)
+    p_mem_write8(hdr + 12, (src_ip >> 24) & 0xFF);
+    p_mem_write8(hdr + 13, (src_ip >> 16) & 0xFF);
+    p_mem_write8(hdr + 14, (src_ip >> 8) & 0xFF);
+    p_mem_write8(hdr + 15, src_ip & 0xFF);
+    // Destination IP (big-endian)
+    p_mem_write8(hdr + 16, (dst_ip >> 24) & 0xFF);
+    p_mem_write8(hdr + 17, (dst_ip >> 16) & 0xFF);
+    p_mem_write8(hdr + 18, (dst_ip >> 8) & 0xFF);
+    p_mem_write8(hdr + 19, dst_ip & 0xFF);
+
+    // Compute checksum
+    var cksum: i64 = ipv4_checksum(hdr, 20);
+    p_mem_write8(hdr + 10, (cksum >> 8) & 0xFF);
+    p_mem_write8(hdr + 11, cksum & 0xFF);
+
+    // Copy data after header
+    copy(data, hdr + 20, data_len);
+    return frame_out(dst_mac, 0x0800, hdr, total_len);
+}
+
+// ─── ICMP ────────────────────────────────────────────────────────────────
+
+const ICMP_ECHO_ID_VAL: i64 = 0x0001;
+const PING_REPLY_FLAG: i64 = LM_PING_STATE + 4;
+const PING_REPLY_IP: i64 = LM_PING_STATE + 16;
+const PING_SEND_TICK: i64 = LM_PING_STATE + 8;
+const DHCP_REPLY_FLAG: i64 = LM_PING_STATE + 12;
+const PING_STATS_SENT: i64 = LM_PING_STATS;
+const PING_STATS_RECV: i64 = LM_PING_STATS + 4;
+const PING_STATS_RTT: i64 = LM_PING_STATS + 8;
+
+pub fn icmp_send_echo(dst_ip: i64, seq: i64) -> i64 {
+    // Build ICMP packet (8 bytes header + 32 bytes data)
+    var pkt: i64 = PKT_BUF;
+    p_mem_write8(pkt, 8);  // type = Echo Request
+    p_mem_write8(pkt + 1, 0);  // code = 0
+    p_mem_write8(pkt + 2, 0); p_mem_write8(pkt + 3, 0);  // checksum (fill later)
+    p_mem_write8(pkt + 4, (ICMP_ECHO_ID_VAL >> 8) & 0xFF);  // identifier (big-endian)
+    p_mem_write8(pkt + 5, ICMP_ECHO_ID_VAL & 0xFF);
+    p_mem_write8(pkt + 6, (seq >> 8) & 0xFF);  // sequence number (big-endian)
+    p_mem_write8(pkt + 7, seq & 0xFF);
+
+    // Fill 32 bytes of data with pattern
+    var i: i64 = 0;
+    while i < 32 {
+        p_mem_write8(pkt + 8 + i, 0x41 + (i % 26));  // 'A'-'Z' pattern
+        i = i + 1;
+    }
+
+    // Compute ICMP checksum
+    var cksum: i64 = ipv4_checksum(pkt, 40);  // 8 header + 32 data
+    p_mem_write8(pkt + 2, (cksum >> 8) & 0xFF);
+    p_mem_write8(pkt + 3, cksum & 0xFF);
+
+    var sent: i64 = ipv4_send(dst_ip, 1, pkt, 40);  // protocol 1 = ICMP
+    if sent >= 0 {
+        p_mem_write32(PING_STATS_SENT, p_mem_read32(PING_STATS_SENT) + 1);
+        p_mem_write32(PING_SEND_TICK, tick8());
+    }
+    return sent;
+}
+
+// Process received ICMP packet
+fn icmp_handle(buf: i64, len: i64) -> i64 {
+    if len < 42 { return 0; }
+    // Skip Ethernet (14) + IPv4 (20) headers
+    var icmp: i64 = buf + 34;
+    var icmp_type: i64 = p_mem_read8(icmp);
+
+    // Kept for traceroute (netapps2.fd)
+    if icmp_type == 0 || icmp_type == 11 {
+        var lseq: i64 = (p_mem_read8(icmp + 6) << 8) | p_mem_read8(icmp + 7);
+        // "Too far" carries the packet that was dropped: its sequence number
+        // is 8 (the message) + 20 (its header) + 6 from the message's start
+        if icmp_type == 11 && len >= 76 { lseq = (p_mem_read8(icmp + 34) << 8) | p_mem_read8(icmp + 35); }
+        s64(ICMP_NEW + 8, icmp_type);
+        s64(ICMP_NEW + 16, (p_mem_read8(buf + 26) << 24) | (p_mem_read8(buf + 27) << 16) | (p_mem_read8(buf + 28) << 8) | p_mem_read8(buf + 29));
+        s64(ICMP_NEW + 24, lseq);
+        s64(ICMP_NEW + 32, now());
+        s64(ICMP_NEW, 1);
+    }
+
+    if icmp_type == 0 {
+        // ICMP Echo Reply — ping reply received!
+        p_mem_write8(PING_REPLY_FLAG, 1);
+        p_mem_write32(PING_STATS_RECV, p_mem_read32(PING_STATS_RECV) + 1);
+        // Ticks since the request went out (the 8-bit tick counter wraps)
+        var rtt: i64 = (tick8() - p_mem_read32(PING_SEND_TICK)) & 0xFF;
+        p_mem_write32(PING_STATS_RTT, p_mem_read32(PING_STATS_RTT) + rtt);
+        // Store sender IP from IPv4 header
+        var src_ip: i64 = (p_mem_read8(buf + 26) << 24) | (p_mem_read8(buf + 27) << 16) |
+                         (p_mem_read8(buf + 28) << 8) | p_mem_read8(buf + 29);
+        p_mem_write32(PING_REPLY_IP, src_ip);
+        return 0;
+    }
+
+    if icmp_type == 8 {
+        // ICMP Echo Request — send reply
+        var src_ip: i64 = (p_mem_read8(buf + 26) << 24) | (p_mem_read8(buf + 27) << 16) |
+                         (p_mem_read8(buf + 28) << 8) | p_mem_read8(buf + 29);
+        if len - 34 > OUT_BYTES - 64 { return 0; }
+        // Build reply: same as request but type = 0
+        var pkt: i64 = PKT_BUF;
+        p_mem_write8(pkt, 0);  // type = Echo Reply
+        p_mem_write8(pkt + 1, 0);  // code = 0
+        p_mem_write8(pkt + 2, 0); p_mem_write8(pkt + 3, 0);  // checksum
+        // Copy ID, seq, and data from request
+        var i: i64 = 0;
+        while i < len - 38 {
+            p_mem_write8(pkt + 4 + i, p_mem_read8(icmp + 4 + i));
+            i = i + 1;
+        }
+        // Compute checksum
+        var icmp_len: i64 = len - 34;
+        var cksum: i64 = ipv4_checksum(pkt, icmp_len);
+        p_mem_write8(pkt + 2, (cksum >> 8) & 0xFF);
+        p_mem_write8(pkt + 3, cksum & 0xFF);
+        return ipv4_send(src_ip, 1, pkt, icmp_len);
+    }
+
+    return 0;
+}
+
+// ─── UDP ─────────────────────────────────────────────────────────────────
+
+// A datagram. Returns the packet's length, or -1
+pub fn udp_send_from(src_ip: i64, dst_ip: i64, dst_port: i64, src_port: i64, data: i64, data_len: i64) -> i64 {
+    if data_len < 0 || data_len > OUT_BYTES - 96 { return -1; }
+    var pkt: i64 = PKT_BUF;
+    p_mem_write8(pkt, (src_port >> 8) & 0xFF);  // src port (big-endian)
+    p_mem_write8(pkt + 1, src_port & 0xFF);
+    p_mem_write8(pkt + 2, (dst_port >> 8) & 0xFF);  // dst port (big-endian)
+    p_mem_write8(pkt + 3, dst_port & 0xFF);
+    var udp_len: i64 = 8 + data_len;
+    p_mem_write8(pkt + 4, (udp_len >> 8) & 0xFF);  // length (big-endian)
+    p_mem_write8(pkt + 5, udp_len & 0xFF);
+    p_mem_write8(pkt + 6, 0); p_mem_write8(pkt + 7, 0);  // checksum (filled below)
+
+    var i: i64 = 0;
+    while i < data_len {
+        p_mem_write8(pkt + 8 + i, p_mem_read8(data + i));
+        i = i + 1;
+    }
+
+    // The checksum: over the datagram and a pseudo-header (the two
+    // addresses, the protocol, the length). Zero would mean "not counted",
+    // which a server here and there refuses
+    var sum: i64 = ((src_ip >> 16) & 0xFFFF) + (src_ip & 0xFFFF);
+    sum = sum + ((dst_ip >> 16) & 0xFFFF) + (dst_ip & 0xFFFF);
+    sum = sum + 17 + udp_len;
+    i = 0;
+    while i < udp_len {
+        var word: i64 = p_mem_read8(pkt + i) << 8;
+        if i + 1 < udp_len { word = word | p_mem_read8(pkt + i + 1); }
+        sum = sum + word;
+        i = i + 2;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    var cksum: i64 = (~sum) & 0xFFFF;
+    p_mem_write8(pkt + 6, (cksum >> 8) & 0xFF);
+    p_mem_write8(pkt + 7, cksum & 0xFF);
+
+    return ipv4_send_from(src_ip, dst_ip, 17, pkt, udp_len);  // protocol 17 = UDP
+}
+
+// Up to 7 datagrams of up to 512 bytes wait in a page,
+// each with where it came from and its two ports, first come first taken
+// (udp_take). When all seven wait, the oldest makes room for the new one.
+
+const UDP_RING_ENTRY: i64 = 544;
+const UDP_RING_MAX: i64 = 7;
+var udp_ring_first: i64 = 0;      // the oldest one's place; how many are waiting: UDP_N
+
+// The place of the k-th waiting datagram (0 is the oldest)
+fn udp_ring_at(k: i64) -> i64 {
+    return UDP_RING + ((udp_ring_first + k) % UDP_RING_MAX) * UDP_RING_ENTRY;
+}
+
+fn udp_keep(udp: i64, len: i64, src_ip: i64) -> void {
+    if len < 8 { return; }
+    var n: i64 = len - 8;
+    if n > 512 { n = 512; }
+    if n64(UDP_N) >= UDP_RING_MAX {
+        udp_ring_first = (udp_ring_first + 1) % UDP_RING_MAX;
+        s64(UDP_N, n64(UDP_N) - 1);
+    }
+    var e: i64 = udp_ring_at(n64(UDP_N));
+    p_mem_write64(e, n);
+    p_mem_write32(e + 8, src_ip);
+    p_mem_write32(e + 12, (p_mem_read8(udp) << 8) | p_mem_read8(udp + 1));
+    p_mem_write32(e + 16, (p_mem_read8(udp + 2) << 8) | p_mem_read8(udp + 3));
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(e + 24 + i, p_mem_read8(udp + 8 + i));
+        i = i + 1;
+    }
+    s64(UDP_N, n64(UDP_N) + 1);
+}
+
+// The oldest datagram sent to `port`, into buf (at most max bytes; what
+// is over is lost), with its source address written to `src_out` (4 bytes)
+// and its source port to `port_out` (4 bytes). Returns its length, or -1
+// when none is waiting.
+pub fn udp_take(port: i64, buf: i64, max: i64, src_out: i64, port_out: i64) -> i64 {
+    if n64(UDP_N) == 0 { return -1; }
+    var k: i64 = 0;
+    while k < n64(UDP_N) {
+        var e: i64 = udp_ring_at(k);
+        if p_mem_read32(e + 16) == port {
+            var n: i64 = p_mem_read64(e);
+            if n > max { n = max; }
+            var i: i64 = 0;
+            while i < n {
+                p_mem_write8(buf + i, p_mem_read8(e + 24 + i));
+                i = i + 1;
+            }
+            p_mem_write32(src_out, p_mem_read32(e + 8));
+            p_mem_write32(port_out, p_mem_read32(e + 12));
+            s64(UDP_N, n64(UDP_N) - 1);
+            if k == 0 {
+                // The oldest one: the next is the oldest now
+                udp_ring_first = (udp_ring_first + 1) % UDP_RING_MAX;
+            } else {
+                // One from the middle: those after it move up a place
+                var j: i64 = k;
+                while j < n64(UDP_N) {
+                    var from: i64 = udp_ring_at(j + 1);
+                    var to: i64 = udp_ring_at(j);
+                    i = 0;
+                    while i < UDP_RING_ENTRY {
+                        p_mem_write8(to + i, p_mem_read8(from + i));
+                        i = i + 1;
+                    }
+                    j = j + 1;
+                }
+            }
+            return n;
+        }
+        k = k + 1;
+    }
+    return -1;
+}
+
+// ─── The TCP of the kernel's own sockets ─────────────────────────────────
+// Four of 40 bytes (kernel/net.fd opens and closes them there):
+// [in use][our port][their address][their port][state][our number][theirs]
+// [the buffer][bytes in it][what they acknowledged], 4 bytes each
+
+// TCP flags
+pub const TCP_FIN: i64 = 0x01;
+pub const TCP_SYN: i64 = 0x02;
+pub const TCP_RST: i64 = 0x04;
+pub const TCP_PSH: i64 = 0x08;
+pub const TCP_ACK: i64 = 0x10;
+
+pub const TCP_SOCKET_TABLE: i64 = LM_TCP_SOCKET_TABLE;
+pub const TCP_SOCKET_MAX: i64 = 4;
+pub const TCP_SOCKET_SIZE: i64 = 40;
+const TCP_CLOSED: i64 = 0;
+const TCP_SYN_SENT: i64 = 1;
+const TCP_ESTABLISHED: i64 = 2;
+const TCP_FIN_WAIT: i64 = 4;
+const TCP_LISTEN: i64 = 5;
+const TCP_SYN_RCVD: i64 = 6;
+const TCP_RECV_BUF_SIZE: i64 = 4096;
+const TCP_CONNECT_FLAG: i64 = LM_TCP_FLAGS;
+const TCP_RECV_FLAG: i64 = LM_TCP_FLAGS + 1;
+
+// Compute TCP checksum (including pseudo-header)
+fn tcp_checksum(src_ip: i64, dst_ip: i64, pkt: i64, len: i64) -> i64 {
+    var sum: i64 = 0;
+    // Pseudo-header: src_ip (4), dst_ip (4), zero (1), proto=6 (1), tcp_len (2)
+    sum = sum + ((src_ip >> 16) & 0xFFFF);
+    sum = sum + (src_ip & 0xFFFF);
+    sum = sum + ((dst_ip >> 16) & 0xFFFF);
+    sum = sum + (dst_ip & 0xFFFF);
+    sum = sum + 6;  // protocol
+    sum = sum + len;
+    // TCP header + data. An odd length is padded with a zero on the wire:
+    // the last byte is high, and nothing stale after it goes into the sum
+    var i: i64 = 0;
+    while i < len {
+        var word: i64 = p_mem_read8(pkt + i) << 8;
+        if i + 1 < len { word = word | p_mem_read8(pkt + i + 1); }
+        sum = sum + word;
+        i = i + 2;
+    }
+    // Fold carries
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    return (~sum) & 0xFFFF;
+}
+
+// The room a socket's receive buffer has, as told to the other side: what
+// the buffer (TCP_RECV_BUF_SIZE) can still take. Until December 11, 2026
+// every segment said 65535 whatever the kernel held; the buffer kept one
+// segment and refused the next, and the other side waited on its
+// retransmission timer for each: 12 to 15 KB a second in the emulator, for
+// a bulk transfer. A socket that is not found (a reset to a port nobody
+// has) says the buffer's size.
+fn tcp_window_of(src_port: i64) -> i64 {
+    var i: i64 = 0;
+    while i < TCP_SOCKET_MAX {
+        var base: i64 = TCP_SOCKET_TABLE + i * TCP_SOCKET_SIZE;
+        if p_mem_read32(base) == 1 {
+            if p_mem_read32(base + 4) == src_port {
+                return TCP_RECV_BUF_SIZE - p_mem_read32(base + 32);
+            }
+        }
+        i = i + 1;
+    }
+    return TCP_RECV_BUF_SIZE;
+}
+
+// A segment with its checksum. Returns the packet's length, or -1
+pub fn tcp_send_checked(dst_ip: i64, src_port: i64, dst_port: i64, seq: i64, ack: i64, flags: i64, data: i64, data_len: i64) -> i64 {
+    if data_len < 0 || data_len > OUT_BYTES - 96 { return -1; }
+    var pkt: i64 = PKT_BUF;
+    p_mem_write8(pkt, (src_port >> 8) & 0xFF);
+    p_mem_write8(pkt + 1, src_port & 0xFF);
+    p_mem_write8(pkt + 2, (dst_port >> 8) & 0xFF);
+    p_mem_write8(pkt + 3, dst_port & 0xFF);
+    p_mem_write8(pkt + 4, (seq >> 24) & 0xFF);
+    p_mem_write8(pkt + 5, (seq >> 16) & 0xFF);
+    p_mem_write8(pkt + 6, (seq >> 8) & 0xFF);
+    p_mem_write8(pkt + 7, seq & 0xFF);
+    p_mem_write8(pkt + 8, (ack >> 24) & 0xFF);
+    p_mem_write8(pkt + 9, (ack >> 16) & 0xFF);
+    p_mem_write8(pkt + 10, (ack >> 8) & 0xFF);
+    p_mem_write8(pkt + 11, ack & 0xFF);
+    p_mem_write8(pkt + 12, 0x50);  // data offset = 5 (20 bytes)
+    p_mem_write8(pkt + 13, flags);
+    var win: i64 = tcp_window_of(src_port);
+    p_mem_write8(pkt + 14, (win >> 8) & 0xFF);  // window size: the room the socket's buffer has
+    p_mem_write8(pkt + 15, win & 0xFF);
+    p_mem_write8(pkt + 16, 0);    // checksum (fill later)
+    p_mem_write8(pkt + 17, 0);
+    p_mem_write8(pkt + 18, 0);    // urgent pointer
+    p_mem_write8(pkt + 19, 0);
+    // Copy data
+    copy(data, pkt + 20, data_len);
+    // Compute checksum
+    var total_len: i64 = 20 + data_len;
+    var cksum: i64 = tcp_checksum(our_ip(), dst_ip, pkt, total_len);
+    p_mem_write8(pkt + 16, (cksum >> 8) & 0xFF);
+    p_mem_write8(pkt + 17, cksum & 0xFF);
+    return ipv4_send(dst_ip, 6, pkt, total_len);
+}
+
+// Handle incoming TCP packet (from frame_in)
+// buf points to the start of the TCP header (after IPv4 header)
+// src_ip is the remote IP (from IPv4 header)
+pub fn tcp_handle(buf: i64, len: i64, src_ip: i64) -> i64 {
+    if len < 20 { return -1; }
+    var src_port: i64 = (p_mem_read8(buf) << 8) | p_mem_read8(buf + 1);
+    var dst_port: i64 = (p_mem_read8(buf + 2) << 8) | p_mem_read8(buf + 3);
+    var seq: i64 = (p_mem_read8(buf + 4) << 24) | (p_mem_read8(buf + 5) << 16) | (p_mem_read8(buf + 6) << 8) | p_mem_read8(buf + 7);
+    var ack_num: i64 = (p_mem_read8(buf + 8) << 24) | (p_mem_read8(buf + 9) << 16) | (p_mem_read8(buf + 10) << 8) | p_mem_read8(buf + 11);
+    var flags: i64 = p_mem_read8(buf + 13);
+    var data_offset: i64 = (p_mem_read8(buf + 12) >> 4) * 4;
+    var data_len: i64 = len - data_offset;
+    var data_addr: i64 = buf + data_offset;
+
+    // Find matching socket by local port (dst_port)
+    var i: i64 = 0;
+    while i < TCP_SOCKET_MAX {
+        var base: i64 = TCP_SOCKET_TABLE + i * TCP_SOCKET_SIZE;
+        var in_use: i64 = p_mem_read32(base);
+        if in_use == 1 {
+            var local_port: i64 = p_mem_read32(base + 4);
+            if local_port == dst_port {
+                var state: i64 = p_mem_read32(base + 16);
+                var remote_ip: i64 = p_mem_read32(base + 8);
+                var remote_port: i64 = p_mem_read32(base + 12);
+                // A listening socket: the first SYN opens a connection,
+                // answered with a SYN-ACK carrying our first number
+                if state == TCP_LISTEN {
+                    if (flags & TCP_SYN) != 0 && (flags & TCP_ACK) == 0 {
+                        p_mem_write32(base + 8, src_ip);
+                        p_mem_write32(base + 12, src_port);
+                        p_mem_write32(base + 24, seq + 1);
+                        var own: i64 = p_mem_read32(base + 20);
+                        tcp_send_checked(src_ip, local_port, src_port, own, seq + 1, TCP_SYN | TCP_ACK, 0, 0);
+                        p_mem_write32(base + 20, own + 1);
+                        p_mem_write32(base + 16, TCP_SYN_RCVD);
+                    }
+                    return 0;
+                }
+                // Check if the remote IP and port match
+                if remote_ip == src_ip && remote_port == src_port {
+                    // What the other side acknowledges, for tcpstream.fd,
+                    // and a reset: the connection is gone
+                    p_mem_write32(base + 36, ack_num);
+                    if (flags & TCP_RST) != 0 {
+                        p_mem_write32(base + 16, TCP_CLOSED);
+                        p_mem_write32(base, 0);  // mark as free
+                        return 0;
+                    }
+                    // Waiting for the ACK of our SYN-ACK: the connection
+                    // is open when it comes; a SYN again means ours was lost
+                    if state == TCP_SYN_RCVD {
+                        if (flags & TCP_SYN) != 0 && (flags & TCP_ACK) == 0 {
+                            tcp_send_checked(remote_ip, local_port, remote_port, p_mem_read32(base + 20) - 1, seq + 1, TCP_SYN | TCP_ACK, 0, 0);
+                            p_mem_write32(base + 24, seq + 1);
+                            return 0;
+                        }
+                        if (flags & TCP_ACK) == 0 { return 0; }
+                        p_mem_write32(base + 36, ack_num);
+                        p_mem_write32(base + 16, TCP_ESTABLISHED);
+                        // The other side's first words often come in this
+                        // very segment (a forwarding of a port sends them at
+                        // once): taken below, like any other
+                        state = TCP_ESTABLISHED;
+                    }
+                    // Handle based on state and flags
+                    if state == TCP_SYN_SENT {
+                        // Expecting SYN-ACK
+                        if (flags & TCP_SYN) != 0 && (flags & TCP_ACK) != 0 {
+                            // SYN-ACK received — send ACK and transition to ESTABLISHED
+                            p_mem_write32(base + 24, seq + 1);  // ack = their seq + 1
+                            p_mem_write32(base + 20, p_mem_read32(base + 20) + 1);  // our seq + 1
+                            tcp_send_checked(remote_ip, local_port, remote_port, p_mem_read32(base + 20), p_mem_read32(base + 24), TCP_ACK, 0, 0);
+                            p_mem_write8(TCP_CONNECT_FLAG, 1);
+                            return 0;
+                        }
+                    }
+                    if state == TCP_ESTABLISHED {
+                        // Handle data
+                        if data_len > 0 {
+                            // Only what is next in order is taken: a segment
+                            // the card lost on the way and the other side sent
+                            // again comes after what followed it, and so does
+                            // a repeat of one taken; neither is kept, and the
+                            // acknowledgement they wait for is sent back.
+                            if seq != p_mem_read32(base + 24) {
+                                tcp_send_checked(remote_ip, local_port, remote_port, p_mem_read32(base + 20), p_mem_read32(base + 24), TCP_ACK, 0, 0);
+                                return 0;
+                            }
+                            // Store received data in the socket's recv buffer,
+                            // behind what it holds. Only what the buffer has
+                            // room for (the window the kernel gave): a longer
+                            // segment is cut, and the rest comes again. With no
+                            // room at all, the segment waits for the reader.
+                            var held: i64 = p_mem_read32(base + 32);
+                            var recv_buf: i64 = LM_TCP_RECV_BUF + i * TCP_RECV_BUF_SIZE;
+                            if held > TCP_RECV_BUF_SIZE { held = TCP_RECV_BUF_SIZE; }
+                            var copy_len: i64 = data_len;
+                            if copy_len > TCP_RECV_BUF_SIZE - held { copy_len = TCP_RECV_BUF_SIZE - held; }
+                            if copy_len == 0 {
+                                tcp_send_checked(remote_ip, local_port, remote_port, p_mem_read32(base + 20), p_mem_read32(base + 24), TCP_ACK, 0, 0);
+                                return 0;
+                            }
+                            copy(data_addr, recv_buf + held, copy_len);
+                            p_mem_write32(base + 32, held + copy_len);
+                            p_mem_write8(TCP_RECV_FLAG, 1);
+                            // Send ACK, and our FIN with it when theirs rides
+                            // along: the connection is over on both sides
+                            // then (the data is taken first). Only what the
+                            // buffer took is said taken: the rest of a long
+                            // segment (more than the buffer holds) comes
+                            // again, as it was not acknowledged (a 16 KB
+                            // message of a BitTorrent peer lost 174 bytes here)
+                            var whole: i64 = 0;
+                            if copy_len == data_len { whole = 1; }
+                            p_mem_write32(base + 24, seq + copy_len);
+                            var close_flags: i64 = TCP_ACK;
+                            if (flags & TCP_FIN) != 0 && whole == 1 {
+                                p_mem_write32(base + 24, seq + data_len + 1);
+                                close_flags = TCP_ACK | TCP_FIN;
+                            }
+                            tcp_send_checked(remote_ip, local_port, remote_port, p_mem_read32(base + 20), p_mem_read32(base + 24), close_flags, 0, 0);
+                            if (flags & TCP_FIN) != 0 && whole == 1 {
+                                p_mem_write32(base + 16, TCP_CLOSED);
+                                p_mem_write32(base, 0);  // mark as free
+                            }
+                            return 0;
+                        }
+                        // Handle FIN
+                        if (flags & TCP_FIN) != 0 {
+                            // The end comes after all the data. One that
+                            // is not the next in order is not taken: a
+                            // segment before it is still on its way (lost
+                            // on the way, or refused until the reader made
+                            // room), and taking the end would tell the
+                            // other side that all was delivered. It is
+                            // answered, and comes again.
+                            if seq != p_mem_read32(base + 24) {
+                                tcp_send_checked(remote_ip, local_port, remote_port, p_mem_read32(base + 20), p_mem_read32(base + 24), TCP_ACK, 0, 0);
+                                return 0;
+                            }
+                            p_mem_write32(base + 24, seq + 1);
+                            tcp_send_checked(remote_ip, local_port, remote_port, p_mem_read32(base + 20), p_mem_read32(base + 24), TCP_ACK | TCP_FIN, 0, 0);
+                            p_mem_write32(base + 16, TCP_CLOSED);
+                            p_mem_write32(base, 0);  // mark as free
+                            return 0;
+                        }
+                    }
+                    // Our FIN was sent (tcp_socket_close) and this socket is
+                    // in no state to take data: what ends the close is the
+                    // other side's ACK of it, or its own FIN (the two closing
+                    // at once), which is answered. Either way the socket is
+                    // free again, and not only when the caller's wait is up
+                    if state == TCP_FIN_WAIT {
+                        var ours: i64 = p_mem_read32(base + 20);
+                        if (flags & TCP_FIN) != 0 {
+                            tcp_send_checked(remote_ip, local_port, remote_port, ours, seq + 1, TCP_ACK, 0, 0);
+                            p_mem_write32(base + 16, TCP_CLOSED);
+                            p_mem_write32(base, 0);  // mark as free
+                            return 0;
+                        }
+                        if (flags & TCP_ACK) != 0 && ((ack_num - (ours + 1)) & 0xFFFFFFFF) == 0 {
+                            p_mem_write32(base + 16, TCP_CLOSED);
+                            p_mem_write32(base, 0);  // mark as free
+                            return 0;
+                        }
+                        return 0;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    // A port nobody has is said back with a reset, so the other side is told
+    // at once instead of waiting for an answer that will not come. (A port
+    // a socket has, but from someone it does not expect, stays quiet.)
+    var taken: i64 = 0;
+    i = 0;
+    while i < TCP_SOCKET_MAX {
+        var b: i64 = TCP_SOCKET_TABLE + i * TCP_SOCKET_SIZE;
+        if p_mem_read32(b) == 1 {
+            if p_mem_read32(b + 4) == dst_port { taken = 1; }
+        }
+        i = i + 1;
+    }
+    if taken == 0 && (flags & TCP_RST) == 0 {
+        var rseq: i64 = 0;
+        var rack: i64 = 0;
+        var rflags: i64 = TCP_RST;
+        if (flags & TCP_ACK) != 0 {
+            rseq = ack_num;
+        } else if (flags & TCP_SYN) != 0 {
+            rack = seq + 1;
+            rflags = TCP_RST | TCP_ACK;
+        }
+        tcp_send_checked(src_ip, dst_port, src_port, rseq, rack, rflags, 0, 0);
+    }
+    return 0;
+}
+
+// ─── A frame that came ───────────────────────────────────────────────────
+
+pub fn frame_in(buf: i64, len: i64) -> i64 {
+    if len < 14 { return -1; }
+    // Check ethertype (bytes 12-13, big-endian)
+    var ethertype: i64 = (p_mem_read8(buf + 12) << 8) | p_mem_read8(buf + 13);
+
+    if ethertype == 0x0806 {
+        // ARP packet
+        return arp_handle(buf, len);
+    }
+
+    if ethertype == 0x86DD {
+        // An IPv6 packet (six.fd)
+        return ip6_handle_frame(buf, len);
+    }
+
+    if ethertype == 0x0800 {
+        // IPv4 packet — check protocol
+        if len < 34 { return -1; }
+        var proto: i64 = p_mem_read8(buf + 23);  // IPv4 protocol field
+        // Extract source IP from IPv4 header (offset 26-29)
+        var src_ip: i64 = (p_mem_read8(buf + 26) << 24) | (p_mem_read8(buf + 27) << 16) | (p_mem_read8(buf + 28) << 8) | p_mem_read8(buf + 29);
+        // IPv4 header length (IHL field, lower 4 bits of byte 14, × 4)
+        var ihl: i64 = (p_mem_read8(buf + 14) & 0x0F) * 4;
+        if ihl < 20 || 14 + ihl > len { return -1; }
+        var tcp_buf: i64 = buf + 14 + ihl;  // TCP header starts after Ethernet + IPv4 header
+        var tcp_len: i64 = len - 14 - ihl;
+        // The IPv4 header says how long its payload is. A short frame is
+        // padded to 60 bytes on the wire, and the padding is nobody's data:
+        // taken for it, zero bytes were stored and bytes the other side
+        // never sent were acknowledged.
+        var ip_total: i64 = (p_mem_read8(buf + 16) << 8) | p_mem_read8(buf + 17);
+        if ip_total > ihl && ip_total - ihl < tcp_len { tcp_len = ip_total - ihl; }
+
+        if proto == 1 {
+            // ICMP
+            return icmp_handle(buf, len);
+        }
+        // Where it goes to, for the programs' own sockets; a packet of 127.x
+        // is never on a wire, and one in pieces is not put together here
+        var dst_ip: i64 = be32(buf + 30);
+        var ours: i64 = 1;
+        if (dst_ip >> 24) == 127 || (src_ip >> 24) == 127 || (be16(buf + 20) & 0x3FFF) != 0 { ours = 0; }
+        if tcp_len > len - 14 - ihl { ours = 0; }
+        if proto == 6 {
+            // TCP: a connection of a Linux program's, or the kernel's own
+            if ours == 1 {
+                // (2: its connection needs its rings first; the kernel gives
+                // them, and hands this frame over once more)
+                var r: i64 = nc_input(src_ip, dst_ip, tcp_buf, tcp_len);
+                if r == 1 { return 0; }
+                if r == 2 { return 2; }
+            }
+            return tcp_handle(tcp_buf, tcp_len, src_ip);
+        }
+        if proto == 17 {
+            // UDP: kept for whoever asks for its port (udp_take), and one
+            // to the BOOTP client port is noticed too
+            var udp: i64 = buf + 14 + ihl;
+            var udp_len: i64 = tcp_len;
+            if ip_total > ihl {
+                if ip_total - ihl < udp_len { udp_len = ip_total - ihl; }
+            }
+            if udp_len < 8 { return -1; }
+            // The tunnel's port: the kernel has its datagrams (wireguard.fd)
+            if be16(udp + 2) == tunnel_port() {
+                s64(TUNNEL_AT, 14 + ihl + 8);
+                s64(TUNNEL_LEN, udp_len - 8);
+                return 0;
+            }
+            if ours == 1 {
+                if nu_input(src_ip, dst_ip, udp, udp_len) == 1 { return 0; }
+            }
+            udp_keep(udp, udp_len, src_ip);
+            var dst_port: i64 = (p_mem_read8(udp + 2) << 8) | p_mem_read8(udp + 3);
+            if dst_port == 68 {
+                p_mem_write8(DHCP_REPLY_FLAG, 1);
+            }
+        }
+    }
+
+    return 0;
+}

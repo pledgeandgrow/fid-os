@@ -8,10 +8,10 @@
 //
 // An application processor (AP) then idles in hlt until an IPI wakes it. It
 // has a job slot: smp_job puts a job there and sends the IPI; the processor
-// runs it and leaves the result and the ticks it took. Nothing else is
-// shared. No AP prints, the shell and all the devices stay with the BSP, and
-// a user program runs on the BSP only (the TSS that an interrupt from ring 3
-// needs is the BSP's).
+// runs it and leaves the result and the ticks it took. No AP prints, and the
+// shell and all the devices stay with the BSP. Since December 24, 2026 the
+// threads of Linux programs run on the APs too, in ring 3 only: "The programs
+// on the other processors", below.
 //
 // The state of processor i is at LM_AP_STATE + 64 × i (0 is the BSP):
 //   [0] 1 if it is up   [8] the job, 0 none   [16] the job's argument
@@ -143,6 +143,16 @@ fn pause_ticks(ticks: i64) -> void {
 // look at its job slot, which it does after the hlt returns.
 @interrupt(0xF0) fn ipi_handler() -> void {
     lapic_eoi();
+    // A program runs here and is asked to come back (cores_ask)
+    if cores_away() == 1 {
+        var hbp: i64 = 0;
+        unsafe { hbp = asm!("mov rax, rbp", out("rax") hbp); }
+        if (p_mem_read64(hbp + 128) & 3) != 0 {
+            var idle: i64 = cores_leave(hbp);
+            unsafe { asm!("mov rbp, rcx", in("rcx") idle); }
+            return;
+        }
+    }
     var me: i64 = lapic_id();
     var i: i64 = 0;
     while i < cpu_count && id_of(i) != me {
@@ -183,8 +193,10 @@ fn ap_main(i: i64) -> void {
             p_mem_write64(st(i) + 48, p_mem_read32(TICKS32));
             p_mem_write64(st(i) + 32, 0);
         }
-        unsafe { asm!("sti"); }
-        p_hlt();
+        // A program's thread to run, as long as there is one. (One asm: an
+        // interrupt is taken after the instruction that follows `sti`, so
+        // none comes between the look and the sleep)
+        if cores_look(i) == 0 { unsafe { asm!("sti; hlt"); } }
     }
 }
 
@@ -287,6 +299,13 @@ pub fn count_primes(limit: i64) -> i64 {
 fn run_job(job: i64, arg: i64) -> i64 {
     if job == 1 { return count_primes(arg); }
     if job == 2 { return vm_pat_read(); }
+    if job == 3 { return cores_begin(arg); }
+    if job == 4 {
+        // (What the kernel mapped since this processor has tables of its own:
+        // the display lies above the first gigabyte)
+        if cores_away() == 1 { cores_maps(p_cr3_read() & PTE_ADDR); }
+        return px_go(arg);
+    }
     return -1;
 }
 
@@ -323,6 +342,365 @@ pub fn smp_wait(i: i64) -> i64 {
 
 pub fn smp_result(i: i64) -> i64 {
     return p_mem_read64(st(i) + 24);
+}
+
+// ─── The programs on the other processors ────────────────────────────────
+// (December 24, 2026) The kernel's own code runs on the BSP, as it always
+// did: what its modules keep is kept without a lock. What the APs run is ring
+// 3: a thread of a Linux program that was interrupted in ring 3 can go on at
+// any processor. When it needs the kernel (a call, a fault), or is asked back,
+// its processor lets go of it where it stands, on the thread's own kernel
+// stack, and the BSP goes on from that very place. So threads that compute run
+// side by side; what they ask of the kernel is still done one at a time.
+//
+// The BSP gives (cores_send), and never takes: it asks (cores_ask), and the
+// AP leaves the thread, goes back to its own stack, and only then says that
+// the thread is READY. In between its state is KTHREAD_AWAY, which nothing
+// picks.
+//
+// Each AP has a block of CORE_BYTES, one after the other, below 2 GB:
+//   +0x0000  its table of ring 3: the kernel's memory, and the entry of the
+//            program that runs here. What is in CR3 says which AP this is.
+//   +0x1000  the second table, +0x2000 the first gigabyte in pages of 2 MB,
+//   +0x3000  the first 2 MB in pages of 4 KB: as they are, but page 0, which
+//   +0x4000  is its own: a fault's error code goes to 0x510 (the compiler's
+//            prologue), and two processors may fault at once
+//   +0x5000  its task segment, its table of segments (+0x400), a few bytes of
+//            code (+0x600), and its words (+0x800)
+//   +0x6000  its way in for `syscall` (linux.fd writes it)
+//   +0x7000  its stack for a double fault
+const CORE_BYTES: i64 = 0x8000;
+const CORE_CTL: i64 = 0x5000;
+const CORE_GDT: i64 = 0x5400;
+const CORE_CODE: i64 = 0x5600;
+pub const CORE_ENTRY: i64 = 0x6000;
+const CW_RUN: i64 = 0x5800;         // the thread it is to run, plus 1; 0: none
+const CW_BUSY: i64 = 0x5808;        // the thread it has, plus 1; 0 once it is off its stack
+const CW_IDLE: i64 = 0x5810;        // its own frame, to go back to
+const CW_RBP: i64 = 0x5818;         // the thread's frame
+const CW_ENTRY: i64 = 0x5820;       // the program's entry of the table
+const CW_FS: i64 = 0x5828;
+const CW_GS: i64 = 0x5830;
+const CW_KTOP: i64 = 0x5838;        // the top of the thread's kernel stack
+const CW_FP: i64 = 0x5840;          // where its floating-point state is kept
+const CW_ASKED: i64 = 0x5848;       // 1: it is to come back
+const CW_SINCE: i64 = 0x5850;       // since when it runs there
+const CW_RUNS: i64 = 0x5858;        // how many times a thread was run
+const CW_CALLS: i64 = 0x5860;       // how many times one left because it needed the kernel
+const CW_MODE: i64 = 0x5868;        // 1: it left for the kernel
+const CW_CR0: i64 = 0x5880;         // what the BSP's registers hold, for the AP to take
+const CW_CR4: i64 = 0x5888;
+const CW_EFER: i64 = 0x5890;
+const CW_STAR: i64 = 0x5898;
+const CW_FMASK: i64 = 0x58A0;
+
+const CORES_BACK_VECTOR: i64 = 0xF4;
+
+var cores_lo: i64 = 0;              // the blocks; 0: there are none
+var cores_hi: i64 = 0;
+var cores_top: i64 = 0;             // which entry of the table is the program's
+var cores_ready: i64 = 0;           // how many APs can run programs: 1 to this
+pub var cores_most: i64 = 99;       // how many are used (`linux cores N`)
+
+pub fn cores_at(i: i64) -> i64 { return cores_lo + (i - 1) * CORE_BYTES; }
+
+// How many processors run programs beside the BSP
+pub fn cores_n() -> i64 {
+    if cores_most < cores_ready { return cores_most; }
+    return cores_ready;
+}
+
+// All that could, whatever is asked of them: for who looks for a thread
+pub fn cores_all() -> i64 { return cores_ready; }
+
+// Whether this runs on an AP that has a program: the first thing the way in
+// of a call or of a fault asks
+pub fn cores_away() -> i64 {
+    if cores_lo == 0 { return 0; }
+    var c: i64 = p_cr3_read();
+    if c >= cores_lo && c < cores_hi { return 1; }
+    return 0;
+}
+
+// On to the BSP: what comes after this call runs there. The thread is left on
+// its stack as an interrupt leaves it, and the BSP's scheduler finds it.
+pub fn cores_home() -> void {
+    unsafe { asm!("int 0xF1"); }
+}
+
+// The thread that runs here is let go of, with its frame at `hbp`: what the
+// processor holds of it is kept. Returns the frame of the AP's own loop.
+fn cores_leave(hbp: i64) -> i64 {
+    var b: i64 = p_cr3_read() & PTE_ADDR;
+    sched_fp_save_at(p_mem_read64(b + CW_FP));
+    sched_ctx_save(p_mem_read64(b + CW_BUSY) - 1, hbp);
+    var mode: i64 = 1;
+    if (p_mem_read64(hbp + 128) & 3) != 0 { mode = 0; }
+    p_mem_write64(b + CW_MODE, mode);
+    return p_mem_read64(b + CW_IDLE);
+}
+
+@interrupt(0xF1) fn cores_leave_handler() -> void {
+    var hbp: i64 = 0;
+    unsafe { hbp = asm!("mov rax, rbp", out("rax") hbp); }
+    var idle: i64 = cores_leave(hbp);
+    unsafe { asm!("mov rbp, rcx", in("rcx") idle); }
+}
+
+fn cores_maps(b: i64) -> void {
+    var i: i64 = 1;
+    while i < 512 {
+        p_mem_write64(b + 0x1000 + i * 8, p_mem_read64(KERNEL_PDPT + i * 8));
+        i = i + 1;
+    }
+}
+
+// From the AP's loop into the thread it was given: its frame is kept, the
+// thread's memory and registers are put in place, and the way out of this
+// interrupt is the thread's
+@interrupt(0xF3) fn cores_enter_handler() -> void {
+    var hbp: i64 = 0;
+    unsafe { hbp = asm!("mov rax, rbp", out("rax") hbp); }
+    var b: i64 = p_cr3_read() & PTE_ADDR;
+    p_mem_write64(b + CW_IDLE, hbp);
+    // (What the kernel mapped since: above the first gigabyte its tables are
+    // these too, and a new one is an entry here)
+    cores_maps(b);
+    p_mem_write64(b + cores_top * 8, p_mem_read64(b + CW_ENTRY));
+    var top: i64 = p_mem_read64(b + CW_KTOP);
+    p_mem_write64(b + CORE_CTL + 4, top);        // the stack an interrupt from ring 3 takes
+    p_mem_write64(b + CORE_CTL + 36, top);       // and a page fault: it comes from ring 3 only
+    p_mem_write64(b + CORE_ENTRY + 0x808, top);  // and `syscall`
+    p_cr3_write(b);
+    cpu_wrmsr(0xC0000100, p_mem_read64(b + CW_FS));
+    cpu_wrmsr(0xC0000101, p_mem_read64(b + CW_GS));
+    var to: i64 = p_mem_read64(b + CW_RBP);
+    sched_fp_load_at(p_mem_read64(b + CW_FP));
+    unsafe { asm!("mov rbp, rcx", in("rcx") to); }
+}
+
+// The AP's loop, interrupts off: a thread it was given is run until it leaves.
+// 1 when there was one, 0 when there is nothing to do.
+fn cores_look(i: i64) -> i64 {
+    if cores_lo == 0 || i > cores_ready { return 0; }
+    var b: i64 = cores_at(i);
+    if p_mem_read64(b + CW_RUN) == 0 { return 0; }
+    p_mem_write64(b + CW_RUN, 0);
+    p_mem_write64(b + CW_MODE, 0);
+    // (Asked back before it began: the asking interrupt may be gone already.
+    // One that is sent after this look finds interrupts off, and waits for
+    // the thread to be in ring 3)
+    if p_mem_read64(b + CW_ASKED) == 0 {
+        p_mem_write64(b + CW_RUNS, p_mem_read64(b + CW_RUNS) + 1);
+        unsafe { asm!("int 0xF3"); }
+    }
+    // Off its stack: the BSP may have it
+    var tid: i64 = p_mem_read64(b + CW_BUSY) - 1;
+    p_mem_write64(b + cores_top * 8, 0);
+    p_mem_write32(KTHREAD_TABLE + tid * KTHREAD_ENTRY_SIZE + KTHREAD_OFF_STATE, KTHREAD_READY);
+    if p_mem_read64(b + CW_MODE) == 1 {
+        p_mem_write64(b + CW_CALLS, p_mem_read64(b + CW_CALLS) + 1);
+        sched_hint = tid + 1;
+    }
+    p_mem_write64(b + CW_BUSY, 0);
+    ipi(id_of(0), 0x4000 | CORES_BACK_VECTOR);
+    return 1;
+}
+
+// On the BSP: a thread came back. It is looked at now, not at the next tick
+@interrupt(0xF4) fn cores_back_handler() -> void {
+    lapic_eoi();
+    sched_raise();
+}
+
+// The thread an AP has, or -1
+pub fn cores_has(i: i64) -> i64 { return p_mem_read64(cores_at(i) + CW_BUSY) - 1; }
+
+// How many ticks it has had it
+pub fn cores_since(i: i64) -> i64 {
+    return (p_mem_read32(TICKS32) - p_mem_read64(cores_at(i) + CW_SINCE)) & 0xFFFFFFFF;
+}
+
+// The thread `tid`, READY with its frame in ring 3, to AP `i`, which has none:
+// the program's entry of the table, its thread's bases, its kernel stack.
+// (On the BSP, with interrupts off.)
+pub fn cores_send(i: i64, tid: i64, entry: i64, fs: i64, gs: i64, ktop: i64) -> void {
+    var b: i64 = cores_at(i);
+    p_mem_write32(KTHREAD_TABLE + tid * KTHREAD_ENTRY_SIZE + KTHREAD_OFF_STATE, KTHREAD_AWAY);
+    p_mem_write64(b + CW_RBP, sched_ctx_rbp(tid));
+    p_mem_write64(b + CW_ENTRY, entry);
+    p_mem_write64(b + CW_FS, fs);
+    p_mem_write64(b + CW_GS, gs);
+    p_mem_write64(b + CW_KTOP, ktop);
+    p_mem_write64(b + CW_FP, sched_fp_place(tid));
+    p_mem_write64(b + CW_ASKED, 0);
+    p_mem_write64(b + CW_SINCE, p_mem_read32(TICKS32));
+    p_mem_write64(b + CW_BUSY, tid + 1);
+    p_mem_write64(b + CW_RUN, tid + 1);
+    ipi(id_of(i), 0x4000 | IPI_VECTOR);
+}
+
+// The thread AP `i` has is to come back: it does so at once, but this does not
+// wait. (The word is written by an exchange, so that it is seen before the
+// interrupt is.)
+pub fn cores_ask(i: i64) -> void {
+    var b: i64 = cores_at(i);
+    if p_mem_read64(b + CW_BUSY) == 0 { return; }
+    p_atomic_xchg32(b + CW_ASKED, 1);
+    ipi(id_of(i), 0x4000 | IPI_VECTOR);
+}
+
+// Wait until it is back
+pub fn cores_wait(i: i64) -> void {
+    var b: i64 = cores_at(i);
+    var n: i64 = 0;
+    while p_mem_read64(b + CW_BUSY) != 0 {
+        n = n + 1;
+        if n >= 1000000 { cores_ask(i); n = 0; }
+        unsafe { asm!("pause"); }
+    }
+}
+
+// The blocks of the APs that are up, made on the BSP; `top` is the entry of
+// the table the programs are under. Returns how many APs there are, 0 when
+// none can be used. Each needs its way in written (cores_at + CORE_ENTRY)
+// before cores_start.
+pub fn cores_make(top: i64, gdt: i64) -> i64 {
+    if cores_lo != 0 || cpu_count < 2 { return 0; }
+    // The APs that came up, from the first: one that did not ends the row
+    var n: i64 = 0;
+    while n + 1 < cpu_count && p_mem_read8(st(n + 1)) == 1 { n = n + 1; }
+    if n == 0 { return 0; }
+    var at: i64 = vm_alloc_pages(n * CORE_BYTES / 4096);
+    if at == 0 || at + n * CORE_BYTES >= 0x7FFFF000 { return 0; }
+    cores_top = top;
+    var i: i64 = 1;
+    while i <= n {
+        var b: i64 = at + (i - 1) * CORE_BYTES;
+        var k: i64 = 0;
+        while k < 512 {
+            p_mem_write64(b + k * 8, p_mem_read64(KERNEL_PML4 + k * 8));
+            p_mem_write64(b + 0x1000 + k * 8, p_mem_read64(KERNEL_PDPT + k * 8));
+            p_mem_write64(b + 0x2000 + k * 8, (k * 0x200000) | 0x80 | PTE_PRESENT | PTE_WRITE);
+            p_mem_write64(b + 0x3000 + k * 8, (k * 0x1000) | PTE_PRESENT | PTE_WRITE);
+            p_mem_write64(b + 0x4000 + k * 8, p_mem_read64(k * 8));
+            k = k + 1;
+        }
+        p_mem_write64(b, (b + 0x1000) | PTE_PRESENT | PTE_WRITE);
+        p_mem_write64(b + top * 8, 0);
+        p_mem_write64(b + 0x1000, (b + 0x2000) | PTE_PRESENT | PTE_WRITE);
+        p_mem_write64(b + 0x2000, (b + 0x3000) | PTE_PRESENT | PTE_WRITE);
+        p_mem_write64(b + 0x3000, (b + 0x4000) | PTE_PRESENT | PTE_WRITE);
+        // The task segment: 104 bytes, no map of ports (its place is past the end)
+        p_mem_write8(b + CORE_CTL + 0x66, 0x68);
+        p_mem_write64(b + CORE_CTL + 44, b + CORE_BYTES);
+        // The segments, as the BSP's, and its own task segment at 0x28
+        k = 0;
+        while k < 0x28 { p_mem_write64(b + CORE_GDT + k, p_mem_read64(gdt + k)); k = k + 8; }
+        var tss: i64 = b + CORE_CTL;
+        p_mem_write64(b + CORE_GDT + 0x28, 0x67 | ((tss & 0xFFFFFF) << 16) | (0x89 << 40) | (((tss >> 24) & 0xFF) << 56));
+        p_mem_write64(b + CORE_GDT + 0x30, 0);
+        // Its limit and address, then the code that loads it (below)
+        p_mem_write8(b + CORE_GDT + 0x40, 0x37);
+        p_mem_write8(b + CORE_GDT + 0x41, 0);
+        p_mem_write32(b + CORE_GDT + 0x42, b + CORE_GDT);
+        p_mem_write32(b + CORE_GDT + 0x46, 0);
+        // lgdt [rdx]; mov ax, 0x28; ltr ax; xor eax, eax; mov ds, es, fs, gs, ax; ret
+        var c: i64 = b + CORE_CODE;
+        p_mem_write32(c, 0x6612010F);
+        p_mem_write32(c + 4, 0x0F0028B8);
+        p_mem_write32(c + 8, 0xC031D800);
+        p_mem_write32(c + 12, 0xC08ED88E);
+        p_mem_write32(c + 16, 0xE88EE08E);
+        p_mem_write32(c + 20, 0xC3);
+        // What the BSP's registers hold
+        p_mem_write64(b + CW_CR0, p_cr0_read());
+        p_mem_write64(b + CW_CR4, p_cr4_read());
+        p_mem_write64(b + CW_EFER, cpu_rdmsr(0xC0000080));
+        p_mem_write64(b + CW_STAR, cpu_rdmsr(0xC0000081));
+        p_mem_write64(b + CW_FMASK, cpu_rdmsr(0xC0000084));
+        i = i + 1;
+    }
+    cores_lo = at;
+    cores_hi = at + n * CORE_BYTES;
+    return n;
+}
+
+// On the AP (job 3): the processor made as the BSP is, and on its own tables
+fn cores_begin(b: i64) -> i64 {
+    p_cr0_write(p_mem_read64(b + CW_CR0));
+    p_cr4_write(p_mem_read64(b + CW_CR4));
+    cpu_wrmsr(0xC0000080, p_mem_read64(b + CW_EFER));
+    cpu_wrmsr(0xC0000081, p_mem_read64(b + CW_STAR));
+    cpu_wrmsr(0xC0000082, b + CORE_ENTRY);
+    cpu_wrmsr(0xC0000084, p_mem_read64(b + CW_FMASK));
+    p_cr3_write(b);
+    var at: i64 = b + CORE_CODE;
+    var g: i64 = b + CORE_GDT + 0x40;
+    unsafe { asm!("push rax; call rcx; pop rax", in("rcx") at, in("rdx") g); }
+    return 1;
+}
+
+// The APs take their blocks. Returns how many run programs from now on.
+pub fn cores_start(n: i64) -> i64 {
+    var i: i64 = 1;
+    while i <= n {
+        if smp_job(i, 3, cores_at(i)) != 0 { return cores_ready; }
+        if smp_wait(i) != 0 || smp_result(i) != 1 { return cores_ready; }
+        cores_ready = i;
+        i = i + 1;
+    }
+    return cores_ready;
+}
+
+// Before the machine sleeps (power.fd): every thread back, and none is given
+// until cores_wake
+var cores_had: i64 = 0;
+var cores_most_had: i64 = 0;
+pub fn cores_stop() -> void {
+    cores_had = cores_ready;
+    cores_most_had = cores_most;
+    cores_most = 0;
+    var i: i64 = 1;
+    while i <= cores_had { cores_ask(i); cores_wait(i); i = i + 1; }
+    cores_ready = 0;
+}
+
+// After it, interrupts on. `slept`: 1 when the machine did sleep: the other
+// processors were reset, and are started as at the beginning; 0 when it
+// refused to, and they are as they were.
+pub fn cores_wake(slept: i64) -> void {
+    cores_most = cores_most_had;
+    if slept == 0 { cores_ready = cores_had; return; }
+    if cpu_count < 2 { return; }
+    smp_init();
+    // Those up again, from the first
+    var n: i64 = 0;
+    while n < cores_had && n + 1 < cpu_count && p_mem_read8(st(n + 1)) == 1 {
+        n = n + 1;
+        // Its task segment is marked as in use, from before: `ltr` would refuse it
+        p_mem_write8(cores_at(n) + CORE_GDT + 0x2D, 0x89);
+    }
+    cores_start(n);
+}
+
+pub fn cores_say() -> void {
+    con_puts("the programs' threads run on ");
+    print_dec(cores_n() + 1);
+    con_puts(" of ");
+    print_dec(cores_ready + 1);
+    con_puts(" processor(s); the kernel is on the first\n");
+    var i: i64 = 1;
+    while i <= cores_ready {
+        con_puts("  processor ");
+        print_dec(i);
+        con_puts(": threads run ");
+        print_dec(p_mem_read64(cores_at(i) + CW_RUNS));
+        con_puts(" times, left for the kernel ");
+        print_dec(p_mem_read64(cores_at(i) + CW_CALLS));
+        con_puts(" times\n");
+        i = i + 1;
+    }
 }
 
 // ─── The commands ────────────────────────────────────────────────────────

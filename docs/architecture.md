@@ -291,7 +291,19 @@ a fixed region would spare.
   inter-processor interrupts until then) and idles until `smp_job` gives it
   work; `smp test` counts primes on all of them, `smp ipi` passes a token
   round. The GDT keeps 64-bit code at selector 0x08 because the IDT's gates
-  select it.
+  select it. **Threads of Linux programs run on them** (December 24, 2026):
+  the kernel's own code stays on the first processor, so what its modules
+  keep needs no lock; the others run ring 3 only. Each has its own tables
+  (the kernel's memory, and the entry of the program it runs), page 0, task
+  segment, way in for `syscall` and stack for a double fault. The timer gives
+  a thread that waits in ring 3 to a processor that has none (`lx_cores`,
+  `cores_send`); a call, a fault or a request to come back leaves the thread
+  on its own kernel stack, and the first processor goes on from there. Before
+  pages are taken away or made read-only, the program's other threads are
+  called back (`lx_home`), so no processor keeps an old entry. After a sleep
+  to memory the processors are started again (`cores_wake`), and the first
+  one's registers for `syscall` and no-execute are put back
+  (`cpu_msrs_back`): until that day a Linux program hung after a sleep.
 - **The keyboard** (`keyboard.fd`): each scancode goes into a 16-entry
   ring; `kbd_read_scancode` halts the CPU while the ring is empty. A USB
   keyboard's reports are turned into the same Set-1 scancodes whenever a
@@ -621,7 +633,8 @@ built for. The kernel answers the calls it makes; none of Linux's code is in it.
 - **Processes and threads.** `fork`, `vfork`, `execve` (scripts with `#!`
   too), `wait4`; threads (`clone`) with `futex`; signals with handlers, masks
   and an alternate stack. 24 programs at a time and 62 threads of the kernel
-  in all, on one processor.
+  in all. The threads run on up to eight processors (section 4); what they
+  ask of the kernel is served one call at a time, on the first.
 - **Files.** The mounted volume is `/`, and is only read. `/tmp` and
   `/dev/shm` can be written (the memory file system: 48 KB for a file).
   `/dev/null`, `zero`, `urandom`, `tty`; `/proc/self/exe`. Pipes, `poll`, the
@@ -976,18 +989,18 @@ reader; a page too long; a page too slow).
   Format NVM; ATA security erase is written but the emulator has no model
   of it), and `memtest` (the memory above the kernel's own that the
   firmware does not keep, quick or whole).
-- `jpeg.fd`: baseline JPEG (sequential, Huffman, 8 bits) decoded from
-  the file in memory: the segments up to the scan are checked against
-  their lengths before anything in them is used (a table's counts, a
-  component's sampling factors, the image's size); each block's
-  coefficients come through the canonical Huffman code (the smallest
-  and largest code of each length, and where its values start), are
-  dequantized, and go through a fixed-point inverse cosine transform in
-  two passes (a 16.16 basis); a component's samples are kept in a grid
-  of their own and read where the frame's sampling puts them. The data
-  ending early leaves the rest of the image grey, as the specification
-  says. `scripts/jpegref.py` is the same arithmetic in Python, written
-  from the specification: `view` prints the digest of the pixels for it.
+- `view.fd`: `view` and `slideshow`, a picture of the volume on the
+  screen; `pictures.fd`: the kernel's side of the picture reader, which is
+  a program in ring 3 (below, "A reader"). The reader's `jpeg.fd` does
+  baseline JPEG (sequential, Huffman, 8 bits): the segments up to the scan
+  are checked against their lengths before anything in them is used, each
+  block's coefficients come through the canonical Huffman code, are
+  dequantized, and go through a fixed-point inverse cosine transform in two
+  passes (a 16.16 basis; the sums stop at the last coefficient that is not
+  zero); the samples of one row of blocks are kept and read where the
+  frame's sampling puts them. The data ending early leaves the rest of the
+  image grey, as the specification says. `scripts/jpegref.py` is the same
+  arithmetic in Python: `view` prints the digest of the pixels for it.
 - `wav.fd`: a WAV file played through a stream of `hda.fd` that runs
   for good over the ring of pages (16 pages of 1024 frames), a page
   filled again as soon as the stream's position says it has been left
@@ -1097,8 +1110,11 @@ reader; a page too long; a page too slow).
   and `smppbind id password type` (10.0.2.2:2775, `fides`/`fides`).
 
 - `tlsclient.fd`: TLS 1.3 and TLS 1.2 as a client, one stream of
-  `tcpstream.fd` under it. TLS 1.3 (RFC 8446): X25519 (`curve.fd`) or
-  secp256r1 (`ecdsa.fd`; a server that has the second alone asks with a
+  `tcpstream.fd` under it. The protocol runs in a program in ring 3, one for
+  each connection (`services/secure/`; "A reader for a connection", below);
+  the kernel keeps the stream, and an HTTP answer is read by a program of its
+  own ("A reader for an answer"). TLS 1.3 (RFC 8446): X25519 (`curve.fd`) or
+  secp256r1 (`services/secure/ecdsa.fd`; a server that has the second alone asks with a
   HelloRetryRequest, and a second Hello answers it), three suites,
   ChaCha20-Poly1305 (`crypt.fd`), AES-128-GCM and AES-256-GCM
   (`aesgcm.fd`: AES's
@@ -1112,7 +1128,7 @@ reader; a page too long; a page too slow).
   TLS 1.2 answer whose random carries the mark of a hello cut down on the
   way is refused (RFC 8446, 4.1.3); no renegotiation. In both: the
   server's certificates
-  (`x509.fd`) checked from its own up to one that a root of `ROOTS.PEM` on
+  (`x509.fd` reads one, `services/secure/chain.fd` the chain) checked from its own up to one that a root of `ROOTS.PEM` on
   the boot volume signed, or up below one that is a trusted root itself
   (the same name and the same key, in the form another root signed it:
   since December 22, 2026), each within its time, the first holding
@@ -1128,7 +1144,7 @@ reader; a page too long; a page too slow).
   mounted, which must be mounted `rw`, its body given to the file writer
   a whole record at a time; `fetchv` prints what the handshake
   derived, to compare with a server's key log. `tls test` runs every part
-  against `tlsvec.fd` (made by `scripts/tests/tls_vectors.py` and
+  against `services/secure/tlsvec.fd` (made by `scripts/tests/tls_vectors.py` and
   `scripts/tests/tls_ske_vectors.py` from the RFCs', NIST's and OpenSSL's
   answers), and the servers of `scripts/netlab.sh`
   (`scripts/mktlspki.py`, `scripts/mkecpki.py`, and
@@ -1139,6 +1155,287 @@ reader; a page too long; a page too slow).
   multiplication is not constant-time; and the TCP layer
   sends each buffer as one segment, so the client hands it a thousand
   bytes at a time.
+
+### A reader: a program in ring 3 for one piece of input (`service.fd`, `pictures.fd`, `services/pictures/`, December 24, 2026)
+
+A picture is bytes anyone may have written. The kernel starts a program in
+ring 3 for it, gives it the file, takes the pixels, and ends it: nothing of
+one picture is left for the next to find, and there is nothing to start
+again when one goes wrong.
+
+- **The program** (`services/pictures/`: `main.fd`, `jpeg.fd`, `png.fd`,
+  `room.fd`) is an ELF program of Fid held to its label: exit, the break,
+  dma, register and wait. It has no file, no network and no device. It is
+  in the kernel's own image as hexadecimal (`kernel/pictures_program.fd`,
+  written by `scripts/gen-service-program.py`), because a machine may have
+  no volume; every kernel build checks that it is of its sources
+  (`--check`).
+- **What is shared** is two blocks: a page for the requests and 256 KB for
+  the file going in and the pixels coming out, a piece at a time (at most
+  65,536 pixels: three bytes each, and their alpha). The kernel uses both
+  where it gave them (`pr_block_of`), never where the program says. The
+  decoders make one row at a time, so the program needs the file, a row of
+  blocks (JPEG) or a window of 64 KB and two rows (PNG).
+- **What the kernel believes** is bounded: a width and a height of 1 to 16
+  million pixels in all, a turn of 1 to 8, and as many pixels as that is,
+  taken for colours. Each request has a time (5 s, and more for a very wide
+  picture); past it the program is ended.
+- **Its place** in the table of processes is its own (`PROC_READER`), so
+  four services can run beside it. Its start and its end are not said on
+  the console, but for a fault. `pictures` says how many were started,
+  ended midway and were late.
+- **`pic_keep`** keeps one reader for pictures of one source: a video's
+  frames.
+
+Measured in QEMU without KVM, the old decoders in the kernel and the reader
+side by side: a JPEG of 1600 by 1200 26.0 s and 23.9 s (with the typing of
+the command), a PNG of that size 22.4 s and 19.6 s, 200 small damaged
+pictures 18.4 s and 15.8 s.
+
+### A reader for a connection (`tlsclient.fd`, `services/secure/`, December 25, 2026)
+
+What a server sends before it is known who it is, its certificates above
+all, is read by nobody in the kernel any more. `service.fd` holds five
+readers at once, of three programs; the second program is that of a secure
+connection.
+
+- **The program** (`main.fd`, `gate.fd`, `tlsproto.fd`, `chain.fd`,
+  `ecdsa.fd`, and `crypt`, `sha384`, `aesgcm`, `bignum`, `rsa`, `curve`,
+  `x509` as the kernel has them) holds the records, the handshake, the keys
+  and the certificates of one connection. It has no file, no network and no
+  device. One is started when a connection is opened and ended when it
+  closes; the connection kept for the next file of a place keeps its own.
+- **The kernel** keeps the TCP stream. The program asks for bytes, gives
+  bytes to send, or a line for the console, and is answered (`tl_ask`): 8 KB
+  at most at a time, 4,096 questions to a request, and 60 seconds for each
+  step, past which it is ended. What it sends goes to its own connection and
+  nowhere else. What crosses otherwise is the text in the clear and a few
+  numbers.
+- **The roots** are read out of `ROOTS.PEM` by a program started for that
+  alone, once; each connection's program is given the table. Its randomness
+  comes from the kernel's generator at its start.
+- **`x509.fd` stays in the kernel** as well, for the certificate of an
+  update, which is compared with the one built in before it is read.
+
+`tls programs` says how many were started, ended midway and were late; `tls
+time` what one costs; `tls crash` ends one in each way there is. Measured in
+QEMU with KVM: under 2 ms to start one and 0.4 ms to end it; a connection
+and a small page took 102 ms with the program and 103 ms with the protocol
+in the kernel, 900 KB took 306 to 339 ms and 288 to 317 ms.
+
+Three faults of the client were found on the way, the first two by its new
+test, whole answers of a server, sound or damaged before they are sealed
+(`scripts/tests/tls_flights.py`): two
+bytes of a page alone in a TLS 1.2 record were taken for an alert when the
+first was 0, 1 or 2, and ended the page there; an answer with no key share
+had its length read at address 2; and a TLS 1.3 alert in the clear was
+believed after the keys were agreed, so anyone on the way could end a
+connection with it.
+
+### A reader for an answer (`answers.fd`, `services/answers/`, December 25, 2026)
+
+What a web server answers is read by nobody in the kernel any more: its head,
+its cookies, its chunks and its gzip are the third program's.
+
+- **The program** (`main.fd`, `head.fd`, `body.fd`; the questions as the
+  secure connections' program asks them, `services/secure/gate.fd`) is started
+  for one answer and ended with it. It has no file, no network and no device.
+  It asks for the stream's bytes, 8 KB at most at a time, and gives the body
+  back in pieces of 64 KB at most: it keeps 32 KB of it, which is how far
+  deflate looks back, so an answer of any size takes the same room. The
+  kernel's wire buffer (2 to 16 MB) is gone.
+- **The kernel** (`answers.fd`, which holds no memory grant) goes from one
+  thing to the next: more bytes are wanted, a cookie, the head, a piece of
+  the body, the end, or why there is none. What the program says is bounded:
+  numbers to what they can be, texts to their room, a control character in a
+  text never passed on (the end of a line, put into the next request, would
+  be a second request), a head of 1 MB at most, 1,024 cookies, 20 seconds
+  for each step. A second thread is refused while one's answer is read.
+- **A cookie** comes taken apart; whose it may be is decided in the kernel
+  (`webget.fd`, `wg_cookie_keep`): the domain must be the host's own, no part
+  may hold a semicolon or a control character. A page's script writes its
+  cookies the same way.
+- **A body neither in chunks nor in gzip** does not go through the program:
+  the kernel copies it, up to the length the head says, and reads nothing in it.
+- **Who has answers read so**: the browser and all it asks for, `rss`,
+  `fetch`, names over HTTPS, the clock's Date line, `print` (IPP), the
+  torrent's tracker, `mchat`, and the first answer of a web socket (given a
+  line at a time: what comes behind its head is the socket's).
+- **Still in the kernel**: what is in the body — the page, its scripts, the
+  feed, the JSON of `mchat`, the tracker's list, a DNS answer — and the frames
+  of a web socket; the requests `serve` answers; `zip.fd`, for archives on a
+  volume (`unzip`, `untar`).
+
+`answers` says how many were started, ended midway and were late; `answers
+crash` ends one in each way there is. Measured in QEMU with KVM: a small page
+over plain HTTP takes 4 to 5 ms with the program as without; a page of 1.5 MB
+of spaces in gzip 30 ms and 94 to 103 ms (tables of ten bits where the
+kernel's inflater reads a bit at a time); over a secure connection a small
+page 98 and 94 ms, 900 KB 317 and 295 ms.
+
+Two things changed for the better on the way: `fetch` took a body cut off
+before its said length for a whole file, and says now that it was cut off; a
+page too large for memory whose length was said is reported as too large, and
+no more as cut off.
+
+Run in QEMU on December 25, 2026: 20,000 rounds of changed bytes and some 900
+answers damaged on purpose, none of which ended the program; the suite's 87
+cases (1,319 checks) on the same kernel. `mchat`, `print` over IPP, a name over
+HTTPS and the Date line were each seen to work once against a small server
+written for it: no case of the suite does them. Nothing on hardware.
+
+### The packets: a program that is called (`packets.fd`, `cell.fd`, `services/packets/`, December 25, 2026)
+
+Until this day every frame a card brought was taken apart in ring 0. Now a
+program in ring 3 does it: Ethernet, ARP, IPv4, ICMP, UDP, TCP (the kernel's own
+sockets and the connections of the Linux programs), IPv6, and the answers of a
+DHCP and of a name server. `net.fd` and `ipv6.fd` keep the names of their
+functions, which ask it; the card, its interrupt, the waits, the firewall, the
+capture and the tunnel stay in the kernel.
+
+- **A call, not a process** (`cell.fd`). The program has an address space, a
+  stack and no thread: the kernel goes into it as into a function (other
+  tables, `iretq`), and it comes back by `int 0x82`. There and back takes some
+  3 microseconds in QEMU with KVM, where a service woken for each frame would
+  take many times that. While it runs, a fault, a call of the kernel, an
+  instruction that is not its own, the floating point registers, or a second
+  without an answer end the call; the exceptions, the timer and the two ways
+  into the kernel ask `cell.fd` first.
+- **What it has**: its own memory; 364 KB shared with the kernel (`room.fd` says
+  what is where); the page a frame ends in, with nothing mapped behind it; the
+  rings of connections (192 KB each), which the kernel gives when it asks and
+  keeps the addresses of; the ARP table, the kernel's sockets and IPv6's state,
+  which had pages of their own already. No card, no file, no call.
+- **A frame out** is looked at whole before a card has it (`pk_fit`): ARP from our
+  two addresses; IPv4 without options and not in pieces, as long as it says,
+  from our address, TCP, UDP or ICMP; IPv6 likewise. Then the firewall
+  is asked, and the driver writes the source address of the card. Whatever else
+  the program puts in the queue is counted and dropped.
+- **Its numbers** are read as those of a stranger: masked before any sum (a
+  sum that overflows stops this kernel), bounded before they are a length, and
+  none is used as an address.
+- **When a call is ended** the program begins again from its first byte:
+  connections end with a reset, sockets that wait for connections or
+  datagrams go on waiting, addresses are asked for again. The console says it,
+  once in five seconds at most.
+
+`packets` says how often it was called and ended; `packets crash`, `forge` and
+`lie` are for the tests. What it costs, in QEMU without KVM: a download by a
+Linux `curl` 1.35 MB a second where the kernel before had 1.55; 1 MB each way
+between two Linux programs 369 and 383 ms; a small page the same. From its first
+call on it takes 207 pages (0.8 MB), where the kernel's own tables took 101.
+
+Three faults of before were found on the way:
+
+- ARP packets said the protocol `0x0008` for `0x0800`: the two bytes the wrong
+  way round, in every request and answer since the first. QEMU's network does
+  not look at them; a router or a Linux machine drops such a packet. On a real
+  network nothing would have been reached. The suite's case `wire` puts a
+  Linux at the other end of the cable now; the kernel of before reaches
+  nothing there.
+- One instruction in a program could stop the machine: eleven exceptions of the
+  processor (among them the ones for an unaligned access and for floating
+  point) had no handler of their own. They end the program now (`isr.fd`).
+- A Linux program that listened before anything else had used the network was
+  never reached: the card was not started for it. Nor was it for `wg up`. And
+  after `macspoof` the neighbors went on sending to the old address.
+
+Run in QEMU on December 25, 2026: 51,000 changed frames and 13,000 changed
+segments, none of which ended the program, most of them with a Linux program
+listening and IPv6 up; the suite's 88 cases (1,335 checks), and after two last
+fixes the network's cases again with two new ones (`wire`, `tunnel`): 90 cases
+in all. A Linux server that waited went on taking connections after the program
+had been ended under it (by hand). Nothing on hardware; Wi-Fi only against the
+simulator of the suite.
+
+### Drawing, and more than one screen (`pixels.fd`, `screens.fd`, `virtiogpu.fd`, December 25, 2026)
+
+**What draws.** Until this day every pixel was moved by a loop of Fid, one at a
+time. What moves them now is `kernel/pixels.asm`, 1.5 KB of machine code that
+works sixteen bytes at a time: a fill, a copy, a copy of what differs only (it
+says which rectangle that was), the same twice as large, a colour through a
+mask, a shade, and a picture of three bytes a pixel in its size or another.
+`scripts/build-pixels.sh` assembles it into `pixels_code.fd` (its bytes as
+text, for the compiler has no such instructions), and the kernel puts it in a
+page of its own at the start. It is told where by a block of numbers and has no
+other state. A rectangle of 64 KB or more is cut in bands and the other
+processors that have nothing to do take some (`smp.fd`'s jobs); the first
+processor takes bands too and never waits for one that did not begin. `fb test`
+draws 180 rectangles of random sizes, each also with plain loops of Fid in
+another place, and counts the pixels that differ.
+
+**The screens.** The desktop draws one picture, the canvas, as wide as all the
+screens together, and `screens.fd` shows each its part. The first screen is the
+kernel's display; the others stand to its right with their tops in line. The
+bar, the dock, a question and the lock's line are on the first; a window is on
+the screen its middle is on, and is made large, snapped or laid side by side
+there. The pointer does not go under a screen lower than its neighbor. The lock
+covers all of them. When the desktop is left the others are made black, for
+nothing else draws on them, and the canvas is given back.
+
+**The driver.** The screens beside the first are those of virtio-gpu, the card
+QEMU and other hypervisors give a guest, up to four, on one card or several. A
+screen is a picture in the machine's memory; the card is told which rectangle
+of it changed. Whoever draws marks a rectangle, and the timer sends what is
+marked, at most sixty times a second and never before the last is done: nobody
+waits for the card. A screen the host opens, makes another size or closes while
+the desktop runs is seen within half a second. When this card is the only one,
+or is the VGA card the machine started with, the kernel's own display becomes
+such a picture as well (`fb_mark` in `framebuffer.fd`), a fault's band and the
+last message of a halt included, which are sent without the timer. After a
+sleep the card has forgotten everything and is told again.
+
+**What is not there.** On a real computer there is one screen still, the one
+the firmware set up: a second needs a driver of its graphics chip's display
+part. The chip draws nothing: the processors do. The browser, the notes, the
+games and the text console are on the first screen alone. A tablet's or a
+touchscreen's places are spread over all the screens.
+
+**Measured in QEMU on December 25, 2026** (microseconds; 1024 by 768; before
+and after, on the same machine):
+
+| | emulated: before | after | on the processor (KVM): before | after |
+|---|---|---|---|---|
+| the desktop's wall | 21,400 to 23,300 | 1,150 | 1,700 | 95 |
+| the whole scene | 67,100 to 72,400 | 13,500 to 14,900 | 6,300 | 3,000 to 3,700 |
+| shown with nothing changed | 56,900 | 2,100 to 2,300 | 4,800 | 260 to 320 |
+| shown with everything changed | 77,900 | 3,800 | 20,600 | 360 to 380 |
+
+What sharing adds, on 1920 by 1080 pixels in memory with four processors under
+KVM: a fill 740 to 310, a copy 1,315 to 1,035 (the memory is the limit there), a
+comparison 806 to 690, a colour through a mask 11,321 to 3,276. `fb test` found
+no wrong pixel in 1,080 rectangles, 500 of them shared, emulated and under KVM.
+The suite's cases `screens` and `vcard` are the screens'.
+
+**What the suite said of this kernel.** It has 92 cases, and each of them has
+passed on this kernel, on an emulator: on QEMU 8.2 in an Ubuntu 24.04 beside
+Windows, on the night of December 25, 2026. Not in one run: the whole suite,
+asked once, gave 80 passed, 11 failed and one (`cutwrite`) without a result, on
+a PC whose processors were all taken by other work, and its Linux was restarted
+in the middle. The twelve were run again until the reason of each was known:
+
+- `install`, `installed`: the test did not wait for the 12 MB of the kernel to be
+  read back. The test was changed.
+- `screens`, `desktop`: the emulator stands still while it writes a picture of the
+  screen, for up to 4.5 seconds to that Windows disk, and the picture after a key
+  was taken before the kernel had the key. The pictures now go to a folder beside
+  the emulator first (`scripts/qemu-typer.sh`).
+- `linuxweb`, `room`: too little time. With four times the limits they pass; `room`
+  loads its photographs at the same speed on the kernel of before the graphics.
+- `secure`, `bkeys`: passed with the host's processor lent to the guest (KVM), and
+  failed with the emulated one on that busy PC.
+- `linuxnet`, `gzip`, `vcard`, `cutwrite`: passed when run again, nothing changed.
+
+So on a busy machine a run may show failures that are of time and not of the
+kernel. On QEMU for Windows 38 of the 92 passed: the other side of several tests
+does not work there. Nothing was run on hardware, where the display's own memory
+is slower than any of this.
+
+**An array that belongs to a module is not to be used** (`var name: [i64; 5]`
+outside a function): the compiler builds it on the stack of the kernel's start,
+and others write over it afterwards. The first form of `screens.fd` had some,
+and passed its tests by luck. `scripts/capability-audit.py --check`, which every
+build runs, now refuses them.
 
 ### The browser (`browser.fd`, `webdoc.fd`, `webget.fd`, `js.fd`, `websocket.fd`)
 
@@ -1484,10 +1781,10 @@ What keeps it from the Web as it is:
   16 sheets, 64 fields whose values are 1,020 bytes (in UTF-8), an address
   typed of 2,000 bytes.
 - HTTP/1.1, asking for what is in gzip (`Accept-Encoding: gzip`, since
-  December 16, 2026): an answer so sent is read into a wire buffer and made
-  plain by the inflater of `zip.fd` — the length its trailer tells is read
-  first, so a small answer that would make more than fits is refused
-  undone; what it makes must be that long and pass its CRC-32; anything
+  December 16, 2026): an answer so sent is made plain as it comes, by the
+  program that reads answers ("A reader for an answer") — stopped where it
+  makes more than fits; what it makes must be as long as its trailer says and
+  pass its CRC-32; anything
   compressed another way is refused unread — and a body is what its
   `Content-Length` says, never more. TLS 1.3 and TLS 1.2 on X25519 or
   secp256r1 (neither secp384r1 nor x448), eight certificates in
