@@ -1,0 +1,327 @@
+// kernel/pack.fd — a tree of files kept in one file of the volume
+//
+// WEBKIT.PAK holds the engine of the browser: its programs, their libraries,
+// their fonts (scripts/webpack.py makes it). It is a file like another, on a
+// FAT32 volume or an ext4 one: put there, it is the engine; deleted, the
+// browser has its own again. The programs started from it have this tree as
+// their root and nothing of the volume (linux.fd): what is on the disk is not
+// theirs to find, whatever a page makes them do.
+//
+// The file: a head of a page [0] "FIDPAK1" and a 0  [8] how many entries
+// [16] where they are  [24] where the names are  [32] how long those are
+// [40] how long the file is  [64] lines of text: the program to start, then
+// what its environment is. An entry is 32 bytes: [0] where in the file it
+// begins (a folder: its first child's number)  [8] how long it is (a folder:
+// how many children)  [16] where its name begins  [24] how long that is
+// [28] 1: a folder. The first is the root; the children of a folder follow
+// one another, by name; every file begins at a page.
+//
+// Nothing of it is believed: all numbers are looked at when it is opened.
+
+module pack;
+
+use layout;
+use vm;
+use block;
+use vfs;
+use rofs;
+
+const PK_MOST: i64 = 20000;        // entries
+const PK_NAMES: i64 = 0x200000;
+const PK_RUN: i64 = 0x20000;       // what is read of a FAT32 volume at once
+const PK_RUNS: i64 = 32;
+const PK_EXTS: i64 = 4096;         // pieces the file may be in
+
+var pk_open: i64 = 0;
+var pk_mem: i64 = 0;               // the head, the entries, the names
+var pk_mem_pages: i64 = 0;
+var pk_n: i64 = 0;
+var pk_e: i64 = 0;
+var pk_names: i64 = 0;
+var pk_serial: i64 = 0;            // another file has another: what was read of the one before is not this one's
+var pk_gen: i64 = -1;
+var pk_ref: i64 = 0;
+var pk_size: i64 = 0;
+var pk_l_ref: i64 = 0;
+var pk_l_size: i64 = 0;
+var pk_ext: i64 = 0;               // [the first sector of the file in the piece][where on the volume], and one past the last
+var pk_ext_n: i64 = 0;
+var pk_run: i64 = 0;               // a page: [the run + 1][when it was last asked for][its memory]
+var pk_clock: i64 = 0;
+
+fn pk64(a: i64) -> i64 { return p_mem_read64(a); }
+
+// What says that something of the volume changed
+fn pk_now() -> i64 {
+    if rofs_mounted() == 1 { return rofs_volume_gen() * 2 + 1; }
+    return fat32_generation() * 2;
+}
+
+// The file as the volume has it now: 1, and pk_l_ref, pk_l_size
+fn pk_look() -> i64 {
+    var name: i64 = "/WEBKIT.PAK" as i64;
+    pk_l_ref = 0;
+    if rofs_mounted() == 1 {
+        pk_l_ref = rofs_lookup(name, 11);
+        pk_l_size = p_mem_read64(LM_FS_SIZE);
+    } else if vfs_fat_ready() == 1 {
+        pk_l_ref = fat32_find_file(name, 11, FAT_SIZE_SCRATCH);
+        pk_l_size = p_mem_read32(FAT_SIZE_SCRATCH) & 0xFFFFFFFF;
+    }
+    if pk_l_ref == 0 { return 0; }
+    return 1;
+}
+
+// Whether the file opened is still there
+fn pk_check() -> i64 {
+    if pk_open == 0 { return 0; }
+    var g: i64 = pk_now();
+    if g == pk_gen { return 1; }
+    if pk_look() == 1 && pk_l_ref == pk_ref && pk_l_size == pk_size {
+        pk_gen = g;
+        return 1;
+    }
+    pk_open = 0;
+    return 0;
+}
+
+// Where the file's clusters are, as pieces that follow one another
+fn pk_pieces() -> i64 {
+    if pk_ext == 0 { pk_ext = vm_alloc_high(PK_EXTS * 16 / 4096); }
+    if pk_ext == 0 { return 0; }
+    var per: i64 = fat_cluster_bytes() / 512;
+    if per <= 0 { return 0; }
+    var need: i64 = (pk_size + per * 512 - 1) / (per * 512);
+    var c: i64 = pk_ref;
+    var i: i64 = 0;
+    var last: i64 = -1;
+    pk_ext_n = 0;
+    while i < need {
+        if c < 2 || c >= 0x0FFFFFF8 { return 0; }
+        if c != last + 1 || i == 0 {
+            if pk_ext_n >= PK_EXTS - 1 { return 0; }
+            p_mem_write64(pk_ext + pk_ext_n * 16, i * per);
+            p_mem_write64(pk_ext + pk_ext_n * 16 + 8, fat32_cluster_to_sector(c));
+            pk_ext_n = pk_ext_n + 1;
+        }
+        last = c;
+        i = i + 1;
+        if i < need { c = fat32_read_fat(c); }
+    }
+    p_mem_write64(pk_ext + pk_ext_n * 16, need * per);
+    return 1;
+}
+
+// `n` sectors of the file from its sector `s`
+fn pk_sectors(s_: i64, n_: i64, buf_: i64) -> i64 {
+    var s: i64 = s_;
+    var n: i64 = n_;
+    var buf: i64 = buf_;
+    while n > 0 {
+        var a: i64 = 0;
+        var b: i64 = pk_ext_n;
+        while b - a > 1 {
+            var m: i64 = (a + b) / 2;
+            if pk64(pk_ext + m * 16) <= s { a = m; } else { b = m; }
+        }
+        var left: i64 = pk64(pk_ext + (a + 1) * 16) - s;
+        if left <= 0 { return -1; }
+        if left > n { left = n; }
+        if blk_mounted_read_many(pk64(pk_ext + a * 16 + 8) + s - pk64(pk_ext + a * 16), left, buf) != left { return -1; }
+        s = s + left;
+        n = n - left;
+        buf = buf + left * 512;
+    }
+    return 0;
+}
+
+// The memory where run `r` of the file is: 0 when it cannot be read
+fn pk_run_at(r: i64) -> i64 {
+    if pk_run == 0 {
+        pk_run = vm_alloc_high(1);
+        if pk_run == 0 { return 0; }
+    }
+    pk_clock = pk_clock + 1;
+    var old: i64 = 0;
+    var i: i64 = 0;
+    while i < PK_RUNS {
+        var e: i64 = pk_run + i * 24;
+        if pk64(e) == r + 1 {
+            p_mem_write64(e + 8, pk_clock);
+            return pk64(e + 16);
+        }
+        if pk64(e + 8) < pk64(pk_run + old * 24 + 8) { old = i; }
+        i = i + 1;
+    }
+    var o: i64 = pk_run + old * 24;
+    if pk64(o + 16) == 0 {
+        p_mem_write64(o + 16, vm_alloc_high(PK_RUN / 4096));
+        if pk64(o + 16) == 0 { return 0; }
+    }
+    p_mem_write64(o, 0);
+    var n: i64 = (pk_size - r * PK_RUN + 511) / 512;
+    if n > PK_RUN / 512 { n = PK_RUN / 512; }
+    if n <= 0 { return 0; }
+    if pk_sectors(r * (PK_RUN / 512), n, pk64(o + 16)) != 0 { return 0; }
+    p_mem_write64(o, r + 1);
+    p_mem_write64(o + 8, pk_clock);
+    return pk64(o + 16);
+}
+
+fn pk_forget() -> void {
+    if pk_run == 0 { return; }
+    var i: i64 = 0;
+    while i < PK_RUNS { p_mem_write64(pk_run + i * 24, 0); i = i + 1; }
+}
+
+// `n` bytes of the file from `off`: how many were read
+fn pk_read(off: i64, buf: i64, n: i64) -> i64 {
+    var done: i64 = 0;
+    while done < n {
+        var at: i64 = off + done;
+        var c: i64 = n - done;
+        if rofs_mounted() == 1 {
+            c = rofs_read_at(pk_ref, at, pk_size, buf + done, c);
+            if c <= 0 { return done; }
+        } else {
+            var in_run: i64 = at % PK_RUN;
+            if c > PK_RUN - in_run { c = PK_RUN - in_run; }
+            var m: i64 = pk_run_at(at / PK_RUN);
+            if m == 0 { return done; }
+            vm_move(m + in_run, buf + done, c);
+        }
+        done = done + c;
+    }
+    return done;
+}
+
+// The file opened (once): 1, or 0 when there is none, or it is not one
+pub fn pack_open() -> i64 {
+    if pk_check() == 1 { return 1; }
+    if blk_mounted() < 0 { return 0; }
+    if pk_look() == 0 { return 0; }
+    pk_ref = pk_l_ref;
+    pk_size = pk_l_size;
+    pk_gen = pk_now();
+    pk_serial = (pk_serial + 1) & 0x7F;
+    pk_forget();
+    if pk_size < 8192 { return 0; }
+    if rofs_mounted() == 0 { if pk_pieces() == 0 { return 0; } }
+    var head: i64 = vm_alloc_high(1);
+    if head == 0 { return 0; }
+    var ok: i64 = 0;
+    var n: i64 = 0;
+    var at: i64 = 0;
+    var names: i64 = 0;
+    var len: i64 = 0;
+    if pk_read(0, head, 4096) == 4096 && pk64(head) == 0x314B4150444946 {
+        n = pk64(head + 8);
+        at = pk64(head + 16);
+        names = pk64(head + 24);
+        len = pk64(head + 32);
+        if n > 0 && n <= PK_MOST && at == 4096 && names == 4096 + n * 32 && len > 0 && len <= PK_NAMES && pk64(head + 40) == pk_size && names + len <= pk_size { ok = 1; }
+        p_mem_write8(head + 4095, 0);
+    }
+    vm_free_page(head);
+    if ok == 0 { return 0; }
+    // (Kept from one file to the next when there is room in it)
+    var pages: i64 = (names + len + 4095) / 4096;
+    if pages > pk_mem_pages {
+        pk_mem = vm_alloc_high(pages);
+        pk_mem_pages = pages;
+        if pk_mem == 0 { pk_mem_pages = 0; return 0; }
+    }
+    if pk_read(0, pk_mem, names + len) != names + len { return 0; }
+    p_mem_write8(pk_mem + 4095, 0);
+    pk_n = n;
+    pk_e = pk_mem + 4096;
+    pk_names = pk_mem + names;
+    var i: i64 = 0;
+    while i < n {
+        var e: i64 = pk_e + i * 32;
+        var a: i64 = pk64(e);
+        var b: i64 = pk64(e + 8);
+        var nn: i64 = p_mem_read32(e + 24) & 0xFFFFFFFF;
+        if pk64(e + 16) < 0 || nn > 255 || pk64(e + 16) > len || pk64(e + 16) + nn > len { return 0; }
+        if a < 0 || b < 0 || a > pk_size || b > pk_size { return 0; }
+        if p_mem_read32(e + 28) == 1 {
+            if a + b > n { return 0; }
+        } else {
+            if a + b > pk_size || (a & 0xFFF) != 0 { return 0; }
+        }
+        i = i + 1;
+    }
+    if p_mem_read32(pk_e + 28) != 1 { return 0; }
+    pk_open = 1;
+    return 1;
+}
+
+// The lines of its head: the program, then the environment (ended by a 0)
+pub fn pack_lines() -> i64 { return pk_mem + 64; }
+
+pub fn pack_is_dir(i: i64) -> i64 { return p_mem_read32(pk_e + i * 32 + 28) & 1; }
+pub fn pack_size(i: i64) -> i64 {
+    if pack_is_dir(i) == 1 { return 4096; }
+    return pk64(pk_e + i * 32 + 8);
+}
+pub fn pack_name(i: i64) -> i64 { return pk_names + pk64(pk_e + i * 32 + 16); }
+pub fn pack_name_len(i: i64) -> i64 { return p_mem_read32(pk_e + i * 32 + 24) & 0xFF; }
+
+// The `k`th in the folder `i` (its number, or -1)
+pub fn pack_child(i: i64, k: i64) -> i64 {
+    if pk_open == 0 || i < 0 || i >= pk_n { return -1; }
+    if pack_is_dir(i) == 0 || k < 0 || k >= pk64(pk_e + i * 32 + 8) { return -1; }
+    return pk64(pk_e + i * 32) + k;
+}
+
+// What is read of a file afterwards is asked for by this: not the number of a
+// file of a volume, nor that of a file of another pack
+pub fn pack_ref(i: i64) -> i64 {
+    return 0x80000000 | (pk_serial << 24) | ((pk64(pk_e + i * 32) >> 12) & 0xFFFFFF);
+}
+
+pub fn pack_read_at(ref: i64, offset: i64, size: i64, buf: i64, max: i64) -> i64 {
+    if pk_check() == 0 || ((ref >> 24) & 0x7F) != pk_serial { return -1; }
+    var n: i64 = size - offset;
+    if offset < 0 || n <= 0 { return 0; }
+    if n > max { n = max; }
+    var at: i64 = ((ref & 0xFFFFFF) << 12) + offset;
+    if at + n > pk_size { return -1; }
+    var got: i64 = pk_read(at, buf, n);
+    if got == 0 { return -1; }
+    return got;
+}
+
+// The name (from the root, a slash before each part): its number, or -1
+pub fn pack_find(name: i64, len: i64) -> i64 {
+    if pk_check() == 0 { return -1; }
+    var at: i64 = 0;
+    var i: i64 = 0;
+    while true {
+        while i < len && p_mem_read8(name + i) == 47 { i = i + 1; }
+        if i >= len { return at; }
+        var e: i64 = i;
+        while e < len && p_mem_read8(name + e) != 47 { e = e + 1; }
+        if pack_is_dir(at) == 0 { return -1; }
+        // Among its children, which are in order
+        var lo: i64 = pk64(pk_e + at * 32);
+        var hi: i64 = lo + pk64(pk_e + at * 32 + 8);
+        var hit: i64 = -1;
+        while lo < hi && hit < 0 {
+            var m: i64 = (lo + hi) / 2;
+            var t: i64 = pack_name(m);
+            var n: i64 = pack_name_len(m);
+            var k: i64 = 0;
+            while k < n && k < e - i && p_mem_read8(t + k) == p_mem_read8(name + i + k) { k = k + 1; }
+            if k == n && k == e - i { hit = m; }
+            else if k == n { lo = m + 1; }
+            else if k == e - i { hi = m; }
+            else if p_mem_read8(t + k) < p_mem_read8(name + i + k) { lo = m + 1; }
+            else { hi = m; }
+        }
+        if hit < 0 { return -1; }
+        at = hit;
+        i = e;
+    }
+    return -1;
+}

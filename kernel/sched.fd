@@ -27,7 +27,15 @@ pub const TICKS32: i64 = LM_SCHED_STATE + 20;               // 4 bytes: uptime i
 pub const KTHREAD_QUANTUM: i64 = 3;        // timer ticks per slice: 3 ms at the timer's 1000 Hz (isr.fd: pit_init; a tick that falls inside the kernel's side of a program's call is not counted)
 
 // Initialize the scheduler: no thread running, nothing saved.
+// 1 once the tables of the threads are this start's. The timer runs before
+// that, from the boot code on, and its interrupt (isr.fd) switches nothing
+// until then: after a restart the tables in memory are those of the kernel
+// before, and on a busy machine a tick came early enough to go on with one of
+// its threads, whose stack was gone (found on December 26, 2026)
+pub var sched_live: i64 = 0;
+
 pub fn sched_init() -> void {
+    sched_live = 1;
     p_mem_write8(SCHED_QUANTUM_ADDR, 0);
     p_mem_write32(SCHED_CURRENT_ADDR, 0xFFFFFFFF);
     p_mem_write64(MAIN_CTX_RBP, 0);
@@ -107,8 +115,12 @@ pub fn spinlock_release(lock_addr: i64) -> void {
 // epilogue's `mov rsp, rbp; pop rbp; pop regs; iretq` starts it.
 pub const KTHREAD_TABLE: i64 = LM_KTHREAD_TABLE;
 // (16 until December 24, 2026: a Linux program's threads are threads of the
-// kernel, linux.fd. At most 63: a bit each in sched_fp_ready, and the shell's)
-pub const KTHREAD_MAX: i64 = 62;
+// kernel, linux.fd; 62 until December 26, 2026: an engine of the web has some
+// seventy, and each heavy site open in it up to ninety. The tables beside it
+// have as many places: layout.fd. What looks at every thread, at every tick
+// and every switch, stops at kthread_high: past it there is none)
+pub var kthread_high: i64 = 0;
+pub const KTHREAD_MAX: i64 = 1024;
 const KTHREAD_FIXED: i64 = 16;       // the first ones have a fixed stack when the pool has none
 pub const KTHREAD_ENTRY_SIZE: i64 = 128;
 pub const KTHREAD_OFF_STATE: i64 = 0;
@@ -174,7 +186,7 @@ pub fn kthread_init() -> void {
     }
     // (No context is in a program's call: user.fd)
     i = 0;
-    while i < 64 {
+    while i <= KTHREAD_MAX {
         p_mem_write64(LM_USER_CALLS + i * 8, 0);
         i = i + 1;
     }
@@ -210,8 +222,8 @@ pub fn kthread_init() -> void {
 // needed here are machine code on a page of the kernel's, written once and
 // called as crypt.fd calls its RDRAND.
 
-pub const SCHED_FP_BYTES: i64 = 512;                // as FXSAVE keeps the state
-pub const SCHED_FP_PLACES: i64 = KTHREAD_MAX + 1;   // -1, and 0..KTHREAD_MAX-1
+pub const SCHED_FP_BYTES: i64 = 1024;               // a place: 512 bytes as FXSAVE keeps the state, or 832 as XSAVE does
+pub const SCHED_FP_USED: i64 = 832;                 // with the upper halves of AVX's registers and the 64 bytes that say what is there
 
 // The page of machine code, from its start: each is its instruction on
 // [rdx] (or on nothing), then RET
@@ -219,9 +231,21 @@ const SFP_FXSAVE: i64 = 0;          // 0F AE 02: FXSAVE [RDX]
 const SFP_FXRSTOR: i64 = 8;         // 0F AE 0A: FXRSTOR [RDX]
 const SFP_FINIT: i64 = 16;          // DB E3: FINIT
 const SFP_LDMXCSR: i64 = 24;        // 0F AE 12: LDMXCSR [RDX]
+// (December 26, 2026: AVX. A Linux program takes it to be there when the
+// processor has it: libatomic's 16-byte store asks no further.) Each keeps the
+// general registers it needs; the state is the x87's, SSE's and AVX's
+const SFP_XSAVE: i64 = 64;          // XSAVE [RDX], edx:eax = 7
+const SFP_XRSTOR: i64 = 96;         // XRSTOR [RDX], the same
+const SFP_XSETBV: i64 = 128;        // XCR0 = 7
+pub var sched_fp_avx: i64 = 0;      // 1: the processor has AVX and its state is kept
 
-var sched_fp_tab: i64 = 0;          // the places: 0 until the first is asked for
-var sched_fp_ready: i64 = 0;        // a bit for each place, 1 << (idx + 1): it holds a state
+// The places, in blocks of 64: a block's 16 pages are taken when the first of
+// its threads is made (kthread_create refuses a thread there is no block for).
+// All of them at the start were a megabyte, and a machine of 256 MB had no
+// room for a third screen (December 26, 2026)
+const SFP_BLOCK: i64 = 64;
+const SFP_BLOCK_PAGES: i64 = 16;
+var sched_fp_tab: i64 = 0;          // a page: whether each place holds a state, a byte each; from 2048 on, where each block is
 var sched_fp_first: i64 = 0;        // SCHED_FP_BYTES: the first state, as FXSAVE writes it
 var sched_fp_code: i64 = 0;         // the page of machine code
 
@@ -230,6 +254,49 @@ pub fn sched_fp_current() -> i64 {
     var idx: i64 = p_mem_read32(SCHED_CURRENT_ADDR);
     if idx == 0xFFFFFFFF { idx = -1; }
     return idx;
+}
+
+// push rax; push rcx; mov rcx, rdx; mov edx, 0; mov eax, 7; 0F AE `op` on
+// [rcx]; mov rdx, rcx; pop rcx; pop rax; ret
+fn sfp_code_x(at: i64, op: i64) -> void {
+    p_mem_write8(at, 0x50);
+    p_mem_write8(at + 1, 0x51);
+    p_mem_write8(at + 2, 0x48);
+    p_mem_write8(at + 3, 0x89);
+    p_mem_write8(at + 4, 0xD1);
+    p_mem_write8(at + 5, 0xBA);
+    p_mem_write32(at + 6, 0);
+    p_mem_write8(at + 10, 0xB8);
+    p_mem_write32(at + 11, 7);
+    p_mem_write8(at + 15, 0x0F);
+    p_mem_write8(at + 16, 0xAE);
+    p_mem_write8(at + 17, op);
+    p_mem_write8(at + 18, 0x48);
+    p_mem_write8(at + 19, 0x89);
+    p_mem_write8(at + 20, 0xCA);
+    p_mem_write8(at + 21, 0x59);
+    p_mem_write8(at + 22, 0x58);
+    p_mem_write8(at + 23, 0xC3);
+}
+
+// This processor is told that AVX's state is kept: the first at the start and
+// when the machine wakes (its XCR0 is lost then), another when it begins
+// (smp.fd: cores_begin)
+pub fn sched_fp_wake() -> void {
+    if sched_fp_avx == 0 || sched_fp_code == 0 { return; }
+    vm_enable_xsave();
+    sfp_call(sched_fp_code + SFP_XSETBV, 0);
+}
+
+pub fn sched_fp_init() -> void { sfp_code_page(); }
+
+fn sfp_keep_at(at: i64) -> void {
+    if sched_fp_avx == 1 { sfp_call(sched_fp_code + SFP_XSAVE, at); }
+    else { sfp_call(sched_fp_code + SFP_FXSAVE, at); }
+}
+fn sfp_load_at(at: i64) -> void {
+    if sched_fp_avx == 1 { sfp_call(sched_fp_code + SFP_XRSTOR, at); }
+    else { sfp_call(sched_fp_code + SFP_FXRSTOR, at); }
 }
 
 // The page of machine code, made once; 0 when there was no page for it
@@ -246,7 +313,26 @@ fn sfp_code_page() -> i64 {
     // emulated and none is put off (vm_enable_fxsr). Until now what the
     // firmware left stood.
     vm_enable_fxsr();
+    sfp_code_x(pg + SFP_XSAVE, 0x21);
+    sfp_code_x(pg + SFP_XRSTOR, 0x29);
+    // push rax, rcx, rdx; mov ecx, 0; mov edx, 0; mov eax, 7; xsetbv; pop rdx, rcx, rax; ret
+    var x: i64 = pg + SFP_XSETBV;
+    p_mem_write32(x, 0xB9525150);
+    p_mem_write32(x + 4, 0);
+    p_mem_write8(x + 8, 0xBA);
+    p_mem_write32(x + 9, 0);
+    p_mem_write8(x + 13, 0xB8);
+    p_mem_write32(x + 14, 7);
+    p_mem_write32(x + 18, 0x5AD1010F);
+    p_mem_write32(x + 22, 0x00C35859);
+    // (XSAVE and AVX: bits 26 and 28 of what leaf 1 says in ecx)
+    var c: i64 = 0;
+    unsafe { c = asm!("push rbx; push rdx; push rcx; mov rax, rcx; mov ecx, 0; cpuid; mov rax, rcx; pop rcx; pop rdx; pop rbx", in("rcx") 1, out("rax") c); }
     sched_fp_code = pg;
+    if (c & (1 << 26)) != 0 && (c & (1 << 28)) != 0 {
+        sched_fp_avx = 1;
+        sched_fp_wake();
+    }
     return pg;
 }
 
@@ -259,10 +345,17 @@ fn sfp_call(at: i64, arg: i64) -> void {
 // The place of context `idx`; 0 when there was none
 fn sfp_place(idx: i64) -> i64 {
     if sched_fp_tab == 0 {
-        sched_fp_tab = vm_alloc_pages((SCHED_FP_PLACES * SCHED_FP_BYTES + 4095) / 4096);
+        sched_fp_tab = vm_alloc_high(1);
         if sched_fp_tab == 0 { return 0; }
     }
-    return sched_fp_tab + (idx + 1) * SCHED_FP_BYTES;
+    var b: i64 = sched_fp_tab + 2048 + (idx + 1) / SFP_BLOCK * 8;
+    var at: i64 = p_mem_read64(b);
+    if at == 0 {
+        at = vm_alloc_high(SFP_BLOCK_PAGES);
+        if at == 0 { return 0; }
+        p_mem_write64(b, at);
+    }
+    return at + (idx + 1) % SFP_BLOCK * SCHED_FP_BYTES;
 }
 
 // The first state, asked of the processor once: the address of its 512 bytes,
@@ -279,20 +372,26 @@ fn sfp_first() -> i64 {
     sfp_call(code + SFP_FINIT, 0);
     p_mem_write32(pg, 0x1F80);            // MXCSR: every exception masked, rounding to nearest
     sfp_call(code + SFP_LDMXCSR, pg);
-    sfp_call(code + SFP_FXSAVE, pg);
+    // (With XSAVE, a state that says nothing of itself is each part's first:
+    // no register of who ran before is in it)
+    if sched_fp_avx == 0 { sfp_call(code + SFP_FXSAVE, pg); }
+    else { p_mem_write32(pg, 0x37F); p_mem_write32(pg + 24, 0x1F80); }
     return pg;
 }
 
 fn sfp_copy(from: i64, to: i64) -> void {
     var i: i64 = 0;
-    while i < SCHED_FP_BYTES {
+    while i < SCHED_FP_USED {
         p_mem_write64(to + i, p_mem_read64(from + i));
         i = i + 8;
     }
 }
 
-fn sfp_bit(idx: i64) -> i64 {
-    return 1 << (idx + 1);
+fn sfp_has(idx: i64) -> i64 {
+    return p_mem_read8(sched_fp_tab + idx + 1);
+}
+fn sfp_mark(idx: i64, v: i64) -> void {
+    p_mem_write8(sched_fp_tab + idx + 1, v);
 }
 
 // The state of the processor now is context `idx`'s: kept in its place. The
@@ -302,8 +401,8 @@ pub fn sched_fp_keep(idx: i64) -> void {
     if sfp_code_page() == 0 { return; }
     var at: i64 = sfp_place(idx);
     if at == 0 { return; }
-    sfp_call(sched_fp_code + SFP_FXSAVE, at);
-    sched_fp_ready = sched_fp_ready | sfp_bit(idx);
+    sfp_keep_at(at);
+    sfp_mark(idx, 1);
 }
 
 // The state in context `idx`'s place is the processor's again: the last
@@ -315,16 +414,16 @@ pub fn sched_fp_give(idx: i64) -> void {
     if sfp_code_page() == 0 { return; }
     var at: i64 = sfp_place(idx);
     if at == 0 { return; }
-    if (sched_fp_ready & sfp_bit(idx)) == 0 {
+    if sfp_has(idx) == 0 {
         var f: i64 = sfp_first();
         if f == 0 { return; }
         sfp_copy(f, at);
-        sched_fp_ready = sched_fp_ready | sfp_bit(idx);
+        sfp_mark(idx, 1);
     }
-    sfp_call(sched_fp_code + SFP_FXRSTOR, at);
+    sfp_load_at(at);
 }
 
-// Where the state of context `idx` is kept (512 bytes; 0: there is no place),
+// Where the state of context `idx` is kept (SCHED_FP_USED bytes; 0: there is no place),
 // for a signal's frame (linux.fd)
 pub fn sched_fp_place(idx: i64) -> i64 {
     return sfp_place(idx);
@@ -332,16 +431,16 @@ pub fn sched_fp_place(idx: i64) -> i64 {
 
 // The processor's state to `at`, and from there: for a processor that is not
 // the BSP (smp.fd), which must not touch what this module keeps
-pub fn sched_fp_save_at(at: i64) -> void { sfp_call(sched_fp_code + SFP_FXSAVE, at); }
-pub fn sched_fp_load_at(at: i64) -> void { sfp_call(sched_fp_code + SFP_FXRSTOR, at); }
+pub fn sched_fp_save_at(at: i64) -> void { sfp_keep_at(at); }
+pub fn sched_fp_load_at(at: i64) -> void { sfp_load_at(at); }
 
 // The state at `from` is the running context's from now on
 pub fn sched_fp_set(idx: i64, from: i64) -> void {
     var at: i64 = sfp_place(idx);
     if at == 0 || sfp_code_page() == 0 { return; }
     sfp_copy(from, at);
-    sched_fp_ready = sched_fp_ready | sfp_bit(idx);
-    sfp_call(sched_fp_code + SFP_FXRSTOR, at);
+    sfp_mark(idx, 1);
+    sfp_load_at(at);
 }
 
 // The state of context `from` as the processor has it now becomes context
@@ -350,12 +449,13 @@ pub fn sched_fp_set(idx: i64, from: i64) -> void {
 pub fn sched_fp_copy(from: i64, to: i64) -> void {
     if from < -1 || from >= KTHREAD_MAX || to < 0 || to >= KTHREAD_MAX { return; }
     sched_fp_keep(from);
-    if (sched_fp_ready & sfp_bit(from)) == 0 { return; }
+    if sfp_place(from) == 0 { return; }
+    if sfp_has(from) == 0 { return; }
     var a: i64 = sfp_place(from);
     var b: i64 = sfp_place(to);
     if a == 0 || b == 0 { return; }
     sfp_copy(a, b);
-    sched_fp_ready = sched_fp_ready | sfp_bit(to);
+    sfp_mark(to, 1);
 }
 
 // Context `idx`'s place is made the first state again, and the processor's
@@ -369,8 +469,8 @@ pub fn sched_fp_reset(idx: i64) -> void {
     var f: i64 = sfp_first();
     if f == 0 { return; }
     sfp_copy(f, at);
-    sched_fp_ready = sched_fp_ready | sfp_bit(idx);
-    sfp_call(sched_fp_code + SFP_FXRSTOR, at);
+    sfp_mark(idx, 1);
+    sfp_load_at(at);
 }
 
 // The thread of slot `idx` is a new one (kthread_create): what the thread
@@ -378,7 +478,7 @@ pub fn sched_fp_reset(idx: i64) -> void {
 // first state when the thread first runs.
 pub fn sched_fp_forget(idx: i64) -> void {
     if idx < 0 || idx >= KTHREAD_MAX { return; }
-    sched_fp_ready = sched_fp_ready & (-1 - sfp_bit(idx));
+    if sched_fp_tab != 0 { sfp_mark(idx, 0); }
 }
 
 // Create a kernel thread. Returns thread ID or -1 if table is full.
@@ -391,6 +491,8 @@ pub fn kthread_create(entry: i64, arg: i64) -> i64 {
         var base: i64 = KTHREAD_TABLE + i * KTHREAD_ENTRY_SIZE;
         var state: i64 = p_mem_read32(base);
         if state == KTHREAD_FREE || state == KTHREAD_DONE {
+            // (Nowhere to keep its floating-point state: no thread)
+            if sfp_place(i) == 0 { return -1; }
             // Not READY until the last line of this block: the timer's
             // switch takes a thread that is READY, and it must not take one
             // whose frame is still being written
@@ -459,6 +561,9 @@ pub fn kthread_create(entry: i64, arg: i64) -> i64 {
             // with what the thread before it in this slot left
             sched_fp_forget(i);
             p_mem_write32(base, KTHREAD_READY);
+            // (After it is READY: the tick makes the number less when the last
+            // ones are free)
+            if i >= kthread_high { kthread_high = i + 1; }
             return i;
         }
         i = i + 1;
@@ -493,7 +598,7 @@ pub fn kthread_yield() -> void {
 pub fn sched_rest() -> void {
     var cur: i64 = p_mem_read32(SCHED_CURRENT_ADDR);
     var i: i64 = 0;
-    while i < KTHREAD_MAX {
+    while i < kthread_high {
         if i != cur && p_mem_read32(KTHREAD_TABLE + i * KTHREAD_ENTRY_SIZE) == KTHREAD_READY {
             p_mem_write8(SCHED_QUANTUM_ADDR, KTHREAD_QUANTUM);
             sched_raise();
@@ -624,7 +729,7 @@ pub fn sched_pick_next(cur: i64) -> i64 {
     var n: i64 = cur + 1;
     var scanned: i64 = 0;
     while scanned < KTHREAD_MAX + 1 {
-        if n >= KTHREAD_MAX { n = -1; }
+        if n >= kthread_high { n = -1; }
         if n == -1 {
             return -1;
         }

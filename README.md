@@ -13,15 +13,15 @@ qemu-system-x86_64 -kernel build/kernel.bin -m 256 -serial stdio -no-reboot
 
 ## What it is
 
-- A kernel of 138 source files under `kernel/` (one of them the memory map),
-  about 74,500 lines, that boots to an interactive shell on VGA text and the
-  serial port: 102 commands that were exercised in QEMU, and 187 more command
-  words added on December 1 that are built and not run
-  (`docs/command-reference.md`).
+- A kernel of 232 source files under `kernel/` (one of them the memory map),
+  about 151,000 lines, that boots to a desktop, or to an interactive shell on
+  VGA text and the serial port: some hundred commands of the shell's own, and
+  220 more command words, whose rows in `docs/command-reference.md` say which
+  were run and which were only built.
 - Real paths to hardware, each exercised in QEMU: the PIT timer and PS/2
   keyboard through interrupts, preemptive kernel threads, ATA, SATA, NVMe
-  and USB disks with their partition tables, FAT32 with folders and ext4
-  read-only, USB keyboards, mice and sticks behind hubs too, sound through
+  and USB disks with their partition tables, FAT32, exFAT, ext4 and
+  (in part) NTFS read and written, USB keyboards, mice and sticks behind hubs too, sound through
   HD audio, the PCI bus, the I/O APIC, more than one processor, and the
   E1000 network card with a stack that gets an address by DHCP, resolves
   names, and serves.
@@ -32,24 +32,35 @@ qemu-system-x86_64 -kernel build/kernel.bin -m 256 -serial stdio -no-reboot
   linked wherever they say. A program beside the shell can start a
   copy of itself (`fork`), put another program in its place (`exec`) and
   wait for one to end (`wait`).
+- **Programs built for Linux**, unchanged, from an ext4 volume with their own
+  libraries: shells, `curl`, `wget`, servers, their threads on up to eight
+  processors (`kernel/linux.fd`; `docs/architecture.md`, section 7).
+- **A browser** with two engines: WebKit, run as such a program, for today's
+  sites, when the volume has a file `WEBKIT.PAK` (not part of this project:
+  `scripts/webpack.py` makes it from a WebKit you have) and the machine 3 GB of
+  memory or more; and a small one of our own, with a subset of JavaScript,
+  otherwise and in secure mode. WebKit's own sandbox is off here
+  (`docs/threat-model.md`).
+- **Updates by themselves**, signed, tried once, and the version before started
+  again when a new one does not come up (`kernel/update.fd`). There is no
+  server of releases yet.
 - A **service**: a program built by the kernel's own compiler, run in ring 3
   in an address space of its own and kept running by the kernel; its image
   comes from a file of the volume and its code is read-only to it; a fault,
   a stray write or a port it was not given ends the service alone, and the
   kernel starts it again (`kernel/service.fd`, `services/`,
-  `docs/architecture.md`, "Services"). Nothing that reads a page is a
-  service yet.
+  `docs/architecture.md`, "Services").
 - **Readers of what strangers send, out of the kernel**: PNG and JPEG
-  pictures, secure connections (TLS and the servers' certificates) and the
-  answers of web servers (their heads, cookies, chunks and gzip) are
-  each read by a program in ring 3, started for that one picture,
-  connection or answer and ended with it (`services/pictures/`,
-  `services/secure/`, `services/answers/`;
+  pictures, secure connections (TLS and the servers' certificates), the
+  answers of web servers (their heads, cookies, chunks and gzip) and web pages
+  with their scripts are each read by a program in ring 3, started for that one
+  picture, connection, answer or page and ended with it (`services/pictures/`,
+  `services/secure/`, `services/answers/`, `services/pages/`;
   `docs/architecture.md`, "A reader"). The packets themselves — ARP, IP, TCP,
   UDP, IPv6 — are read and built by one more, which the kernel calls for each
   frame (`services/packets/`; "The packets"): it has no card, and the kernel
-  looks at every frame before it leaves. Web pages and their scripts are still
-  read in the kernel.
+  looks at every frame before it leaves. Still read in the kernel: feeds and
+  JSON, the frames of web sockets, MP3 and AVI files, archives.
 - Hard against its programs: the processor's SMEP and SMAP are switched on
   where it has them, every address a program hands the kernel is checked
   page by page, a program's stack and mapped pages are somewhere else on
@@ -65,16 +76,21 @@ qemu-system-x86_64 -kernel build/kernel.bin -m 256 -serial stdio -no-reboot
 
 ## Status
 
-State on November 29, 2026.
+State on December 26, 2026; the paragraphs with a date say what was so on that day.
 
-- **Builds** with `fid` 0.8.7-unstable (the self-hosted compiler of
-  November 28, 2026; `../p-lang/release`) into a Multiboot 1 and 2 image
-  of about 1 MB.
+- **Builds** with `fid` 0.8.9+dev (the self-hosted compiler of December 23,
+  2026; `../p-lang/release`) into a Multiboot 1 and 2 image of 11.5 MB (12 MB
+  is the most there is room for).
 - **Boots and was exercised in QEMU** (8.2.2), in two ways: started
   directly with `-kernel`, and from a USB stick image under real UEFI
   firmware (OVMF).
 - **Not run on real hardware.** Everything below marked "verified" was
   verified in the emulator only.
+- **December 26: modern sites, updates, pages outside the kernel.** The whole
+  suite passed in one run on one kernel: 94 cases, 1,406 checks, and the
+  thirteen of `scripts/update-test.py`. In QEMU only. WebKit itself was tried
+  by hand on live sites; what is missing there (its sandbox, video, downloads,
+  printing) is in `docs/architecture.md`, section 10.
 - **December 23: the hole only shrinks, and a service.** (1) The modules
   that take memory by a raw address are named once, in
   `scripts/physmem-grants.txt` (177), and no kernel is built while a module
@@ -201,6 +217,7 @@ State on November 29, 2026.
 | An installed system: `install <disk> YES` puts Fides OS on one of the machine's disks from the running stick — the disk erased, a GPT on it (an EFI system partition of 64 MB, the rest one data partition), both made FAT32; the loader, the kernel and, from a signed stick, the files of Secure Boot copied onto the first, each copy read back and compared byte for byte; the disk the system runs from is refused | verified under OVMF on December 18, 2026, in two boots (the suite's cases `install` and `installed`): `install 1 YES` onto a blank disk of 256 MB beside the stick (the six steps said on the console, `EFI/BOOT/BOOTX64.EFI` and `KERNEL.BIN` read back the same, the image the guest left passing sixteen checks of a reader written from the specification, `scripts/tests/install.py`), then that disk alone: the firmware starts the loader on it, the loader the installed kernel, the shell answers from the disk's own volume, and a file written on the data partition is read back. Not in the suite: an install from a signed stick, onto a disk that already holds files, Esc in the middle of a copy |
 | The browser for a person's privacy, and its toolbar (December 22, 2026): cookies of another site than the page's not kept; a list of trackers not asked for; `Sec-GPC` on every request; the secure way tried first; no referrer; Fire; search from the address bar; a start page; a field always shown with a lock | verified in QEMU on December 22, 2026 by the suite's case `brpriv` (58 checks of the log, and counts of what the servers of the test were asked after the boot); the toolbar and the keys by `browser`, `bkeys`, `font`, `gzip` and `room` on the same kernel. The search engine's own site is never asked by the suite: a server of the test answers in its place. Nothing of it on hardware |
 | One table of colours for the console, the desktop and the browser, light by default; the desktop's writing in the font of the volume when there is one | verified in QEMU on December 22, 2026: `brpriv` reads the pixels of the console and of the browser's toolbar in the light theme and in the dark one; the case `desk` reads two pictures of the desktop (light by default, dark after `theme dark`, the letters of a window's bar blended as the font draws them); seen besides by eye with Arial and with Roboto, read from this machine as test input |
+| Modern sites, updates by themselves, pages read outside the kernel (December 26, 2026; `docs/architecture.md`, section 10): with a file `WEBKIT.PAK` on the volume the browser shows pages with WebKit, run as a Linux program; a newer kernel is fetched, tried once, and the one before started again if it does not come up; the small engine's pages and scripts are read by a program in ring 3 | in QEMU only. WebKit was tried by hand on live sites (React, Wikipedia, GitHub, YouTube's first page, the BBC, OpenStreetMap, MDN); the suite's case `linuxeng` uses a stand-in for it. Its own sandbox is off, and the build tried is a test build that is not given out with this project. Updates: `scripts/update-test.py`, the power cut at each write among its cases. Pages: the case `pages` |
 | Felt in the first minute, and the browser's afternoon (December 22, 2026): arrow keys in the shell's line, Tab completing a file's name, `help <command>`, one hint line at boot; the mouse's wheel in the browser, the Files window and the console; a battery at 20 and at 10 per cent said; the theme and the time zone in the Settings window; a new folder in the Files window. In the browser: a line of progress while a page loads; pages kept in memory for Back and Forward; choosing and copying text; `L` filling a login form from `pass`; `Ctrl+S` saving a link's file, a picture or the page; a site's tracker choice kept in `ADBLOCK.CFG`; 362 names on the list; a site's icon by its tab | verified in QEMU on December 22, 2026: each item seen by hand in the emulator; then the suite's twelve cases on two kernels — on a copy of the tree as it was at 00:52 that day plus this work, all twelve (310 checks), and on the kernel the tree itself builds, all twelve again (317 checks): `bnew` and `bkeep`, two new cases of two boots on one volume (with counts of what the servers were asked for), with `core`, `keys`, `files`, `brpriv`, `browser`, `bkeys`, `font`, `gzip`, `room` and `desk`. Nothing of it on hardware |
 
 ## Quick start
@@ -291,12 +308,12 @@ pieces of it are repeatable:
 - `python scripts/layout-check.py` checks that the memory map's regions
   do not overlap.
 
-Most of it is now one script, `scripts/qemu-regress.sh`: eighty-five cases,
+Most of it is now one script, `scripts/qemu-regress.sh`: ninety-four cases,
 each one boot in QEMU with its own devices, the commands typed at the
 shell and what the serial log must hold.
 
 ```bash
-bash scripts/qemu-regress.sh           # every case: about an hour and a quarter on an idle machine
+bash scripts/qemu-regress.sh           # every case, one after the other: some hours
 bash scripts/qemu-regress.sh -l        # their names
 bash scripts/qemu-regress.sh ext4 hub  # some of them
 ```
@@ -307,6 +324,18 @@ bash scripts/qemu-regress.sh ext4 hub  # some of them
 | `linuxsh` | a Linux shell typed at, one ended by Esc, one beside the shell; 150 programs one after the other, and the pages free the same after |
 | `linuxnet` | sockets between programs, TCP and UDP over the machine's own address (again with one packet in 20 lost), `epoll`, `eventfd`, `timerfd`, `select`, alarms: line for line what a Linux answered (`scripts/tests/linux/*.txt`); thousands of hostile calls; the pages free the same after |
 | `linuxweb` | an Ubuntu's `curl`, `wget`, `openssl` and `nc`: http, TLS 1.3 and 1.2 with the certificate checked, one refused, 1 MB with its sum; a Linux server asked from outside; plain DNS refused while DoH is on |
+| `linuxcores` | threads of a Linux program on four processors, then on one: the answers of a Linux, line for line; hostile calls from several processors at once; sleep and waking; the pages free the same after |
+| `linuxeng` | the browser with a stand-in for the web engine, from a `WEBKIT.PAK` of the test: shared memory, 400 threads, files of the memory; addresses, keys and a picture between the two; the volume's files out of its sight; what the browser does when it ends by itself |
+| `pages` | the program that reads web pages and runs their scripts, in ring 3: pages of `scripts/tests/pages`; made to write into the kernel, divide by zero, never answer and exit; pages and style sheets of changed bytes; scripts that do not end or ask for too much |
+| `service`, `svcelf` | a service made by the compiler, as a flat image and as an ELF: each way it can die ends it alone, and it is started again |
+| `engine`, `epage`, `fprobe` | our own page reader as a service and as a program, and the smallest program of Fid in ring 3 |
+| `labelfile`, `abilities`, `abildesk` | a program's label read from its code or said by its file, held to when it runs, and shown on the desktop before it starts |
+| `fpsse` | two programs with SSE registers of their own, kept at each switch |
+| `bigelf`, `bigheap`, `bigheapram`, `bigheap5g` | a program of 3 MB; a heap as long as the memory allows, on machines of 256 MB, 2.6 GB and 5 GB |
+| `desktop`, `trash`, `trash4` | the desktop the machine starts in; the trash and undo on FAT32 and exFAT, and on ext4 |
+| `kept` | one connection for several files of a site, and the memory of a page's parts |
+| `ipv6` | addresses, `ping6`, UDP both ways and a page over TCP |
+| `slowdisk`, `fatfull`, `cutwrite`, `cutboot`, `soak` | a disk of one read a second; a volume filled to its end; the power cut in the middle of a write, and the start after it; the same things many times, and the memory as it was |
 | `core` | random numbers before and after a fault in a shell command and in a thread; four programs in the foreground; two counters beside the shell, and four faults in shell commands while they run; `jobs`, `kt`, `vm` |
 | `fuzz` | `run 13` and `spawn 13`: 150,000 hostile system calls each, and none of the kernel's fault messages; `heap` and `files` after them |
 | `files` | a FAT32 disk mounted `rw`: a folder made, a file written, read and removed; two ELF programs; `fork`, `exec`, `wait` |
@@ -504,7 +533,7 @@ disk) show the three.
 | 14 | `forktest`: `fork`; the copy goes on with memory of its own; the first `wait`s for it and learns its code |
 | 15 | `exectest`: `fork`, and the copy becomes `HELLO.BIN` by `exec` |
 
-The fifteen are written in assembly (`user/`) and kept in the kernel as
+These are written in assembly (`user/`) and kept in the kernel as
 hexadecimal text (`kernel/user_programs.fd`, made by
 `scripts/gen-user-programs.py`). `scripts/mkdisk.sh` makes a test disk
 with three files on it: `PROG.ELF` (linked at 0x10000), `HIGH.ELF` (at
@@ -515,8 +544,8 @@ A name with no slash is a file of the disk: `elf HIGH.ELF`.
 
 One name space, under `/`:
 
-- `/name` is a file of the memory filesystem (`tmpfs.fd`: 64 files, pages
-  from the page pool) or one of `/proc/version`, `/proc/uptime`,
+- `/name` is a file of the memory filesystem (`tmpfs.fd`: files and
+  folders in pages of the page pool, gone with the power) or one of `/proc/version`, `/proc/uptime`,
   `/proc/meminfo`, made when read.
 - Everything else is on a disk: a FAT32 volume, read by `block.fd` from
   whichever disk it is on (ATA, SATA, NVMe or USB; a whole disk, or a
@@ -528,12 +557,12 @@ runs from a stick leaves no trace on the disks it finds. At boot the
 first FAT volume among the disks is mounted read-only. Folders and paths
 work on it (`cd`, `pwd`, `mkdir`, `rmdir`, `ls <path>`, `> folder/file`),
 with files up to 16 MB; a name is matched by its short form (8.3, any
-case) and by its long form where the file has one (a file made here gets
-a short name only). What is written with `rw` is still there after a
+case) and by its long form where the file has one (a file made here has
+both when its name needs it). What is written with `rw` is still there after a
 reboot. `fs` says what the name space holds. The volume's sectors are
 512 bytes and a cluster at most 8 of them.
 
-**ext4, read-only** (`ext4.fd`): the file system of Linux, as
+**ext4** (`ext4.fd`): the file system of Linux, as
 `mkfs.ext4` makes it — ext2, ext3 and ext4 alike, with blocks of 1, 2 or
 4 KB, extents or the old block pointers, and large folders. It is known
 on a whole disk, on an MBR partition of type 0x83 and on a GPT partition
@@ -542,7 +571,8 @@ read-only (USB sticks first, then NVMe, SATA and ATA disks), whichever of
 FAT32 and ext4 it is, and `mount <disk> <partition> ro` mounts another.
 `ls`, `cd`, `pwd`, `cat` and a program's `open` read it; a name is
 matched as written, then without regard to case; a symlink is listed,
-not followed. Nothing is written on it, and the journal is not replayed:
+not followed. Mounted `rw` it is written too (files and folders made,
+written, renamed, deleted; December 2026), and the journal is not replayed:
 a volume that was not unmounted cleanly shows the files as they were
 before the writes its journal still holds (`ext4` says so). A volume with
 a feature the reader does not know — data inside the inode, encryption,
@@ -559,16 +589,17 @@ where `mkfs.ext4` is).
 | JPEG images (`view`, `slideshow`): baseline JPEG, every sampling layout up to 4:1:1 | verified in QEMU on eight images made with ffmpeg (4:2:0, 4:2:2 and 4:4:0 — the form its encoder writes a 4:4:4 source in —, a size not a multiple of 8, 320×240, 16×12): the pixels' digest as a decoder written from the specification gives it, itself within 4 levels of ffmpeg's decode; a progressive file is refused and said so, and a file cut short shows to where its data ends. Restart intervals are read as the specification says, but no test image has one |
 | WAV files played (`play`, `jukebox`): PCM of 8, 16 and 24 bits, one or two channels, any rate from 8 to 96 kHz, brought to the controller's 48 kHz stereo | verified in QEMU on five tones made with ffmpeg (8, 22.05, 44.1, 48 and 96 kHz; 8, 16 and 24 bits; mono and stereo): in a recording of what the codec plays, each has its pitch, its length, the same level on both channels and no silent gap; the jukebox plays a folder's five in turn; a key goes on and Esc ends. Nothing was listened to, and the emulator's stream runs at about half its rate in wall-clock time (the recording is whole all the same) |
 
-**exFAT, read-only** (`exfat.fd`): the file system of cameras, phones and
+**exFAT** (`exfat.fd`): the file system of cameras, phones and
 drives too large for FAT32, as Microsoft's specification lays it out (as
 Linux's `exfat_raw.h` has it): the boot region and its checksum, one FAT,
 the cluster heap, the up-case table, entry sets (a file's, its stream's,
 its name's). Files contiguous and in chains, long names, names outside
 ASCII, folders nested. `ls`, `cd`, `pwd`, `cat` and a program's `open`
-read it; nothing writes. To make a test volume: `python
+read it, and mounted `rw` it is written. To make a test volume: `python
 scripts/mkexfat.py exfatdisk.img 24` (it prints every file's digest).
 
-**NTFS, read-only** (`ntfs.fd`): Windows' own file system, as Linux's
+**NTFS** (`ntfs.fd`; files that are there are written over and made longer (ru
+ in QEMU); making and deleting one is written and in no test): Windows' own file system, as Linux's
 ntfs3 headers have the layouts: the boot sector, the MFT and its fix-ups,
 attributes resident and not, mapping pairs (runs, with holes for sparse
 files), `$ATTRIBUTE_LIST` when a file's attributes do not fit one record,
@@ -588,7 +619,7 @@ volume of one of them is mounted, or none; the shell's file commands and
 `copy` ask `rofs`, which asks the right one.
 
 **Copying out** (`filetool.fd`): `copy <from> <to>` copies a file of the
-mounted volume — FAT32 or one of the three read-only ones — to another
+mounted volume — FAT32 or one of these three — to another
 disk's FAT32 volume (`copy README.TXT 1:README.TXT`), in stages of 256 KB
 between the two mounts (one volume is mounted at a time), under a short
 name when the name it is given is not one; the copy is then read back and
@@ -596,7 +627,7 @@ compared byte for byte. `copy <folder> <disk>:<name>` copies a folder with
 everything in it (its names are listed first: about 8000 at once), a
 folder of the short name being made on the other disk for each; a folder
 that is there already is used as it is. Files copied get 8.3 names: a
-long name is not kept (FAT32 long names are read, not written).
+long name is not kept by `copy`.
 
 ## A stick that does a job
 
@@ -637,7 +668,8 @@ folder in turn (a key goes on to the next, Esc ends): a jukebox is `entry
 Music | jukebox music`. The sound is brought to what the controller plays
 (48 kHz, 16 bits, two channels) by hand: one channel on both sides, the
 rate changed between two of the file's frames, 8-bit samples centred,
-24-bit ones cut to 16. There is no volume control and no other format.
+24-bit ones cut to 16. `volume` and `mute` say how loud; `mp3 <file>` plays an
+MP3 file.
 The watchdog ends a program by its time, not by its silence, and only
 ones the shell waits for as processes (`elf ...`): a program started with
 `run` runs in the shell's own address space, where what ends it is an Esc
@@ -797,7 +829,8 @@ Two rules keep a program's pages and the kernel's own memory apart
 - The RAM that is the kernel's to use is known from whoever started the
   kernel (`boot.fd`): the firmware's memory map through the USB stick's
   loader, else the Multiboot information. With nothing known, the pool is
-  the 32 MB. On a machine of 2.6 GB in the emulator it is 584 MB; on one
+  the 32 MB. (What lies between 128 MB and 2 GB is not used for pages yet: a
+  machine of 2 GB has the 32 MB only.) On a machine of 2.6 GB in the emulator it is 584 MB; on one
   of 5 GB, 3.1 GB, of which 2 GB lie above 4 GB (`bigheap5g`: a heap of
   1.7 GB, the whole window a program has).
 - The kernel keeps 8 MB of the pool for itself (`VM_RESERVE_PAGES`). What
@@ -860,15 +893,16 @@ This needs a compiler with [compiler-patch/](compiler-patch/README.md)
 applied; one without it accepts the names and checks nothing.
 `make check-caps` tells which kind of compiler is on the PATH.
 
-On December 18, 2026, 151 modules hold a grant: 150 for physical
-memory, 18 for ports, 6 for interrupts, 2 for address spaces; none holds one
-it never calls (`python3 scripts/capability-audit.py` says of each). Almost
+On December 26, 2026, 184 of 230 modules hold a grant: 183 for physical
+memory, 22 for ports, 8 for interrupts, 5 for address spaces; three hold one
+they never call (`python3 scripts/capability-audit.py` says of each). Almost
 every module needs `PhysMem` because the kernel's interfaces hand out raw
 addresses; `docs/threat-model.md` has the numbers and `docs/editions.md` says
 what that means for the design in `docs/fractal-vision.md`.
 
-**The number to watch: 150.** That many modules still read or write memory by
-a raw address (152 on December 17). It falls when a module is given an
+**The number to watch: 183.** That many modules read or write memory by
+a raw address (150 on December 18, before the drivers and readers of the week
+after; each is named in `scripts/physmem-grants.txt`). It falls when a module is given an
 interface by the module that owns the memory: `dma` asks `pci.fd` for the
 table of PCI devices and `wait` asks `isr.fd` for the uptime, the first two.
 The compiler keeps the number true: a raw access in a module that holds no
@@ -891,7 +925,11 @@ docs/             architecture, user guide, roadmap, editions, feature roadmap, 
 initrd/           mkinitrd.c: a RAM-disk packer (its binary is not kept)
 iso/              the grub.cfg template
 scripts/          build, boot test and QEMU scripts; mkusb, mkdisk, mkext4, mkexfat, mkntfs, netlab
-scripts/qemu-regress.sh   the regression: eighty-five cases, one boot each (the power cut is two)
+scripts/qemu-regress.sh   the regression: ninety-four cases, one boot each (the power cut is two)
+scripts/update-test.py    a kernel's update, start after start, the power cut at each write
+scripts/release.py        a new version, signed and cut into parts for a web server
+services/         the programs of ring 3 that read pictures, connections, answers, packets and pages
+engine/           our own page reader; fidesweb.c, the host of WebKit; its README
 scripts/tests/    the network test servers, clients of the kernel's own, jpeg/ (eight JPEG test images, a progressive one and one cut short) and wav/ (five WAV test tones); fatcut.py, what a power cut in the middle of a
 write left on a volume
 scripts/tests/wav_check.py  what a recording of the codec's output holds (the oracle of `play`)
@@ -903,7 +941,8 @@ Makefile
 
 Guard pages under the stacks of the other processors; a keyboard for programs beside
 the shell; a socket API for programs (they get the kernel's mail and SMS
-clients through the gate, not the stack); recording sound; S4 and the
+clients through the gate, not the stack; programs built for Linux have
+sockets); S4 and the
 modern idle sleep (S3 is entered and woken from in QEMU; the battery,
 the lid and the temperature are read by name from the tables, not
 watched: nothing sleeps on a lid closing or wakes on one opening); the Realtek RTL8168 Ethernet
@@ -911,10 +950,9 @@ chip (`rtl.fd`, written for it, untested: the emulator has no model of
 it; the 8139C+ is driven by `rtl8139.fd`); a TCP server over IPv6; the
 laptop's touchpad (`i2chid.fd` finds it, no pointer moves) and any Wi-Fi
 chip (the station and WPA2 of `wlan.fd` run over a simulated radio only:
-no chip's driver is written, so nothing is sent over the air); anything written on an NTFS volume; a folder
-indexed by hash on ext4 (it is read, not changed); long names on FAT32 files
-the kernel writes; TLS beyond one page at a time over HTTP/1.1 (TLS 1.3 and 1.2; no session is taken up again, no client certificate is sent, and records are read one at a time); progressive and arithmetic-coded JPEG; any
-sound format but WAV's PCM, and a volume control. The random source is sound only with a
+no chip's driver is written, so nothing is sent over the air); a folder made on an NTFS volume; a folder
+indexed by hash on ext4 (it is read, not changed); TLS beyond one page at a time over HTTP/1.1 (TLS 1.3 and 1.2; no session is taken up again, no client certificate is sent, and records are read one at a time); progressive and arithmetic-coded JPEG; any
+sound format but WAV and MP3; in WebKit's pages, sound, video, downloads and printing. The random source is sound only with a
 processor's RDRAND: without one it is seeded by the clock's jitter, unique
 but not secret against someone who can replay a boot. Nothing has been
 tried on hardware other than QEMU.

@@ -34,10 +34,10 @@ none of them, and its picture can come from the display the firmware sets up.
 | Wired network | Intel cards of three families ran in the emulator; Realtek gigabit is written and has never run |
 | Installs on a disk | `install` ran in the emulator |
 | Refuses a changed system | Signed start with the project's own key ran in the emulator |
-| Updates | One signed kernel file can replace another. No automatic update, no return to the previous version |
+| Updates | Since Dec 26: fetched by the machine, tried once, and back to the version before if it fails. No server yet; the loader and the engine are not updated |
 | Forgets a session | `toram`, and the choice to keep or discard, ran in the emulator |
-| Linux programs | Shell tools, threads, signals and pipes run, and since Dec 24 the network (curl, wget). Their threads run on up to 8 processors. **No display**, 24 programs, 62 threads |
-| A modern browser engine | Never started |
+| Linux programs | Shell tools, threads, signals and pipes run, and since Dec 24 the network (curl, wget). Their threads run on up to 8 processors. **No display**, 24 programs, some 900 threads |
+| A modern browser engine | Since Dec 26 WebKit shows GitHub, YouTube, Wikipedia and others in the emulator, scripts on. **Its own sandbox is off**; no video, no downloads; the build used is a test build that we cannot give out |
 | Trust | A threat model and a security policy exist. No outside review, no address to report a fault to |
 
 ## The three things that can sink it
@@ -64,9 +64,12 @@ project: **A, the real PC** and **B, the engine**.
 | A | First start on the PC here, then buy two identical units of the chosen mini PC |
 | A | Wired network, disk, keyboard, mouse, sound and restart on that model; each fault found becomes a test |
 | A | Install, signed start and a power cut while writing, on the real disk |
-| B | Network calls for Linux programs: TCP, UDP, local sockets, `epoll`, timers |
-| B | Shared memory files, and a place on the disk for files larger than 48 KB |
-| B | A real `curl` fetches an https page; then the engine, without a window, turns a page into a picture |
+| B | Network calls for Linux programs: TCP, UDP, local sockets, `epoll`, timers (done Dec 24, in the emulator) |
+| B | Shared memory files, and a place on the disk for large files (the first done Dec 26; large files are in memory only) |
+| B | A real `curl` fetches an https page (done Dec 24); then the engine turns a page into a picture (done Dec 26, in a window, in the emulator) |
+
+The B track is ahead: what is left of it before the gate is an engine that may be
+given out, its sandbox, and the same on the real PC.
 
 **Gate 1, March 31.** All of these, or the plan changes:
 - 14 days running on the real PC with no crash and no damaged file.

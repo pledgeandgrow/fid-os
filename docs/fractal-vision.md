@@ -5,11 +5,11 @@
 
 ## Status
 
-State on December 18, 2026.
+State on December 26, 2026.
 
 **What is real today**
 
-- Hardware grants, checked when the kernel is built: 151 modules hold one
+- Hardware grants, checked when the kernel is built: 184 modules hold one
   (`use x with { Port, PhysMem, Irq, Paging }` in `kernel/shell.fd`), and the
   compiler refuses a module a call it was not given.
 - Programs are outside the kernel: ring 3, an address space of each, a gate
@@ -20,10 +20,10 @@ State on December 18, 2026.
 
 - The commands, file systems, network stack and drivers run in ring 0, in one
   address space, by direct calls: a fault in any of them is a kernel fault.
-  (A program built by the compiler can run outside them, as a **service**
-  — `kernel/service.fd`, since December 23, 2026 — but nothing that reads a
-  page or a packet does yet.)
-- 177 of the 178 modules with a grant take memory by a raw address. The
+  (What strangers send is read outside them since December 24 to 26, 2026:
+  pictures, secure connections, web answers, packets and pages, each by a
+  program in ring 3 — `kernel/service.fd`, `services/`.)
+- 183 of the 184 modules with a grant take memory by a raw address. The
   interfaces between modules hand out addresses, so the grant confines
   nothing. Since December 23, 2026 the number may only go down: the names
   are kept in `scripts/physmem-grants.txt`, and no kernel is built while a
@@ -171,8 +171,9 @@ an address one of them handed out.
 
 ## The Number to Watch
 
-**150** modules take memory by a raw address today (152 on December 17; 151
-modules hold a grant in all). The count is the compiler's: with a raw access
+**183** modules take memory by a raw address on December 26, 2026 (150 on
+December 18; 184 modules hold a grant in all). The rise is of new modules, each
+named in `scripts/physmem-grants.txt`. The count is the compiler's: with a raw access
 put back into a module that holds no grant, the build stops with
 `Capability error: 'p_mem_read32()' requires 'PhysMem' capability (not granted to module ...)`.
 
@@ -182,7 +183,7 @@ put back into a module that holds no grant, the build stops with
   counter at its. Two modules fewer.
 
 The count falls by giving a module an interface, never by taking a grant
-away: every one of the 150 calls for memory today, so each one is a change to
+away: every one of them calls for memory today, so each one is a change to
 how the module is given what it uses. A module freed of the grant is one that
 could be moved out of the kernel's address space without a line of its memory
 access changing. The grant is a rule kept when the kernel is built, not a wall
@@ -194,14 +195,14 @@ module without the grant still calls functions that touch memory.
 | Principle | Current State | Gap |
 |-----------|--------------|-----|
 | Self-similarity | Flat modules with `use` imports — one level, no nesting | No recursive structure — can't host a kernel inside a process |
-| Capability-based | The grants are checked when the kernel is built; 150 modules still take memory by a raw address, and the interfaces hand out addresses | No capability confines anything while the kernel runs |
+| Capability-based | The grants are checked when the kernel is built; 183 modules still take memory by a raw address, and the interfaces hand out addresses | No capability confines anything while the kernel runs |
 | Uniform messaging | Direct function calls (`con_putc`, `e1000_send_frame`) | No message-passing protocol — modules are statically linked |
 | Recursive composability | A program has page tables of its own and `fork()` copies them | No process can be a kernel for its children |
 | No global state | Every address is a constant in `layout.fd` | The entire memory layout is global state |
 
 ## What the Current Architecture Actually Is
 
-A **modular monolithic kernel** — modular in source (176 modules),
+A **modular monolithic kernel** — modular in source (230 modules),
 monolithic in runtime (one address space, one binary, direct calls).
 
 This is a legitimate design (Linux is this), but it's not fractal. The

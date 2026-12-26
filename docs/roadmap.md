@@ -1,7 +1,9 @@
 # Fides OS — Roadmap
 
 > What is in the kernel, what is only modelled, what is missing, and what
-> to do next. State on November 29, 2026.
+> to do next. The tables are of November 29, 2026, with what changed since
+> marked by its date; `feature-roadmap.md` has the features one by one, and
+> `architecture.md` how each part works on December 26, 2026.
 >
 > December 1, 2026: a second batch was added at the level **built** and none
 > of it was run: 183 command words, described with their limits in
@@ -59,11 +61,15 @@ Three levels, and every line below says which:
 | ELF anywhere, code not writable, data not executable | `user.fd`, `elf.fd`, `vm.fd` | run | a program linked at 0x5000000; `nxtest` and a write into code refused; a segment over the kernel's own memory refused (`elfover`); a fault ends the program only |
 | Hardening | `vm.fd`, `rng.fd`, `isr.fd`, `user.fd` | run | SMEP and SMAP under `-cpu max`; the stack, heap and `mmap` pages of an ELF program placed anew on every run; a kernel fault ends a thread or a shell command, not the machine |
 | The gate under hostile calls | `user/fuzz.asm` | run | 150,000 calls in each memory layout, none answered by a fault in the kernel |
-| Memory filesystem, `/proc`, a name space | `tmpfs.fd`, `fs.fd` | run | 64 files of up to 48 KB |
+| Memory filesystem, `/proc`, a name space | `tmpfs.fd`, `fs.fd` | run | files and folders as large as the memory allows; gone with the power |
+| Programs built for Linux | `linux.fd` | run | unchanged, from an ext4 volume, with the network and several processors (`linux`, `linuxsh`, `linuxnet`, `linuxcores`, `linuxweb`; December 24 to 26) |
+| Modern web pages | `webengine.fd`, `pack.fd`, `engine/fidesweb.c` | run | WebKit as a Linux program, on live sites by hand; `linuxeng` with a stand-in (December 26) |
+| What strangers send, read in ring 3 | `services/`, `pictures.fd`, `tlsclient.fd`, `answers.fd`, `packets.fd`, `pages.fd` | run | `pictures`, `secure`, `answers`, `packets`, `pages` (December 24 to 26) |
+| Updates and the way back | `update.fd`, `boot/efi/loader.c` | run | `scripts/update-test.py`, thirteen cases (December 26) |
 | FAT32 | `vfs.fd`, `block.fd` | run | folders and paths, files up to 16 MB, read-only unless mounted `rw`; written, then found after a reboot |
-| ext4, read-only | `ext4.fd`, `block.fd`, `fs.fd` | run | a volume as `mkfs.ext4` makes it, on a whole disk; `ls`, `cd`, `pwd`, `cat`, a program's `open`; a 600-entry folder, a file with a hole, a long name, a write refused |
-| exFAT, read-only | `exfat.fd`, `rofs.fd` | run | a volume as `scripts/mkexfat.py` makes it: 312 files' digests; not a camera's or a phone's own (`exfat`) |
-| NTFS, read-only | `ntfs.fd`, `rofs.fd` | run | a volume as `scripts/mkntfs.py` makes it: files kept in their record, fragmented, sparse, compressed, kept in other records; folders as B-trees; 358 digests; never a volume Windows itself wrote (`ntfs`) |
+| ext4 | `ext4.fd`, `block.fd`, `fs.fd` | run | a volume as `mkfs.ext4` makes it, on a whole disk; `ls`, `cd`, `pwd`, `cat`, a program's `open`; a 600-entry folder, a file with a hole, a long name, a write refused while read-only; written since December 6 (feature roadmap 31) |
+| exFAT | `exfat.fd`, `rofs.fd` | run | a volume as `scripts/mkexfat.py` makes it: 312 files' digests; not a camera's or a phone's own (`exfat`) |
+| NTFS | `ntfs.fd`, `rofs.fd` | run | a volume as `scripts/mkntfs.py` makes it: files kept in their record, fragmented, sparse, compressed, kept in other records; folders as B-trees; 358 digests; never a volume Windows itself wrote (`ntfs`) |
 | `copy`, to another disk's FAT32 | `filetool.fd` | run | a file, or a folder with its subfolders, read back and compared; digests as the originals' (`rescue`); 8.3 names only |
 | Cryptography | `crypt.fd` | run | SHA-256, HMAC, PBKDF2, ChaCha20-Poly1305: twenty tests against answers made elsewhere (`tools`); not reviewed by anyone else |
 | The random source | `crypt.fd` | run | RDRAND and RDSEED with `-cpu max`; the clock's jitter otherwise |
@@ -89,7 +95,7 @@ Three levels, and every line below says which:
 | RAM disk | `initrd.fd` | run | one sector from sector 10 |
 | Soft off and reset | `acpi.fd` | run | from the FADT's registers and the DSDT's S5; `pc` and `q35` |
 | S3 sleep | `acpi.fd`, `power.fd`, `s3_wake.asm` | run | entered through PM1a_CNT with a real-mode waking vector; woken by QEMU's monitor in the `sleep` case. Not on hardware |
-| The regression | `scripts/qemu-regress.sh` | — | thirty-six cases, one boot each (the power cut is two): 33 of 33 on December 8, 2026, from 03:26 to 04:07 (392 of 392 checks) on one tree, the first whole passing run; the three cases added that day (a power cut in two boots, and a soak) ran on the same kernel after it and pass; 28 of 29 on November 29, 2026, at night, 308 of 309 checks; `core`, `ext4`, `exfat`, `ntfs`, `tools`, `power`, `reset`, `sleep`, `users` and `tls` on December 1, 2026, on the rebuilt tree |
+| The regression | `scripts/qemu-regress.sh` | — | **December 26, 2026: 94 of 94 cases, 1,406 checks, in one run on one kernel.** Before: thirty-six cases, one boot each (the power cut is two): 33 of 33 on December 8, 2026, from 03:26 to 04:07 (392 of 392 checks) on one tree, the first whole passing run; the three cases added that day (a power cut in two boots, and a soak) ran on the same kernel after it and pass; 28 of 29 on November 29, 2026, at night, 308 of 309 checks; `core`, `ext4`, `exfat`, `ntfs`, `tools`, `power`, `reset`, `sleep`, `users` and `tls` on December 1, 2026, on the rebuilt tree |
 
 ## Modelled only
 
@@ -109,17 +115,14 @@ change how the kernel runs beyond their tests:
 
 ## Not in the kernel
 
-A keyboard for programs beside the shell; a socket API for programs; guard
-pages; recording sound; sleep states, the battery and the lid (the ACPI
-language is read now, by `aml.fd`; nothing sleeps or watches the battery
-yet); a touchpad (I2C-HID) and Wi-Fi (the Lenovo's RTL8852BE
-needs firmware blobs); anything written on an ext4 volume, or its journal
-replayed; a page of a program shared with its forked copy (every page is
-copied); anything written on an ext4 volume; long names on
-FAT32 files the kernel writes; progressive JPEG; any sound format but
-WAV's PCM, and a volume control; a heartbeat from a program for the
-watchdog. And no run
-on hardware other than QEMU.
+(December 26, 2026.) A keyboard for programs beside the shell; the ext4 journal
+replayed; a folder made on NTFS; a
+touchpad seen to move a pointer, and any Wi-Fi chip's own driver; Linux's walls
+between programs (namespaces, filters of calls), which WebKit's sandbox needs; in
+WebKit's pages sound, video, downloads and printing; a display for other Linux
+programs; the memory between 128 MB and 2 GB, unused; a server of updates, and
+updates of the loader and of `WEBKIT.PAK`; progressive JPEG; a heartbeat from a
+program for the watchdog. And no run on hardware other than QEMU.
 
 ## Next
 
@@ -143,7 +146,7 @@ the stick, into memory, leaving no trace. In that order:
    (`compiler-patch/`); the kernel's real paths must go through the
    tables instead of around them.
 4. **Keep the regression honest.** `scripts/qemu-regress.sh` (written on
-   November 29) types eighty-five cases, one boot each. Still verified by
+   November 29) types ninety-four cases, one boot each. Still verified by
    hand: the sound recording, and each driver on the second boot path.
    A case for each new feature, and all of them before a release. The six
    added in the evening of the 29th: all eight pass, and in the one whole run of the final tree 28 of 29 cases do (the other is another session's `socks`, in progress)
@@ -156,8 +159,7 @@ as `brk` and `mmap` ask, not as they are touched); a keyboard for
 programs beside the shell; pages shared between a program and its forked
 copy, written on a copy; TCP that serves more than a page; ext4
 written, and its journal; TLS with SHA-384 and ECDSA certificates, several
-pages at a time and sessions taken up again; long names on FAT32 files the kernel writes (a
-copy then keeps a file's name); a copy that does not change the mount for
+pages at a time and sessions taken up again; long names kept by `copy`; a copy that does not change the mount for
 every stage; a controller interrupt for the sound stream (it is fed by
 looking at its position between halts) and a volume control; MP3 and
 other formats, if a decoder can be had; progressive JPEG; a watchdog that hears a

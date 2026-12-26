@@ -1,6 +1,6 @@
 # Security policy
 
-State on December 18, 2026.
+State on December 26, 2026.
 
 ## Supported versions
 
@@ -31,8 +31,8 @@ These are known and written down, not faults to report:
 
 - the names that promise more than the code (the threat model's list, and the
   command reference's);
-- kernel modules not isolated from one another: 20 modules hold no hardware
-  grant, and 150 of the other 151 remain in one ring-0 address space with
+- kernel modules not isolated from one another: 46 modules hold no hardware
+  grant, and 183 of the other 184 remain in one ring-0 address space with
   `PhysMem` (the grants are checked when the kernel is built and confine
   nothing while it runs: README, "Hardware capabilities");
 - a driver that programs its device to write anywhere by DMA (no IOMMU is
@@ -44,13 +44,16 @@ These are known and written down, not faults to report:
 - a time server or a site's Date line that lies (the time is not signed): it can make a certificate that
   was valid on another day pass, not make one; a clock that says nothing fails a certificate's dates since
   December 7, 2026;
-- a page, a style sheet, an HTTP answer or a TLS handshake that makes the kernel
-  fault: the browser's readers and the network stack run in kernel space, and a
-  fault in one ends the machine. Since December 7, 2026 their readers are put under
-  changed bytes by `fuzzread` (pages, style sheets, deflated streams, frames, TCP
-  segments, certificates, a program's segments, PNG and JPEG images; three faults
-  found are repaired). Not yet under changed bytes: the TLS handshake, HTTP
-  headers, the sound decoders.
+- WebKit's own sandbox being off, and `WEBKIT.PAK` not being signed
+  (`docs/threat-model.md`, B). A page that reaches the person's files, or the
+  kernel, is a fault all the same.
+
+These **are** faults since the readers left the kernel (December 24 to 26,
+2026): a picture, a secure connection, a web server's answer, a packet, a page or
+a script that makes the kernel fault. Each is read by a program in ring 3, and may
+end that program alone. What is still read in the kernel, where a fault is known
+to be possible: feeds and JSON, web sockets' frames, MP3 and AVI files, archives,
+fonts, and the file systems. `fuzzread` puts readers under changed bytes.
 
 ## How to report
 
@@ -77,10 +80,12 @@ should go to, in order:
    it puts into a kernel and what it never puts on a stick).
 4. **The readers of what comes from outside.** The file systems
    (`kernel/ext4.fd`, `exfat.fd`, `ntfs.fd`, `vfs.fd`), the fonts
-   (`kernel/truetype.fd`), the images (`kernel/jpeg.fd`, `png.fd`), the
-   archives (`kernel/zip.fd`), the tables of the firmware (`kernel/aml.fd`),
-   the browser's readers (`kernel/webdoc.fd`, `js.fd`), and the network
-   (`kernel/net.fd`, `tcpstream.fd`, `tlsclient.fd`, `x509.fd`).
+   (`kernel/truetype.fd`), the archives
+   (`kernel/zip.fd`), the tables of the firmware (`kernel/aml.fd`). Then the
+   programs of ring 3 and, more than them, what the kernel does with their
+   answers: `kernel/pictures.fd`, `tlsclient.fd`, `answers.fd`, `packets.fd`,
+   `pages.fd` with `webdoc.fd`, `webengine.fd`. And the calls of the programs
+   built for Linux (`kernel/linux.fd`), the largest surface of all.
 5. **The keys and their arithmetic.** `kernel/bignum.fd`, `curve.fd`,
    `rsa.fd`, `ecdsa.fd`, `aesgcm.fd`, `sha384.fd`: where a value that comes
    from the wire is turned into a size, a count or an index.

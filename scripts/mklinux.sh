@@ -21,7 +21,7 @@ gcc -O1 -static-pie -o "$r/usr/bin/hello-static" "$src/hello.c"
 gcc -O1 -no-pie -o "$r/usr/bin/hello-fixed" "$src/hello.c"
 gcc -O1 -w -o "$r/usr/bin/signals" "$src/signals.c"
 gcc -O1 -w -pthread -o "$r/usr/bin/threads" "$src/threads.c"
-for t in sockets events inet hostile manycores; do gcc -O1 -w -pthread -o "$r/usr/bin/$t" "$src/$t.c"; done
+for t in sockets events inet hostile manycores shared files; do gcc -O1 -w -pthread -o "$r/usr/bin/$t" "$src/$t.c"; done
 gcc -O1 -w -static-pie -o "$r/usr/bin/traps" "$src/traps.c"
 for b in "$r"/usr/bin/*; do ldd "$b" 2>/dev/null | grep -o '/[^ ]*' || true; done | sort -u |
   while read -r l; do cp -L "$l" "$lib/"; done
@@ -49,6 +49,15 @@ while [ $i -lt $1 ]; do uname > /dev/null; i=$((i+1)); done
 echo did $i in $(($(date +%s)-a)) s
 END
 chmod 755 "$r/usr/bin/try.sh" "$r/usr/bin/many.sh"
+# A stand-in for the engine of the web, in a WEBKIT.PAK of its own
+# (scripts/webpack.py; kernel/pack.fd reads it, the case linuxeng starts it)
+e=$root/engine; mkdir -p "$e/opt/webkit/bin" "$e/usr/lib64" "$e/usr/lib/x86_64-linux-gnu" "$e/etc"
+ln -s usr/lib "$e/lib"; ln -s usr/lib64 "$e/lib64"
+gcc -O1 -w -pthread -o "$e/opt/webkit/bin/fidesweb" "$src/engine.c"
+for l in $(ldd "$e/opt/webkit/bin/fidesweb" | grep -o '/[^ ]*'); do cp -L "$l" "$e/usr/lib/x86_64-linux-gnu/"; done
+ln -s ../lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 "$e/usr/lib64/ld-linux-x86-64.so.2"
+echo 'read from the pack' > "$e/etc/engine.txt"
+python3 -B "$src/../../webpack.py" "$e" "$r/WEBKIT.PAK"
 rm -f "$img"; truncate -s "${size}M" "$img"
 mkfs.ext4 -q -F -L LINUX -d "$r" "$img"
 echo "linux image: $img ($size MB, $(du -sm "$r" | cut -f1) MB used)"

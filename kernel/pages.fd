@@ -1,0 +1,508 @@
+// kernel/pages.fd — web pages and scripts: the kernel's side of the program
+// that reads them (December 26, 2026)
+//
+// A page is bytes a stranger wrote, and its scripts are a stranger's
+// program. Until this day webdoc.fd and js.fd read both in ring 0. Now a
+// program in ring 3 does (services/pages/, its bytes in pages_program.fd):
+// started for a page, ended when the page is left; a script of the shell's
+// has one of its own. webdoc.fd has what is drawn of it, js.fd the scripts;
+// this module starts it, asks it, and answers what its scripts ask:
+//
+//   pg_start(who, k)        one started: its number, or -1 (pg_why). `who`: 0 for the page
+//                           shown, 1 for a script of the shell's, 2 for neither (the tests)
+//   pg_ask(r, op, a)        asked: its answer (a number of 0 or more, or
+//                           PG_REFUSED), or -1 when it ended or was ended
+//                           (pg_ended() is 1 then, pg_why says how)
+//                           (a script of the shell's: PG_Q_RUN when it has a
+//                           line to run; what came of it is said with PG_GO)
+//   pg_send(r, which, at, n) bytes given to it: 0, or -1
+//   pg_end(r)
+//
+// What a script may have is decided here, by what the kernel knows of the
+// page (its address: pg_page; webget.fd's origin), never by what the program
+// says: it asks its own origin, or reads of another what that server gives to
+// all; it has the cookies a script may see of its page, and no other's; it
+// has the sockets opened for it. Files and commands are for a script of the
+// shell's alone, as the person's `grant`s leave them. A program that a page
+// took over has what that page's scripts have, and no more.
+//
+// Its work has a time (PG_WORK ticks a request, the waiting for what it asks
+// apart) and a number of questions (PG_ASKS); past either it is ended.
+
+module pages;
+
+use layout;
+use console;
+use vm;
+use fs;
+use user;
+use rng;
+use webget;
+use websocket;
+use keyboard;
+use isr;
+use tcpstream;
+use service;
+use pages_program;
+
+pub const PG_REFUSED: i64 = -100;
+pub const PG_BLOCK: i64 = 262144;
+const PG_WORK: i64 = 60000;
+const PG_WORK_SHELL: i64 = 300000;
+const PG_ASKS: i64 = 20000;
+
+// (services/pages/main.fd and ask.fd write them twice)
+pub const PG_TAKE: i64 = 1;
+pub const PG_PIECE: i64 = 2;
+pub const PG_LAY: i64 = 3;
+pub const PG_SHEET: i64 = 4;
+pub const PG_OWN_SHEET: i64 = 6;
+pub const PG_GET: i64 = 7;
+pub const PG_WRITE: i64 = 8;
+pub const PG_GO: i64 = 9;
+pub const PG_TOGGLE: i64 = 10;
+pub const PG_IMAGE: i64 = 11;
+pub const PG_BEGIN: i64 = 12;
+pub const PG_RUN: i64 = 13;
+pub const PG_OWN_RUN: i64 = 14;
+pub const PG_CLICK: i64 = 15;
+pub const PG_SHELL: i64 = 16;
+const PG_ROOM: i64 = 17;
+pub const PG_W0: i64 = 64;
+pub const PG_W1: i64 = 72;
+pub const PG_W2: i64 = 80;
+pub const PG_W3: i64 = 88;
+pub const PG_W4: i64 = 96;
+const PG_TEXT2: i64 = 8192;
+const PG_MOST: i64 = 4096;
+const Q_ESC: i64 = 0x10000010;
+const Q_FETCH: i64 = 0x10000011;
+const Q_COOKIE: i64 = 0x10000012;
+const Q_COOKIE_SET: i64 = 0x10000013;
+const Q_WS_OPEN: i64 = 0x10000014;
+const Q_WS_SEND: i64 = 0x10000015;
+const Q_WS_RECV: i64 = 0x10000016;
+const Q_WS_CLOSE: i64 = 0x10000017;
+pub const PG_Q_RUN: i64 = 0x10000018;
+const Q_READ: i64 = 0x10000019;
+const Q_WRITE: i64 = 0x1000001A;
+const Q_TIME: i64 = 0x1000001B;
+
+// The room of this module: a text (4096 bytes and a 0), a second one, an
+// address made absolute, and what a fetch brings
+const PG_BUF_PAGES: i64 = 8;
+const PB_TEXT: i64 = 0;
+const PB_TEXT2: i64 = 4112;
+const PB_ABS: i64 = 8224;
+const PB_FETCH: i64 = 10304;         // 6000 bytes
+const PB_URL: i64 = 20480;           // 500 bytes and a 0: the address of the page
+var pg_buf: i64 = 0;
+var pg_url_n: i64 = 0;
+var pg_ready: i64 = 0;
+var pg_shell: i64 = -1;              // the reader that runs a script of the shell's (-1: none)
+var pg_doc: i64 = -1;                // and the one of the page shown
+var pg_socks: i64 = 0;               // a bit for each socket the page's scripts opened,
+var pg_socks_shell: i64 = 0;         // and those of the shell's
+pub var pg_why: i64 = 0;             // 0; 1 it ended itself, 2 it was late, 3 it could not be started, 4 it asked without end
+
+var pg_code: i64 = 0;                // what the last one that ended itself exited with (1 the run time stopped it, 5 no room)
+
+// 1: the last one ended for want of memory
+pub fn pg_no_room() -> i64 {
+    if pg_why == 3 || (pg_why == 1 && pg_code == 5) { return 1; }
+    return 0;
+}
+
+pub fn pg_ended() -> i64 { if pg_why != 0 { return 1; } return 0; }
+
+fn pg_room() -> i64 {
+    if pg_buf == 0 { pg_buf = vm_alloc_pages(PG_BUF_PAGES); }
+    return pg_buf;
+}
+
+pub fn pg_start(who: i64, k: i64) -> i64 {
+    pg_why = 3;
+    if pg_room() == 0 { return -1; }
+    var n: i64 = 0;
+    while pg_ready == 0 && n * 4096 < PAGES_BYTES {
+        var len: i64 = PAGES_BYTES - n * 4096;
+        if len > 4096 { len = 4096; }
+        if sv_reader_keep(RD_WEB, n, pages_page(n), len) != 0 { return -1; }
+        n = n + 1;
+    }
+    pg_ready = 1;
+    var held: i64 = user_lock;
+    user_lock = 0;
+    var r: i64 = sv_reader_start(RD_WEB, "pages" as i64, 5, PAGES_BYTES);
+    user_lock = held;
+    if r < 0 { return -1; }
+    pg_why = 0;
+    if who == 1 {
+        pg_shell = r;
+        pg_socks_shell = 0;
+    }
+    if who == 0 {
+        pg_doc = r;
+        pg_socks = 0;
+    }
+    if pg_ask(r, PG_ROOM, k) != 0 {
+        if pg_why == 0 { pg_end(r); }
+        pg_why = 3;
+        return -1;
+    }
+    return r;
+}
+
+fn pg_left(r: i64) -> void {
+    var mine: i64 = 0;
+    if r == pg_shell {
+        mine = pg_socks_shell;
+        pg_shell = -1;
+        pg_socks_shell = 0;
+    }
+    if r == pg_doc {
+        mine = pg_socks;
+        pg_doc = -1;
+        pg_socks = 0;
+    }
+    var h: i64 = 0;
+    while mine != 0 && h < 32 {
+        if ((mine >> h) & 1) == 1 { ws_close(h); }
+        mine = mine & ~(1 << h);
+        h = h + 1;
+    }
+}
+
+pub fn pg_end(r: i64) -> void {
+    if r < 0 { return; }
+    var held: i64 = user_lock;
+    user_lock = 0;
+    sv_reader_end(r);
+    user_lock = held;
+    pg_left(r);
+}
+
+// The address of the page, as its scripts have it
+pub fn pg_page(url: i64, n: i64) -> void {
+    if pg_room() == 0 { return; }
+    if n > 500 { n = 500; }
+    if n < 0 { n = 0; }
+    pg_copy(PB_URL, url, n);
+    pg_url_n = n;
+}
+
+fn pg_copy(to: i64, from: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i < n {
+        p_mem_write8(pg_buf + to + i, p_mem_read8(from + i));
+        i = i + 1;
+    }
+    p_mem_write8(pg_buf + to + n, 0);
+}
+
+pub fn pg_ask(r: i64, op: i64, a: i64) -> i64 {
+    pg_why = 0;
+    var room: i64 = PG_WORK;
+    if r == pg_shell { room = PG_WORK_SHELL; }
+    var asks: i64 = 0;
+    while true {
+        var t0: i64 = ts_ticks();
+        var held: i64 = user_lock;
+        user_lock = 0;
+        var v: i64 = sv_reader_ask(r, op, a, room);
+        user_lock = held;
+        if rd_how != RD_FINE {
+            pg_why = 1;
+            if rd_how == RD_LATE { pg_why = 2; } else { pg_code = rd_code; }
+            pg_left(r);
+            return -1;
+        }
+        if v < Q_ESC || v > Q_TIME { return v; }
+        // (A line to run is the caller's to answer: js.fd)
+        if v == PG_Q_RUN && r == pg_shell { return v; }
+        room = room - (ts_ticks() - t0);
+        asks = asks + 1;
+        if room < 1 || (asks > PG_ASKS && r != pg_shell) {
+            pg_end(r);
+            pg_why = 4;
+            return -1;
+        }
+        a = pg_answer(r, v);
+        op = PG_GO;
+    }
+    return -1;
+}
+
+pub fn pg_send(r: i64, which: i64, at: i64, n: i64) -> i64 {
+    sv_reader_word_set(r, PG_W1, which);
+    if pg_ask(r, PG_TAKE, n) != 0 { return -1; }
+    var done: i64 = 0;
+    while done < n {
+        var part: i64 = n - done;
+        if part > PG_BLOCK { part = PG_BLOCK; }
+        if sv_reader_put(r, 0, at + done, part) != 0 { return -1; }
+        if pg_ask(r, PG_PIECE, part) != 0 { return -1; }
+        done = done + part;
+    }
+    return 0;
+}
+
+// ─── What a script asks ───────────────────────────────────────────────────
+
+fn pg_said(r: i64, w1: i64, w2: i64, w3: i64) -> void {
+    sv_reader_word_set(r, PG_W1, w1);
+    sv_reader_word_set(r, PG_W2, w2);
+    sv_reader_word_set(r, PG_W3, w3);
+}
+
+fn pg_answer(r: i64, q: i64) -> i64 {
+    var shell: i64 = 0;
+    if r == pg_shell { shell = 1; }
+    if shell == 0 && r != pg_doc { return -1; }
+    // Its words, each read once, and its text, taken before anything looks at it
+    var n: i64 = sv_reader_word(r, PG_W0);
+    var w1: i64 = sv_reader_word(r, PG_W1);
+    var w2: i64 = sv_reader_word(r, PG_W2);
+    if n < 0 || n > PG_MOST { n = 0; }
+    if w2 < 0 || w2 > PG_MOST { w2 = 0; }
+    sv_reader_take(r, 0, pg_buf + PB_TEXT, n);
+    p_mem_write8(pg_buf + PB_TEXT + n, 0);
+    pg_said(r, 0, 0, 0);
+    if q == Q_ESC { return pg_esc(); }
+    if q == Q_TIME { return timer_ticks32(); }
+    if q == Q_FETCH {
+        sv_reader_take(r, PG_TEXT2, pg_buf + PB_TEXT2, w2);
+        return pg_fetch(r, shell, n, w1, w2);
+    }
+    if q == Q_COOKIE {
+        if shell == 1 || pg_url_n == 0 || wg_net_refused() != 0 { return 0; }
+        var cl: i64 = wg_cookie_for_url(pg_buf + PB_URL, pg_url_n, 1, pg_buf + PB_TEXT, 1000);
+        if cl < 0 || cl > 1000 { return 0; }
+        sv_reader_put(r, 0, pg_buf + PB_TEXT, cl);
+        return cl;
+    }
+    if q == Q_COOKIE_SET {
+        if shell == 0 && pg_url_n > 0 && n > 0 && wg_net_refused() == 0 {
+            wg_cookie_set_url(pg_buf + PB_URL, pg_url_n, pg_buf + PB_TEXT, n);
+        }
+        return 0;
+    }
+    if q == Q_WS_OPEN { return pg_ws_open(r, shell, n); }
+    if q == Q_WS_SEND || q == Q_WS_RECV || q == Q_WS_CLOSE { return pg_ws(r, shell, q, w1, n); }
+    if shell == 0 { return -1; }
+    if allow_files == 0 {
+        pg_said(r, 3, 0, 0);
+        return -1;
+    }
+    if q == Q_READ { return pg_read(r, n); }
+    sv_reader_take(r, PG_TEXT2, pg_buf + PB_TEXT2, w2);
+    var save: i64 = user_lock;
+    user_lock = 1;
+    var wrote: i64 = fs_write_file(pg_buf + PB_TEXT, n, pg_buf + PB_TEXT2, w2);
+    user_lock = save;
+    return wrote;
+}
+
+// Whether Esc was pressed
+fn pg_esc() -> i64 {
+    var raw: i64 = kbd_poll_scancode();
+    while raw >= 0 {
+        if kbd_process_modifiers(raw) == 0x01 { return 1; }
+        raw = kbd_poll_scancode();
+    }
+    return 0;
+}
+
+// The address a script gave (`n` letters at PB_TEXT), absolute against the
+// page's: its length, and pg_at is where it is
+var pg_at: i64 = 0;
+fn pg_absolute(shell: i64, n: i64) -> i64 {
+    pg_at = pg_buf + PB_TEXT;
+    if n > 2048 { n = 2048; }
+    if shell == 1 || pg_url_n == 0 { return n; }
+    var m: i64 = wg_resolve(pg_buf + PB_URL, pg_url_n, pg_at, n, pg_buf + PB_ABS);
+    if m > 0 {
+        pg_at = pg_buf + PB_ABS;
+        return m;
+    }
+    return n;
+}
+
+// fetch(): what came, 2000 bytes of it at most
+fn pg_fetch(r: i64, shell: i64, n: i64, post: i64, blen: i64) -> i64 {
+    n = pg_absolute(shell, n);
+    // A page's script reads its own origin only, as in every browser (webget.fd
+    // says which): what it asks of another origin is a GET without a body,
+    // and is read only when that server says any page may read it
+    var other: i64 = 0;
+    if shell == 0 && wg_same_origin(pg_at, n) == 0 { other = 1; }
+    wg_get_last_status = 0;
+    wg_get_last_len = 0;
+    if other == 1 && post == 1 {
+        pg_said(r, 0, 0, 1);
+        return 0;
+    }
+    // The network as a program has it: not at all when `grant network` is off
+    // (then what comes back is as a server's that said nothing)
+    if allow_network == 0 { return 0; }
+    // A person waits for this as for a page's: Esc and the time cut the waiting
+    var res: i64 = -1;
+    wg_xorigin = other;
+    wg_wait_begin();
+    if post == 1 {
+        res = wg_post_into(pg_at, n, pg_buf + PB_TEXT2, blen, 0, 0, pg_buf + PB_FETCH, 6000);
+    } else {
+        res = wg_get_into(pg_at, n, pg_buf + PB_FETCH, 6000);
+    }
+    wg_wait_end();
+    wg_xorigin = 0;
+    var status: i64 = wg_get_last_status;
+    var ok: i64 = 0;
+    if res == 0 && status >= 200 && status < 300 { ok = 1; }
+    var len: i64 = wg_get_last_len;
+    // The answer of another origin is this page's only when it says so
+    if other == 1 && status > 0 && wg_acao_ok() == 0 {
+        pg_said(r, status, 0, 2);
+        return 0;
+    }
+    if len > 2000 { len = 2000; }
+    if len < 0 { len = 0; }
+    sv_reader_put(r, 0, pg_buf + PB_FETCH, len);
+    pg_said(r, status, ok, 0);
+    return len;
+}
+
+// A page of the disk asks nothing of a network, nor does one kept in a file
+// (webget.fd); a page's script opens a socket to its own origin only (as in
+// every browser); and the network is not had when `grant network` is off
+fn pg_ws_open(r: i64, shell: i64, n: i64) -> i64 {
+    n = pg_absolute(shell, n);
+    var no: i64 = 0;
+    if wg_net_refused() != 0 {
+        no = 1;
+    } else if shell == 0 && wg_same_origin(pg_at, n) == 0 {
+        no = 2;
+    } else if allow_network == 0 {
+        no = 3;
+    }
+    if no != 0 {
+        pg_said(r, no, 0, 0);
+        return -1;
+    }
+    var h: i64 = ws_connect(pg_at, n);
+    if h < 0 || h > 31 { return -1; }
+    if shell == 1 { pg_socks_shell = pg_socks_shell | (1 << h); } else { pg_socks = pg_socks | (1 << h); }
+    return h;
+}
+
+fn pg_ws(r: i64, shell: i64, q: i64, h: i64, n: i64) -> i64 {
+    var mine: i64 = pg_socks;
+    if shell == 1 { mine = pg_socks_shell; }
+    if h < 0 || h > 31 { return -2; }
+    if ((mine >> h) & 1) == 0 { return -2; }
+    if q == Q_WS_SEND {
+        ws_send(h, pg_buf + PB_TEXT, n, 0);
+        return 0;
+    }
+    if q == Q_WS_RECV {
+        var got: i64 = ws_recv(h, pg_buf + PB_TEXT, 2000, 2000);
+        if got > 2000 { got = 2000; }
+        if got > 0 { sv_reader_put(r, 0, pg_buf + PB_TEXT, got); }
+        return got;
+    }
+    ws_close(h);
+    if shell == 1 { pg_socks_shell = pg_socks_shell & ~(1 << h); } else { pg_socks = pg_socks & ~(1 << h); }
+    return 0;
+}
+
+// sys.read: the first 2000 bytes of a file
+fn pg_read(r: i64, n: i64) -> i64 {
+    var kind: i64 = fs_lookup(pg_buf + PB_TEXT, n);
+    if kind == FS_NONE { return -1; }
+    var size: i64 = p_mem_read64(LM_FS_SIZE);
+    var want: i64 = size;
+    if want > 2000 { want = 2000; }
+    var save: i64 = user_lock;
+    user_lock = 1;
+    var got: i64 = fs_read_at(kind, p_mem_read64(LM_FS_REF), size, 0, pg_buf + PB_FETCH, want);
+    user_lock = save;
+    if got <= 0 || got > 2000 { return -1; }
+    sv_reader_put(r, 0, pg_buf + PB_FETCH, got);
+    return got;
+}
+
+// Why it is not there any more, in words
+pub fn pg_why_text() -> i64 {
+    if pg_why == 2 { return "it did not finish in time, and was ended" as i64; }
+    if pg_why == 3 { return "it could not be started" as i64; }
+    if pg_why == 4 { return "it asked without end, and was ended" as i64; }
+    return "it ended midway" as i64;
+}
+
+// ─── The command ──────────────────────────────────────────────────────────
+
+fn pg_letter(at: i64, input_len: i64) -> i64 {
+    if at >= input_len { return 0; }
+    return input_get(at);
+}
+
+// `pages`: how the program did since the start. `pages crash
+// write|div|loop|exit`: one is started and asked to end so (the tests);
+// `pages crash all`: every one that runs is ended where it is
+pub fn pg_cmd(input_len: i64) -> void {
+    con_putc(10);
+    var s: i64 = 5;
+    while s < input_len && input_get(s) == 32 { s = s + 1; }
+    if s < input_len {
+        var c: i64 = pg_letter(s + 6, input_len);
+        var op: i64 = 0;
+        if input_get(s) == 99 {
+            if c == 119 { op = 101; }
+            if c == 100 { op = 102; }
+            if c == 108 { op = 105; }
+            if c == 101 { op = 106; }
+            if c == 97 { op = 1; }
+        }
+        if op == 0 {
+            con_puts("pages | pages crash write|div|loop|exit|all\n");
+            return;
+        }
+        if op == 1 {
+            print_dec(sv_reader_kill(RD_WEB));
+            con_puts(" ended\n");
+            return;
+        }
+        var r: i64 = pg_start(2, 1);
+        if r < 0 {
+            con_puts("pages: the program could not be started\n");
+            return;
+        }
+        var held: i64 = user_lock;
+        user_lock = 0;
+        sv_reader_ask(r, op, 0, 500);
+        user_lock = held;
+        var how: i64 = rd_how;
+        if how == RD_FINE {
+            pg_end(r);
+            con_puts("pages: the program answered: it was to end\n");
+            return;
+        }
+        pg_left(r);
+        if how != RD_LATE { pg_code = rd_code; }
+        con_puts("pages: the program ");
+        if how == RD_LATE { con_puts("did not answer in 500 ms, and was ended"); } else { con_puts("ended"); }
+        con_puts(": the kernel goes on\n");
+    }
+    con_puts("Web pages and scripts: read by a program in ring 3, one for each page, ended with it.\n  started ");
+    print_dec(sv_reader_starts(RD_WEB));
+    con_puts(" times since the start of the system; ended midway ");
+    print_dec(sv_reader_deaths(RD_WEB));
+    if sv_reader_deaths(RD_WEB) > 0 {
+        con_puts(" (the last with ");
+        print_dec(pg_code);
+        con_putc(41);
+    }
+    con_puts(", ended for being late ");
+    print_dec(sv_reader_lates(RD_WEB));
+    con_putc(10);
+}

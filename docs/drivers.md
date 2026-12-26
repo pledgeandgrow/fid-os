@@ -3,6 +3,10 @@
 How a device is bound to a driver, how a driver talks to the kernel, and how
 a driver can be built, signed and loaded as a file.
 
+Nothing here changed with the work of December 21 to 26, 2026, but that the
+packets a card brings are read outside the kernel, and that memory a device is
+given comes from below 4 GB (`kv_dma_alloc`).
+
 **State on December 8, 2026** for parts 1 to 3; parts 4 and 5 are of
 December 20, 2026 (the hardware of 2015 on; eight drivers more). The three parts below are built into the
 kernel. They ran in QEMU only: nothing here has run on any other machine.

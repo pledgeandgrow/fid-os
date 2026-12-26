@@ -1,5 +1,11 @@
 # engine
 
+> December 26, 2026: today's sites are shown by WebKit, run as a Linux program;
+> `fidesweb.c` is our host for it (`viewtest.c` and `test.html` try it on a
+> Linux), described in `docs/architecture.md`, section 10. What follows is about
+> our own engine, which the browser does not use: secure mode has the small one
+> of `services/pages/`.
+
 The browser's JavaScript engine for today's web: written in Fid, with no
 kernel import, built and tested as a native program of the host. This is
 Phase 1 of the plan approved on December 17, 2026 (the plan is in

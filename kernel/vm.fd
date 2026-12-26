@@ -527,6 +527,7 @@ pub var pool2_count: i64 = 0;                    // pages of extent B (0: none)
 pub var pool3_count: i64 = 0;                    // pages of extent C (0: none)
 pub var pool3_bitmap: i64 = 0;                   // where the bitmap of extent C lies (0: none)
 pub var pool_hint: i64 = 0;                      // the first page that may be free
+var pool_hint_c: i64 = 0;                        // the same, of extent C alone
 
 // ─── What is kept for the kernel ─────────────────────────────────────────
 //
@@ -583,7 +584,66 @@ pub fn vm_pool_total() -> i64 {
 }
 
 // Zero memory with words
+// Memory moved and wiped by the processor's own instruction for it (rep movsq,
+// rep stosq): the language has no word for it, so it is a few bytes of code in
+// a page. Nothing is asked of the pool while its lock is held: until
+// vm_quick_make has been called (linux.fd, pack.fd), words one by one.
+//   move: rax the code, rcx bytes, rdx from, r8 to      wipe: the same, no rdx
+var vm_quick: i64 = 0;
+
+pub fn vm_quick_make() -> void {
+    if vm_quick != 0 { return; }
+    var p: i64 = vm_alloc_page();
+    if p == 0 { return; }
+    // push rsi; push rdi; mov rsi,rdx; mov rdi,r8; cld; push rcx; shr rcx,3;
+    // rep movsq; pop rcx; and ecx,7; rep movsb; pop rdi; pop rsi; ret
+    vm_code_put(p, "56574889D64C89C7FC5148C1E903F348A55983E107F3A45F5EC3" as i64);
+    // push rdi; mov rdi,r8; xor eax,eax; cld; push rcx; shr rcx,3; rep stosq;
+    // pop rcx; and ecx,7; rep stosb; pop rdi; ret
+    vm_code_put(p + 64, "574C89C731C0FC5148C1E903F348AB5983E107F3AA5FC3" as i64);
+    vm_quick = p;
+}
+
+fn vm_code_put(to: i64, hex: i64) -> void {
+    var i: i64 = 0;
+    while p_mem_read8(hex + i * 2) != 0 {
+        var b: i64 = 0;
+        var k: i64 = 0;
+        while k < 2 {
+            var c: i64 = p_mem_read8(hex + i * 2 + k);
+            if c >= 65 { c = c - 55; } else { c = c - 48; }
+            b = b * 16 + c;
+            k = k + 1;
+        }
+        p_mem_write8(to + i, b);
+        i = i + 1;
+    }
+}
+
+pub fn vm_move(from: i64, to: i64, n: i64) -> void {
+    if vm_quick != 0 && n >= 64 {
+        var code: i64 = vm_quick;
+        unsafe { asm!("call rax", in("rax") code, in("rcx") n, in("rdx") from, in("r8") to); }
+        return;
+    }
+    var i: i64 = 0;
+    while i + 8 <= n { p_mem_write64(to + i, p_mem_read64(from + i)); i = i + 8; }
+    while i < n { p_mem_write8(to + i, p_mem_read8(from + i)); i = i + 1; }
+}
+
+pub fn vm_wipe(a: i64, n: i64) -> void {
+    if vm_quick != 0 && n >= 64 {
+        var code: i64 = vm_quick + 64;
+        unsafe { asm!("call rax", in("rax") code, in("rcx") n, in("r8") a); }
+        return;
+    }
+    var i: i64 = 0;
+    while i + 8 <= n { p_mem_write64(a + i, 0); i = i + 8; }
+    while i < n { p_mem_write8(a + i, 0); i = i + 1; }
+}
+
 fn vm_zero(addr: i64, len: i64) -> void {
+    if vm_quick != 0 { vm_wipe(addr, len); return; }
     var i: i64 = 0;
     while i < len {
         p_mem_write64(addr + i, 0);
@@ -730,6 +790,7 @@ pub fn vm_pool_init() -> void {
         i = i + 1;
     }
     pool_hint = 0;
+    pool_hint_c = vm_pool_c_start();
     // What can never be given out, counted once: the pages free are then
     // known without walking the bitmaps (vm_for_programs). Not those the
     // set-up itself took through the allocator, which vm_taken counts
@@ -752,9 +813,88 @@ pub fn vm_free_counted() -> i64 {
     return vm_pool_total() - vm_pool_never - vm_taken;
 }
 
-// A page for a program: 0 once only the kernel's reserve would be left
+// `n` pages next to each other for something of the kernel's that may lie
+// anywhere: above 4 GB when there is room there. What lies below is all that a
+// device's DMA, a service and a reader can have, and on a machine whose memory
+// ends at 2 GB there (the emulator's, and many) it is no more than 32 MB: the
+// stacks of a web engine's hundred threads, and its files in memory, had taken
+// it, and the program that reads pages could not be started beside it
+// (December 26, 2026).
+pub fn vm_alloc_high(n: i64) -> i64 {
+    if n < 1 { return 0; }
+    if page_pool_ready == 0 { vm_pool_init(); }
+    if pool3_count > 0 {
+        var at: i64 = vm_alloc_above(n);
+        if at != 0 { return at; }
+    }
+    return vm_alloc_low(n);
+}
+
+// `n` pages next to each other above 4 GB, or 0
+fn vm_alloc_above(n: i64) -> i64 {
+    var f: i64 = vm_lock();
+    var total: i64 = vm_pool_total();
+    var i: i64 = pool_hint_c;
+    if i < vm_pool_c_start() { i = vm_pool_c_start(); }
+    while i + n <= total {
+        // From the end of the run: a page taken there says where to go on
+        var run: i64 = n;
+        while run > 0 {
+            var m: i64 = i + run - 1;
+            if (p_mem_read8(vm_pool_bit(m)) & (1 << (m % 8))) != 0 { break; }
+            run = run - 1;
+        }
+        if run == 0 {
+            var k: i64 = 0;
+            while k < n {
+                var m: i64 = i + k;
+                p_mem_write8(vm_pool_bit(m), p_mem_read8(vm_pool_bit(m)) | (1 << (m % 8)));
+                k = k + 1;
+            }
+            if i == pool_hint_c { pool_hint_c = i + n; }
+            vm_taken = vm_taken + n;
+            var addr: i64 = vm_pool_page(i);
+            vm_resume(f);
+            vm_zero(addr, n * 0x1000);
+            return addr;
+        }
+        i = i + run;
+    }
+    vm_resume(f);
+    return 0;
+}
+
+// A page for a program: 0 once only the kernel's reserve would be left.
+// Above 4 GB first, where there is any: what lies below is all that a
+// service, a reader or a device's DMA can have (kv_dma_alloc). (A web engine
+// had taken all of it, and no picture could be read after it: December 26,
+// 2026)
 pub fn vm_alloc_page_user() -> i64 {
     if vm_for_programs() < 1 { return 0; }
+    if pool3_count > 0 {
+        var f: i64 = vm_lock();
+        var total: i64 = vm_pool_total();
+        var n: i64 = pool_hint_c;
+        while n < total {
+            var b: i64 = vm_pool_bit(n);
+            var byte: i64 = p_mem_read8(b);
+            if byte == 0xFF {
+                n = (n + 8) & (0 - 8);
+            } else if (byte & (1 << (n % 8))) != 0 {
+                n = n + 1;
+            } else {
+                p_mem_write8(b, byte | (1 << (n % 8)));
+                pool_hint_c = n + 1;
+                vm_taken = vm_taken + 1;
+                var addr: i64 = vm_pool_page(n);
+                vm_resume(f);
+                vm_zero(addr, 0x1000);
+                return addr;
+            }
+        }
+        pool_hint_c = total;
+        vm_resume(f);
+    }
     return vm_alloc_page();
 }
 
@@ -839,6 +979,7 @@ pub fn vm_free_page(addr: i64) -> void {
     var b: i64 = vm_pool_bit(n);
     p_mem_write8(b, p_mem_read8(b) & ~(1 << (n % 8)));
     if n < pool_hint { pool_hint = n; }
+    if n < pool_hint_c && n >= vm_pool_c_start() { pool_hint_c = n; }
     vm_taken = vm_taken - 1;
     vm_resume(f);
 }
@@ -891,6 +1032,7 @@ pub fn vm_free_2m(addr: i64) -> void {
         k = k + 1;
     }
     if n < pool_hint { pool_hint = n; }
+    if n < pool_hint_c && n >= vm_pool_c_start() { pool_hint_c = n; }
     vm_taken = vm_taken - 512;
     vm_resume(f);
 }
@@ -1082,7 +1224,22 @@ pub fn vm_map_identity(addr: i64, len: i64) -> i64 {
 // n pages of the pool next to each other, zeroed: the address of the first,
 // or 0 when there are not that many next to each other. (A run lies in one
 // extent: the two are not next to each other in memory.)
+// (Half a megabyte or more, a screen's picture or a file whole, is taken above
+// 4 GB when there is room there: vm_alloc_high says why)
 pub fn vm_alloc_pages(n: i64) -> i64 {
+    if n >= 128 {
+        if page_pool_ready == 0 { vm_pool_init(); }
+        if pool3_count > 0 {
+            var at: i64 = vm_alloc_above(n);
+            if at != 0 { return at; }
+        }
+    }
+    return vm_alloc_low(n);
+}
+
+// The same, from the lowest that is free: what a device or a service is
+// given an address of (kv.fd)
+pub fn vm_alloc_low(n: i64) -> i64 {
     if n < 1 { return 0; }
     if page_pool_ready == 0 { vm_pool_init(); }
     var f: i64 = vm_lock();
@@ -1181,6 +1338,12 @@ pub fn vm_enable_smep_smap() -> void {
 pub fn vm_enable_fxsr() -> void {
     p_cr4_write(p_cr4_read() | 0x600);
     p_cr0_write(p_cr0_read() & -13);
+}
+
+// XSAVE and its kind may be used (CR4 bit 18); which parts of the state, XCR0
+// says (sched.fd: sched_fp_wake)
+pub fn vm_enable_xsave() -> void {
+    p_cr4_write(p_cr4_read() | 0x40000);
 }
 
 // Around each place the kernel reads or writes a program's memory (the
@@ -1360,4 +1523,32 @@ pub fn vm_wc_display() -> i64 {
 // After a frame is copied: what the write-combining buffers still hold, sent
 pub fn vm_wc_flush() -> void {
     unsafe { asm!("sfence"); }
+}
+
+// ─── The programs in the kernel's own image ───────────────────────────────
+// The services that are programs of ring 3 are kept as text, a page of one in
+// a literal (scripts/gen-service-program.py): a string of Fid is UTF-8, so a
+// byte of 128 or more would be two. A letter is six bits, the first the
+// highest: '0' (48) and those after it, and 'p' in the place of the backslash.
+// Four letters are three bytes. (Until December 26, 2026 they were hexadecimal,
+// which took half as much again: the image had no room left.)
+
+fn vm_six(c: i64) -> i64 {
+    if c == 112 { return 44; }
+    return (c - 48) & 63;
+}
+
+// `len` bytes at `to`, from the letters at `text`
+pub fn vm_unpack(text: i64, to: i64, len: i64) -> void {
+    var i: i64 = 0;
+    var at: i64 = text;
+    while i < len {
+        var v: i64 = (vm_six(p_mem_read8(at)) << 18) | (vm_six(p_mem_read8(at + 1)) << 12) |
+                     (vm_six(p_mem_read8(at + 2)) << 6) | vm_six(p_mem_read8(at + 3));
+        p_mem_write8(to + i, (v >> 16) & 0xFF);
+        if i + 1 < len { p_mem_write8(to + i + 1, (v >> 8) & 0xFF); }
+        if i + 2 < len { p_mem_write8(to + i + 2, v & 0xFF); }
+        i = i + 3;
+        at = at + 4;
+    }
 }

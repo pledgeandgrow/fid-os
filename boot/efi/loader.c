@@ -21,6 +21,10 @@
  *      signed (for a PC that keeps Secure Boot on) starts it only if the
  *      kernel is signed with the same key: the signature is after the kernel
  *      on the stick (boot/efi/verify.c).
+ *      An update that waits beside it (\KERNEL.NEW, \UPDATE.TRY) is
+ *      started in its place, once: if the kernel in it does not say that it
+ *      came up, the next start is the kernel of before again (see "An
+ *      update, tried once").
  *   5. Ask the firmware what memory it still holds. If any of it lies inside
  *      the kernel's own memory (the kernel's table of it: kernel/boot.fd,
  *      written for this program by scripts/kernel-map.py), the kernel is not
@@ -961,6 +965,11 @@ static void enroll_key(void)
     ((efi_status_t (*)(size_t))bs[BS_STALL])(3000000);
 }
 
+/* Whether \KERNEL.OLD is on this disk, and whether it is to be started this
+ * time: for a new version that came up, and is found not to be liked, on a
+ * machine where `update back` cannot be typed in it */
+static int old_there, old_wanted;
+
 /* The menu, as it stands */
 static void show_options(int seconds)
 {
@@ -982,6 +991,10 @@ static void show_options(int seconds)
     say(options & OPT_SMALL_DISPLAY ? "out" : "in");
     say("\r\n  T  the kernel says each step on screen  ");
     say(options & OPT_TRACE ? "on" : "off");
+    if (old_there) {
+        say("\r\n  O  start the version of before the last update, this once  ");
+        say(old_wanted ? "yes" : "no");
+    }
     if (cert_buffer != NULL) {
         say("\r\n  E  put the key of Fides OS into this machine's firmware. Its lists");
         say("\r\n     of keys are open now (no key of the platform is set). Once");
@@ -1023,7 +1036,7 @@ static void show_options(int seconds)
  * keyboard's make codes come as the controller translates them (set 1) or as
  * the keyboard sends them (set 2); a break code is a make code with its
  * highest bit (set 1) or 0xF0 before it (set 2). What is answered: the
- * character of a key of the menu ('1' to '6', '0', 't' for T, 'f' for F), 13
+ * character of a key of the menu ('1' to '6', '0', 't', 'o', 'e', 'f'), 13
  * for Enter, and 0 for anything else, a break code, or no key. */
 static int key_skip;        /* the keyboard said a break code follows (its set 2) */
 
@@ -1053,6 +1066,7 @@ static char key_read(void)
     case 0x0B: case 0x45: return '0';
     case 0x12: case 0x24: return 'e';
     case 0x14: case 0x2C: return 't';
+    case 0x18: case 0x44: return 'o';
     case 0x21: case 0x2B: return 'f';
     case 0x1C: case 0x5A: return 13;
     default: return 0;
@@ -1106,6 +1120,8 @@ static uint64_t ask_options(void)
                     options |= OPT_ALL;
                 } else if (c == 't') {
                     options ^= OPT_TRACE;
+                } else if (c == 'o' && old_there) {
+                    old_wanted = !old_wanted;
                 } else if (c == 'e' && cert_buffer != NULL) {
                     enroll_key();
                 } else if (c == 'f' && kept_count > 0) {
@@ -1182,6 +1198,184 @@ static void write_loader_text(void)
     for (i = 0; i < 256; i++) {
         to[i] = i < (int)at ? loader_text[i] : 0;
     }
+}
+
+/* ─── An update, tried once ────────────────────────────────────────────── */
+
+/* The kernel that runs puts a new one beside itself (kernel/update.fd):
+ * \KERNEL.NEW, whole and read back, and then \UPDATE.TRY, whose first letter
+ * is the state of it:
+ *
+ *   N  it was never started. T is written over it, and only when that is on
+ *      the disk is \KERNEL.NEW started
+ *   T  it was started and never said that it came up (it stopped, or the
+ *      power went): F is written, and \KERNEL.BIN is started, as before
+ *   C  it came up, and was taking \KERNEL.BIN's place when the power went:
+ *      it is started, and goes on with that
+ *   F  it failed: \KERNEL.BIN (f, once the kernel has told of it)
+ *
+ * So nothing of a kernel that works is given up before the new one has run,
+ * and a new one that stops anywhere costs one start. A letter is one byte of
+ * a sector written whole: there is no half of it. A signed loader checks
+ * the signature of whatever it starts. Where the letter cannot be written (a
+ * stick locked against writing), the new one is not tried. */
+#define UPDATE_NONE 0
+#define UPDATE_TRIAL 1      /* \KERNEL.NEW, for the first time */
+#define UPDATE_WENT_BACK 2  /* it had been tried and did not come up */
+#define UPDATE_FINISH 3     /* it came up before, and is not yet \KERNEL.BIN */
+#define UPDATE_OLD 4        /* \KERNEL.BIN could not be started: \KERNEL.OLD */
+#define BOOT_UPDATE_MAGIC 0x5550445400000000ULL
+static uint64_t boot_update = UPDATE_NONE;
+
+/* The first letter of \UPDATE.TRY, or 0 */
+static char try_letter(void *fs)
+{
+    void *text = NULL;
+    size_t size = 0;
+    char c;
+
+    if (!file_there(fs, L"\\UPDATE.TRY") || read_file(fs, L"\\UPDATE.TRY", &text, &size) != EFI_SUCCESS) {
+        return 0;
+    }
+    c = size > 0 ? *(char *)text : 0;
+    ((efi_status_t (*)(void *))bs[BS_FREE_POOL])(text);
+    return c;
+}
+
+/* The letter written over the first of \UPDATE.TRY: 1 when it is read back */
+static int try_write(void *fs, char letter)
+{
+    efi_simple_file_system_t *volume = fs;
+    efi_file_t *root = NULL;
+    efi_file_t *file = NULL;
+    size_t one = 1;
+    int wrote = 0;
+
+    if (volume->open_volume(volume, &root) != EFI_SUCCESS) {
+        return 0;
+    }
+    if (root->open(root, &file, (char16_t *)L"\\UPDATE.TRY", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0) == EFI_SUCCESS) {
+        wrote = file->set_position(file, 0) == EFI_SUCCESS
+            && file->write(file, &one, &letter) == EFI_SUCCESS && one == 1
+            && file->flush(file) == EFI_SUCCESS;
+        file->close(file);
+    }
+    root->close(root);
+    return wrote && try_letter(fs) == letter;
+}
+
+/* The kernel in the file `name` read into memory and looked at: whether it is
+ * signed as it must be (a loader that is itself signed starts only a kernel
+ * signed with the key it was signed with: boot/efi/verify.c), whether it is
+ * one, and whether it fits where it goes. 1 when it can be started; else 0,
+ * and why was said (`shown` is its name, for that). */
+static int kernel_from(efi_handle_t image, void *fs, const char16_t *name, const char *shown, void **buffer, size_t *size)
+{
+    const unsigned char *header;
+    uint32_t load_address;
+
+    *buffer = NULL;
+    *size = 0;
+    if (!file_there(fs, name)) {
+        say(shown);
+        say(" is not on this disk.\r\n");
+        return 0;
+    }
+    if (read_file(fs, name, buffer, size) != EFI_SUCCESS) {
+        say(shown);
+        say(" could not be read.\r\n");
+        return 0;
+    }
+    if (loader_is_signed(image)) {
+        size_t kernel_size = 0;
+        if (!verify_kernel(*buffer, *size, &kernel_size)) {
+            say(shown);
+            say(" on this disk is not signed with the key of this loader,\r\n");
+            say("or its signature is wrong: it is not started.\r\n");
+            goto no;
+        }
+        serial("The kernel's signature is right (");
+        serial(dec(*size - kernel_size));
+        serial(" bytes of it)\r\n");
+        *size = kernel_size;
+    }
+    if (*size < 40) {
+        say(shown);
+        say(" is too short to be the kernel.\r\n");
+        goto no;
+    }
+    header = *buffer;
+    if (read32(header + 8) != MULTIBOOT_HEADER_MAGIC || !(read32(header + 12) & MULTIBOOT_HEADER_FLAG_KLUDGE)) {
+        say(shown);
+        say(" has no Multiboot header where the loader looks for it.\r\n");
+        goto no;
+    }
+    /* Where it goes is the kernel's own memory, laid out before it runs
+     * (kernel/layout.fd): the image at KERNEL_IMAGE_LOAD, and past its end
+     * the screen's back buffer, which an image reaching it would be copied
+     * over. Every make of the kernel refuses a larger one
+     * (scripts/kernel-size.sh); this asks again, for an image made elsewhere
+     * or an old stick with a new loader. */
+    load_address = read32(header + 24);
+    if (load_address != KERNEL_IMAGE_LOAD || (uint64_t)load_address + (uint64_t)*size > KERNEL_IMAGE_END) {
+        say(shown);
+        say(" does not fit where the kernel goes: ");
+        say(dec(*size));
+        say(" bytes at ");
+        say(hex(load_address));
+        say(", and at most ");
+        say(dec(KERNEL_IMAGE_END - KERNEL_IMAGE_LOAD));
+        say(" bytes may be at ");
+        say(hex(KERNEL_IMAGE_LOAD));
+        say(". It is not started.\r\n");
+        goto no;
+    }
+    return 1;
+no:
+    ((efi_status_t (*)(void *))bs[BS_FREE_POOL])(*buffer);
+    *buffer = NULL;
+    return 0;
+}
+
+/* The kernel to start, into memory: an update that waits, the kernel, or the
+ * one of before. 1, or 0 when the disk has none that can be started. */
+static int choose_kernel(efi_handle_t image, void *fs, void **buffer, size_t *size)
+{
+    char letter = try_letter(fs);
+    int is_there = letter != 0 && file_there(fs, L"\\KERNEL.NEW");
+
+    if (letter == 'N' && is_there) {
+        if (!try_write(fs, 'T')) {
+            say("An update waits, but this disk cannot be written to: it is not tried.\r\n");
+        } else if (kernel_from(image, fs, L"\\KERNEL.NEW", "\\KERNEL.NEW", buffer, size)) {
+            say("An update: it is started now for the first time. If it does not come up,\r\n");
+            say("switch the machine off and on: the version before starts again.\r\n");
+            boot_update = UPDATE_TRIAL;
+            return 1;
+        } else {
+            try_write(fs, 'F');
+            boot_update = UPDATE_WENT_BACK;
+        }
+    } else if (letter == 'T') {
+        /* (Where F cannot be written, T stays, and says the same) */
+        try_write(fs, 'F');
+        say("The update did not come up the last time: the version before is started.\r\n");
+        boot_update = UPDATE_WENT_BACK;
+    } else if (letter == 'C' && is_there) {
+        if (kernel_from(image, fs, L"\\KERNEL.NEW", "\\KERNEL.NEW", buffer, size)) {
+            boot_update = UPDATE_FINISH;
+            return 1;
+        }
+    }
+    if (kernel_from(image, fs, L"\\KERNEL.BIN", "\\KERNEL.BIN", buffer, size)) {
+        return 1;
+    }
+    if (file_there(fs, L"\\KERNEL.OLD") && kernel_from(image, fs, L"\\KERNEL.OLD", "\\KERNEL.OLD", buffer, size)) {
+        say("The kernel kept from before the last update is started.\r\n");
+        boot_update = UPDATE_OLD;
+        return 1;
+    }
+    return 0;
 }
 
 /* ─── The hand-over ────────────────────────────────────────────────────── */
@@ -1384,6 +1578,9 @@ static void write_boot_info(uint64_t map_at)
     /* The second 64 bytes (since December 20, 2026): SMBIOS's entry points */
     *(uint64_t *)(b + 64) = smbios_address;
     *(uint64_t *)(b + 72) = smbios3_address;
+    /* What became of an update (since December 26, 2026): the mark says that
+     * this loader tries one, which the kernel asks before it leaves one */
+    *(uint64_t *)(b + 80) = BOOT_UPDATE_MAGIC | boot_update;
 }
 
 /* ─── Main ─────────────────────────────────────────────────────────────── */
@@ -1414,59 +1611,17 @@ efi_status_t efi_main(efi_handle_t image, efi_system_table_t *system_table)
         say("The loader's own volume cannot be opened.\r\n");
         return status;
     }
-    status = read_file(fs, L"\\kernel.bin", &image_buffer, &image_size);
-    if (status != EFI_SUCCESS) {
-        say("\\kernel.bin is not on this disk.\r\n");
-        return status;
-    }
-    /* A loader that is itself signed starts only a kernel signed with the
-     * key it was signed with (boot/efi/verify.c): the kernel's bytes, then
-     * their signature, then the mark and its length */
-    if (loader_is_signed(image)) {
-        size_t kernel_size = 0;
-        if (!verify_kernel(image_buffer, image_size, &kernel_size)) {
-            say("\\kernel.bin on this disk is not signed with the key of this loader,\r\n");
-            say("or its signature is wrong: it is not started.\r\n");
-            ((efi_status_t (*)(size_t))bs[BS_STALL])(5000000);
-            return EFI_SECURITY_VIOLATION;
-        }
-        serial("The kernel's signature is right (");
-        serial(dec(image_size - kernel_size));
-        serial(" bytes of it)\r\n");
-        image_size = kernel_size;
-    }
-    if (image_size < 32) {
-        say("\\kernel.bin is too short to be the kernel.\r\n");
-        return EFI_LOAD_ERROR;
-    }
-    header = (const unsigned char *)image_buffer;
-    if (read32(header + 8) != MULTIBOOT_HEADER_MAGIC || !(read32(header + 12) & MULTIBOOT_HEADER_FLAG_KLUDGE)) {
-        say("\\kernel.bin has no Multiboot header where the loader looks for it.\r\n");
-        return EFI_LOAD_ERROR;
+    /* (A disk that has none says why for each, and is left on the screen a
+     * while: the firmware goes on to its next disk) */
+    if (!choose_kernel(image, fs, &image_buffer, &image_size)) {
+        ((efi_status_t (*)(size_t))bs[BS_STALL])(5000000);
+        return loader_is_signed(image) ? EFI_SECURITY_VIOLATION : EFI_LOAD_ERROR;
     }
     /* The header begins where its magic is; the address fields follow its
      * magic, flags and checksum: where to load (24), and the entry (36) */
+    header = (const unsigned char *)image_buffer;
     load_address = read32(header + 24);
     entry = read32(header + 36);
-    /* Where it goes is the kernel's own memory, laid out before it runs
-     * (kernel/layout.fd): the image at KERNEL_IMAGE_LOAD, and past its end
-     * the screen's back buffer, which an image reaching it would be copied
-     * over. Every make of the kernel refuses a larger one
-     * (scripts/kernel-size.sh); this asks again, for an image made elsewhere
-     * or an old stick with a new loader. */
-    if (load_address != KERNEL_IMAGE_LOAD || (uint64_t)load_address + (uint64_t)image_size > KERNEL_IMAGE_END) {
-        say("\\kernel.bin does not fit where the kernel goes: ");
-        say(dec(image_size));
-        say(" bytes at ");
-        say(hex(load_address));
-        say(", and at most ");
-        say(dec(KERNEL_IMAGE_END - KERNEL_IMAGE_LOAD));
-        say(" bytes may be at ");
-        say(hex(KERNEL_IMAGE_LOAD));
-        say(". It is not started.\r\n");
-        wait_before_leaving();
-        return EFI_LOAD_ERROR;
-    }
 
     serial("Kernel: ");
     serial(dec(image_size));
@@ -1541,7 +1696,23 @@ efi_status_t efi_main(efi_handle_t image, efi_system_table_t *system_table)
         serial("The kernel's own memory is all its own.\r\n");
     }
 
+    old_there = boot_update != UPDATE_OLD && file_there(fs, L"\\KERNEL.OLD");
     ask_options();
+    if (old_wanted) {
+        void *old_buffer;
+        size_t old_size;
+        if (kernel_from(image, fs, L"\\KERNEL.OLD", "\\KERNEL.OLD", &old_buffer, &old_size)) {
+            /* (An update that was to be tried is to be tried still) */
+            if (boot_update == UPDATE_TRIAL) {
+                try_write(fs, 'N');
+            }
+            ((efi_status_t (*)(void *))bs[BS_FREE_POOL])(image_buffer);
+            image_buffer = old_buffer;
+            image_size = old_size;
+            entry = read32((const unsigned char *)image_buffer + 36);
+            boot_update = UPDATE_OLD;
+        }
+    }
     if (kept_count > 0 && !(options & OPT_START_ANYWAY)) {
         say("\r\nNot started: this machine's firmware keeps memory inside the kernel's own\r\n");
         say("(above), and starting all the same was not asked for.\r\n");

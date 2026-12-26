@@ -348,6 +348,36 @@ def put_kernel_key(data, cert_der):
     return True
 
 
+# The kernel's version (kernel/update.fd), under its signature too: fourteen
+# figures, the day and the time it was signed (UTC), or what FIDES_VERSION in
+# the environment says. A kernel takes an update only of a later version.
+VERSION_BEGIN = b'FIDESOS-VERSION-'
+VERSION_END = b'FIDESOS-VERSION-END'
+
+
+def kernel_version(data):
+    """The version in a kernel's bytes, as text; None when it has no place for one"""
+    at = data.find(VERSION_END)
+    if at < 30 or data[at - 30:at - 14] != VERSION_BEGIN:
+        return None
+    return data[at - 14:at].decode('ascii', 'replace')
+
+
+def put_kernel_version(data):
+    """The version put where the kernel keeps it: as text, or None"""
+    if kernel_version(data) is None:
+        return None
+    at = data.find(VERSION_END)
+    if data.find(VERSION_END, at + 1) >= 0:
+        sys.exit("the mark of the kernel's version is twice in the kernel")
+    version = os.environ.get('FIDES_VERSION') or time.strftime(
+        '%Y%m%d%H%M%S', time.gmtime(int(os.environ.get('SOURCE_DATE_EPOCH', time.time()))))
+    if len(version) != 14 or not version.isdigit():
+        sys.exit('FIDES_VERSION is fourteen figures (year, month, day, hours, minutes, seconds)')
+    data[at - 14:at] = version.encode()
+    return version
+
+
 def sign(key, cert, source, target):
     pe = Pe(open(source, 'rb').read())
     old = pe.signature()
@@ -635,9 +665,11 @@ def sign_kernel(key, cert, source, target):
     # (A kernel of before December 7, 2026 has no place for it: nothing is put)
     data = bytearray(data)
     put_kernel_key(data, cert_der)
+    version = put_kernel_version(data)
     cms = detached_cms(cert_der, key, bytes(data))
     open(target, 'wb').write(bytes(data) + cms + KERNEL_MARK + struct.pack('<I', len(cms)))
-    print('%s: the kernel signed as %s (%d bytes of kernel, %d of signature)' % (source, target, len(data), len(cms)))
+    print('%s: the kernel signed as %s (%d bytes of kernel, %d of signature%s)' % (
+        source, target, len(data), len(cms), '; version ' + version if version else ''))
 
 
 def check_kernel(path, cert=None):
@@ -678,6 +710,8 @@ def check_kernel(path, cert=None):
             print('  the kernel keeps this certificate\'s digest as its key (an update is checked against it there)')
         else:
             faults.append("the kernel keeps another key's digest: it was not put in before signing")
+    if kernel_version(kernel):
+        print('  version %s' % kernel_version(kernel))
     print('%s: the kernel signed by "%s" (%d bytes of kernel, %d of signature); the signature is %s for it' % (
         path, who, len(kernel), len(cms), 'right' if not faults else 'WRONG'))
     for f in faults:

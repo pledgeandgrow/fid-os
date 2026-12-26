@@ -1735,6 +1735,76 @@ answers_after() {
   [ -n "$n" ] && [ "$n" -le 1024 ] || echo "answers: ${n:-no} bytes of the compiler's heap are taken: 1024 at most"
 }
 
+# ─── Web pages and scripts, read by a program (services/pages/) ───────────
+# (December 26, 2026) The program that lays pages out and runs their scripts is
+# ended in every way a program ends: the kernel goes on, and no page of the
+# pool is lost. Scripts of the shell's have their files and command lines by
+# asking the kernel, not another script nor the browser, and are stopped at
+# their limits; a page is laid out after each of those (until that day a
+# script's leavings were in the kernel). Then the kernel's own fuzzer changes
+# pages and sheets: none may end the program. What a program that lies can do
+# is not here: it takes a kernel made for it (docs/threat-model.md).
+pages_prep() {
+  newer_than_image "$WORK/pages.img" scripts/tests/page_seeds.py
+  [ -f "$WORK/pages.img" ] && return 0
+  { "$PY" -B scripts/tests/page_seeds.py "$WORK/html.sds" "$WORK/css.sds" &&
+    "$PY" scripts/mkdisk.py "$WORK/pages.img" "$WORK/html.sds=HTML.SDS" "$WORK/css.sds=CSS.SDS" scripts/tests/pages/SYS.JS=SYS.JS \
+      scripts/tests/pages/LOOP.JS=LOOP.JS scripts/tests/pages/BIG.JS=BIG.JS scripts/tests/pages/ODD.JS=ODD.JS scripts/tests/pages/PAGE.HTM=PAGE.HTM; } > "$WORK/pages.mk.log" 2>&1
+}
+pages_args() { echo "-drive file=pages.img,format=raw,if=ide"; }
+pages_cmds() { cat <<'EOF'
+mount ata0 0 ro
+js 6*7
+jobs
+pages crash write
+pages crash div
+pages crash loop
+pages crash exit
+js 6*8
+jobs
+js -f SYS.JS one two
+js -f LOOP.JS
+js -f BIG.JS
+js -f ODD.JS
+browse -l file:///PAGE.HTM
+fuzzread html HTML.SDS 768
+fuzzread css CSS.SDS 768
+pages
+EOF
+}
+pages_want() { cat <<'EOF'
+line:=> 42
+line:=> 48
+has:the program faulted (page fault at 0x300000 (not allowed, a write)); the kernel ended it
+has:pages: the program ended: the kernel goes on
+has:pages: the program did not answer in 500 ms, and was ended: the kernel goes on
+line:args: 2 one two
+line:write: 0
+line:read: kept by a script
+line:none: null
+line:inner: undefined
+line:browse: undefined
+line:=> 199990000
+line:js: stopped: the step limit (1000000) was reached
+line:js: stopped: the page's room for strings is full
+line:=> ab
+has: | S-RAN
+line:said
+has:fuzzread html: 768 rounds to 768, 768 read without a refusal, 0 ended the program
+has:fuzzread css: 768 rounds to 768, 768 read without a refusal, 0 ended the program
+has:ended midway 3 (the last with 7), ended for being late 1
+nore:the bytes ended the program
+nore:[kernel fault
+nore:panic
+nore:could not be started
+EOF
+}
+pages_after() {
+  local f
+  mapfile -t f < <(tr -d '\r' < "$1" | sed -n 's/^pages of the pool free: //p')
+  [ "${#f[@]}" = 2 ] && [ "${f[0]}" = "${f[1]}" ] || echo "pages: pages of the pool free: ${f[*]} (two, the same: wanted)"
+}
+
 # ─── The network's packets, read by a program (services/packets/) ──────────
 # `packets` (December 25, 2026): the packet program is made to do what one that
 # was taken over could try (write and read the kernel's memory, divide by zero,
@@ -3493,7 +3563,8 @@ soak_after() {
 service_prep() {
   local d="$WORK/svc"
   mkdir -p "$d"
-  FID="$FID" "$PY" -B scripts/mkprog.py "$d" > "$WORK/service.mk.log" 2>&1 || return 1
+  # (With a kernel already built nobody has looked for the compiler: mkprog.py does)
+  FID="${FID:-}" "$PY" -B scripts/mkprog.py "$d" > "$WORK/service.mk.log" 2>&1 || return 1
   "$PY" -B scripts/mkdisk.py "$WORK/svc.img" "$d/TOY.FSP=TOY.FSP" > "$WORK/service.disk.log" 2>&1
 }
 service_args() { echo "-drive file=svc.img,format=raw,if=ide"; }
@@ -5184,6 +5255,76 @@ linuxnet_after() {
   [ "$n" = 1 ] || { echo "linuxnet: the pages free differ between the times they were said"; tr -d '\r' < "$1" | grep -o 'pages of the pool free: [0-9]*'; }
 }
 
+# `linuxeng` (December 26, 2026): what an engine of the web asks of the Linux
+# layer. Memory programs give each other, thousands of areas, a hundred threads
+# at once, the wide registers (shared.c); files and folders kept in memory
+# (files.c): line for line as a Linux answers. Then the browser with a stand-in
+# for the engine (engine.c, in a WEBKIT.PAK of its own): it is started from the
+# pack, has four hundred threads, is told of addresses and keys and asked to
+# leave; ended by its own trap it leaves the browser running. After each time
+# as many pages are free, but for a page table made once for each 2 MB a guard
+# falls in: four or five a time, and none from the sixth time on.
+linuxeng_prep() { linux_disk; }
+linuxeng_args() { echo "-m 3G -smp 4 -drive file=linuxdisk.img,format=raw,if=ide"; }
+linuxeng_cmds() { cat <<'EOF'
+linux shared
+linux files
+linux shared
+linux files
+linux trace unknown
+~browse http://192.0.2.1/one
+@sleep 4
+@sendkey a
+@sleep 1
+@sendkey ctrl-q
+@sleep 2
+jobs
+~browse http://192.0.2.1/two
+@sleep 4
+@sendkey ctrl-r
+@sleep 1
+@sendkey ctrl-q
+@sleep 2
+jobs
+~browse http://192.0.2.1/three
+@sleep 4
+@sendkey x
+@sleep 2
+@sendkey ctrl-q
+@sleep 2
+jobs
+EOF
+}
+linuxeng_want() { cat <<'EOF'
+line:engine: of its file: read from the pack
+line:engine: its file takes no writing: 1
+line:engine: the volume's files are out of its sight: 1
+line:engine: threads: 400
+line:engine: tab 0: http://192.0.2.1/one
+line:engine: tab 0: http://192.0.2.1/two
+line:engine: tab 0: http://192.0.2.1/three
+line:engine: key 30 97
+line:engine: again
+has:run: the program faulted (breakpoint); the kernel ended it
+nore:no new thread
+nore:kernel fault
+nore:inside the kernel's side
+EOF
+}
+linuxeng_after() {
+  local t k n
+  for t in 'shared 1' 'files 1' 'shared 2' 'files 2'; do
+    k=${t#* }; t=${t% *}
+    diff <(tr -d '\r' < "scripts/tests/linux/$t.txt") \
+         <(tr -d '\r' < "$1" | grep -v '^(signals' | awk -v c="linux $t" -v z="$t done" -v k="$k" \
+             'on && $0!="" {print} on && $0==z {exit} index($0, c) && !on {if (++n==k) on=1}') > "$WORK/linuxeng.$t$k.diff" ||
+      echo "linuxeng: $t (time $k) does not answer as a Linux does: $(head -3 "$WORK/linuxeng.$t$k.diff" | tr '\n' '/')"
+  done
+  # (A picture of the page kept would be some hundreds)
+  n=$(tr -d '\r' < "$1" | sed -n 's/^pages of the pool free: //p' | sort -n | awk 'NR==1 {a=$1} {b=$1} END {print NR==3 ? b - a : 99}')
+  [ "${n:-99}" -le 16 ] || { echo "linuxeng: the pages free differ"; tr -d '\r' < "$1" | grep -o 'pages of the pool free: [0-9]*'; }
+}
+
 # `linuxcores` (December 24, 2026): four processors. Threads of a Linux program
 # run on all of them (manycores.c: work, doubles, locks, a page made read-only
 # while another processor writes it, copies of a program that writes on, threads
@@ -5297,7 +5438,7 @@ nore:inside the kernel's side
 EOF
 }
 
-CASES=(core fuzz files smap netclients netservers rtl8139 ipv6 keys socks bigheap bigheapram bigheap5g usb hub ext4 sata slowdisk power reset sleep uefi devload install installed tools ntfs exfat rescue startup bigelf vault jpeg pictures wav users tls secure answers packets wire tunnel apps cutwrite cutboot fatfull browser gzip room bkeys brpriv bnew bkeep font desk torrent drop platform igb usbnet wifi virtio hid uas uashs sdhci ehci smbus userial uaudio trash trash4 abilities abildesk desktop screens vcard soak fpsse elfover labelfile fprobe epage service svcelf engine kept linux linuxsh linuxnet linuxcores linuxweb)
+CASES=(core fuzz files smap netclients netservers rtl8139 ipv6 keys socks bigheap bigheapram bigheap5g usb hub ext4 sata slowdisk power reset sleep uefi devload install installed tools ntfs exfat rescue startup bigelf vault jpeg pictures wav users tls secure answers pages packets wire tunnel apps cutwrite cutboot fatfull browser gzip room bkeys brpriv bnew bkeep font desk torrent drop platform igb usbnet wifi virtio hid uas uashs sdhci ehci smbus userial uaudio trash trash4 abilities abildesk desktop screens vcard soak fpsse elfover labelfile fprobe epage service svcelf engine kept linux linuxsh linuxnet linuxcores linuxweb linuxeng)
 [ "${1:-}" = "-l" ] && { printf '%s\n' "${CASES[@]}"; exit 0; }
 if [ $# -gt 0 ]; then CASES=("$@"); fi
 
@@ -5363,7 +5504,7 @@ for c in "${CASES[@]}"; do
   [ -f "$WORK/ext4disk.img" ] && cp "$WORK/ext4disk.img" "$WORK/$c/"
   [ -f "$WORK/ext4inline.img" ] && cp "$WORK/ext4inline.img" "$WORK/$c/"
   # (the images of the other cases, each made by its own case's prep)
-  for img in ntfs exfat rescue startup bigelf vault jpeg pictures wav users usrdst tlsdisk secure answers packets featdisk cutdisk fulldisk brdisk brpdisk bnewdisk bkeepdisk fontdisk btdisk dropdisk blank drv8 abil elfover labelfile epage fprobe svc svcelf engine keptdisk linuxdisk; do
+  for img in ntfs exfat rescue startup bigelf vault jpeg pictures wav users usrdst tlsdisk secure answers pages packets featdisk cutdisk fulldisk brdisk brpdisk bnewdisk bkeepdisk fontdisk btdisk dropdisk blank drv8 abil elfover labelfile epage fprobe svc svcelf engine keptdisk linuxdisk; do
     [ -f "$WORK/$img.img" ] && cp "$WORK/$img.img" "$WORK/$c/"
   done
   if [ -f "$WORK/usb/fides-os-usb.img" ]; then mkdir -p "$WORK/$c/usb"; cp "$WORK/usb/fides-os-usb.img" "$WORK/$c/usb/"; fi
@@ -5373,10 +5514,10 @@ for c in "${CASES[@]}"; do
   # host is busy (the emulator's serial port is the limit: about 1 KB/s,
   # less then). A case that prints much gets more.
   case "$c" in
-    core) total=150 ;; fuzz) total=200 ;; files) total=220 ;; smap) total=220 ;; fpsse) total=220 ;; elfover|labelfile) total=140 ;; epage|fprobe) total=200 ;; linux|linuxsh|linuxnet|linuxweb) total=170 ;; linuxcores) total=230 ;;
+    core) total=150 ;; fuzz) total=200 ;; files) total=220 ;; smap) total=220 ;; fpsse) total=220 ;; elfover|labelfile) total=140 ;; epage|fprobe) total=200 ;; linux|linuxsh|linuxnet|linuxweb|linuxeng) total=170 ;; linuxcores) total=230 ;;
     netclients) total=170 ;; netservers) total=180 ;; rtl8139) total=170 ;; ipv6) total=220 ;; keys) total=100 ;; socks) total=170 ;; bigheap) total=90 ;; bigheapram) total=200 ;; bigheap5g) total=290 ;; usb|hub) total=140 ;; ext4) total=330 ;; sata) total=100 ;;
     slowdisk) total=200 ;;
-    tools) total=200 ;; ntfs) total=220 ;; exfat) total=160 ;; rescue) total=260 ;; startup) total=170 ;; vault) total=340 ;; jpeg) total=260 ;; pictures) total=300 ;; answers) total=300 ;; packets) total=260 ;; wire|tunnel) total=150 ;; wav) total=200 ;; users) total=240 ;; tls) total=330 ;; secure) total=420 ;; apps) total=360 ;;
+    tools) total=200 ;; ntfs) total=220 ;; exfat) total=160 ;; rescue) total=260 ;; startup) total=170 ;; vault) total=340 ;; jpeg) total=260 ;; pictures) total=300 ;; answers|pages) total=300 ;; packets) total=260 ;; wire|tunnel) total=150 ;; wav) total=200 ;; users) total=240 ;; tls) total=330 ;; secure) total=420 ;; apps) total=360 ;;
     power|reset) total=70 ;; uefi|devload) total=240 ;; install) total=420 ;; installed) total=200 ;; cutwrite|cutboot) total=150 ;; fatfull) total=200 ;; browser) total=420 ;; gzip) total=330 ;; room) total=420 ;; bkeys) total=330 ;; brpriv) total=540 ;; bnew) total=330 ;; bkeep) total=150 ;; font) total=330 ;; desk|screens|vcard) total=200 ;; torrent) total=260 ;; drop) total=220 ;; soak) total=200 ;; service) total=660 ;; svcelf) total=360 ;; engine) total=240 ;; kept) total=220 ;; platform) total=200 ;; wifi) total=200 ;; *) total=180 ;;
   esac
   # shellcheck disable=SC2086

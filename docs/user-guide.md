@@ -1,7 +1,8 @@
 # Fides OS User Guide
 
-> Practical guide to booting, configuring, and working in Fides OS. Every
-> feature listed here is built into the kernel and verified in QEMU; nothing
+> Practical guide to booting, configuring, and working in Fides OS (December 26,
+> 2026). What is listed here is built into the kernel and was run in QEMU, unless
+> its line says otherwise; nothing
 > has yet been verified on real hardware (see [Limits](#honest-limits)).
 > Inside Fides OS, run `manual` (or `manual start|disks|net|security|desktop|live|keys`)
 > for the offline reference.
@@ -163,8 +164,9 @@ or `Enter`/`Space` to change):
 - **Inspect disks**: `disks` lists ATA, SATA (AHCI), NVMe, USB, RAM, and LUKS
   mapped (`cryptN`) disks.
 - **Mount**: `mount <disk> <part> ro` (or `rw`). Supported: **FAT32** (read/write,
-  LFN), **exFAT** (read/write), **ext4** (read/write), **NTFS** (read/write for
-  resident and non-resident files; verified in QEMU).
+  LFN), **exFAT** (read/write), **ext4** (read/write), **NTFS** (files that are
+  there are read, written over and made longer; making and deleting one is
+  written and in no test, so keep a copy).
 - **FAT32 integrity (`fsckfat`)**: `fsckfat` scans the mounted FAT32 volume for
   lost (orphan) clusters, cross-links, loops, and size mismatches; `fsckfat fix YES`
   on a writable volume reclaims orphan clusters left by interrupted writes.
@@ -314,7 +316,13 @@ makes still shows.
 - `tpm pcr [0..23]`, `tpm extend <n> <text>`, `tpm rand [1..32]`, `tpm measure`.
 - `update check <file>` / `update apply <file>` — verifies an Authenticode-signed
   `KERNEL.BIN` against the running kernel's embedded signing certificate before
-  replacing `KERNEL.BIN` (keeping `KERNEL.OLD`).
+  putting it beside `KERNEL.BIN`. The next start tries it once: if it comes up
+  it is kept (and the one before as `KERNEL.OLD`), if not the machine goes back
+  to the one before by itself.
+- `update auto <https address>` — looks there for newer versions and does the
+  same with them by itself (`update auto off` stops it, `update now` looks at
+  once). Off until you give an address: there is no server of ours yet.
+- `update back` — the version of before the last update.
 
 ---
 
@@ -347,6 +355,9 @@ makes still shows.
   - **Multi-tab browsing** (up to 6 tabs): `t` or `Ctrl+T` opens a new tab, `Ctrl+W`
     closes the active tab, `Ctrl+Tab` / `Ctrl+Shift+Tab` and `Alt+1`–`Alt+6` switch
     tabs, or click tabs and their `x` button.
+  - **On modern sites** (with `WEBKIT.PAK`, below) letters are the page's, and the
+    browser's keys are with Ctrl; the single-letter keys of the next lines are for
+    the small engine's pages. `fides:keys` lists both.
   - **Navigation & forms**: `Tab` / `Shift+Tab` (or `Right` / `Left`) walks through
     links, form fields (`text`, `password`, `checkbox`, `radio`, `<select>`,
     `<textarea>`, `<button>`), and `<audio>`/`<video>` players; `Enter` activates,
@@ -479,7 +490,14 @@ makes still shows.
   target Lenovo 83JG laptop — Wi-Fi, touchpad, Radeon GPU, real TPM, USB
   printers/Bluetooth dongles, hardware microphones, and Secure Boot on real
   firmware remain unverified).
-- **Browser**: supports an HTML + CSS subset (Flexbox, Grid, boxes, descendant
+- **Modern sites** need the file `WEBKIT.PAK` at the top of the mounted volume and
+  a machine with 3 GB of memory at least (4 GB and more for several heavy sites).
+  The file is not part of the system: `scripts/webpack.py` makes it from a WebKit
+  you have. Then letters typed are the page's, and the browser's keys are with
+  Ctrl (L address, T new tab, W close, Q leave, H start page, E secure mode;
+  Ctrl+Shift+Delete forgets everything). No downloads, printing, sound or video
+  on such pages yet.
+- **Browser without that file, and in secure mode**: supports an HTML + CSS subset (Flexbox, Grid, boxes, descendant
   selectors), JPEG/PNG, full GET/POST forms, session cookies, multi-tab browsing,
   `<audio>` (WAV/MP3) and `<video>` (MJPEG/AVI), RFC 6455 WebSockets, and a
   bounded ECMAScript-subset JS engine with live DOM. It is **not** a full modern

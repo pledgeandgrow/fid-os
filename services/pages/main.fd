@@ -1,0 +1,230 @@
+// services/pages/main.fd — the program that reads pages: HTML, style sheets
+// and scripts, by a program in ring 3 (December 26, 2026). Until then the
+// kernel read them itself (kernel/webdoc.fd, kernel/js.fd: 7,600 lines that
+// work on what strangers write, in ring 0). Here a mistake in them is this
+// program's: it has an address space of its own, no file, no network, no
+// device, and five calls (exit, the break, dma, register, wait: its file says
+// so, and the kernel holds it to that).
+//
+// The kernel starts one for each page and ends it when the page is left
+// (kernel/pages.fd, kernel/webdoc.fd): nothing of one page is there for the
+// next one's scripts to find. A script of the shell's (`js`) has one of its
+// own. The program is in the kernel's image (kernel/pages_program.fd, made by
+// scripts/gen-service-program.py).
+//
+// The page comes through the block, a piece at a time; it is laid out here;
+// the kernel takes what is to be drawn out of the tables, a piece at a time,
+// and checks every number of it before it draws. What a script asks of the
+// world (the network, cookies, a socket; for the shell's, files and commands)
+// goes to the kernel as a question (ask.fd), and the kernel says what it may
+// have.
+//
+//   1 (take)    a: how many bytes come next; word 1: 0 the page, 1 a sheet or a script, 2 the font
+//   2 (piece)   a: how many of them are in the block
+//   3 (lay)     the page laid out. Word 1: the width; 2: 1 the rules kept, 2 what scripts
+//               changed kept, 4 shown as it came; 3 and 4: the zoom
+//   4 (sheet)   what came is a style sheet. 6: the page's own, number a
+//   7 (get)     word 0 bytes of table (word 1) from a on, into the block
+//   8 (write)   word 0 letters in field a. 10 (toggle): field a
+//   11 (image)  picture a is word 1 by word 2
+//   12 (begin)  a: the seed of the scripts' numbers. 13: what came is run as a script;
+//               14: the page's own script a; 15: the click on node a
+//   16 (shell)  what came is a script of the shell's, a: how many words come after its name
+//               (they are in the block): what it came to is put there
+//   17 (room)   a: how many times the least room (1, 2, 4)
+//   5 (end)     it exits
+//   101, 102, 105, 106: it writes into the kernel's memory, divides by zero,
+//               never answers, exits (`pages crash`)
+
+module main;
+
+use os;
+use svc;
+use room with { PhysMem };
+use gate with { PhysMem };
+use bigstack with { PhysMem };
+use pagefont with { PhysMem };
+use truetype with { PhysMem };
+use vm with { PhysMem };
+use ask with { PhysMem };
+use rng;
+use webdoc with { PhysMem };
+use js with { PhysMem };
+
+// (kernel/pages.fd writes them twice)
+const REFUSED: i64 = -100;
+const W_1: i64 = 72;
+const W_2: i64 = 80;
+const W_3: i64 = 88;
+const W_4: i64 = 96;
+const W_DOC: i64 = 256;              // 18 words of the page (webdoc.fd, wd_say)
+const W_DIRTY: i64 = 512;            // 1: a script changed the page
+const W_FAIL: i64 = 520;             // what stopped the last script (js.fd, js_fail),
+const W_UNREAD: i64 = 528;           // and what it was not run for
+const W_LOG: i64 = 536;              // how long the scripts' console is,
+const W_ALERT: i64 = 544;            // and the last alert
+const T_LOG: i64 = 20;               // tables beyond the page's: the console, the alert
+const T_ALERT: i64 = 21;
+
+var page: i64 = 0;
+var page_len: i64 = 0;
+var page_room: i64 = 0;
+var part: i64 = 0;                   // a sheet, a script
+var part_len: i64 = 0;
+var part_room: i64 = 0;
+var font: i64 = 0;
+var font_len: i64 = 0;
+var to: i64 = 0;                     // where the next piece goes, how much is still to come,
+var left: i64 = 0;
+var what: i64 = 0;                   // and of what
+var spare: i64 = 0;
+var kind: i64 = 0;                   // of a script or a sheet: two words
+
+fn word(at: i64) -> i64 { return p_mem_read64(gt_ask + at); }
+fn say(at: i64, v: i64) -> void { p_mem_write64(gt_ask + at, v); }
+
+fn take(n: i64, which: i64) -> i64 {
+    if n < 0 || n > 0x8000000 { return REFUSED; }
+    what = which;
+    left = n;
+    if which == 0 {
+        if n + 16 > page_room {
+            page_room = n + 16;
+            page = room_take(page_room);
+        }
+        page_len = n;
+        to = page;
+    } else if which == 1 {
+        if n + 16 > part_room {
+            part_room = n + 65536;
+            part = room_take(part_room);
+        }
+        part_len = n;
+        to = part;
+    } else {
+        font = room_take(n + 16);
+        font_len = n;
+        to = font;
+    }
+    return 0;
+}
+
+fn piece(n: i64) -> i64 {
+    if n < 0 || n > left || n > BLOCK { return REFUSED; }
+    copy(to, gt_blk, n);
+    to = to + n;
+    left = left - n;
+    if left == 0 && what == 2 { pf_begin(font, font_len); }
+    return 0;
+}
+
+fn lay() -> i64 {
+    var how: i64 = word(W_2);
+    wd_zoom = word(W_3);
+    wd_pct = word(W_4);
+    wd_css_keep = how & 1;
+    wd_dom_keep = (how >> 1) & 1;
+    wd_begin(word(W_1));
+    if (how & 4) != 0 { wd_parse_text(page, page_len); } else { wd_parse(page, page_len); }
+    wd_newline(0);
+    return 0;
+}
+
+fn own_script(i: i64) -> i64 {
+    if wd_script(i, kind) != 1 { return REFUSED; }
+    return js_exec(p_mem_read64(kind), p_mem_read64(kind + 8));
+}
+
+fn click(i: i64) -> i64 {
+    var n: i64 = wd_dom_onclick_len(i);
+    if n <= 0 { return REFUSED; }
+    return js_exec_inline(wd_dom_onclick_ptr(i), n);
+}
+
+fn get(table: i64, from: i64, n: i64) -> i64 {
+    var at: i64 = wd_table(table);
+    if table == T_LOG { at = js_log_ptr(); }
+    if table == T_ALERT { at = js_alert_ptr(); }
+    if at == 0 || from < 0 || n < 0 || n > BLOCK { return REFUSED; }
+    copy(gt_blk, at + from, n);
+    return n;
+}
+
+fn answer(op: i64, a: i64) -> i64 {
+    if op == 1 { return take(a, word(W_1)); }
+    if op == 2 { return piece(a); }
+    if op == 3 { return lay(); }
+    if op == 4 {
+        wd_css_parse(part, part_len);
+        return 0;
+    }
+    if op == 6 {
+        if wd_sheet(a, kind) != 1 { return REFUSED; }
+        wd_css_parse(p_mem_read64(kind), p_mem_read64(kind + 8));
+        return 0;
+    }
+    if op == 7 { return get(word(W_1), a, word(W_N)); }
+    if op == 8 {
+        wd_field_set(a, gt_blk, word(W_N));
+        return 0;
+    }
+    if op == 10 {
+        wd_field_toggle(a);
+        return 0;
+    }
+    if op == 11 {
+        wd_image_set(a, word(W_1), word(W_2));
+        return 0;
+    }
+    if op == 12 {
+        rng_seed(a);
+        js_reset();
+        return 0;
+    }
+    js_dirty = 0;
+    if op == 13 { return js_exec(part, part_len); }
+    if op == 14 { return own_script(a); }
+    if op == 15 { return click(a); }
+    if op == 16 {
+        copy(spare, gt_blk, 2048);
+        js_shell_run(part, part_len, spare, a);
+        // (What it came to is said when nothing stopped it)
+        if js_fail != 0 { return -1; }
+        return js_result(gt_blk);
+    }
+    if op == 17 { return wd_alloc(a); }
+    if op == 101 { p_mem_write64(0x300000, 1); }
+    if op == 102 { return 100 / (a - a); }
+    if op == 105 {
+        while a >= 0 { left = left ^ 1; }
+    }
+    if op == 106 { os_exit(7); }
+    return REFUSED;
+}
+
+fn work() -> void {
+    kind = room_take(32);
+    spare = room_take(2048);
+    while true {
+        var op: i64 = gate_next();
+        if op == 5 { os_exit(0); }
+        var r: i64 = answer(op, gt_arg);
+        wd_say(gt_ask + W_DOC);
+        say(W_DIRTY, js_dirty);
+        say(W_FAIL, js_fail);
+        say(W_UNREAD, js_unread);
+        say(W_LOG, js_log_len());
+        say(W_ALERT, js_alert_len());
+        gate_answer(r);
+    }
+}
+
+pub fn main() -> i64 {
+    gate_begin();
+    room_begin();
+    var top: i64 = big_begin();
+    // (Never back: what is done on the pages of the deep stack does not return)
+    unsafe { asm!("mov rsp, rcx", in("rcx") top); }
+    work();
+    return 0;
+}

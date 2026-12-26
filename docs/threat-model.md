@@ -1,6 +1,6 @@
 # Fides OS — Threat model
 
-> State on December 1, 2026, in the evening. The levels (run in QEMU, built,
+> State on December 26, 2026; what has a date was so on that day. The levels (run in QEMU, built,
 > hardware) are those of `docs/roadmap.md`. Nothing in this document has been
 > reviewed by anyone outside the project.
 
@@ -133,12 +133,19 @@ confined after.
   - **SOCKS5 / Tor gateway (`proxy <gateway> <port> only`)**: `fetch` and `browse` give the proxy the site's name (nothing here looks it up), and the firewall refuses every other packet including IPv6 (verified in QEMU by wire capture on December 7, 2026).
 - **TLS 1.3**: since December 8, 2026, supports X25519, `TLS_CHACHA20_POLY1305_SHA256`, `TLS_AES_128_GCM_SHA256`, and `TLS_AES_256_GCM_SHA384`, with certificate chain verification for RSA (SHA-256 / SHA-384, PKCS#1 v1.5 and PSS) and ECDSA (P-256 and P-384) against `ROOTS.PEM` (verified against live OpenSSL servers in QEMU). Since December 22, 2026 every stick ships with the root program of Mozilla (146 roots, `assets/roots/ROOTS.PEM`, taken from the list Node carries; `scripts/mkroots.py check` holds a file against what the kernel reads): what is trusted is that program's decision, and a file of one's own takes its place (`bash scripts/mkusb.sh <file>=ROOTS.PEM`). Not checked of a root: its own end day and the day from which Mozilla distrusts it (a PEM file carries neither); not checked of a certificate: key usage and `basicConstraints`.
 - No built-in Tor client (only an external SOCKS5/Tor gateway via `proxy`), no DNS over TLS (853).
-- The **browser's readers and JavaScript engine run in kernel space**: the page
-  (`webdoc.fd`), its CSS layout (Flexbox/Grid/boxes), HTTP/cookie/redirect handling,
-  WebSocket framing (`websocket.fd`), the sound decoders (`mp3.fd`, `wav.fd`),
-  and the bounded ECMAScript-subset interpreter (`js.fd`: 80,000-step
-  limit, 512 KB stack floor guard, 20-deep call limit, fixed arena tables) all
-  process untrusted network input in ring 0. Every table is bounded and `fuzzread`
+- **Pages and scripts are read outside the kernel** since December 26, 2026
+  (`services/pages/`, `kernel/pages.fd`): the page, its style sheets and its
+  scripts by a program in ring 3, one for each page, with no file, no network
+  and no device; what it gives back is checked before it is drawn.
+  **Modern sites are read by WebKit** (`WEBKIT.PAK`), as Linux programs in
+  ring 3 that see the pack's files and not the person's. **WebKit's own sandbox
+  is off**: it needs parts of Linux that are not here. A page that takes over
+  the program that reads it has the network, the memory files of the other
+  programs of the engine, and the kernel's calls for Linux programs to try,
+  which are many and young. The pack is not signed. Secure mode (Ctrl+E) uses
+  the small engine, with no script.
+  What is still read in ring 0: WebSocket framing (`websocket.fd`), feeds and
+  JSON, the sound and video containers (`mp3.fd`, `wav.fd`, AVI). Every table is bounded and `fuzzread`
   has exercised `html`, `css`, `inflate`, `http` and `wav`; those are bounds and sample fuzzing, not a sandbox or proof.
   **Pictures are the first to have left** (December 24, 2026): PNG and JPEG
   files are read by a program in ring 3, one for each picture, with no file,
@@ -172,7 +179,7 @@ confined after.
   could not send under another address, in a form the firewall cannot read, or
   past the firewall and the kill-switch: the kernel looks at each frame itself.
   It could also be slow: a call has a second before it is ended.
-  Still read in the kernel: the page itself and its scripts; the tunnel's
+  Still read in the kernel: feeds and JSON; the tunnel's
   datagrams (`wireguard.fd`), Wi-Fi's own frames (`wifi.fd`, `wpa.fd`), the
   lines and messages of the small clients (`ssh2`, mail, chat, torrents, web
   sockets), and an archive opened from a volume.
@@ -215,16 +222,16 @@ program** (`kernel/service.fd`; December 16 and 23, 2026) runs in ring 3 in an
 address space of its own, its code read-only to it: each way it can die was
 made to happen in QEMU, and after each the kernel answered and the service
 came back (the suite's case `service`). It is the road by which hostile input
-is to leave ring 0; pictures are on it since December 24, 2026 (`kernel/pictures.fd`), secure connections and the answers of web servers since December 25 (`kernel/tlsclient.fd`, `kernel/answers.fd`), and packets since the same day (`kernel/packets.fd`), pages are not yet.
+is to leave ring 0; pictures are on it since December 24, 2026 (`kernel/pictures.fd`), secure connections and the answers of web servers since December 25 (`kernel/tlsclient.fd`, `kernel/answers.fd`), and packets since the same day (`kernel/packets.fd`), pages and their scripts since December 26 (`kernel/pages.fd`).
 
-**What does not stand:** anything between modules that still share one address space and call each other directly. Measured on December 23, 2026 (`python -I -B scripts/capability-audit.py`):
+**What does not stand:** anything between modules that still share one address space and call each other directly. Measured on December 26, 2026 (`python -I -B scripts/capability-audit.py`):
 
 | | |
 |---|---|
-| Modules with zero hardware capabilities (`nothing`) | 37 (20 on December 18, 2026) |
-| Modules holding a hardware grant | 178 of the kernel's modules |
-| Of these, modules that take memory by a raw address (`PhysMem`) | 177: the 150 of December 18, the modules of the days after them, and `service.fd` (it reads the page a service shares, as numbers only) |
-| Modules granted what they never call | 3 (`perm`: `IO` and `FS`; `sndout`: `PhysMem`) |
+| Modules with zero hardware capabilities (`nothing`) | 46 (20 on December 18, 2026) |
+| Modules holding a hardware grant | 184 of the kernel's 230 modules |
+| Of these, modules that take memory by a raw address (`PhysMem`) | 183 (150 on December 18): each is named in `scripts/physmem-grants.txt` |
+| Modules granted what they never call | 3 (`net`: `Irq`; `perm`: `IO` and `FS`; `sndout`: `PhysMem`) |
 
 Most remaining kernel subsystems still require `PhysMem` because shared buffers and drivers operate on physical addresses in one ring-0 address space. The count falls when a module is given an interface by the module that owns the memory (`dma` asks `pci.fd` for the table of PCI devices, `wait` asks `isr.fd` for the uptime): the compiler refuses a raw access in a module that holds no grant, so the count cannot go down by a line removed. It is a rule kept when the kernel is built, not a wall while the kernel runs. Drivers that have a device are not services yet (the design was run on December 16, 2026 with the RTL8139 as a program, and is to be rebuilt on `service.fd`); the pages and packets the kernel reads are not either (`docs/fractal-vision.md`).
 
@@ -256,10 +263,10 @@ ended with the kernel up. Not yet: the other processors' stacks.
 **What would change it** (`docs/fractal-vision.md`): interfaces that hand a
 module what it asked for instead of its address, so that `PhysMem` can be
 taken back module by module; the readers of hostile input — the engine of the
-browser first — as services, and drivers in a domain of their own reached by
+browser first — as programs of their own, and drivers in a domain of their own reached by
 messages; then a fault in one ends that one. The first is begun (the kept
-list), so is the second (pictures and secure connections: the suite's cases
-`pictures` and `secure`).
+list), and the second is done for what the network brings (the suite's cases
+`pictures`, `secure`, `answers`, `packets` and `pages`).
 
 ### E. Before boot
 
@@ -276,7 +283,7 @@ the signed loader verifies `kernel.bin` and refuses a changed or unsigned
 kernel. Both were verified in QEMU under OVMF only; never on real hardware.
 `STARTUP.TXT` (if present on the stick) is still not signed or measured.
 
-A kernel signed with the running kernel's key can be written over `kernel.bin` from the system itself (`update check`, `update apply`; run in QEMU on December 8, 2026): the kernel keeps the digest of its key under its own signature, and checks the new file as the loader checks a kernel. Since December 8, 2026, when a TPM 2.0 TIS device is present at `0xFED40000`, `tpm.fd` extends the running kernel prefix SHA-256 into PCR 8 at boot and mixes 32 B of TPM RNG into `crypt.fd` (verified in QEMU `-device tpm-tis` with a local swtpm-protocol peer; not tested on real TPM hardware). Not there yet: rollback version counters, EFI loader measurement into PCR 0–7, or TPM-sealed LUKS keys.
+A kernel signed with the running kernel's key can be written over `kernel.bin` from the system itself (`update check`, `update apply`; run in QEMU on December 8, 2026): the kernel keeps the digest of its key under its own signature, and checks the new file as the loader checks a kernel. Since December 8, 2026, when a TPM 2.0 TIS device is present at `0xFED40000`, `tpm.fd` extends the running kernel prefix SHA-256 into PCR 8 at boot and mixes 32 B of TPM RNG into `crypt.fd` (verified in QEMU `-device tpm-tis` with a local swtpm-protocol peer; not tested on real TPM hardware). Since December 26, 2026 the new kernel is tried once and the one before is started again if it does not come up, an older version is refused as an update (`update back` alone goes back, to the one this volume ran before), and newer ones can be fetched by the machine (`update auto`): the server need not be trusted, it can only keep an update back. Not there yet: a version counter in the TPM (who holds the disk can still put an older signed kernel on it), updates of the loader, EFI loader measurement into PCR 0–7, or TPM-sealed LUKS keys.
 
 Under a firmware with SMM (OVMF's Secure Boot firmware in the emulator, and every PC that has Secure Boot) the memory map reserves 0x30000-0x50000: until December 8, 2026 the FAT32 file system's tables stood there and the system's own stick was not mounted. They are pages of the page pool now. Other fixed places of the kernel (0x810000-0x1a10000 under that firmware) lie in memory its map says the firmware keeps: the emulator left them alone, and real hardware may not. Since December 9, 2026 the kernel does not start there: the USB stick's loader refuses first and lists what is kept and where (its menu's `F` starts all the same), and the kernel asks the same of its own note of the map and stops the machine (`boot_kept_gate`). Run in QEMU on both the emulator's firmwares that day; what a real machine keeps has not been seen.
 
@@ -291,11 +298,11 @@ frozen. What runs on a machine still cannot be tied to what was reviewed.
 
 ## Weaknesses, in the order of what they expose
 
-1. The network stack, browser readers, and bounded JS interpreter run in kernel space: under changed bytes since December 7, 2026 (`http`, `wav`, `tlsrec` added December 8), three faults found and repaired; JS/WebSocket/MP3/AVI parsers and full TLS handshakes are not yet deeply fuzzed, and other deep shell commands outside `bigstack.fd` still share the 44 KB kernel stack (B, D).
-2. Most kernel modules still share one ring-0 address space with `PhysMem` (37 modules hold no grant; 177 of the 178 with one take memory by a raw address; the list of them is kept and may only shrink since December 23, 2026); a program can run outside it as a service: the reader of pictures does since December 24, 2026, those of pages and packets do not yet (D).
+1. The network stack and some readers (web sockets, feeds, sound) run in kernel space, and the modern web engine runs without its own sandbox (see above); the readers were run under changed bytes since December 7, 2026 (`http`, `wav`, `tlsrec` added December 8), three faults found and repaired; JS/WebSocket/MP3/AVI parsers and full TLS handshakes are not yet deeply fuzzed, and other deep shell commands outside `bigstack.fd` still share the 44 KB kernel stack (B, D).
+2. Most kernel modules still share one ring-0 address space with `PhysMem` (46 modules hold no grant; 183 of the 184 with one take memory by a raw address; the list of them is kept and may only shrink since December 23, 2026); a program can run outside it as a service: the readers of pictures, secure connections, web answers, packets and, since December 26, 2026, pages and scripts do (D).
 3. Boot security and TPM measurement have been verified in QEMU only, never on real hardware; `STARTUP.TXT` is not signed or measured (E).
 4. The RAM wipe is partial; LUKS1 and `toram crypt` exist, but there is no LUKS2/BitLocker decryption or automated encrypted system-disk installer (C).
-5. Remaining stubs and limits: the desktop's lock is the desktop's (a restart is not stopped); `usbnet` is a stub; `wifi` finds its device and no more; USB Bluetooth and USB printer drivers have not been tested on real hardware; the browser's same-origin rule is young (since December 12, 2026, run in QEMU by the case `browser`: a page's script asks of the network its own origin only; until then it read what any site answered, and reached the local network) and it has a unique handmade fingerprint; nothing has had an outside security audit. Each is in `docs/command-reference.md`.
+5. Remaining stubs and limits: the desktop's lock is the desktop's (a restart is not stopped); `wifi` finds its device and no more; USB Bluetooth and USB printer drivers have not been tested on real hardware; the browser's same-origin rule is young (since December 12, 2026, run in QEMU by the case `browser`: a page's script asks of the network its own origin only; until then it read what any site answered, and reached the local network) and it has a unique handmade fingerprint; nothing has had an outside security audit. Each is in `docs/command-reference.md`.
 6. No review from outside; reproducible builds shown on one machine only, and
    the compiler that builds the kernel has changes that are not committed.
 

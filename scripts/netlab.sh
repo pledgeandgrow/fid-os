@@ -21,6 +21,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 bin=$1; log=$2
 work=$(dirname "$log")
 cd "$(dirname "$bin")" || exit 1
+# (A folder Windows has just made anew may not be written from WSL for a moment:
+# a server whose log cannot be opened does not start. Five seconds at most)
+for _ in $(seq 50); do { : > "$work/.netlab"; } 2> /dev/null && break; sleep 0.1; done
+rm -f "$work/.netlab"
 
 # A page of port 80, the plain way (the case `brpriv`: an address in plain
 # http that is not to be tried the secure way, because that host takes no

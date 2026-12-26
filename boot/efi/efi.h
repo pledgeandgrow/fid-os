@@ -169,6 +169,7 @@ struct efi_file {
 
 #define EFI_FILE_READ_ONLY 1
 #define EFI_FILE_MODE_READ 1
+#define EFI_FILE_MODE_WRITE 2
 
 typedef struct {
     uint64_t size;

@@ -52,8 +52,9 @@ the firmware's memory lies on the kernel's fixed tables.
 
 ## 2. Memory
 
-One file names every region: `kernel/layout.fd`. The table below is its
-content, lowest address first (that file is the source of truth;
+One file names every region: `kernel/layout.fd`. The table below is
+the part of it a reader needs most (that file is the source of truth, and has
+more;
 `python scripts/layout-check.py` checks the regions do not overlap).
 
 | Address | Name | Size and use |
@@ -70,25 +71,16 @@ content, lowest address first (that file is the source of truth;
 | `0x6A0` | `LM_MOUSE_STATE` | 7 bytes: dx, dy, buttons, packet byte, x sign, y sign, moved |
 | `0x6B0` | `LM_MOUSE_CURSOR_X` | 4 bytes |
 | `0x6B4` | `LM_MOUSE_CURSOR_Y` | 4 bytes |
-| `0x6B8` | `LM_USER_BRK` | 8 bytes: user program break |
 | `0x6C0` | `LM_SHM_NEXT` | 8 bytes: shared-memory bump pointer (unused) |
 | `0x6F0` | `LM_AUDIO_FREQ` | 4 bytes |
 | `0x6F4` | `LM_AUDIO_ON` | 4 bytes |
 | `0x6F8` | `LM_NOTE_TABLE` | 48 × 4 bytes: note frequencies |
-| `0x780` | `LM_MELODY_BUF` | melody being played |
+| `0x7C0` | `LM_MELODY_BUF` | melody being played |
 | `0x8000` | `LM_AP_TRAMPOLINE` | 4 KB: real-mode code that brings another processor into long mode (`ap_trampoline.asm`) |
 | `0x10000` | `LM_USER_PROGRAM` | 8 KB: the user program |
 | `0x12000` | `LM_USER_STACK` | 8 KB of stack; the pointer starts at its top, 0x14000 |
 | `0x14000` | `LM_USER_HEAP` | 48 KB, to 0x1FFFF: `brk` moves in it |
-| `0x20000` | `LM_ELF_BUF` | 1 sector: ELF image from disk |
-| `0x40000` | `LM_FAT32_BUF` | 4 KB: one cluster, up to 8 sectors |
-| `0x41000` | `LM_FAT_STATE` | 32 bytes: values from the BPB |
-| `0x41020` | `LM_FAT_SIZE_SCRATCH` | 4 bytes |
-| `0x41040` | `LM_FAT_NAME_SCRATCH` | 11 bytes: 8.3 name being matched |
-| `0x41060` | `LM_FAT_DUMMY_NAME` | 16 bytes |
-| `0x42000` | `LM_FILE_BUF` | 8 KB: a file being printed |
-| `0x50000` | `LM_NET_ARP_BUF` | 64 bytes: an ARP request or reply, sent at once |
-| `0x50100` | `LM_NET_DST_MAC` | 6 bytes: destination MAC of the frame being sent |
+| `0x50100` | `LM_NET_MAC` | 6 bytes: the card's address |
 | `0x50200` | `LM_PRINT_BUF` | 16 bytes: digits of print_dec / print_hex |
 | `0x50400` | `LM_NET_IP_BUF` | 4 KB: IPv4 header + payload of the frame being sent |
 | `0x51000` | `LM_NET_PKT_BUF` | 4 KB: an ICMP, UDP, TCP or DHCP packet being built |
@@ -109,12 +101,11 @@ content, lowest address first (that file is the source of truth;
 | `0x1A0000` | `LM_E1000_TX_DESC` | 16 × 16 bytes |
 | `0x1A0100` | `LM_E1000_RX_DESC` | 16 × 16 bytes |
 | `0x1A0200` | `LM_E1000_TX_BUF` | 16 × 1518 bytes, ends at 0x1A619F |
-| `0x1AE000` | `LM_NET_MAC` | 6 bytes |
 | `0x1AE100` | `LM_ARP_CACHE` | 16 × 16 bytes: [ip:4][mac:6][pad:6] |
 | `0x1AE200` | `LM_PING_STATE` | 24 bytes: echo id, seq, send tick, BOOTP reply flag, reply flag, reply ip |
 | `0x1AE300` | `LM_PING_STATS` | 12 bytes: sent, received, sum of round trips |
 | `0x1AE400` | `LM_DHCP_BUF` | 300 bytes |
-| `0x1AE500` | `LM_UDP_SOCKET_TABLE` | 8 × 32 bytes |
+| `0x1AE700` | `LM_UDP_SOCKET_TABLE` | 8 × 32 bytes |
 | `0x1AE600` | `LM_TCP_SOCKET_TABLE` | 4 × 40 bytes |
 | `0x1AF700` | `LM_TCP_FLAGS` | 16 bytes: connect flag, recv flag, recv length |
 | `0x1B0000` | `LM_FB_INFO` | 64 bytes: address, size, cursor |
@@ -132,7 +123,7 @@ content, lowest address first (that file is the source of truth;
 | `0x1D6000` | `LM_HIST_COUNT` | 4 bytes |
 | `0x1D6004` | `LM_HIST_INDEX` | 4 bytes |
 | `0x1D6100` | `LM_HIST_ENTRIES` | 16 × 128 bytes |
-| `0x1D7000` | `LM_TMPFS_TABLE` | 64 × 160 bytes: the memory filesystem's files (tmpfs.fd) |
+| `0x1D7000` | `LM_TMPFS_TABLE` | 1280 × 8 bytes: the pages the memory filesystem keeps its names in (tmpfs.fd) |
 | `0x1D9800` | `LM_FS_REF`, `LM_FS_SIZE` | 8 bytes each: the file `fs_lookup` found (fs.fd) |
 | `0x1E0000` | `LM_CAP_TABLE` | 128 × 32 bytes |
 | `0x1E1000` | `LM_MSG_ENDPOINTS` | 8 × 1 KB: [head:8][tail:8][count:8][max:8][15 × 64] |
@@ -151,7 +142,6 @@ content, lowest address first (that file is the source of truth;
 | `0x311000` | `LM_KHEAP_START` | heap_alloc: 28 KB, bump + free list, to 0x317FFF |
 | `0x318000` | `LM_PAGE_FIRST` | page_alloc: 8 pages of 4 KB, to 0x31FFFF |
 | `0x320000` | `LM_SCHED_STATE` | 24 bytes: quantum, current context, the shell context's saved rbp, in-irq0 flag, 32-bit uptime in milliseconds |
-| `0x330000` | `LM_KTHREAD_TABLE` | 16 × 128 bytes: thread control blocks |
 | `0x340000` | `LM_KTHREAD_STACKS` | 16 × 4 KB; each thread's return address sits at the top of its stack |
 | `0x352000` | `LM_DISK_CACHE` | 8 × 520 bytes |
 | `0x360000` | the user programs' interrupt stack | 8 KB, top at `LM_USER_INT_STACK_TOP` 0x362000 |
@@ -172,11 +162,12 @@ content, lowest address first (that file is the source of truth;
 | `0x3E0000` | `LM_SMPP_PDU` | 512 bytes: a PDU being sent or read (smpp.fd) |
 | `0x3E1000` | `LM_SMPP_CFG` | 192 bytes: the system id, the password, the system type |
 | `0x400000` | `LM_BUDDY_BASE` | the buddy allocator's 1024 pages of 4 KB, to 0x7FFFFF |
-| `0x810000` | `LM_PT_POOL_BASE` | 960 KB of pages for page tables, to `LM_PT_POOL_END` (0x900000, exclusive) |
+| `0xC80000` | `LM_KTHREAD_TABLE` | 1024 × 128 bytes: thread control blocks |
+| `0xCA0000` | `LM_KSTACK_TABLE` | 1025 × 16 bytes: the stacks taken from the page pool, the shell's and the threads' (`kstack.fd`) |
+| `0xCA5000` | `LM_USER_CALLS` | 1025 × 8 bytes: whether each context is in the kernel's side of a call |
 | `0x1000000` | `LM_KERNEL_LOAD` | the kernel image: 12 MB at most, to `LM_GFX_BACKBUF`. A larger one is refused as it is built (`scripts/kernel-size.sh`, by every script that builds a kernel or makes a stick) and by the USB stick's loader, which has the same map (`scripts/kernel-map.py`); nothing checked before December 9, 2026 |
 | `0x1C00000` | `LM_GFX_BACKBUF` | 4 MB: the screen's back buffer (`framebuffer.fd`), to 0x1FFFFFFF. It was at `0x1800000`, which left the image 8 MB; from `0x2000000` up is the page pool's, so this is the highest place it could go |
 | `0x2000000` | `LM_PAGE_POOL` | 8192 pages of 4 KB (32 MB), to 0x3FFFFFF: `vm_alloc_page` |
-| `0x2A4000` | `LM_KSTACK_TABLE` | 1008 bytes: the stacks taken from the page pool, the shell's and the 62 threads' (`kstack.fd`): 63 records of 16 bytes |
 | `0x2A0000` | `LM_DEVTAB` | 8 KB: the device table, what each driver serves and which device it took (`devtab.fd`). `0x2A2000` `LM_DEVIF`, 4 KB: the driver interface (`kv.fd`); `0x2A3000` `LM_DEVLOAD`, 4 KB: what the loader of driver files knows (`devload.fd`) |
 | `0x4000000` | `LM_DRV0` | 16 MB, to 0x4FFFFFF: where a driver file is loaded (`devload.fd`); its last page (`0x4FFF000`) is the driver's records |
 | `0x6000000` | `LM_TENSOR_ARENA` | 32 MB: the tensors of `ttest` (`tensor.fd`), made afresh by each run of the command, to 0x7FFFFFFF |
@@ -214,8 +205,9 @@ a fixed region would spare.
   local lives in a slot of the frame, and every function is emitted, used
   or not. The borrow checker is off in no-stdlib builds.
 - **String literals** live in the image and are UTF-8: `\xNN` of a byte
-  128 or more makes two bytes, so binary data is kept as hexadecimal text
-  and decoded (the user programs).
+  128 or more makes two bytes, so binary data is kept as text and decoded:
+  hexadecimal for the small built-in programs, six bits a letter for the
+  programs of `services/` (since December 26, 2026).
 - **Module-level names are global to the program**, private or not: a
   private name of one module that another also defines is a clash. The
   newer modules prefix theirs (`xhci_`, `x_`, `h_`, `rtl_`).
@@ -249,7 +241,8 @@ a fixed region would spare.
   switching. While a user program runs, it also takes what a USB keyboard
   has sent (the program may never ask itself) and looks for Esc, which ends
   the program.
-- **Kernel threads** (`sched.fd`): 62 threads (16 until December 24, 2026), created with
+- **Kernel threads** (`sched.fd`): up to 1,024 threads (16 until December
+  24, 2026, 62 until December 26), created with
   an entry function and one argument, scheduled round-robin with the shell
   (`kthread_create`, `kthread_yield`, `kthread_sleep`, `kthread_join`,
   `kthread_exit`). `kt` runs two threads that print and sleep.
@@ -257,8 +250,9 @@ a fixed region would spare.
   taken from the page pool at the end of the kernel's start, and every
   thread on one of 128 KB taken when the thread is made; below each lie
   16 KB that nothing maps. (Half a stack, and half again, down to 32 KB
-  for a thread, when the pool has no run of pages that long; a thread
-  with no run at all keeps to the fixed 4 KB stack of its slot.) A call
+  for a thread, when the pool has no run of pages that long; with no run
+  at all one of the first sixteen threads keeps to the fixed 4 KB stack of
+  its slot, and any other is not made.) A call
   chain that goes past its stack is a page fault in that guard: said as
   an overflow, with where the code was called from, and it ends the
   thread or the command as any fault does. Before December 9, 2026, it
@@ -625,18 +619,19 @@ built for. The kernel answers the calls it makes; none of Linux's code is in it.
 - **The entry.** `syscall` goes to a page of machine code made at the first
   use, which builds the frame an interrupt would and joins the handler of
   interrupt 0x81.
-- **Memory.** Areas (at most 1,024 for a program), whose pages come when they
-  are touched. A page of a file is read once and shared by all who map it; a
+- **Memory.** Areas (thousands for a program, kept in order), whose pages come
+  when they are touched. A page of a file is read once and shared by all who map it; a
   copy (`fork`) shares its parent's pages; whoever writes first gets a copy
   of the page. A page that can be written and executed is refused, by `mmap`
   and by `mprotect`.
 - **Processes and threads.** `fork`, `vfork`, `execve` (scripts with `#!`
   too), `wait4`; threads (`clone`) with `futex`; signals with handlers, masks
-  and an alternate stack. 24 programs at a time and 62 threads of the kernel
-  in all. The threads run on up to eight processors (section 4); what they
+  and an alternate stack. 24 programs at a time, 900 threads beside their
+  first ones. The threads run on up to eight processors (section 4); what they
   ask of the kernel is served one call at a time, on the first.
 - **Files.** The mounted volume is `/`, and is only read. `/tmp` and
-  `/dev/shm` can be written (the memory file system: 48 KB for a file).
+  `/dev/shm` can be written (the memory file system, `tmpfs.fd`: folders,
+  names changed, files as large as the memory allows).
   `/dev/null`, `zero`, `urandom`, `tty`; `/proc/self/exe`. Pipes, `poll`, the
   console as a terminal.
 - **Sockets.** Between programs (AF_UNIX): streams, datagrams and packets,
@@ -645,15 +640,21 @@ built for. The kernel answers the calls it makes; none of Linux's code is in it.
   and as a server; `/etc/resolv.conf` names the machine's own name server, so
   the C library's resolver works as it is. IPv6 answers EAFNOSUPPORT.
 - **Waiting.** `poll`, `select`, `epoll` (level, edge, one-shot, lists in
-  lists), `eventfd`, `timerfd`, `alarm` and `setitimer`. A call that waits
-  looks again every millisecond; nothing wakes it sooner yet.
+  lists), `eventfd`, `timerfd`, `alarm` and `setitimer`. Who waits says for
+  what, and is woken when it comes (December 26, 2026: until then it looked
+  again every millisecond).
+- **Memory given to another program.** `memfd_create`, with its seals, and
+  files of `/dev/shm`, mapped by several programs at once and sent through a
+  socket; the registers of AVX are kept for each thread.
 - **What it may do** is what Fides' permissions leave it (the permission file,
   `grant`): the console, the keyboard, files, memory, the network. What it
   sends goes through the firewall as the kernel's own does, each connection
   is in the ledger, and port 53 is closed to it while `doh` is on.
-- **Not there:** `memfd`, a file mapped to be written back, IPv6, raw
-  sockets, a display. A call the kernel does not have
-  answers ENOSYS; `linux trace unknown` names each.
+- **Not there:** a file of a disk mapped to be written back, IPv6, raw
+  sockets, a display, and what Linux's own walls between programs are made of
+  (process namespaces, filters of system calls). A call the kernel does not have
+  answers ENOSYS; `linux trace unknown` names each. `linux waits` says what
+  each thread waits for.
 
 What was found on the way, and cured in the kernel: an address made into a
 function takes 16 bytes of the compiler's own heap (0x300000) that nothing
@@ -796,10 +797,9 @@ process of ring 3 with an address space of its own: a page that faults it
 ends it, and the manager starts it again; a page too slow for it ends it
 too (the case `engine` gives the time as shorter than the page takes: "no
 answer in 1 ms: ended … started again"), and the kernel goes on and reads
-again. **Not yet:** one process to a site (one engine is kept today); the
-browser's own reader (`webdoc.fd`) is still the kernel's — the day the
-engine answers for a whole page (its style, its boxes, its drawing, its
-script), the browser asks the engine and `webdoc.fd` goes.
+again. This engine reads a page's tree and no more, and the browser does not
+use it: since December 26, 2026 pages are read by the program of
+`services/pages/` and, for modern sites, by WebKit (section 10).
 
 **Proof:** the suite's cases `svcelf` (a toy that is an ELF program: its
 label; its break grown by a MB and written at both ends; write, wx, nx,
@@ -850,7 +850,7 @@ reader; a page too long; a page too slow).
   current directory and hold `.` and `..`; files of any size up to 16 MB
   are made, replaced and deleted, folders made and removed; names are
   matched by their short form (8.3, any case) and their long form where a
-  file has one (a file made here gets a short name only). A file too
+  file has one (a file made here has both when its name needs it). A file too
   large to hold is written through `fat_writer_begin`, `fat_writer_write`
   and `fat_writer_end` as its data comes (`filetool.fd`, `vault.fd`,
   `tlsclient.fd`): in runs of consecutive free clusters, whole clusters
@@ -922,20 +922,21 @@ reader; a page too long; a page too slow).
   the reader does not know are refused (`ext4_init`: compression, meta
   block groups, a file's data inside its inode, encryption, blocks in
   clusters), and `ext4` says so.
-- `rofs.fd`: the read-only file systems — ext4, exFAT, NTFS — are one
+- `rofs.fd`: the other file systems — ext4, exFAT, NTFS; the name is of the
+  time when none was written — are one
   thing from here up. Each has the same face (an init that says of what is
   mounted whether it is its own; a lookup answering a number that stands
   for the file, with its size in a variable; a read from that number; the
   commands `ls`, `cd`, `pwd`, `cat`; and a listing of a folder's names one
   by one, for `copy`); `rofs_kind` says which is mounted, and the shell's
   file commands and `fs.fd` ask here.
-- `exfat.fd`: exFAT, read-only, as Microsoft's specification lays it out
+- `exfat.fd`: exFAT, as Microsoft's specification lays it out
   (checked against Linux's `exfat_raw.h`): the boot region and its
   checksum, one FAT, the cluster heap, the up-case table, entry sets. The
   name of a file is compared without regard to case as far as Latin-1.
   Its buffers are fixed regions of the memory map (`LM_EXFAT`,
   `LM_EXFAT_BUF`), the cluster buffer being the largest the kernel reads.
-- `ntfs.fd`: NTFS, read-only, as Linux's ntfs3 headers have the layouts.
+- `ntfs.fd`: NTFS, as Linux's ntfs3 headers have the layouts.
   The boot sector gives the cluster size, where the MFT begins and the
   sizes of an MFT record and of an index block; the MFT's own runs are
   found in its first record. A file is an MFT record: its unnamed `$DATA`
@@ -1013,8 +1014,8 @@ reader; a page too long; a page too slow).
   pages after are made silent and the stream is stopped once it has left
   the last page with sound (the codec's buffers are given 350 ms). A
   folder's files are listed first, then played one by one.
-- `tmpfs.fd`: the memory filesystem: 64 files, each whole pages from the
-  pool, up to 48 KB.
+- `tmpfs.fd`: the memory filesystem: files and folders of whole pages from the
+  pool, as large as the memory allows.
 - `fs.fd`: the name space. `/name` is a memory file, or one of
   `/proc/version`, `/proc/uptime`, `/proc/meminfo` (made when read); a
   name with no slash is on the disk, relative to the current folder —
@@ -1166,7 +1167,7 @@ again when one goes wrong.
 - **The program** (`services/pictures/`: `main.fd`, `jpeg.fd`, `png.fd`,
   `room.fd`) is an ELF program of Fid held to its label: exit, the break,
   dma, register and wait. It has no file, no network and no device. It is
-  in the kernel's own image as hexadecimal (`kernel/pictures_program.fd`,
+  in the kernel's own image, six bits a letter (`kernel/pictures_program.fd`,
   written by `scripts/gen-service-program.py`), because a machine may have
   no volume; every kernel build checks that it is of its sources
   (`--check`).
@@ -1407,8 +1408,8 @@ comparison 806 to 690, a colour through a mask 11,321 to 3,276. `fb test` found
 no wrong pixel in 1,080 rectangles, 500 of them shared, emulated and under KVM.
 The suite's cases `screens` and `vcard` are the screens'.
 
-**What the suite said of this kernel.** It has 92 cases, and each of them has
-passed on this kernel, on an emulator: on QEMU 8.2 in an Ubuntu 24.04 beside
+**What the suite said of the kernel of December 25.** It had 92 cases, and each of them has
+passed on that kernel, on an emulator: on QEMU 8.2 in an Ubuntu 24.04 beside
 Windows, on the night of December 25, 2026. Not in one run: the whole suite,
 asked once, gave 80 passed, 11 failed and one (`cutwrite`) without a result, on
 a PC whose processors were all taken by other work, and its Linux was restarted
@@ -1436,6 +1437,89 @@ outside a function): the compiler builds it on the stack of the kernel's start,
 and others write over it afterwards. The first form of `screens.fd` had some,
 and passed its tests by luck. `scripts/capability-audit.py --check`, which every
 build runs, now refuses them.
+
+### Web pages and scripts, read by a program (`pages.fd`, `services/pages/`, December 26, 2026)
+
+The browser's own small engine is out of the kernel: the page, its style
+sheets and its scripts are read, laid out and run by a program in ring 3
+(`services/pages/`: `webdoc.fd`, `js.fd`, `pagefont.fd`), one for each page,
+ended with it. The shell's `js` is run the same way.
+
+- **What it has**: its own memory, and the kernel's answers to what it asks
+  (`ask.fd`): a file or an address the page names, a cookie, a line for the
+  console. The kernel decides each by the rules it had before (whose cookie,
+  which origin). It has no file, no network and no device of its own.
+- **What it gives back** is a list of boxes and words to draw. The kernel
+  (`webdoc.fd`, now only the reader of that list) checks every number of it
+  against the memory it lies in before it is used.
+- **When it goes wrong**: a fault, a script without end or a page too large
+  ends the program, and the browser says so. `pages crash write|div|loop|exit`
+  does each on purpose; `pages` counts them. The suite's case is `pages`.
+- **Still in the kernel**: `jq`, `rss`, the frames of a web socket, MP3 and AVI.
+
+### Modern sites: the engine of the web (`webengine.fd`, `pack.fd`, `engine/fidesweb.c`, December 26, 2026)
+
+With a file `WEBKIT.PAK` at the top of the mounted volume and 896 MB free,
+the browser shows pages with WebKit, unchanged, as programs built for Linux
+(`linux.fd`). Without it, or in secure mode (Ctrl+E), the small engine above
+shows them, and runs no script in secure mode.
+
+- **The pack** (`scripts/webpack.py` makes it, `pack.fd` reads it) is a tree of
+  files in one: the engine, its libraries, fonts and certificates. It is the
+  whole of the disk the engine sees. The person's volume is out of its sight
+  (the case `linuxeng` asks for its files and finds none). It is **not signed
+  nor checked**: who can write on the volume can change it.
+- **The two sides** share one piece of memory (`/dev/fides-view`, for the
+  program the browser starts and no other): events one way (addresses, keys,
+  the pointer), pictures, titles and the state of the tabs the other. The host
+  (`engine/fidesweb.c`) is the only part written here. What it says is bounded
+  before it is used: a picture no larger than the window, a slot of three, an
+  address of 2,047 letters without control characters.
+- **Its walls.** The part that reads pages and the part with the network and
+  the cookies are programs apart. But WebKit's own sandbox is off: it is made
+  of Linux's namespaces and filters, which are not here. A page that takes its
+  reader over has what a Linux program has here: the network, `/tmp` (shared by
+  the engine's programs) and the kernel's calls. That is less than a browser
+  on Linux gives and more than we want: docs/product-plan.md.
+- **What stays**: nothing. Cookies and the sites' storage are in memory and
+  end with the browser; Fire (Ctrl+Shift+Delete) ends them sooner.
+- **Not there on such pages yet**: saving and printing a page, downloads,
+  filling in a login, sound and video (the pack has no codecs), drawing by the
+  graphics chip, and the compiler of scripts (they are interpreted: pages with
+  much script are slower than elsewhere). An IPv6-only site is not reached.
+
+Seen in QEMU with KVM, four processors and 6 GB: react.dev, Wikipedia, GitHub,
+YouTube (its first page), the BBC, OpenStreetMap and MDN, six of them open at
+once. A page of the test is drawn 0.4 to 0.5 s after the browser asks (3 s the
+first time, from the disk), a letter typed is on the screen after 13 ms. With
+4 GB three heavy sites were open; with 3 GB the third ended for want of memory
+and the browser said so; with 2 GB the small engine is used. Of the memory
+between 128 MB and 2 GB the kernel uses nothing yet. Nothing on hardware.
+
+What it took: the tables of threads for 1,024 (62 in the version before, and
+some 200 were still too few: a heavy site has sixty to ninety, and the seventh
+could not start); large pieces of memory
+taken above 4 GB when there is any, so that devices and services keep the 32 MB
+below; waiting by events; files read ahead, 64 KB at a time.
+
+### Updates by themselves, and the way back (`update.fd`, `boot/efi/loader.c`, December 26, 2026)
+
+- `update auto <https address>` (a line of STARTUP.TXT, or the command) looks
+  there for a newer kernel (`scripts/release.py` makes what the server gives),
+  fetches it in pieces while nobody uses the machine, and checks it as a file:
+  the signature with the key of the running kernel, and a later version.
+- It is put beside the kernel as KERNEL.NEW. The next start tries it **once**.
+  It takes KERNEL.BIN's place after it has come up and waited for keys with
+  its disks, screen and keyboard; the one before is kept as KERNEL.OLD. If it
+  faults or says nothing for five minutes the machine starts again, on the
+  kernel of before, which nothing has touched; if it stands still, the power
+  button does the same. A version that failed is not fetched again.
+- `update back` goes to the kernel of before by the same road.
+- The test is `scripts/update-test.py`: a good one, ones that fault, hang or
+  are not signed, and the power cut at each step.
+- **Not done**: the loader itself is not replaced; who holds the disk in their
+  hands can put an older signed kernel on it (that takes a counter in the TPM);
+  WEBKIT.PAK is not updated. There is no server of releases yet.
 
 ### The browser (`browser.fd`, `webdoc.fd`, `webget.fd`, `js.fd`, `websocket.fd`)
 
@@ -1874,7 +1958,7 @@ in `fractal-vision.md`.
   `shell` under QEMU and checks COM1; `shell-input` types at the shell,
   `shell-user` runs three ring-3 programs there, `shell-spawn` one beside
   it. The compiler repository runs the same script as its own test.
-- `scripts/qemu-regress.sh`: the regression, thirty-nine cases, each one boot
+- `scripts/qemu-regress.sh`: the regression, ninety-four cases, each one boot
   in QEMU with its own devices (a FAT32 disk or an ext4 one; a network
   card, with the local test servers or with ports forwarded to the host;
   a USB controller with and without a hub; `-cpu max` for SMEP and SMAP;
@@ -1885,10 +1969,10 @@ in `fractal-vision.md`.
   fuzzer in both memory layouts, `smap` the file, mail and SMS calls with
   SMAP on, S3 sleep woken from the monitor, a volume filled to its end and
   written into (`fatfull`), the browser on pages of its own and on pages
-  made hostile (`browser`), a soak of half an hour. About an hour and a
-  quarter for all thirty-nine on an idle machine (the
-  emulator's serial port is the limit), more on a busy one; `-l` lists
-  the cases, and names run only those.
+  made hostile (`browser`), a soak of half an hour. Every case of it passed in one run on December
+  26, 2026 (94 cases, 1,406 checks), in 54 minutes with four of them at a
+  time under KVM; one after the other it takes some hours. `-l` lists the
+  cases, and names run only those.
 - Two cases of December 22, 2026, `bnew` and `bkeep`, are two boots on one
   volume (as `cutwrite` and `cutboot` are): the first adds a name to the
   list of trackers, lists two pages with their icons and the line of a
@@ -1899,6 +1983,9 @@ in `fractal-vision.md`.
   one boot cannot show what is kept from one session to the next — the
   first run of the two found a fault no single boot could: the count of
   names was printed before the file was read.
+- `scripts/update-test.py`: a kernel's update, start after start, in
+  thirteen cases (section 10, "Updates by themselves"). It is not part of the
+  regression: it signs kernels with a key of its own and needs OVMF.
 - `scripts/stable-check.sh`: what *stable* means, as a script. A tree is
   stable when the whole regression has passed twice in a row on one and
   the same copy of it, with nothing changed in that copy between the two
@@ -2007,11 +2094,10 @@ Two habits came out of that day and are worth keeping:
   secret against a replay), and only the
   stack, the heap and the mapped pages of a program move between runs:
   its code and data stay where they were linked.
-- FAT32 (written files get 8.3 names only: long names are read, not
-  written), and ext4, exFAT and NTFS read-only (no journal replay on ext4;
+- FAT32 with long names, ext4 and exFAT, written when mounted `rw`, NTFS in part (no journal replay on ext4;
   a symlink is not followed; NTFS names are matched and shown as far as
   Latin-1, `$UpCase` not being read; an NTFS volume Windows itself wrote
-  was never tried); the memory filesystem keeps 64 files and nothing
+  was never tried); the memory filesystem keeps nothing
   across boots; what is on a disk can be written only once it is mounted
   `rw`.
 - `copy` changes the mount for every stage of 256 KB, and starts each
@@ -2046,8 +2132,7 @@ Two habits came out of that day and are worth keeping:
   pages of at most 16 MB served; no routing but through one gateway.
 - The sound controller plays only; the USB driver knows keyboards, mice,
   sticks and hubs only.
-- The browser is a text browser with a subset of JavaScript and one
-  bitmap font: its bounds, and what keeps it from the Web as it is,
-  are at the end of section 10. It runs in the kernel: what stops a
-  hostile page is the bounds of its tables, not a separation of memory.
+- The browser's small engine has a subset of JavaScript and one bitmap
+  font: its bounds are at the end of section 10. Modern sites take the
+  engine of WEBKIT.PAK, whose own sandbox is off here (section 10).
 - Nothing on hardware other than QEMU.

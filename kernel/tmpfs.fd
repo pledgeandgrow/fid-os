@@ -3,121 +3,170 @@
 // Files that live in RAM, on pages of their own from the page pool
 // (kernel/vm.fd): they are written, read, replaced and deleted, and are gone
 // with the power. fs.fd puts them under "/" and the disk's own files next to
-// them.
+// them; the programs built for Linux have /tmp and /dev/shm here (linux.fd).
 //
-// The name space is flat, but a name may hold slashes (`tmp/notes.txt`), and
-// fs.fd takes what is before a slash for a directory when it lists: `ls /`
-// shows `tmp` as one entry and `ls /tmp` what is in it. No empty directory
-// can exist; that is the whole difference.
+// What a file holds is one thing and its name another. What it holds is a
+// page of its own (MF_*) and under it the file's pages: a program built for
+// Linux that has it open or mapped holds it, and it stays after its name is
+// gone, as it stays in two places under two names (link). What memfd_create
+// makes is the same without a name.
 //
-// A file is one entry of 160 bytes in the table and at most 12 pages:
-//   [0] used   [1] its name, up to 34 characters   [36] the name's length
-//   [40] its size   [48] its pages, 12 × 8 bytes, 0 past its end
+// The names are the whole ones (`tmp/notes.txt`), up to 255 letters, in a
+// flat list. A folder is a name of its own kind; and what is before a slash
+// is a folder too, made by nobody: `write /a/b text` is enough (fs.fd: `ls /`
+// shows `a`).
+//
+// (Until December 26, 2026: 64 files of 48 KB at most, names of 34 letters,
+// no folder.)
 
 module tmpfs;
 
 use layout;
 use vm;
 
-pub const TMPFS_TABLE: i64 = LM_TMPFS_TABLE;
-pub const TMPFS_FILES: i64 = 64;
-pub const ENTRY_SIZE: i64 = 160;
-pub const NAME_MAX: i64 = 34;
-pub const MAX_PAGES: i64 = 12;
-pub const MAX_SIZE: i64 = MAX_PAGES * 0x1000;
+// ─── What a file holds ────────────────────────────────────────────────────
 
-fn entry(n: i64) -> i64 {
-    return TMPFS_TABLE + n * ENTRY_SIZE;
+pub const MF_REF: i64 = 0;          // how many hold it: names, open files, mapped areas
+pub const MF_SIZE: i64 = 8;
+pub const MF_SEALS: i64 = 16;       // F_SEAL_*: 1 no more seals, 2 not shorter, 4 not longer
+pub const MF_TIME: i64 = 24;        // when it was last written, milliseconds since 1970 (0: not known)
+pub const MF_MODE: i64 = 32;        // its rights, as Linux writes them
+pub const MF_NAMES: i64 = 40;       // how many names it has
+const MF_DEEP: i64 = 48;            // 0: the words from MF_TAB are its pages; 1: pages of 512 such words
+const MF_TAB: i64 = 64;
+const MF_TABS: i64 = 504;           // 2 MB of pages, or 2 MB each: 1008 MB
+pub const MF_MOST: i64 = 0x3F000000;
+
+pub var mf_rc: i64 = 0;             // linux.fd's count of who else has a page of the pool (0: nobody counts)
+
+pub fn mf_new() -> i64 {
+    var o: i64 = vm_alloc_high(1);
+    if o != 0 { p_mem_write64(o, 1); }
+    return o;
 }
 
-pub fn tmpfs_init() -> void {
-    var i: i64 = 0;
-    while i < TMPFS_FILES * ENTRY_SIZE {
-        p_mem_write8(TMPFS_TABLE + i, 0);
-        i = i + 1;
+pub fn mf_hold(o: i64) -> void { p_mem_write64(o, p_mem_read64(o) + 1); }
+
+// One less has the page at `f`; the last gives it back
+fn mf_let(f: i64) -> void {
+    if mf_rc != 0 {
+        var n: i64 = vm_pool_index(f);
+        if n < 0 { return; }
+        var c: i64 = p_mem_read8(mf_rc + n);
+        if c > 0 { p_mem_write8(mf_rc + n, c - 1); return; }
     }
+    vm_free_page(f);
 }
 
-// Whether the file `e` is called so
-fn same_name(e: i64, name_addr: i64, name_len: i64) -> i64 {
-    if p_mem_read32(e + 36) != name_len { return 0; }
-    var i: i64 = 0;
-    while i < name_len {
-        if p_mem_read8(e + 1 + i) != p_mem_read8(name_addr + i) { return 0; }
-        i = i + 1;
-    }
-    return 1;
-}
-
-// The entry of the file of this name, 0 if there is none
-pub fn tmpfs_find(name_addr: i64, name_len: i64) -> i64 {
-    var n: i64 = 0;
-    while n < TMPFS_FILES {
-        var e: i64 = entry(n);
-        if p_mem_read8(e) == 1 {
-            if same_name(e, name_addr, name_len) == 1 { return e; }
+// Where the address of page `n` of it is written: 0 when there is no place
+// for it (and none is to be made, or no page is left)
+fn mf_slot(o: i64, n: i64, make: i64) -> i64 {
+    if p_mem_read64(o + MF_DEEP) == 0 {
+        if n < MF_TABS { return o + MF_TAB + n * 8; }
+        if make == 0 { return 0; }
+        // It outgrows its page: the words it had go one level down
+        var t: i64 = vm_alloc_high(1);
+        if t == 0 { return 0; }
+        var i: i64 = 0;
+        while i < MF_TABS {
+            p_mem_write64(t + i * 8, p_mem_read64(o + MF_TAB + i * 8));
+            p_mem_write64(o + MF_TAB + i * 8, 0);
+            i = i + 1;
         }
-        n = n + 1;
+        p_mem_write64(o + MF_TAB, t);
+        p_mem_write64(o + MF_DEEP, 1);
     }
-    return 0;
+    var at: i64 = o + MF_TAB + (n >> 9) * 8;
+    if p_mem_read64(at) == 0 {
+        if make == 0 { return 0; }
+        p_mem_write64(at, vm_alloc_high(1));
+        if p_mem_read64(at) == 0 { return 0; }
+    }
+    return p_mem_read64(at) + (n & 0x1FF) * 8;
 }
 
-// An empty file of this name, in the place of one of that name if there is
-// one. Returns its entry, or 0: no room, or the name is too long.
-pub fn tmpfs_create(name_addr: i64, name_len: i64) -> i64 {
-    if name_len <= 0 || name_len > NAME_MAX { return 0; }
-    var old: i64 = tmpfs_find(name_addr, name_len);
-    if old != 0 { tmpfs_delete(old); }
-    var n: i64 = 0;
-    while n < TMPFS_FILES {
-        var e: i64 = entry(n);
-        if p_mem_read8(e) == 0 {
-            var i: i64 = 0;
-            while i < ENTRY_SIZE {
-                p_mem_write8(e + i, 0);
-                i = i + 1;
-            }
-            i = 0;
-            while i < name_len {
-                p_mem_write8(e + 1 + i, p_mem_read8(name_addr + i));
-                i = i + 1;
-            }
-            p_mem_write32(e + 36, name_len);
-            p_mem_write8(e, 1);
-            return e;
+// The page at `off`: 0 when it is outside, or not there and not to be made
+pub fn mf_page(o: i64, off: i64, make: i64) -> i64 {
+    if off < 0 || off >= ((p_mem_read64(o + MF_SIZE) + 4095) & (0 - 4096)) { return 0; }
+    var s: i64 = mf_slot(o, off >> 12, make);
+    if s == 0 { return 0; }
+    if p_mem_read64(s) == 0 && make == 1 { p_mem_write64(s, vm_alloc_page_user()); }
+    return p_mem_read64(s);
+}
+
+// It is `size` bytes long now. (Who has pages of it mapped that go is to be
+// told before: linux.fd's lsh_cut)
+pub fn mf_cut(o: i64, size: i64) -> void {
+    var was: i64 = p_mem_read64(o + MF_SIZE);
+    if size < was {
+        var tail: i64 = mf_page(o, size, 0);
+        if tail != 0 && (size & 0xFFF) != 0 {
+            var i: i64 = size & 0xFFF;
+            while i < 4096 { p_mem_write8(tail + i, 0); i = i + 1; }
         }
-        n = n + 1;
+        var first: i64 = (size + 4095) >> 12;
+        var end: i64 = (was + 4095) >> 12;
+        var deep: i64 = p_mem_read64(o + MF_DEEP);
+        var n: i64 = first;
+        while n < end {
+            var s: i64 = mf_slot(o, n, 0);
+            if s == 0 {
+                // (Nothing there: on to the next page of words)
+                n = (n | 0x1FF) + 1;
+            } else {
+                var f: i64 = p_mem_read64(s);
+                if f != 0 { p_mem_write64(s, 0); mf_let(f); }
+                n = n + 1;
+            }
+        }
+        if deep == 1 {
+            var k: i64 = (first + 0x1FF) >> 9;
+            while k < MF_TABS {
+                var t: i64 = p_mem_read64(o + MF_TAB + k * 8);
+                if t != 0 { p_mem_write64(o + MF_TAB + k * 8, 0); vm_free_page(t); }
+                k = k + 1;
+            }
+            if first == 0 { p_mem_write64(o + MF_DEEP, 0); }
+        }
     }
-    return 0;
+    p_mem_write64(o + MF_SIZE, size);
 }
 
-// The entry after `e` (0 for the first), or 0 at the end
-pub fn tmpfs_next(prev: i64) -> i64 {
-    var n: i64 = 0;
-    if prev != 0 {
-        n = (prev - TMPFS_TABLE) / ENTRY_SIZE + 1;
-    }
-    while n < TMPFS_FILES {
-        var e: i64 = entry(n);
-        if p_mem_read8(e) == 1 { return e; }
-        n = n + 1;
-    }
-    return 0;
+// One less holds it; with the last it goes
+pub fn mf_drop(o: i64) -> void {
+    var n: i64 = p_mem_read64(o) - 1;
+    p_mem_write64(o, n);
+    if n > 0 { return; }
+    mf_cut(o, 0);
+    vm_free_page(o);
 }
 
-// Read the file from `offset` into buf, at most `max` bytes. Returns what
-// was read; 0 at its end.
-pub fn tmpfs_read(e: i64, offset: i64, buf: i64, max: i64) -> i64 {
-    var size: i64 = p_mem_read64(e + 40);
-    if offset >= size { return 0; }
+fn mf_copy(from: i64, to: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i + 8 <= n { p_mem_write64(to + i, p_mem_read64(from + i)); i = i + 8; }
+    while i < n { p_mem_write8(to + i, p_mem_read8(from + i)); i = i + 1; }
+}
+
+// Read what a file holds (`o`: tmpfs_what) from `offset` into buf, at most
+// `max` bytes. Returns what was read; 0 at its end.
+pub fn tmpfs_read(o: i64, offset: i64, buf: i64, max: i64) -> i64 {
+    var size: i64 = p_mem_read64(o + MF_SIZE);
+    if offset < 0 || offset >= size { return 0; }
     var count: i64 = size - offset;
     if count > max { count = max; }
-    var i: i64 = 0;
-    while i < count {
-        var pos: i64 = offset + i;
-        var page: i64 = p_mem_read64(e + 48 + (pos / 0x1000) * 8);
-        p_mem_write8(buf + i, p_mem_read8(page + (pos & 0xFFF)));
-        i = i + 1;
+    var done: i64 = 0;
+    while done < count {
+        var in_page: i64 = (offset + done) & 0xFFF;
+        var c: i64 = 4096 - in_page;
+        if c > count - done { c = count - done; }
+        var f: i64 = mf_page(o, offset + done, 0);
+        if f != 0 {
+            mf_copy(f + in_page, buf + done, c);
+        } else {
+            var i: i64 = 0;
+            while i < c { p_mem_write8(buf + done + i, 0); i = i + 1; }
+        }
+        done = done + c;
     }
     return count;
 }
@@ -125,39 +174,282 @@ pub fn tmpfs_read(e: i64, offset: i64, buf: i64, max: i64) -> i64 {
 // Write at `offset`; the file grows to the end of what is written, and what
 // was skipped over it reads as zeros. Returns the bytes written, or -1 if
 // the file cannot hold them or no page is free.
-pub fn tmpfs_write(e: i64, offset: i64, data: i64, len: i64) -> i64 {
-    if offset < 0 || offset >= MAX_SIZE { return -1; }
-    if offset + len > MAX_SIZE { len = MAX_SIZE - offset; }
-    var i: i64 = 0;
-    while i < len {
-        var pos: i64 = offset + i;
-        var slot: i64 = e + 48 + (pos / 0x1000) * 8;
-        var page: i64 = p_mem_read64(slot);
-        if page == 0 {
-            page = vm_alloc_page_user();
-            if page == 0 { return -1; }
-            p_mem_write64(slot, page);
+pub fn tmpfs_write(o: i64, offset: i64, data: i64, len: i64) -> i64 {
+    if offset < 0 || len < 0 || offset + len > MF_MOST { return -1; }
+    var was: i64 = p_mem_read64(o + MF_SIZE);
+    if offset + len > was { p_mem_write64(o + MF_SIZE, offset + len); }
+    var done: i64 = 0;
+    while done < len {
+        var in_page: i64 = (offset + done) & 0xFFF;
+        var c: i64 = 4096 - in_page;
+        if c > len - done { c = len - done; }
+        var f: i64 = mf_page(o, offset + done, 1);
+        if f == 0 {
+            if offset + len > was { mf_cut(o, was); }
+            return -1;
         }
-        p_mem_write8(page + (pos & 0xFFF), p_mem_read8(data + i));
-        i = i + 1;
+        mf_copy(data + done, f + in_page, c);
+        done = done + c;
     }
-    var end: i64 = offset + len;
-    if end > p_mem_read64(e + 40) { p_mem_write64(e + 40, end); }
     return len;
 }
 
-// Delete a file and give its pages back
-pub fn tmpfs_delete(e: i64) -> void {
+// ─── The names ────────────────────────────────────────────────────────────
+//
+// A record of 320 bytes, twelve in a page; the pages' addresses are at
+// LM_TMPFS_TABLE. The place a name has does not change while it lasts, and
+// what is asked name after name goes by it: a folder can be emptied while it
+// is read.
+
+const TF_TABLE: i64 = LM_TMPFS_TABLE;
+const TF_PAGES: i64 = 1280;
+const TF_IN_PAGE: i64 = 12;
+const TF_BYTES: i64 = 320;
+const TF_KIND: i64 = 0;             // 0 free, 1 a file, 2 a folder
+const TF_LETTERS: i64 = 4;
+const TF_HASH: i64 = 8;
+const TF_WHAT: i64 = 16;            // what it holds (a folder: its rights and time)
+const TF_PLACE: i64 = 24;
+const TF_NAME: i64 = 32;
+pub const TMPFS_NAME_MAX: i64 = 255;
+
+var tf_high: i64 = 0;               // no place from this one on was ever used
+
+fn entry(n: i64) -> i64 {
+    var pg: i64 = p_mem_read64(TF_TABLE + (n / TF_IN_PAGE) * 8);
+    if pg == 0 { return 0; }
+    return pg + (n % TF_IN_PAGE) * TF_BYTES;
+}
+
+pub fn tmpfs_init() -> void {
     var i: i64 = 0;
-    while i < MAX_PAGES {
-        var page: i64 = p_mem_read64(e + 48 + i * 8);
-        if page != 0 {
-            vm_free_page(page);
-            p_mem_write64(e + 48 + i * 8, 0);
-        }
+    while i < TF_PAGES {
+        p_mem_write64(TF_TABLE + i * 8, 0);
         i = i + 1;
     }
-    p_mem_write8(e, 0);
+    tf_high = 0;
+}
+
+pub fn tmpfs_name(e: i64) -> i64 { return e + TF_NAME; }
+pub fn tmpfs_name_len(e: i64) -> i64 { return p_mem_read32(e + TF_LETTERS); }
+pub fn tmpfs_what(e: i64) -> i64 { return p_mem_read64(e + TF_WHAT); }
+pub fn tmpfs_size(e: i64) -> i64 { return p_mem_read64(p_mem_read64(e + TF_WHAT) + MF_SIZE); }
+pub fn tmpfs_folder(e: i64) -> i64 { if p_mem_read32(e) == 2 { return 1; } return 0; }
+
+fn tf_hash(a: i64, n: i64) -> i64 {
+    var h: i64 = 5381 + n;
+    var i: i64 = 0;
+    while i < n {
+        h = (h * 33 + p_mem_read8(a + i)) & 0xFFFFFFFFFFFF;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn tf_same(a: i64, b: i64, n: i64) -> i64 {
+    var i: i64 = 0;
+    while i < n {
+        if p_mem_read8(a + i) != p_mem_read8(b + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// The entry of this name (a file's or a folder's), 0 if there is none
+pub fn tmpfs_find(name_addr: i64, name_len: i64) -> i64 {
+    if name_len <= 0 || name_len > TMPFS_NAME_MAX { return 0; }
+    var h: i64 = tf_hash(name_addr, name_len);
+    var n: i64 = 0;
+    while n < tf_high {
+        var e: i64 = entry(n);
+        if e != 0 {
+            if p_mem_read64(e + TF_HASH) == h && p_mem_read32(e) != 0 && p_mem_read32(e + TF_LETTERS) == name_len {
+                if tf_same(e + TF_NAME, name_addr, name_len) == 1 { return e; }
+            }
+        }
+        n = n + 1;
+    }
+    return 0;
+}
+
+// Whether `name` is a folder: 1 made as one, 2 because something lies under
+// it, 0
+pub fn tmpfs_is_folder(name_addr: i64, name_len: i64) -> i64 {
+    var e: i64 = tmpfs_find(name_addr, name_len);
+    if e != 0 { return tmpfs_folder(e); }
+    if tmpfs_under(name_addr, name_len, 0) != 0 { return 2; }
+    return 0;
+}
+
+// The first entry under the folder `name`, from place `from` on: 0 if none
+pub fn tmpfs_under(name_addr: i64, name_len: i64, from: i64) -> i64 {
+    var n: i64 = from;
+    while n < tf_high {
+        var e: i64 = entry(n);
+        if e != 0 {
+            if p_mem_read32(e) != 0 && p_mem_read32(e + TF_LETTERS) > name_len + 1 {
+                if p_mem_read8(e + TF_NAME + name_len) == 47 && tf_same(e + TF_NAME, name_addr, name_len) == 1 { return e; }
+            }
+        }
+        n = n + 1;
+    }
+    return 0;
+}
+
+fn tf_put_name(e: i64, name_addr: i64, name_len: i64) -> void {
+    var i: i64 = 0;
+    while i < name_len {
+        p_mem_write8(e + TF_NAME + i, p_mem_read8(name_addr + i));
+        i = i + 1;
+    }
+    p_mem_write8(e + TF_NAME + name_len, 0);
+    p_mem_write32(e + TF_LETTERS, name_len);
+    p_mem_write64(e + TF_HASH, tf_hash(e + TF_NAME, name_len));
+}
+
+// A name for what is held at `o` (its hold goes to the name); `kind` 1 a
+// file, 2 a folder. The entry, or 0: no room, or the name is too long. (That
+// there is none of the name is the caller's to know)
+pub fn tmpfs_name_it(name_addr: i64, name_len: i64, kind: i64, o: i64) -> i64 {
+    if name_len <= 0 || name_len > TMPFS_NAME_MAX || o == 0 { return 0; }
+    var n: i64 = 0;
+    while n < TF_PAGES * TF_IN_PAGE {
+        if n >= tf_high || entry(n) == 0 {
+            var at: i64 = TF_TABLE + (n / TF_IN_PAGE) * 8;
+            if p_mem_read64(at) == 0 {
+                p_mem_write64(at, vm_alloc_high(1));
+                if p_mem_read64(at) == 0 { return 0; }
+            }
+        }
+        var e: i64 = entry(n);
+        if p_mem_read32(e) == 0 {
+            tf_put_name(e, name_addr, name_len);
+            p_mem_write64(e + TF_WHAT, o);
+            p_mem_write64(e + TF_PLACE, n);
+            p_mem_write32(e, kind);
+            p_mem_write64(o + MF_NAMES, p_mem_read64(o + MF_NAMES) + 1);
+            if n >= tf_high { tf_high = n + 1; }
+            return e;
+        }
+        n = n + 1;
+    }
+    return 0;
+}
+
+// An empty file of this name, in the place of one of that name if there is
+// one. Returns its entry, or 0: no room, the name is too long, or a folder's.
+pub fn tmpfs_create(name_addr: i64, name_len: i64) -> i64 {
+    if name_len <= 0 || name_len > TMPFS_NAME_MAX { return 0; }
+    var old: i64 = tmpfs_find(name_addr, name_len);
+    if old != 0 {
+        if tmpfs_folder(old) == 1 { return 0; }
+        tmpfs_delete(old);
+    }
+    var o: i64 = mf_new();
+    if o == 0 { return 0; }
+    p_mem_write64(o + MF_MODE, 0x1ED);
+    var e: i64 = tmpfs_name_it(name_addr, name_len, 1, o);
+    if e == 0 { mf_drop(o); }
+    return e;
+}
+
+// The entry after `prev` (0 for the first), or 0 at the end
+pub fn tmpfs_next(prev: i64) -> i64 {
+    var n: i64 = 0;
+    if prev != 0 { n = p_mem_read64(prev + TF_PLACE) + 1; }
+    while n < tf_high {
+        var e: i64 = entry(n);
+        if e != 0 {
+            if p_mem_read32(e) != 0 { return e; }
+        }
+        n = n + 1;
+    }
+    return 0;
+}
+
+// The name taken away; what it held goes with it unless something else holds it
+pub fn tmpfs_delete(e: i64) -> void {
+    var o: i64 = p_mem_read64(e + TF_WHAT);
+    p_mem_write32(e, 0);
+    p_mem_write64(e + TF_HASH, 0);
+    p_mem_write64(e + TF_WHAT, 0);
+    if o != 0 {
+        p_mem_write64(o + MF_NAMES, p_mem_read64(o + MF_NAMES) - 1);
+        mf_drop(o);
+    }
+}
+
+// The entry `e` called otherwise, and all that is under it if it is a
+// folder: 0, or -1 (a name would be too long: nothing is changed). (That
+// nothing has the new name is the caller's to see to)
+pub fn tmpfs_rename(e: i64, to: i64, to_len: i64) -> i64 {
+    if to_len <= 0 || to_len > TMPFS_NAME_MAX { return -1; }
+    if tmpfs_folder(e) == 1 {
+        var old_len: i64 = p_mem_read32(e + TF_LETTERS);
+        var u: i64 = tmpfs_under(e + TF_NAME, old_len, 0);
+        while u != 0 {
+            if p_mem_read32(u + TF_LETTERS) - old_len + to_len > TMPFS_NAME_MAX { return -1; }
+            u = tmpfs_under(e + TF_NAME, old_len, p_mem_read64(u + TF_PLACE) + 1);
+        }
+        u = tmpfs_under(e + TF_NAME, old_len, 0);
+        while u != 0 {
+            // (The rest of the name moved to its new place, from the end it does not overwrite)
+            var rest: i64 = p_mem_read32(u + TF_LETTERS) - old_len;
+            var i: i64 = 0;
+            if to_len <= old_len {
+                while i < rest { p_mem_write8(u + TF_NAME + to_len + i, p_mem_read8(u + TF_NAME + old_len + i)); i = i + 1; }
+            } else {
+                i = rest;
+                while i > 0 { i = i - 1; p_mem_write8(u + TF_NAME + to_len + i, p_mem_read8(u + TF_NAME + old_len + i)); }
+            }
+            i = 0;
+            while i < to_len { p_mem_write8(u + TF_NAME + i, p_mem_read8(to + i)); i = i + 1; }
+            p_mem_write8(u + TF_NAME + to_len + rest, 0);
+            p_mem_write32(u + TF_LETTERS, to_len + rest);
+            p_mem_write64(u + TF_HASH, tf_hash(u + TF_NAME, to_len + rest));
+            u = tmpfs_under(e + TF_NAME, old_len, p_mem_read64(u + TF_PLACE) + 1);
+        }
+    }
+    tf_put_name(e, to, to_len);
+    return 0;
+}
+
+// The next name in the folder `dir` ("" is the root), from place `from` on:
+// the place after it, or 0 at the end. The name is at tmpfs_l_name for
+// tmpfs_l_len letters; tmpfs_l_folder: 1 when it is a folder's
+pub var tmpfs_l_name: i64 = 0;
+pub var tmpfs_l_len: i64 = 0;
+pub var tmpfs_l_folder: i64 = 0;
+pub fn tmpfs_list(dir: i64, dir_len: i64, from: i64) -> i64 {
+    var off: i64 = 0;
+    if dir_len > 0 { off = dir_len + 1; }
+    var n: i64 = from;
+    while n < tf_high {
+        var e: i64 = entry(n);
+        n = n + 1;
+        var in_it: i64 = 0;
+        if e != 0 {
+            if p_mem_read32(e) != 0 && p_mem_read32(e + TF_LETTERS) > off {
+                in_it = 1;
+                if dir_len > 0 {
+                    if p_mem_read8(e + TF_NAME + dir_len) != 47 || tf_same(e + TF_NAME, dir, dir_len) == 0 { in_it = 0; }
+                }
+            }
+        }
+        if in_it == 1 {
+            var len: i64 = p_mem_read32(e + TF_LETTERS);
+            var k: i64 = off;
+            while k < len && p_mem_read8(e + TF_NAME + k) != 47 { k = k + 1; }
+            tmpfs_l_name = e + TF_NAME + off;
+            tmpfs_l_len = k - off;
+            tmpfs_l_folder = tmpfs_folder(e);
+            if k == len { return n; }
+            // Deeper: a folder nobody made is said by the first name under it
+            tmpfs_l_folder = 1;
+            if tmpfs_find(e + TF_NAME, k) == 0 && tmpfs_under(e + TF_NAME, k, 0) == e { return n; }
+        }
+    }
+    return 0;
 }
 
 // How many files there are
@@ -165,7 +457,7 @@ pub fn tmpfs_count() -> i64 {
     var total: i64 = 0;
     var e: i64 = tmpfs_next(0);
     while e != 0 {
-        total = total + 1;
+        if tmpfs_folder(e) == 0 { total = total + 1; }
         e = tmpfs_next(e);
     }
     return total;
@@ -176,7 +468,7 @@ pub fn tmpfs_used() -> i64 {
     var total: i64 = 0;
     var e: i64 = tmpfs_next(0);
     while e != 0 {
-        total = total + p_mem_read64(e + 40);
+        if tmpfs_folder(e) == 0 { total = total + tmpfs_size(e); }
         e = tmpfs_next(e);
     }
     return total;

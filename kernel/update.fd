@@ -1,12 +1,16 @@
-// kernel/update.fd — a kernel update, checked against the key this kernel
-// was started with
+// kernel/update.fd — a new kernel: checked, tried once, kept if it comes up,
+// and the one before started again if it does not
 //
-//   update                    what it does, and whether this kernel holds a key
+//   update                    this kernel's version, its key, and what became
+//                             of the last update
 //   update check <file>       whether <file> is a kernel signed with this
 //                             kernel's key: said, and nothing is written
-//   update apply <file>       the same, and then the file is written over
-//                             KERNEL.BIN on the volume the system was started
-//                             from (the administrator alone)
+//   update apply <file>       the same, and it is put beside KERNEL.BIN: the
+//                             next start tries it (the administrator alone)
+//   update back               the kernel of before the last update, the same way
+//   update auto <https address> [minutes]    newer kernels are looked for there
+//   update auto off           no longer
+//   update now                looked for at once, and put beside KERNEL.BIN
 //
 // A kernel on a signed stick is its bytes, a PKCS#7 signature of them made
 // with the loader's certificate, and eight bytes: "FSG1" and the signature's
@@ -22,24 +26,52 @@
 // certificate's key. Nothing in the file is followed without its length
 // being checked against what there is.
 //
+// The version is under the signature as well (a second mark: the day and the
+// time the kernel was signed). An update is of a later version than the
+// kernel that takes it: an old kernel, signed and since found to have a hole,
+// is not taken for a new one. `update back` is the one way to an older one,
+// and only to the one this volume ran before.
+//
 // A kernel started from a stick that is not signed holds no key (the mark
 // stands): nothing can be checked against, and no update is written. Such a
 // system is updated by making its stick again.
 //
-// `apply` writes the new kernel as KERNEL.NEW first and reads it back before
-// it takes KERNEL.BIN's place; the kernel before is kept as KERNEL.OLD. If
-// the power fails while KERNEL.BIN is being renamed, the stick may start no
-// more: then the stick is made again. What was started is not replaced in
-// memory: the new kernel starts at the next boot, where the loader checks it
-// once more.
+// THE WAY BACK. The new kernel is written as KERNEL.NEW and read back; then
+// UPDATE.TRY is made, whose first letter is its state: N, to be tried. The
+// loader writes T over it and starts KERNEL.NEW, once (boot/efi/loader.c).
+// The kernel that came up (it has waited for keys for UP_WELL_MS, with its
+// disks, its screen and its keyboard) writes C over that, gives KERNEL.BIN
+// the name KERNEL.OLD and itself the name KERNEL.BIN, and writes D. If it
+// faults before that, or says nothing for five minutes, it starts the machine
+// again (isr.fd, "A kernel on trial"); if it stands still, the machine is
+// switched off and on. Either way the loader finds T, writes F, and starts
+// KERNEL.BIN: the kernel of before, which nothing has touched. The power may
+// go at any point: each step leaves a volume that starts
+// (scripts/update-test.py cuts it at every one of them).
 //
-// Not done here: a version number (the new kernel may be older), a rollback
-// from the loader, and a check of who carries the file.
+// (Once that was told to the person, F is f.)
+//
+// UPDATE.TRY is one line: the letter, the version tried, and the version up
+// to which nothing is taken by itself (one that failed is not fetched again,
+// nor one the person went back from).
+//
+// AUTOMATICALLY. Off until an address is given (`update <address>` in
+// STARTUP.TXT, or the command). There LATEST.TXT says which version is out,
+// how long it is and in how many parts it is cut (scripts/release.py makes
+// all of it; any web server gives it). The parts are fetched one at a time
+// while nobody touches the machine, over the secure connections every page
+// uses, and what they make is checked as a file is. Who holds that server
+// can keep an update back; it cannot give another kernel than one we signed.
+//
+// Not done here: the loader itself is not replaced, and who has the disk in
+// their hands can put an older signed kernel on it (that takes a counter in
+// the machine's TPM).
 
 module update;
 
 use layout;
 use console;
+use boot;
 use vm;
 use fs;
 use block;
@@ -49,6 +81,11 @@ use perm;
 use crypt;
 use rsa;
 use x509;
+use isr;
+use keyboard;
+use user;
+use tcpstream;
+use tlsclient;
 
 pub const UP_MAX: i64 = 16777216;     // the most a kernel file may hold
 
@@ -318,21 +355,25 @@ fn up_check(name: i64, nlen: i64, buf: i64) -> i64 {
 
 // Whether the file `name` (`nlen`) on the volume is, byte for byte, the `len`
 // bytes at `want`: 1, or 0 (it is not there, could not be read whole, or is
-// other). It is read whole, once: read a piece at a time, every piece walked
-// the volume's chain of clusters from its first, and a kernel of 6 MB took
-// minutes.
+// other). Read a quarter of a megabyte at a time, one after the other (fs.fd
+// keeps where it was in the file): a run of memory as long as a kernel is not
+// always to be had beside the one the kernel is in.
 fn up_file_same(name: i64, nlen: i64, want: i64, len: i64) -> i64 {
     var kind: i64 = fs_lookup(name, nlen);
     if kind != FS_DISK { return 0; }
-    var size: i64 = p_mem_read64(LM_FS_SIZE);
-    if size != len { return 0; }
-    var pages: i64 = (len + 4095) / 4096;
-    var back: i64 = vm_alloc_pages(pages);
+    var ref: i64 = p_mem_read64(LM_FS_REF);
+    if p_mem_read64(LM_FS_SIZE) != len { return 0; }
+    var back: i64 = vm_alloc_pages(64);
     if back == 0 { return 0; }
-    var got: i64 = fs_read_at(kind, p_mem_read64(LM_FS_REF), size, 0, back, size);
-    var same: i64 = 0;
-    if got == size && up_same(back, want, len) == 1 { same = 1; }
-    up_pages_free(back, pages);
+    var at: i64 = 0;
+    var same: i64 = 1;
+    while at < len && same == 1 {
+        var n: i64 = len - at;
+        if n > 262144 { n = 262144; }
+        if fs_read_at(kind, ref, len, at, back, n) != n || up_same(back, want + at, n) == 0 { same = 0; }
+        at = at + n;
+    }
+    up_pages_free(back, 64);
     return same;
 }
 
@@ -385,7 +426,722 @@ fn up_word_is(at: i64, len: i64, word: i64) -> i64 {
     return 1;
 }
 
-// ─── Applying ─────────────────────────────────────────────────────────────
+// ─── The version ──────────────────────────────────────────────────────────
+
+// Fourteen figures between two marks, as the key above (scripts/sign-efi.py
+// puts them): a year, a month, a day, hours, minutes, seconds. All 0 in a
+// kernel that was never signed.
+const UP_VERSION_TEXT: str = "FIDESOS-VERSION-00000000000000FIDESOS-VERSION-END";
+
+// The number at `at` (14 figures), or 0 when they are not all figures
+fn up_figures(at: i64) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < 14 {
+        var c: i64 = p_mem_read8(at + i);
+        if c < 48 || c > 57 { return 0; }
+        v = v * 10 + c - 48;
+        i = i + 1;
+    }
+    return v;
+}
+
+// This kernel's
+pub fn up_version() -> i64 { return up_figures(UP_VERSION_TEXT as i64 + 16); }
+
+// That of the kernel whose `len` bytes are at `buf`; 0 when it has none
+fn up_version_in(buf: i64, len: i64) -> i64 {
+    var end: i64 = UP_VERSION_TEXT as i64 + 30;
+    var at: i64 = buf + 30;
+    var last: i64 = buf + len - 19;
+    while at <= last {
+        // (F and I first: nearly every place is passed by the first look)
+        if p_mem_read8(at) == 70 {
+            if p_mem_read8(at + 8) == 86 && up_same(at, end, 19) == 1 {
+                if up_same(at - 30, UP_VERSION_TEXT as i64, 16) == 1 { return up_figures(at - 14); }
+            }
+        }
+        at = at + 1;
+    }
+    return 0;
+}
+
+// A version as it is read: 2026-12-26 14:03:05
+fn up_put_version(v: i64) -> void {
+    if v == 0 { con_puts("none"); return; }
+    var div: i64 = 10000000000000;
+    var i: i64 = 0;
+    while i < 14 {
+        if i == 4 || i == 6 { con_putc(45); }
+        if i == 8 { con_putc(32); }
+        if i == 10 || i == 12 { con_putc(58); }
+        con_putc(48 + (v / div) % 10);
+        div = div / 10;
+        i = i + 1;
+    }
+}
+
+// Whether the bytes begin as a kernel does (the loader asks the same): a file
+// of another kind may be signed with the same key (a driver file: devload.fd)
+fn up_is_kernel(buf: i64) -> i64 {
+    if p_mem_read32(buf + 8) == 0x1BADB002 && p_mem_read32(buf + 24) == 0x1000000 { return 1; }
+    return 0;
+}
+
+// ─── The volume the kernel is on ──────────────────────────────────────────
+
+// Found at the start (up_boot), and mounted for as long as something is
+// written there: what was mounted, and the current folder, are put back
+var up_home: i64 = -1;            // its disk; -1: not known
+var up_home_at: i64 = 0;
+var up_home_n: i64 = 0;
+var up_was: i64 = 0;              // what was mounted: its disk, where, how long, writable
+var up_was_at: i64 = 0;
+var up_was_n: i64 = 0;
+var up_was_rw: i64 = 0;
+var up_moved: i64 = 0;
+var up_said: i64 = 0;             // a page: UPDATE.TRY, addresses, the current folder's path
+
+const UP_CWD: i64 = 0;            // 256
+const UP_TRY: i64 = 256;          // 64
+const UP_URL: i64 = 512;          // 512: the address, with its last slash
+const UP_NAME: i64 = 1024;        // 80: the name of the parts
+const UP_ASK: i64 = 1280;         // 640: the address asked
+const UP_NEWS: i64 = 2048;        // 256
+const UP_REASON: i64 = 2560;      // 256: why the last look failed
+
+fn up_said_page() -> i64 {
+    if up_said == 0 { up_said = vm_alloc_page(); }
+    if up_said == 0 { return -1; }
+    return 0;
+}
+
+fn up_there(name: i64, nlen: i64) -> i64 {
+    if fs_lookup(name, nlen) == FS_DISK { return 1; }
+    return 0;
+}
+
+// The volume of the kernel mounted, to be written to: 0, or -1 (and what was
+// mounted is as it was)
+fn up_enter() -> i64 {
+    if up_home < 0 || up_said_page() != 0 { return -1; }
+    up_was = blk_mounted();
+    up_was_at = blk_mount_start_block();
+    up_was_n = blk_mount_blocks();
+    up_was_rw = blk_mount_writable();
+    up_moved = 0;
+    if up_was != up_home || up_was_at != up_home_at {
+        up_moved = 1;
+        if up_was >= 0 { vfs_put_away(); }
+    }
+    // The path of the current folder, from the root
+    p_mem_write8(up_said + UP_CWD, 0);
+    if p_mem_read8(FAT_INITIALIZED) == 1 && rofs_mounted() == 0 {
+        var n: i64 = 0;
+        while n < 200 && p_mem_read8(fat32_cwd_text() + n) != 0 {
+            p_mem_write8(up_said + UP_CWD + 1 + n, p_mem_read8(fat32_cwd_text() + n));
+            n = n + 1;
+        }
+        if n > 0 { p_mem_write8(up_said + UP_CWD, 47); }
+        p_mem_write8(up_said + UP_CWD + 1 + n, 0);
+    }
+    perm_system(1);
+    var bad: i64 = 0;
+    if up_moved == 1 {
+        if blk_mount(up_home, up_home_at, up_home_n, 1) != 0 { bad = 1; }
+        if bad == 0 && disk_fs_init() != 0 { bad = 1; }
+    } else {
+        if blk_mount_set_rw(1) != 0 { bad = 1; }
+        if bad == 0 && rofs_mounted() == 0 { fat32_cd(0, 0); }
+    }
+    if bad == 0 {
+        if rofs_mounted() == 1 || fat32_writable() != 1 { bad = 1; }
+    }
+    if bad == 1 {
+        up_leave();
+        return -1;
+    }
+    return 0;
+}
+
+fn up_leave() -> void {
+    if up_moved == 1 {
+        if up_was >= 0 {
+            blk_mount(up_was, up_was_at, up_was_n, up_was_rw);
+            disk_fs_init();
+        } else {
+            blk_unmount();
+            p_mem_write8(FAT_INITIALIZED, 0);
+        }
+    } else {
+        if up_was_rw != 1 { blk_mount_set_rw(0); }
+    }
+    var n: i64 = 0;
+    while p_mem_read8(up_said + UP_CWD + n) != 0 { n = n + 1; }
+    if n > 0 { fat32_cd(up_said + UP_CWD, n); }
+    perm_system(0);
+}
+
+// ─── The state of an update (UPDATE.TRY) ──────────────────────────────────
+
+var up_letter: i64 = 0;           // N, T, C, D, F or f; 0: there is no such file
+var up_tried: i64 = 0;            // the version it is of
+var up_skip: i64 = 0;             // nothing up to this version is taken by itself
+
+// Read, on the volume mounted
+fn up_state_read() -> void {
+    up_letter = 0;
+    up_tried = 0;
+    up_skip = 0;
+    if fs_lookup("UPDATE.TRY" as i64, 10) != FS_DISK { return; }
+    var t: i64 = up_said + UP_TRY;
+    var i: i64 = 0;
+    while i < 64 { p_mem_write8(t + i, 0); i = i + 1; }
+    if fs_read("UPDATE.TRY" as i64, 10, t, 48) < 1 { return; }
+    up_letter = p_mem_read8(t);
+    up_tried = up_figures(t + 2);
+    up_skip = up_figures(t + 17);
+    // One that was tried and did not come up is passed over from now on
+    if (up_letter == 70 || up_letter == 102 || up_letter == 84) && up_tried > up_skip { up_skip = up_tried; }
+}
+
+fn up_figures_put(at: i64, v: i64) -> void {
+    var i: i64 = 13;
+    while i >= 0 {
+        p_mem_write8(at + i, 48 + v % 10);
+        v = v / 10;
+        i = i - 1;
+    }
+}
+
+// Made anew, with N: the one write after which the next start tries
+// KERNEL.NEW. (Its entry in the folder goes last: vfs.fd.) 0, or -1
+fn up_state_make(version: i64, skip: i64) -> i64 {
+    var t: i64 = up_said + UP_TRY;
+    p_mem_write8(t, 78);
+    p_mem_write8(t + 1, 32);
+    up_figures_put(t + 2, version);
+    p_mem_write8(t + 16, 32);
+    up_figures_put(t + 17, skip);
+    p_mem_write8(t + 31, 10);
+    if fat32_create_file("UPDATE.TRY" as i64, 10, t, 32) != 0 { return -1; }
+    up_state_read();
+    if up_letter != 78 || up_tried != version { return -1; }
+    return 0;
+}
+
+fn up_letter_put(c: i64) -> i64 {
+    if fat32_set_first("UPDATE.TRY" as i64, 10, c) != 0 { return -1; }
+    up_letter = c;
+    return 0;
+}
+
+// Two names of one file, left by a power cut between the two writes of a
+// renaming: one of them taken away. (Every renaming here is done again from
+// where it stood.)
+fn up_untwin() -> void {
+    fat32_drop_twin("KERNEL.NEW" as i64, 10, "KERNEL.BIN" as i64, 10);
+    fat32_drop_twin("KERNEL.OLD" as i64, 10, "KERNEL.BIN" as i64, 10);
+    fat32_drop_twin("KERNEL.NEW" as i64, 10, "KERNEL.OLD" as i64, 10);
+}
+
+// The kernel that came up takes KERNEL.BIN's place (the letter is C): as far
+// as it got when it is cut, and the loader starts KERNEL.NEW until it is
+// done. 0, or -1
+fn up_finish() -> i64 {
+    up_untwin();
+    if up_there("KERNEL.NEW" as i64, 10) == 1 {
+        if up_there("KERNEL.BIN" as i64, 10) == 1 {
+            if up_there("KERNEL.OLD" as i64, 10) == 1 {
+                if fat32_delete_file("KERNEL.OLD" as i64, 10) != 0 { return -1; }
+            }
+            if vfs_rename("KERNEL.BIN" as i64, 10, "KERNEL.OLD" as i64, 10) != 0 { return -1; }
+        }
+        if vfs_rename("KERNEL.NEW" as i64, 10, "KERNEL.BIN" as i64, 10) != 0 { return -1; }
+    }
+    return up_letter_put(68);
+}
+
+// ─── What is to be told ───────────────────────────────────────────────────
+
+pub var up_news: i64 = 0;
+pub var up_news_len: i64 = 0;
+var up_news_new: i64 = 0;
+
+// Whether there is something to tell since the last time this was asked
+pub fn up_news_take() -> i64 {
+    var n: i64 = up_news_new;
+    up_news_new = 0;
+    return n;
+}
+
+fn up_tell(text: i64) -> void {
+    if up_said_page() != 0 { return; }
+    up_news = up_said + UP_NEWS;
+    up_news_len = 0;
+    while up_news_len < 250 && p_mem_read8(text + up_news_len) != 0 {
+        p_mem_write8(up_news + up_news_len, p_mem_read8(text + up_news_len));
+        up_news_len = up_news_len + 1;
+    }
+    up_news_new = 1;
+}
+
+// ─── At the start ─────────────────────────────────────────────────────────
+
+const UP_WELL_MS: i64 = 8000;     // waiting for keys so long, a kernel has come up
+var up_started: i64 = 0;          // what the loader did: 1 on trial, 2 went back, 3 to be finished, 4 the one of before
+var up_try_loader: i64 = 0;       // 1: the loader tries an update
+var up_first: i64 = 0;            // when keys were waited for the first time
+var up_well: i64 = 0;             // 1: nothing more to say to the loader
+
+// Whether the volume mounted has the update that runs: it is KERNEL.NEW there
+fn up_is_home() -> i64 {
+    if rofs_mounted() == 1 || p_mem_read8(FAT_INITIALIZED) != 1 { return 0; }
+    up_state_read();
+    if up_letter != 84 && up_letter != 67 { return 0; }
+    if up_there("KERNEL.NEW" as i64, 10) == 1 { return 1; }
+    return 0;
+}
+
+fn up_home_is_mounted() -> void {
+    up_home = blk_mounted();
+    up_home_at = blk_mount_start_block();
+    up_home_n = blk_mount_blocks();
+}
+
+// Once the volume of the start is mounted (shell.fd): which volume this kernel
+// was started from, and what became of an update
+pub fn up_boot() -> void {
+    if boot_known() == 1 && (p_mem_read64(LM_BOOT_INFO + 80) >> 32) == 0x55504454 {
+        up_try_loader = 1;
+        up_started = p_mem_read64(LM_BOOT_INFO + 80) & 0xFF;
+    }
+    if up_said_page() != 0 { return; }
+    if up_started != 1 && up_started != 3 {
+        if blk_mounted() >= 0 && rofs_mounted() == 0 && up_there("KERNEL.BIN" as i64, 10) == 1 {
+            up_home_is_mounted();
+            up_state_read();
+        }
+        // (Its renaming was over, all but the letter)
+        if up_letter == 67 && up_enter() == 0 {
+            up_finish();
+            up_leave();
+        }
+        // (F is said once: f from then on, up_alive)
+        if up_letter == 70 { up_tell("The update did not come up: this is the version of before, as it was" as i64); }
+        if up_started == 4 { up_tell("This is the kernel of before the last update (`update back` keeps it)" as i64); }
+        if up_letter != 70 { up_well = 1; }
+        return;
+    }
+    // The update runs: its volume is the one mounted, or another (a second
+    // stick in the machine is mounted before the disk)
+    if up_is_home() == 1 {
+        up_home_is_mounted();
+    } else {
+        var was: i64 = blk_mounted();
+        var was_at: i64 = blk_mount_start_block();
+        var was_n: i64 = blk_mount_blocks();
+        var d: i64 = 0;
+        while d < blk_count() && up_home < 0 {
+            var p: i64 = 0;
+            while p < blk_parts(d) && up_home < 0 {
+                if blk_part_kind(d, p) == 1 {
+                    blk_mount(d, blk_part_start(d, p), blk_part_blocks(d, p), 0);
+                    if disk_fs_init() == 0 && up_is_home() == 1 { up_home_is_mounted(); }
+                }
+                p = p + 1;
+            }
+            d = d + 1;
+        }
+        if was >= 0 {
+            blk_mount(was, was_at, was_n, 0);
+            disk_fs_init();
+        } else {
+            blk_unmount();
+        }
+    }
+    if up_started == 3 && up_home >= 0 {
+        if up_enter() == 0 {
+            up_finish();
+            up_leave();
+        }
+        up_well = 1;
+    }
+}
+
+// Called wherever a key is waited for: this kernel came up. After UP_WELL_MS
+// of it, one on trial is kept
+pub fn up_alive() -> i64 {
+    if up_well == 1 { return 0; }
+    trial_wait();
+    var now: i64 = timer_ticks32();
+    if up_first == 0 { up_first = now | 1; return 0; }
+    if now - up_first < UP_WELL_MS { return 0; }
+    up_well = 1;
+    trial_end();
+    var kept: i64 = 0;
+    var lock: i64 = user_lock;
+    user_lock = 1;
+    if up_letter == 70 {
+        if up_enter() == 0 {
+            up_letter_put(102);
+            up_leave();
+        }
+        user_lock = lock;
+        return 0;
+    }
+    if up_enter() == 0 {
+        if up_letter_put(67) == 0 {
+            kept = 1;
+            up_finish();
+        }
+        up_leave();
+    }
+    user_lock = lock;
+    if kept == 1 {
+        up_tell("The update came up, and is kept (`update back` returns to the version of before)" as i64);
+    } else {
+        up_tell("The update came up, but its disk cannot be written to: the next start is the version of before" as i64);
+    }
+    return 0;
+}
+
+// ─── Beside the kernel ────────────────────────────────────────────────────
+
+// Why nothing is written, said: 1; or 0
+fn up_refused() -> i64 {
+    if blk_mounted() >= 0 {
+        if blk_kind(blk_mounted()) == BLK_RAM {
+            con_puts("update: the system runs from a copy in memory (toram): what would be written is gone with the power.\n");
+            con_puts("        Start without `toram` in STARTUP.TXT to update the stick.\n");
+            return 1;
+        }
+    }
+    if up_home < 0 {
+        con_puts("update: the volume this kernel was started from is not known (a FAT32 one with KERNEL.BIN on it)\n");
+        return 1;
+    }
+    if up_well == 0 {
+        con_puts("update: the last one is still being tried: in a few seconds\n");
+        return 1;
+    }
+    return 0;
+}
+
+// The kernel at `buf` (`len` bytes with its signature, checked) written as
+// KERNEL.NEW, read back, and marked to be tried: 0, or -1 (said)
+fn up_stage(buf: i64, len: i64, version: i64) -> i64 {
+    if up_refused() == 1 { return -1; }
+    if up_enter() != 0 {
+        con_puts("update: the volume cannot be written to; nothing was changed\n");
+        return -1;
+    }
+    var r: i64 = -1;
+    up_state_read();
+    var skip: i64 = up_skip;
+    // Nothing is to be tried from here on, until all of it is there
+    if up_letter != 0 { fat32_delete_file("UPDATE.TRY" as i64, 10); }
+    up_untwin();
+    if up_there("KERNEL.NEW" as i64, 10) == 1 { fat32_delete_file("KERNEL.NEW" as i64, 10); }
+    if up_there("UPDATE.TRY" as i64, 10) == 1 || up_there("KERNEL.NEW" as i64, 10) == 1 {
+        con_puts("update: an update of before could not be taken away; nothing was changed\n");
+    } else if fat32_create_file("KERNEL.NEW" as i64, 10, buf, len) != 0 {
+        con_puts("update: the volume is full, or its write failed; the kernel is as it was\n");
+    } else if up_file_same("KERNEL.NEW" as i64, 10, buf, len) == 0 {
+        con_puts("update: KERNEL.NEW read back other than it was written; the kernel is as it was\n");
+        fat32_delete_file("KERNEL.NEW" as i64, 10);
+    } else if up_state_make(version, skip) != 0 {
+        con_puts("update: UPDATE.TRY could not be written; the kernel is as it was\n");
+        fat32_delete_file("UPDATE.TRY" as i64, 10);
+    } else {
+        r = 0;
+    }
+    up_leave();
+    return r;
+}
+
+// KERNEL.OLD to be tried at the next start: 0, or -1 (said)
+fn up_back() -> i64 {
+    if up_refused() == 1 { return -1; }
+    if up_enter() != 0 {
+        con_puts("update: the volume cannot be written to; nothing was changed\n");
+        return -1;
+    }
+    var pages: i64 = UP_MAX / 4096;
+    var buf: i64 = vm_alloc_pages(pages);
+    if buf == 0 {
+        up_leave();
+        con_puts("update: no room in memory for a kernel (nothing was changed)\n");
+        return -1;
+    }
+    var r: i64 = -1;
+    up_state_read();
+    // Neither this version nor KERNEL.BIN's is to come back by itself
+    var skip: i64 = up_skip;
+    if up_version() > skip { skip = up_version(); }
+    var size: i64 = up_check("KERNEL.BIN" as i64, 10, buf);
+    if size > 0 {
+        var vb: i64 = up_version_in(buf, size);
+        if vb > skip { skip = vb; }
+    }
+    size = up_check("KERNEL.OLD" as i64, 10, buf);
+    if size < 0 && up_why == 1 {
+        con_puts("update: there is no KERNEL.OLD: no kernel of before is kept on this volume\n");
+    } else if size < 0 {
+        up_say_why();
+    } else if up_is_kernel(buf) == 0 {
+        con_puts("update: KERNEL.OLD is no kernel\n");
+    } else {
+        var version: i64 = up_version_in(buf, size);
+        if up_letter != 0 { fat32_delete_file("UPDATE.TRY" as i64, 10); }
+        up_untwin();
+        if up_there("KERNEL.NEW" as i64, 10) == 1 { fat32_delete_file("KERNEL.NEW" as i64, 10); }
+        if up_there("UPDATE.TRY" as i64, 10) == 1 || vfs_rename("KERNEL.OLD" as i64, 10, "KERNEL.NEW" as i64, 10) != 0 {
+            con_puts("update: KERNEL.OLD could not be put in its place; the kernel is as it was\n");
+        } else if up_state_make(version, skip) != 0 {
+            con_puts("update: UPDATE.TRY could not be written; the kernel is as it was\n");
+        } else {
+            con_puts("update: the kernel of before (version ");
+            up_put_version(version);
+            con_puts(") is started at the next start, and kept if it comes up.\n");
+            r = 0;
+        }
+    }
+    up_leave();
+    up_pages_free(buf, pages);
+    return r;
+}
+
+// ─── By itself ────────────────────────────────────────────────────────────
+
+const UP_PART_MAX: i64 = 1048576;
+const UP_ASK_MS: i64 = 20000;     // a part that takes longer is asked for again later
+
+var up_auto: i64 = 0;             // 1: an address was given
+var up_every: i64 = 1440;         // minutes between two looks
+var up_next: i64 = 0;             // when the next look is (ticks)
+var up_step: i64 = 0;             // 0 waits, 1 the parts, 2 all of it is there, 3 it is beside the kernel
+var up_get: i64 = 0;              // pages for it, UP_MAX bytes
+var up_get_size: i64 = 0;
+var up_get_part: i64 = 0;
+var up_get_at: i64 = 0;
+var up_get_version: i64 = 0;
+var up_fails: i64 = 0;            // how many times in a row a part did not come
+
+fn up_len(at: i64, max: i64) -> i64 {
+    var n: i64 = 0;
+    while n < max && p_mem_read8(at + n) != 0 { n = n + 1; }
+    return n;
+}
+
+fn up_number(at: i64, len: i64) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    if len < 1 || len > 14 { return -1; }
+    while i < len {
+        var c: i64 = p_mem_read8(at + i);
+        if c < 48 || c > 57 { return -1; }
+        v = v * 10 + c - 48;
+        i = i + 1;
+    }
+    return v;
+}
+
+fn up_begins(at: i64, len: i64, word: i64) -> i64 {
+    var n: i64 = up_len(word, 32);
+    if len < n { return 0; }
+    return up_same(at, word, n);
+}
+
+// "<https address> [minutes]" (`len` bytes at `at`): 0, or -1
+pub fn up_auto_set(at: i64, len: i64) -> i64 {
+    if up_said_page() != 0 { return -1; }
+    var n: i64 = 0;
+    while n < len && p_mem_read8(at + n) > 32 { n = n + 1; }
+    if up_begins(at, n, "https://" as i64) == 0 || n < 12 || n > 480 { return -1; }
+    var m: i64 = n;
+    while m < len && p_mem_read8(at + m) == 32 { m = m + 1; }
+    var every: i64 = 1440;
+    if m < len {
+        every = up_number(at + m, len - m);
+        if every < 1 || every > 100000 { return -1; }
+    }
+    var u: i64 = up_said + UP_URL;
+    var i: i64 = 0;
+    while i < n { p_mem_write8(u + i, p_mem_read8(at + i)); i = i + 1; }
+    if p_mem_read8(u + n - 1) != 47 { p_mem_write8(u + n, 47); n = n + 1; }
+    p_mem_write8(u + n, 0);
+    up_every = every;
+    up_auto = 1;
+    up_drop();
+    up_next = timer_ticks32() + 30000;
+    return 0;
+}
+
+fn up_drop() -> void {
+    if up_get != 0 { up_pages_free(up_get, UP_MAX / 4096); }
+    up_get = 0;
+    if up_step != 3 { up_step = 0; }
+}
+
+// A look that ends in nothing: why, and when the next one is
+fn up_not(text: i64, minutes: i64) -> i64 {
+    var i: i64 = 0;
+    while i < 250 && p_mem_read8(text + i) != 0 {
+        p_mem_write8(up_said + UP_REASON + i, p_mem_read8(text + i));
+        i = i + 1;
+    }
+    p_mem_write8(up_said + UP_REASON + i, 0);
+    up_drop();
+    up_next = timer_ticks32() + minutes * 60000;
+    return -1;
+}
+
+// `name` under the address, and `.NNN` after it when `part` is a number; its
+// body to `to` (at most `max` bytes): how many came, or -1
+fn up_fetch(name: i64, part: i64, to: i64, max: i64) -> i64 {
+    var a: i64 = up_said + UP_ASK;
+    var n: i64 = up_len(up_said + UP_URL, 500);
+    var i: i64 = 0;
+    while i < n { p_mem_write8(a + i, p_mem_read8(up_said + UP_URL + i)); i = i + 1; }
+    i = 0;
+    while p_mem_read8(name + i) != 0 && i < 80 { p_mem_write8(a + n, p_mem_read8(name + i)); n = n + 1; i = i + 1; }
+    if part >= 0 {
+        p_mem_write8(a + n, 46);
+        p_mem_write8(a + n + 1, 48 + (part / 100) % 10);
+        p_mem_write8(a + n + 2, 48 + (part / 10) % 10);
+        p_mem_write8(a + n + 3, 48 + part % 10);
+        n = n + 4;
+    }
+    // What the connection says is not for the screen, and it may not last
+    var lock: i64 = user_lock;
+    user_lock = 1;
+    capture_start();
+    ts_stop = 0;
+    ts_deadline = ts_ticks() + UP_ASK_MS;
+    ts_watch = 1;
+    var r: i64 = fetch_to_buf(a, n, to, max);
+    ts_watch = 0;
+    var cut: i64 = ts_stop;
+    ts_stop = 0;
+    capture_stop();
+    user_lock = lock;
+    if r != 0 || cut != 0 || fetch_status() != 200 { return -1; }
+    return fetch_len;
+}
+
+// LATEST.TXT read: 1 there is a later version (its parts are fetched next),
+// 0 there is none, -1 it did not come or is not one
+fn up_look() -> i64 {
+    if up_get == 0 { up_get = vm_alloc_pages(UP_MAX / 4096); }
+    if up_get == 0 { return up_not("no room in memory for a kernel" as i64, 60); }
+    var n: i64 = up_fetch("LATEST.TXT" as i64, -1, up_get, 4096);
+    if n < 0 { return up_not("the address did not answer, or has no LATEST.TXT" as i64, 60); }
+    var version: i64 = 0;
+    up_get_size = 0;
+    up_get_part = 0;
+    p_mem_write8(up_said + UP_NAME, 0);
+    var at: i64 = 0;
+    while at < n {
+        var e: i64 = at;
+        while e < n && p_mem_read8(up_get + e) != 10 { e = e + 1; }
+        var l: i64 = e - at;
+        if l > 0 && p_mem_read8(up_get + e - 1) == 13 { l = l - 1; }
+        var t: i64 = up_get + at;
+        if up_begins(t, l, "version " as i64) == 1 && l == 22 { version = up_figures(t + 8); }
+        if up_begins(t, l, "size " as i64) == 1 { up_get_size = up_number(t + 5, l - 5); }
+        if up_begins(t, l, "part " as i64) == 1 { up_get_part = up_number(t + 5, l - 5); }
+        if up_begins(t, l, "name " as i64) == 1 && l <= 69 {
+            // (Letters, figures, a dash, a dot: a name, and no way out of the address)
+            var i: i64 = 0;
+            var good: i64 = 1;
+            while i < l - 5 {
+                var c: i64 = p_mem_read8(t + 5 + i);
+                p_mem_write8(up_said + UP_NAME + i, c);
+                if (c < 48 || c > 57) && (c < 65 || c > 90) && (c < 97 || c > 122) && c != 45 && c != 46 { good = 0; }
+                i = i + 1;
+            }
+            if good == 0 { i = 0; }
+            p_mem_write8(up_said + UP_NAME + i, 0);
+        }
+        at = e + 1;
+    }
+    if version == 0 || up_get_size < 8192 || up_get_size > UP_MAX || up_get_part < 4096 || up_get_part > UP_PART_MAX || p_mem_read8(up_said + UP_NAME) == 0 {
+        return up_not("the LATEST.TXT there is not one of ours" as i64, 60);
+    }
+    if version <= up_version() { up_not("nothing newer is out" as i64, up_every); return 0; }
+    if version <= up_skip { up_not("the newest one did not come up here, or was gone back from: it is not taken again by itself" as i64, up_every); return 0; }
+    up_get_version = version;
+    up_get_at = 0;
+    up_fails = 0;
+    up_step = 1;
+    return 1;
+}
+
+// The next part: 1, or -1 (after five that did not come the look is given up)
+fn up_part() -> i64 {
+    var want: i64 = up_get_size - up_get_at;
+    if want > up_get_part { want = up_get_part; }
+    var n: i64 = up_fetch(up_said + UP_NAME, up_get_at / up_get_part, up_get + up_get_at, want);
+    if n != want {
+        up_fails = up_fails + 1;
+        if up_fails >= 5 { return up_not("a part of the newer kernel did not come" as i64, 60); }
+        return -1;
+    }
+    up_fails = 0;
+    up_get_at = up_get_at + n;
+    if up_get_at >= up_get_size { up_step = 2; }
+    return 1;
+}
+
+// All of it is there: checked, and put beside the kernel: 1, or -1
+fn up_whole() -> i64 {
+    var size: i64 = up_signed_part(up_get, up_get_size);
+    if size < 0 { return up_not("what the address gave is not signed with this kernel's key, or was changed on the way" as i64, up_every); }
+    if up_is_kernel(up_get) == 0 { return up_not("what the address gave is no kernel" as i64, up_every); }
+    if up_version_in(up_get, size) != up_get_version { return up_not("what the address gave is not the version it says" as i64, up_every); }
+    var lock: i64 = user_lock;
+    user_lock = 1;
+    capture_start();
+    var r: i64 = up_stage(up_get, up_get_size, up_get_version);
+    capture_stop();
+    user_lock = lock;
+    if r != 0 {
+        // What it said of it, without its first word ("update: ") and its end
+        var said: i64 = capture_get_len();
+        if said < 10 || said > 240 { return up_not("the newer kernel could not be written on this volume" as i64, up_every); }
+        p_mem_write8(capture_get_buf() + said - 1, 0);
+        return up_not(capture_get_buf() + 8, up_every);
+    }
+    up_step = 3;
+    up_drop();
+    return 1;
+}
+
+// While nobody touches the machine (`ms`: since when): one small step
+pub fn up_quiet(ms: i64) -> void {
+    if up_auto == 0 || up_well == 0 || up_step == 3 || ms < 5000 { return; }
+    var now: i64 = timer_ticks32();
+    if now - up_next < 0 { return; }
+    if up_has_key() == 0 || up_home < 0 { up_auto = 0; return; }
+    if blk_mounted() >= 0 {
+        if blk_kind(blk_mounted()) == BLK_RAM { up_auto = 0; return; }
+    }
+    if up_step == 0 { up_look(); return; }
+    // (A breath between two parts, and a longer one after a part that failed)
+    if up_step == 1 {
+        up_next = now + 100;
+        if up_part() != 1 && up_step == 1 { up_next = now + 30000; }
+        return;
+    }
+    if up_whole() == 1 {
+        up_tell("An update is ready: the next start uses it, and returns to this version if it does not come up" as i64);
+    }
+}
+
+// ─── Applying, under a loader that tries nothing ──────────────────────────
+// (One of before December 26, 2026: the new kernel takes the place of the one
+// before at once, as it did until then.)
 
 // The kernel at `buf` (`len` bytes, checked) written over KERNEL.BIN on the
 // volume the system was started from: 0, or -1
@@ -467,19 +1223,106 @@ fn up_apply(buf: i64, len: i64) -> i64 {
 
 // ─── The command ──────────────────────────────────────────────────────────
 
+fn up_say_status() -> void {
+    con_puts("This kernel's version: ");
+    up_put_version(up_version());
+    if up_has_key() == 1 {
+        con_puts(". It holds the digest of its key: an update is checked against it.\n");
+    } else {
+        con_puts(". It holds no key (it was not started from a signed stick): no update can be checked.\n");
+    }
+    if up_letter == 78 {
+        con_puts("Version ");
+        up_put_version(up_tried);
+        con_puts(" is tried at the next start, and kept if it comes up.\n");
+    }
+    if up_letter == 84 {
+        con_puts("Version ");
+        up_put_version(up_tried);
+        con_puts(" is being tried.\n");
+    }
+    if up_letter == 70 || up_letter == 102 {
+        con_puts("Version ");
+        up_put_version(up_tried);
+        con_puts(" was tried and did not come up: the version of before was started again.\n");
+    }
+    if up_auto == 1 {
+        con_puts("Newer kernels are looked for at ");
+        con_putz(up_said + UP_URL);
+        con_puts(" (every ");
+        print_dec(up_every);
+        con_puts(" minutes)");
+        if up_step == 1 {
+            con_puts("; one is being fetched, ");
+            print_dec(up_get_at * 100 / up_get_size);
+            con_puts(" per cent");
+        } else if up_step == 0 && p_mem_read8(up_said + UP_REASON) != 0 {
+            con_puts("; the last look: ");
+            con_putz(up_said + UP_REASON);
+        }
+        con_puts(".\n");
+    }
+    con_puts("update check <file>: whether the file is a kernel signed with this kernel's key\n");
+    con_puts("update apply <file>: the same, then the next start tries it; it is kept if it comes up\n");
+    con_puts("update back: the kernel of before the last update, tried the same way\n");
+    con_puts("update auto <https address> [minutes] | off: newer kernels looked for there (STARTUP.TXT: `update <address>`)\n");
+    con_puts("update now: looked for at once\n");
+}
+
+// `update now`: the look and all the parts, in front of the person
+fn up_now() -> void {
+    if up_auto == 0 {
+        con_puts("update: no address is given (update auto <https address>)\n");
+        return;
+    }
+    if up_refused() == 1 { return; }
+    if up_step == 3 {
+        con_puts("update: one is ready already: the next start uses it\n");
+        return;
+    }
+    if up_step == 0 {
+        var l: i64 = up_look();
+        if l != 1 {
+            con_puts("update: ");
+            con_putz(up_said + UP_REASON);
+            con_putc(10);
+            return;
+        }
+    }
+    con_puts("update: version ");
+    up_put_version(up_get_version);
+    con_puts(", ");
+    print_dec(up_get_size);
+    con_puts(" bytes");
+    con_flush();
+    while up_step == 1 {
+        if up_part() == 1 { con_putc(46); }
+        con_flush();
+        if kbd_take_esc() == 1 {
+            con_puts("\nupdate: stopped; it goes on by itself later\n");
+            return;
+        }
+    }
+    con_putc(10);
+    if up_step == 2 && up_whole() == 1 {
+        con_puts("update: it is signed with this kernel's key, and ready: the next start tries it, and keeps it if it comes up\n");
+        return;
+    }
+    con_puts("update: ");
+    con_putz(up_said + UP_REASON);
+    con_putc(10);
+}
+
 pub fn cmd_update(input_len: i64) -> void {
     con_putc(10);
     var s: i64 = up_word_start(up_word_len(0, input_len), input_len);
     var l: i64 = up_word_len(s, input_len);
+    if up_pages() != 0 || up_said_page() != 0 {
+        con_puts("update: no pages of the pool could be had\n");
+        return;
+    }
     if l == 0 {
-        con_puts("update check <file>: whether the file is a kernel signed with this kernel's key\n");
-        con_puts("update apply <file>: the same, then it is written over KERNEL.BIN on the stick (the administrator alone)\n");
-        con_puts("A kernel on a signed stick is its bytes, a signature of them, and eight bytes (FSG1, its length).\n");
-        if up_has_key() == 1 {
-            con_puts("This kernel holds the digest of its key: an update is checked against it.\n");
-        } else {
-            con_puts("This kernel holds no key (it was not started from a signed stick): no update can be checked.\n");
-        }
+        up_say_status();
         return;
     }
     if up_has_key() == 0 {
@@ -487,58 +1330,97 @@ pub fn cmd_update(input_len: i64) -> void {
         con_puts("        from a signed stick. Such a system is updated by making its stick again.\n");
         return;
     }
-    var apply: i64 = 0;
-    var s2: i64 = s;
-    if up_word_is(s, l, "check" as i64) == 1 {
-        s2 = up_word_start(s + l, input_len);
-    } else {
-        if up_word_is(s, l, "apply" as i64) == 1 {
-            apply = 1;
-            s2 = up_word_start(s + l, input_len);
-        }
-    }
+    var s2: i64 = up_word_start(s + l, input_len);
     var l2: i64 = up_word_len(s2, input_len);
-    if l2 == 0 {
-        con_puts("update: a file (update alone says how)\n");
+    if up_word_is(s, l, "back" as i64) == 1 {
+        if perm_is_admin(1) == 0 { return; }
+        if up_try_loader == 0 {
+            con_puts("update: the loader of this volume is one that tries nothing: make the stick again to have the new one\n");
+            return;
+        }
+        up_back();
         return;
     }
-    if up_pages() != 0 {
-        con_puts("update: no pages of the pool could be had\n");
+    if up_word_is(s, l, "now" as i64) == 1 {
+        if perm_is_admin(1) == 0 { return; }
+        up_now();
         return;
     }
+    if up_word_is(s, l, "auto" as i64) == 1 {
+        if perm_is_admin(1) == 0 { return; }
+        if up_word_is(s2, l2, "off" as i64) == 1 {
+            up_auto = 0;
+            up_drop();
+            con_puts("update: nothing is looked for by itself\n");
+            return;
+        }
+        if up_try_loader == 0 {
+            con_puts("update: the loader of this volume is one that tries nothing: make the stick again to have the new one\n");
+            return;
+        }
+        if up_auto_set(INPUT_BUF_ADDR + s2, input_len - s2) != 0 {
+            con_puts("update auto <https://address/> [minutes between two looks] | off\n");
+            return;
+        }
+        con_puts("update: newer kernels are looked for there from now on (put `update <address>` in STARTUP.TXT to keep it)\n");
+        return;
+    }
+    var apply: i64 = 0;
+    if up_word_is(s, l, "apply" as i64) == 1 { apply = 1; }
+    if (apply == 0 && up_word_is(s, l, "check" as i64) == 0) || l2 == 0 {
+        con_puts("update: check or apply, and a file (update alone says how)\n");
+        return;
+    }
+    if apply == 1 && perm_is_admin(1) == 0 { return; }
     var buf: i64 = vm_alloc_pages(UP_MAX / 4096);
-    var room: i64 = UP_MAX;
-    if buf == 0 {
-        buf = vm_alloc_pages(2048);
-        room = 2048 * 4096;
-    }
     if buf == 0 {
         con_puts("update: no room in memory for a kernel (nothing was changed)\n");
         return;
     }
+    up_one(buf, s2, l2, apply);
+    up_pages_free(buf, UP_MAX / 4096);
+}
+
+// The file named in the line at `s2`, read to `buf`: checked, said, and
+// (`apply`) made the next to start
+fn up_one(buf: i64, s2: i64, l2: i64, apply: i64) -> void {
     var dsize: i64 = up_check(INPUT_BUF_ADDR + s2, l2, buf);
     if dsize < 0 {
-        up_pages_free(buf, room / 4096);
         up_say_why();
         return;
     }
+    if up_is_kernel(buf) == 0 {
+        con_puts("update: it is signed with this kernel's key, but it is no kernel\n");
+        return;
+    }
+    var version: i64 = up_version_in(buf, dsize);
     con_puts("update: ");
     con_putn(INPUT_BUF_ADDR + s2, l2);
     con_puts(" is a kernel of ");
     print_dec(dsize);
     con_puts(" bytes signed with this kernel's key (");
     print_dec(up_size);
-    con_puts(" bytes with its signature)\n");
+    con_puts(" bytes with its signature), version ");
+    up_put_version(version);
+    con_putc(10);
     con_flush();
-    if apply == 0 {
-        up_pages_free(buf, room / 4096);
+    if version <= up_version() {
+        con_puts("        It is not later than this kernel (");
+        up_put_version(up_version());
+        con_puts(")");
+        if apply == 1 { con_puts(": not taken. `update back` returns to the version of before"); }
+        con_putc(10);
         return;
     }
-    var applied: i64 = up_apply(buf, up_size);
-    up_pages_free(buf, room / 4096);
-    if applied != 0 { return; }
-    con_puts("update: written over KERNEL.BIN (");
-    print_dec(up_size);
-    con_puts(" bytes), read back and found the same; the kernel before is KERNEL.OLD.\n");
-    con_puts("        The new kernel starts at the next boot, where the loader checks it once more.\n");
+    if apply == 0 { return; }
+    if up_try_loader == 0 {
+        if up_apply(buf, up_size) != 0 { return; }
+        con_puts("update: written over KERNEL.BIN, read back and found the same; the kernel before is KERNEL.OLD.\n");
+        con_puts("        (The loader of this volume is one that tries nothing: make the stick again to have the new one)\n");
+        return;
+    }
+    if up_stage(buf, up_size, version) != 0 { return; }
+    if up_step != 3 { up_drop(); }
+    con_puts("update: beside KERNEL.BIN, read back and found the same. The next start tries it: it is kept if it\n");
+    con_puts("        comes up, and this version is started again if it does not.\n");
 }

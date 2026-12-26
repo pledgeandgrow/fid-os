@@ -144,11 +144,133 @@ fn e_lba(block: i64) -> i64 {
     return block * (e_block / 512);
 }
 
-// One block of the volume into buf: 0, or -1
-fn e_read(block: i64, buf: i64) -> i64 {
-    if block <= 0 { return -1; }
+// ─── What was read is kept ────────────────────────────────────────────────
+//
+// A page of a file asked the disk four times: the group's descriptor, the
+// inode, the leaf of the extents, then the page. A large program's 130 MB
+// library is read a page at a time, and took half a minute (December 26,
+// 2026). So the blocks read one at a time are kept, each at the only place
+// its number gives it; and a file's blocks are read in runs, as many as lie
+// one after the other on the disk, the last few runs kept. Every write of the
+// volume is e_write's, which drops what it changes; a volume mounted starts
+// with nothing kept.
+const EC_RUN: i64 = 32;             // blocks in a run
+var ec_n: i64 = 0;                  // places for single blocks (a power of two), 0: none
+var ec_at: i64 = 0;                 // the blocks, a page each
+var ec_tab: i64 = 0;                // whose they are: numbers, 0 none; from +2048 the runs' [first][how many]
+var ec_runs: i64 = 0;               // places for runs
+var ec_run_at: i64 = 0;
+var ec_turn: i64 = 0;               // the next run's place
+var e_ext_first: i64 = 0;           // of the block e_extents found: how many lie before it in its extent,
+var e_ext_left: i64 = 0;            // and from it to the extent's end (0: not known)
+var e_unwritten: i64 = 0;           // 1: its extent was promised to the file and never written: zeros
+
+fn ec_forget() -> void {
+    if ec_tab == 0 {
+        ec_tab = vm_alloc_page();
+        if ec_tab == 0 { return; }
+        var n: i64 = 32;
+        var r: i64 = 2;
+        if vm_for_programs() > 65536 { n = 256; r = 32; }
+        ec_at = vm_alloc_pages(n);
+        if ec_at != 0 { ec_n = n; }
+        ec_run_at = vm_alloc_pages(r * EC_RUN);
+        if ec_run_at != 0 { ec_runs = r; }
+    }
+    var i: i64 = 0;
+    while i < 4096 {
+        p_mem_write64(ec_tab + i, 0);
+        i = i + 8;
+    }
+}
+
+// Block `block` of the volume is about to be written: not kept any longer
+fn ec_drop(block: i64) -> void {
+    if ec_n > 0 {
+        var t: i64 = ec_tab + (block & (ec_n - 1)) * 8;
+        if p_mem_read64(t) == block { p_mem_write64(t, 0); }
+    }
+    var i: i64 = 0;
+    while i < ec_runs {
+        var r: i64 = ec_tab + 2048 + i * 16;
+        var first: i64 = p_mem_read64(r);
+        if block >= first && block < first + p_mem_read64(r + 8) { p_mem_write64(r + 8, 0); }
+        i = i + 1;
+    }
+}
+
+fn e_copy(from: i64, to: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i + 8 <= n {
+        p_mem_write64(to + i, p_mem_read64(from + i));
+        i = i + 8;
+    }
+    while i < n {
+        p_mem_write8(to + i, p_mem_read8(from + i));
+        i = i + 1;
+    }
+}
+
+fn e_read_disk(block: i64, buf: i64) -> i64 {
     if blk_mounted_read_many(e_lba(block), e_block / 512, buf) != e_block / 512 { return -1; }
     return 0;
+}
+
+// Where block `block` of the volume can be read, until the next one is asked
+// for: its kept place, or `other` when none are kept. 0: it cannot be read
+fn e_kept(block: i64, other: i64) -> i64 {
+    if block <= 0 { return 0; }
+    if ec_n == 0 {
+        if e_read_disk(block, other) != 0 { return 0; }
+        return other;
+    }
+    var i: i64 = block & (ec_n - 1);
+    var at: i64 = ec_at + i * 4096;
+    if p_mem_read64(ec_tab + i * 8) == block { return at; }
+    p_mem_write64(ec_tab + i * 8, 0);
+    if e_read_disk(block, at) != 0 { return 0; }
+    p_mem_write64(ec_tab + i * 8, block);
+    return at;
+}
+
+// One block of the volume into buf: 0, or -1
+fn e_read(block: i64, buf: i64) -> i64 {
+    var at: i64 = e_kept(block, buf);
+    if at == 0 { return -1; }
+    if at != buf { e_copy(at, buf, e_block); }
+    return 0;
+}
+
+// Where block `phys` of a file can be read: in a run that is kept, or in one
+// read now from where the file's own blocks lie around it (e_extents said how
+// many). 0: it is to be read alone
+fn e_run_block(phys: i64) -> i64 {
+    var i: i64 = 0;
+    while i < ec_runs {
+        var r: i64 = ec_tab + 2048 + i * 16;
+        var first: i64 = p_mem_read64(r);
+        if phys >= first && phys < first + p_mem_read64(r + 8) {
+            return ec_run_at + i * EC_RUN * 4096 + (phys - first) * e_block;
+        }
+        i = i + 1;
+    }
+    if ec_runs == 0 || e_ext_left < 2 { return 0; }
+    // (Back to where a run of the extent begins: pages are not asked for in order)
+    var back: i64 = e_ext_first % EC_RUN;
+    var n: i64 = back + e_ext_left;
+    if n > EC_RUN { n = EC_RUN; }
+    var from: i64 = phys - back;
+    if from <= 0 { return 0; }
+    var k: i64 = ec_turn;
+    ec_turn = (ec_turn + 1) % ec_runs;
+    var t: i64 = ec_tab + 2048 + k * 16;
+    p_mem_write64(t + 8, 0);
+    var to: i64 = ec_run_at + k * EC_RUN * 4096;
+    var secs: i64 = n * (e_block / 512);
+    if blk_mounted_read_many(e_lba(from), secs, to) != secs { return 0; }
+    p_mem_write64(t, from);
+    p_mem_write64(t + 8, n);
+    return to + back * e_block;
 }
 
 // ─── Inodes ───────────────────────────────────────────────────────────────
@@ -160,18 +282,18 @@ fn e_inode(ino: i64) -> i64 {
     var index: i64 = (ino - 1) % e_ipg;
     // The group's descriptor, in the block of the table that holds it
     var where: i64 = group * e_dsize;
-    if e_read(e_dblock + where / e_block, e_buf) != 0 { return -1; }
-    var d: i64 = e_buf + where % e_block;
+    var d: i64 = e_kept(e_dblock + where / e_block, e_buf);
+    if d == 0 { return -1; }
+    d = d + where % e_block;
     var table: i64 = e_r32(d + 8);
     if e_dsize >= 64 { table = table | (e_r32(d + 40) << 32); }
     // The inode, in the block of the table that holds it
     var at: i64 = index * e_isize;
-    if e_read(table + at / e_block, e_buf) != 0 { return -1; }
-    var i: i64 = 0;
-    while i < 256 && i < e_isize {
-        p_mem_write8(e_ino + i, p_mem_read8(e_buf + at % e_block + i));
-        i = i + 1;
-    }
+    var from: i64 = e_kept(table + at / e_block, e_buf);
+    if from == 0 { return -1; }
+    var n: i64 = e_isize;
+    if n > 256 { n = 256; }
+    e_copy(from + at % e_block, e_ino, n);
     return 0;
 }
 
@@ -239,8 +361,15 @@ fn e_extents(h: i64, logical: i64) -> i64 {
         while i < count {
             var x: i64 = h + 12 + 12 * i;
             var first: i64 = e_r32(x);
-            var len: i64 = e_r16(x + 4) & 0x7FFF;
+            // (32768 blocks is the longest that was written; more says a
+            // promised one, of 32768 less)
+            var len: i64 = e_r16(x + 4);
+            var promised: i64 = 0;
+            if len > 0x8000 { len = len - 0x8000; promised = 1; }
             if first <= logical && logical - first < len {
+                e_unwritten = promised;
+                e_ext_first = logical - first;
+                e_ext_left = len - (logical - first);
                 p_mem_write64(e_stack + 504, (e_r32(x + 8) | (e_r16(x + 6) << 32)) + (logical - first));
                 return 1;
             }
@@ -266,6 +395,9 @@ fn e_extents(h: i64, logical: i64) -> i64 {
 // The volume's block that holds logical block `logical` of the file whose
 // inode is at `ino`: into e_stack + 504, 1; 0 for a hole (zeros); -1
 fn e_file_block(ino: i64, logical: i64) -> i64 {
+    e_unwritten = 0;
+    e_ext_first = 0;
+    e_ext_left = 0;
     if (e_r32(ino + 32) & 0x80000) != 0 { return e_extents(ino + 40, logical); }
     // The old pointers: twelve blocks in the inode, then blocks of pointers
     var n: i64 = e_block / 4;
@@ -300,12 +432,15 @@ pub fn ext4_read_at(ino: i64, offset: i64, size: i64, buf: i64, max: i64) -> i64
         var r: i64 = e_file_block(e_ino, logical);
         if r < 0 { break; }
         var i: i64 = 0;
-        if r == 1 {
-            if e_read(p_mem_read64(e_stack + 504), e_buf) != 0 { break; }
-            while i < chunk {
-                p_mem_write8(buf + got + i, p_mem_read8(e_buf + within + i));
-                i = i + 1;
+        if r == 1 && e_unwritten == 0 {
+            var phys: i64 = p_mem_read64(e_stack + 504);
+            var from: i64 = e_run_block(phys);
+            if from == 0 {
+                // (Alone, and not among the kept: they are for the volume's own tables)
+                if phys <= 0 || e_read_disk(phys, e_buf) != 0 { break; }
+                from = e_buf;
             }
+            e_copy(from + within, buf + got, chunk);
         } else {
             // A hole: zeros
             while i < chunk {
@@ -322,6 +457,7 @@ pub fn ext4_read_at(ino: i64, offset: i64, size: i64, buf: i64, max: i64) -> i64
 fn e_write(phys: i64, buf: i64) -> i64 {
     if blk_mount_writable() == 0 { return -1; }
     if phys <= 0 || phys >= e_blocks { return -1; }
+    ec_drop(phys);
     var spb: i64 = e_block / 512;
     var s: i64 = 0;
     while s < spb {
@@ -671,10 +807,12 @@ fn e_ext_leaf_add(hdr: i64, max_e: i64, logical: i64, phys: i64) -> i64 {
     while i < count {
         var x: i64 = hdr + 12 + 12 * i;
         var first: i64 = e_r32(x);
-        var elen: i64 = e_r16(x + 4) & 0x7FFF;
+        var elen: i64 = e_r16(x + 4);
+        var promised: i64 = 0;
+        if elen > 0x8000 { elen = elen - 0x8000; promised = 1; }
         var start: i64 = e_r32(x + 8) | (e_r16(x + 6) << 32);
         if first <= logical && logical - first < elen { return 0; }
-        if first + elen == logical && start + elen == phys && elen < 32768 {
+        if first + elen == logical && start + elen == phys && elen < 32768 && promised == 0 {
             e_w16(x + 4, elen + 1);
             return 0;
         }
@@ -820,7 +958,8 @@ fn e_free_leaf_extents(hdr: i64) -> void {
     var i: i64 = 0;
     while i < count {
         var x: i64 = hdr + 12 + 12 * i;
-        var elen: i64 = e_r16(x + 4) & 0x7FFF;
+        var elen: i64 = e_r16(x + 4);
+        if elen > 0x8000 { elen = elen - 0x8000; }
         var start: i64 = e_r32(x + 8) | (e_r16(x + 6) << 32);
         var j: i64 = 0;
         while j < elen {
@@ -899,6 +1038,9 @@ pub fn ext4_write_at(ino: i64, offset: i64, data: i64, len: i64) -> i64 {
         if e_inode(ino) != 0 { return -1; }
         var r: i64 = e_file_block(e_ino, logical);
         if r < 0 { return -1; }
+        // (A promised extent stays marked so: what was written there would be
+        // zeros to every reader. Refused.)
+        if e_unwritten == 1 { return -1; }
         var phys: i64 = 0;
         var fresh: i64 = 0;
         if r == 1 {
@@ -1357,6 +1499,7 @@ pub fn ext4_init() -> i64 {
     ext4_on = 0;
     ext4_why = 0;
     if blk_mounted() < 0 { return -1; }
+    ec_forget();
     if e_sb == 0 {
         e_sb = vm_alloc_page();
         e_buf = vm_alloc_page();
