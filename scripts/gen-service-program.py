@@ -36,7 +36,7 @@ PROGRAMS = {
     'secure': ('a secure connection (services/secure/)',
                'keeps it in pages and starts it for each (kernel/tlsclient.fd).',
                'services/secure/main.fd',
-               of('services/secure', 'layout gate console tcpstream vm fs rng timesync ecdsa tlsvec chain tlsproto')
+               of('services/secure', 'layout gate console tcpstream vm fs rng timesync ecdsa tlsvec chain tlsproto region')
                + of('kernel', 'crypt sha384 aesgcm bignum rsa curve x509')
                + ['services/pictures/room.fd'] + SVC),
     'answers': ('the answer of a web server (services/answers/)',
