@@ -17,6 +17,8 @@ use layout;
 use vm;
 use crypt;
 use curve;
+use service;
+use wireguard_program;
 use net;
 use tcpstream;
 use netfilter;
@@ -35,6 +37,32 @@ var wgq_st: i64 = 0;
 //   40: tx_cnt (8), 48: rx_cnt (8), 56: has_key (8)
 //   64: s_priv (32), 96: s_pub (32), 128: p_pub (32)
 //   160: t_send (32), 192: t_recv (32)
+
+// The ring-3 reader that validates a datagram's structure (Batch 8)
+var wgq_rd: i64 = -1;
+var wgq_blk: i64 = 0;
+var wgq_ask: i64 = 0;
+
+// (kernel/wireguard.fd and services/wireguard/main.fd write them twice)
+const WGQ_OUT_KIND: i64 = 64;
+const WGQ_OUT_LEN: i64 = 72;
+
+// Start the wireguard structure-reader (ring 3) once
+fn wgq_rd_start() -> i64 {
+    if wgq_rd >= 0 { return wgq_rd; }
+    var n: i64 = 0;
+    while n * 4096 < WIREGUARD_BYTES {
+        var len: i64 = WIREGUARD_BYTES - n * 4096;
+        if len > 4096 { len = 4096; }
+        if sv_reader_keep(RD_WG, n, wireguard_page(n), len) != 0 { return -1; }
+        n = n + 1;
+    }
+    var held: i64 = user_lock;
+    user_lock = 0;
+    wgq_rd = sv_reader_start(RD_WG, "wireguard" as i64, 10, WIREGUARD_BYTES);
+    user_lock = held;
+    return wgq_rd;
+}
 
 // Scratch: the 32 KB region layout.fd gives WireGuard (LM_WG_SCRATCH)
 const WGQ_B2V: i64 = LM_WG_SCRATCH;   // 64 B (16 x u32)
@@ -326,7 +354,7 @@ fn wgq_wlen(pos: i64, len: i64) -> i64 {
 }
 
 fn wgq_parse_dec(addr: i64, len: i64) -> i64 {
-    if len <= 0 { return -1; }
+    if len <= 0 || len > 18 { return -1; }
     var v: i64 = 0;
     var i: i64 = 0;
     while i < len {
@@ -452,7 +480,7 @@ fn wgq_test() -> void {
             got = got + 1;
             n = 0;
         } else {
-            n = n * 10 + (c - 48);
+            if n < 1000000000 { n = n * 10 + (c - 48); }
         }
         at = at + 1;
     }
@@ -855,16 +883,20 @@ var wgq_busy: i64 = 0;
 pub fn wgq_input(data: i64, len: i64) -> i64 {
     var st: i64 = wgq_st;
     if st == 0 || len < 1 || len > 1600 { return -1; }
-    var kind: i64 = p_mem_read8(data);
+    if wgq_rd_start() != 0 { return -1; }
+    // Feed the datagram to the ring-3 reader which validates its structure:
+    // the kind byte and (for a transport datagram) the counter replay window.
+    if sv_reader_put(wgq_rd, 0, data, len) != 0 { return -1; }
+    sv_reader_word_set(wgq_rd, WGQ_OUT_LEN, len);
+    if sv_reader_ask(wgq_rd, 1, len, 500) != 0 { return -1; }
+    var kind: i64 = sv_reader_ask(wgq_rd, 2, 0, 500);
+    if kind < 0 { return -1; }
+    var klen: i64 = sv_reader_word(wgq_rd, WGQ_OUT_LEN);
     if kind == 2 {
-        // The answer to the initiation on its way
         if p_mem_read64(st + 0) == 2 { return wgq_take_response(data, len); }
         return 0;
     }
     if kind == 3 {
-        // A cookie reply: the peer asks for one under a load, and without it
-        // no handshake goes through. None is made here (said once in five
-        // seconds, so that a flood of them cannot cover the screen)
         if p_mem_read64(st + 0) == 2 {
             if ((wait_now() - p_mem_read64(st + 376)) & 0xFFFFFFFF) >= 5000 {
                 p_mem_write64(st + 376, wait_now());

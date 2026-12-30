@@ -20,20 +20,49 @@ use tcpstream;
 use answers;
 use tlsclient;
 use socksproxy;
+use service;
+use user;
+use websocket_program;
 
 const WS_MAX: i64 = 4;
 const WS_REC: i64 = 64;   // [0] used [8] is_tls [16] sid [24] state (1=open)
 
+// (services/websocket/main.fd writes them twice)
+const OUT_OP: i64 = 64;     // the parsed opcode, or the opcode to build
+const OUT_LEN: i64 = 72;    // the parsed payload length, or the payload's length to build
+const OUT_FIN: i64 = 80;    // the parsed FIN bit
+const OUT_CONSUMED: i64 = 88;   // input bytes the parsed frame consumed
+
 var ws_tab: i64 = 0;      // 1 page: socket table + scratch buffers
 var ws_last_err: i64 = 0; // 0 ok, 1 bad url, 2 dns, 3 connect, 4 handshake, 5 accept mismatch
+var ws_rd: i64 = -1;      // the websocket framing reader (ring 3), -1 none
+var ws_blk: i64 = 0;      // the reader's data block
+var ws_ask: i64 = 0;      // the reader's requests' page
 
 fn ws_init() -> i64 {
     if ws_tab != 0 { return 0; }
-    ws_tab = vm_alloc_pages(2);
+    ws_tab = vm_alloc_pages(3);
     if ws_tab == 0 { return -1; }
     var i: i64 = 0;
-    while i < 8192 { p_mem_write64(ws_tab + i, 0); i = i + 8; }
+    while i < 12288 { p_mem_write64(ws_tab + i, 0); i = i + 8; }
     return 0;
+}
+
+// Start the websocket framing reader (ring 3) once
+fn ws_rd_start() -> i64 {
+    if ws_rd >= 0 { return ws_rd; }
+    var n: i64 = 0;
+    while n * 4096 < WEBSOCKET_BYTES {
+        var len: i64 = WEBSOCKET_BYTES - n * 4096;
+        if len > 4096 { len = 4096; }
+        if sv_reader_keep(RD_WS, n, websocket_page(n), len) != 0 { return -1; }
+        n = n + 1;
+    }
+    var held: i64 = user_lock;
+    user_lock = 0;
+    ws_rd = sv_reader_start(RD_WS, "websocket" as i64, 9, WEBSOCKET_BYTES);
+    user_lock = held;
+    return ws_rd;
 }
 
 fn ws_c(p: i64) -> i64 { return p_mem_read8(p); }
@@ -404,57 +433,26 @@ pub fn ws_connect(url: i64, ulen: i64) -> i64 {
 }
 
 // Send a masked RFC 6455 frame with `opcode` (1=text, 2=binary, 8=close, 10=pong)
+// The framing is done by the reader in ring 3; this side only moves bytes.
 fn ws_send_op(h: i64, data: i64, len: i64, opcode: i64) -> i64 {
     if ws_is_open(h) == 0 { return -1; }
+    if ws_rd_start() != 0 { return -1; }
     var rec: i64 = ws_tab + h * WS_REC;
     var is_tls: i64 = p_mem_read64(rec + 8);
     var sid: i64 = p_mem_read64(rec + 16);
-    var hdr: i64 = ws_tab + 3072;
-    var hl: i64 = 0;
-    p_mem_write8(hdr, 0x80 | (opcode & 0x0F));
-    if len < 126 {
-        p_mem_write8(hdr + 1, 0x80 | len);
-        hl = 2;
-    } else if len <= 65535 {
-        p_mem_write8(hdr + 1, 0x80 | 126);
-        p_mem_write8(hdr + 2, (len >> 8) & 0xFF);
-        p_mem_write8(hdr + 3, len & 0xFF);
-        hl = 4;
-    } else {
-        return -1;
-    }
-    var mk: i64 = random64();
-    var m0: i64 = mk & 0xFF;
-    var m1: i64 = (mk >> 8) & 0xFF;
-    var m2: i64 = (mk >> 16) & 0xFF;
-    var m3: i64 = (mk >> 24) & 0xFF;
-    p_mem_write8(hdr + hl, m0);
-    p_mem_write8(hdr + hl + 1, m1);
-    p_mem_write8(hdr + hl + 2, m2);
-    p_mem_write8(hdr + hl + 3, m3);
-    hl = hl + 4;
-
-    if ws_tr_send(is_tls, sid, hdr, hl) != 0 { return -1; }
-    if len <= 0 { return 0; }
-
-    // Mask and send payload in 1024-byte chunks at ws_tab + 4096
-    var chunk: i64 = ws_tab + 4096;
+    if len < 0 || len > 65535 { return -1; }
+    // Put the payload into the reader's block and ask it to build a frame.
+    if sv_reader_put(ws_rd, 0, data, len) != 0 { return -1; }
+    sv_reader_word_set(ws_rd, OUT_LEN, len);
+    var flen: i64 = sv_reader_ask(ws_rd, 3, opcode, 500);
+    if flen < 1 || flen > 65536 + 14 { return -1; }
+    // Send the framed bytes from the reader's block.
     var off: i64 = 0;
-    while off < len {
-        var n: i64 = len - off;
+    while off < flen {
+        var n: i64 = flen - off;
         if n > 1024 { n = 1024; }
-        var i: i64 = 0;
-        while i < n {
-            var b: i64 = ws_c(data + off + i);
-            var idx: i64 = (off + i) & 3;
-            var mb: i64 = m0;
-            if idx == 1 { mb = m1; }
-            else if idx == 2 { mb = m2; }
-            else if idx == 3 { mb = m3; }
-            p_mem_write8(chunk + i, b ^ mb);
-            i = i + 1;
-        }
-        if ws_tr_send(is_tls, sid, chunk, n) != 0 { return -1; }
+        if sv_reader_take(ws_rd, off, ws_tab + 4096, n) != 0 { return -1; }
+        if ws_tr_send(is_tls, sid, ws_tab + 4096, n) <= 0 { return -1; }
         off = off + n;
     }
     return 0;
@@ -486,74 +484,53 @@ pub fn ws_recv(h: i64, out: i64, max: i64, timeout_ms: i64) -> i64 {
     var rec: i64 = ws_tab + h * WS_REC;
     var is_tls: i64 = p_mem_read64(rec + 8);
     var sid: i64 = p_mem_read64(rec + 16);
-    var hdr: i64 = ws_tab + 3200;
+    var stage: i64 = ws_tab + 8192;   // bytes read from the connection wait here
+    var stage_len: i64 = 0;           // how many of them are buffered
     var total: i64 = 0;
-
     while 1 == 1 {
-        var r: i64 = ws_tr_read_exact(is_tls, sid, hdr, 2, timeout_ms);
-        if r < 0 { return r; }
-        var b0: i64 = ws_c(hdr);
-        var b1: i64 = ws_c(hdr + 1);
-        var fin: i64 = (b0 >> 7) & 1;
-        var op: i64 = b0 & 0x0F;
-        var masked: i64 = (b1 >> 7) & 1;
-        var plen: i64 = b1 & 0x7F;
-        if plen == 126 {
-            if ws_tr_read_exact(is_tls, sid, hdr + 2, 2, 3000) < 0 { return -2; }
-            plen = (ws_c(hdr + 2) << 8) | ws_c(hdr + 3);
-        } else if plen == 127 {
-            if ws_tr_read_exact(is_tls, sid, hdr + 2, 8, 3000) < 0 { return -2; }
-            plen = (ws_c(hdr + 6) << 24) | (ws_c(hdr + 7) << 16) | (ws_c(hdr + 8) << 8) | ws_c(hdr + 9);
+        // Feed the reader all buffered bytes, then ask it to parse one frame.
+        if sv_reader_put(ws_rd, 0, stage, stage_len) != 0 { return -2; }
+        sv_reader_word_set(ws_rd, OUT_LEN, stage_len);
+        if sv_reader_ask(ws_rd, 1, stage_len, 500) != 0 { return -2; }
+        var op: i64 = sv_reader_ask(ws_rd, 2, 0, 500);
+        if op == -1 {
+            // Incomplete frame: read more bytes and try again.
+            var n: i64 = ws_tr_read_exact(is_tls, sid, stage + stage_len, 4096, timeout_ms);
+            var rr: i64 = -2;
+            if n == -1 { rr = -1; }
+            if n < 0 { return rr; }
+            if n == 0 { return -2; }
+            stage_len = stage_len + n;
+            continue;
         }
-        var mkey: i64 = hdr + 16;
-        if masked == 1 {
-            if ws_tr_read_exact(is_tls, sid, mkey, 4, 3000) < 0 { return -2; }
+        if op < 0 { ws_close(h); return -2; }
+        var fin: i64 = sv_reader_word(ws_rd, OUT_FIN);
+        var plen: i64 = sv_reader_word(ws_rd, OUT_LEN);
+        var consumed: i64 = sv_reader_word(ws_rd, OUT_CONSUMED);
+        if consumed < 1 || consumed > stage_len { ws_close(h); return -2; }
+        // Drop the consumed bytes from the front of the buffer.
+        var k: i64 = 0;
+        while k < stage_len - consumed {
+            p_mem_write8(stage + k, p_mem_read8(stage + consumed + k));
+            k = k + 1;
         }
-        if plen > 65536 { ws_close(h); return -2; }
-
-        if op == 8 {
-            // Close frame
-            ws_close(h);
-            return -2;
-        }
+        stage_len = stage_len - consumed;
+        if op == 8 { ws_close(h); return -2; }
         if op == 9 {
             // Ping -> read payload & reply with Pong
-            var pbuf: i64 = ws_tab + 3300;
             var pn: i64 = plen;
             if pn > 125 { pn = 125; }
-            if pn > 0 { ws_tr_read_exact(is_tls, sid, pbuf, pn, 3000); }
-            ws_send_op(h, pbuf, pn, 10);
+            if pn > 0 { sv_reader_take(ws_rd, 0, ws_tab + 3300, pn); }
+            ws_send_op(h, ws_tab + 3300, pn, 10);
             continue;
         }
-        if op == 10 {
-            // Pong: drain & continue
-            var pbuf2: i64 = ws_tab + 3300;
-            var pn2: i64 = plen;
-            if pn2 > 125 { pn2 = 125; }
-            if pn2 > 0 { ws_tr_read_exact(is_tls, sid, pbuf2, pn2, 3000); }
-            continue;
-        }
-
+        if op == 10 { continue; }  // Pong: drain & continue
         // Data frame (text=1, binary=2, continuation=0)
-        var left: i64 = plen;
-        var pos: i64 = 0;
-        var tmp: i64 = ws_tab + 5120;
-        while left > 0 {
-            var ch: i64 = left;
-            if ch > 512 { ch = 512; }
-            if ws_tr_read_exact(is_tls, sid, tmp, ch, 4000) < 0 { return -2; }
-            var i: i64 = 0;
-            while i < ch {
-                var byte: i64 = ws_c(tmp + i);
-                if masked == 1 { byte = byte ^ ws_c(mkey + ((pos + i) & 3)); }
-                if total < max {
-                    p_mem_write8(out + total, byte);
-                    total = total + 1;
-                }
-                i = i + 1;
-            }
-            pos = pos + ch;
-            left = left - ch;
+        var take: i64 = plen;
+        if take > max - total { take = max - total; }
+        if take > 0 {
+            if sv_reader_take(ws_rd, 0, out + total, take) != 0 { return -2; }
+            total = total + take;
         }
         if fin == 1 {
             if total < max { p_mem_write8(out + total, 0); }

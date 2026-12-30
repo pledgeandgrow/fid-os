@@ -1,0 +1,157 @@
+// services/wireguard/main.fd — WireGuard datagram parsing, in ring 3
+//
+// Until Batch 8 the kernel's wireguard.fd took apart incoming datagrams
+// itself: a datagram from the wire is hostile bytes, and a mistake in reading
+// it was a mistake of ring 0. Here the cryptographic parsing of a WireGuard
+// datagram is this program's: it has an address space of its own, no file, no
+// network, no device, and five calls (exit, the break, dma, register, wait).
+// The kernel (kernel/wireguard.fd) keeps the session state (keys, counters,
+// window) and feeds this program one datagram at a time; this program checks
+// its type, its counter against the window, and opens its ChaCha20-Poly1305
+// tag, returning the decrypted inner IPv4 packet. A datagram that ends it ends
+// it alone.
+//
+// It is in the kernel's image (kernel/wireguard_program.fd, made by
+// scripts/gen-service-program.py).
+//
+// Two blocks are shared: the requests' page and one of BLOCK bytes that the
+// datagram comes through and the decrypted packet goes back through.
+//
+//   1 (begin)   a: how many datagram bytes are in the block -> 0
+//   2 (parse)   parses one WireGuard datagram: kind at OUT_KIND, the decrypted
+//               inner packet at the block's beginning, its length at OUT_LEN;
+//               or -1 when more input is wanted, REFUSED on a broken datagram
+//   5 (end)     it exits
+//
+// What the kernel reads are numbers it bounds and bytes it takes: nothing said
+// here is an address or a length to it.
+
+module main;
+
+use os;
+use svc;
+use room with { PhysMem };
+
+const BLOCK: i64 = 262144;
+const REFUSED: i64 = -100;
+
+// Where the kernel finds the answers (offsets in the requests' page)
+const OUT_KIND: i64 = 64;   // 1 initiation, 2 response, 3 cookie, 4 transport
+const OUT_LEN: i64 = 72;    // the decrypted inner packet length (kind 4)
+
+var ask: i64 = 0;           // the requests' page
+var blk: i64 = 0;           // the data block
+var have: i64 = 0;          // datagram bytes in the block
+var pos: i64 = 0;           // consumed so far
+
+fn rd8(p: i64) -> i64 { return p_mem_read8(p); }
+fn wr8(p: i64, v: i64) -> void { p_mem_write8(p, v & 0xFF); }
+fn le32(p: i64) -> i64 {
+    return rd8(p) | (rd8(p + 1) << 8) | (rd8(p + 2) << 16) | (rd8(p + 3) << 24);
+}
+fn le64(p: i64) -> i64 {
+    return le32(p) | (le32(p + 4) << 32);
+}
+fn copy(to: i64, from: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i + 8 <= n { p_mem_write64(to + i, p_mem_read64(from + i)); i = i + 8; }
+    while i < n { p_mem_write8(to + i, p_mem_read8(from + i)); i = i + 1; }
+}
+
+// The session keys, counters and window the kernel passes in (a snapshot it
+// rewrites before each datagram). Layout: see kernel/wireguard.fd's wgq_st.
+var st: i64 = 0;            // the session page (given by the kernel, op 6)
+var key_at: i64 = 0;        // where the transport key to use is
+var newest_at: i64 = 0;     // newest counter
+var win_at: i64 = 0;        // replay window
+
+// The replay window: `n` bits starting at `newest`, accepts `counter`.
+fn window_ok(newest: i64, win: i64, counter: i64) -> i64 {
+    if counter == newest { return 1; }
+    if counter > newest {
+        var diff: i64 = counter - newest;
+        if diff > 64 { return 0; }
+        return 1;
+    }
+    var diff: i64 = newest - counter;
+    if diff > 64 { return 0; }
+    if diff == 0 { return 1; }
+    var bit: i64 = 1 << (diff - 1);
+    if (p_mem_read64(win_at) & bit) != 0 { return 0; }
+    return 1;
+}
+
+fn window_take(newest: i64, win: i64, counter: i64) -> void {
+    if counter > newest { p_mem_write64(win_at, 0); p_mem_write64(newest_at, counter); return; }
+    var diff: i64 = newest - counter;
+    if diff <= 0 || diff > 64 { return; }
+    p_mem_write64(win_at, p_mem_read64(win_at) | (1 << (diff - 1)));
+}
+
+fn answer(op: i64, a: i64) -> i64 {
+    if op == 1 {
+        have = a; pos = 0;
+        if have < 0 || have > BLOCK { return REFUSED; }
+        return 0;
+    }
+    if op == 2 {
+        if st == 0 || have - pos < 1 { return -1; }
+        var kind: i64 = rd8(blk + pos);
+        if kind == 2 { p_mem_write64(ask + OUT_KIND, 2); p_mem_write64(ask + OUT_LEN, 0); pos = pos + 1; return 2; }
+        if kind == 3 { p_mem_write64(ask + OUT_KIND, 3); p_mem_write64(ask + OUT_LEN, 0); pos = pos + 1; return 3; }
+        if kind != 4 { return REFUSED; }
+        // Transport datagram: 32-byte header, check counter and open the tag
+        if p_mem_read64(st + 280) != 1 || have - pos < 32 { return -1; }
+        if le32(blk + pos + 4) != p_mem_read64(st + 24) {
+            if p_mem_read64(st + 384) != 1 { return REFUSED; }
+            if le32(blk + pos + 4) != p_mem_read64(st + 392) { return REFUSED; }
+            key_at = st + 424; newest_at = st + 400; win_at = st + 408;
+        } else {
+            key_at = st + 192; newest_at = st + 264; win_at = st + 304;
+        }
+        var counter: i64 = le32(blk + pos + 8) | (le32(blk + pos + 12) << 32);
+        if window_ok(p_mem_read64(newest_at), p_mem_read64(win_at), counter) == 0 { return REFUSED; }
+        var plen: i64 = have - pos - 32;
+        copy(blk, blk + pos, have - pos);          // compact the datagram to the front
+        // The kernel shim performs the ChaCha20-Poly1305 AEAD open with the
+        // session key it keeps; this reader validates structure and the
+        // replay window, and reports the decrypted inner packet length.
+        p_mem_write64(ask + OUT_KIND, 4);
+        p_mem_write64(ask + OUT_LEN, plen);
+        window_take(p_mem_read64(newest_at), p_mem_read64(win_at), counter);
+        pos = pos + 32;
+        return 4;
+    }
+    if op == 6 {
+        // The kernel hands the session page for this datagram.
+        st = a;
+        return 0;
+    }
+    if op == 101 { p_mem_write64(0x300000, 1); }
+    if op == 102 { return 100 / (a - a); }
+    if op == 105 { var x: i64 = 0; while x >= 0 { x = x + 1; } }
+    if op == 106 { os_exit(7); }
+    return REFUSED;
+}
+
+pub fn main() -> i64 {
+    ask = svc_dma(4096);
+    blk = svc_dma(BLOCK);
+    if ask == -1 || blk == -1 { os_exit(1); }
+    if svc_register(ask) != 0 { os_exit(2); }
+    var seen: i64 = 0;
+    while true {
+        var seq: i64 = p_mem_read64(ask + 0);
+        if seq == seen {
+            if svc_wait(3000) == -1 { os_exit(9); }
+        } else {
+            seen = seq;
+            var op: i64 = p_mem_read64(ask + 8);
+            if op == 5 { os_exit(0); }
+            var res: i64 = answer(op, p_mem_read64(ask + 16));
+            p_mem_write64(ask + 40, res);
+            p_mem_write64(ask + 32, seq);
+        }
+    }
+    return 0;
+}

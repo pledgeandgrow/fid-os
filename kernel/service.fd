@@ -32,6 +32,10 @@ use sched;
 use user;
 use fs;
 use vm;
+use pci;
+use intr;
+use kv;
+use capability;
 
 pub const SV_MAX: i64 = 4;
 const SV_ENTRY: i64 = 256;
@@ -70,6 +74,8 @@ const SV_DIE_NEXT: i64 = 208;      // asked to die at once at each of its next s
 const SV_FILE: i64 = 216;          // the address in the table of the name of its file, as typed (0: none)
 const SV_KIND: i64 = 224;          // 0 an image as the kernel keeps one (scripts/mkprog.py); 1 an ELF program of Fid (scripts/mkfidprog.py): loaded as a program's is at each start, and held to the calls its file says (user.fd, pr_start_service_elf)
 const SV_FILE_LEN: i64 = 232;      // how long that name is
+const SV_DEV: i64 = 240;           // the PCI device it was given, packed as kv.fd's bdf (bus << 16 | dev << 8 | func); 0: none — its config space, its BARs and its interrupt are then the service's to take (svc_pcfgr, svc_pcfgw, svc_mmio, svc_irq)
+const SV_DEVCAP: i64 = 248;        // the capability of that device (capability.fd, CAP_TYPE_PCI): what the service's gates and the disk's routing check (user.fd, nvme.fd); `ro` at the load narrows it to READ; given back when the place is let go (sv_let_go)
 
 // Where the names of the files are, in the table's page: SV_MAX of SV_NAME_MAX bytes (above the services' names)
 const SV_FILENAMES: i64 = 0x480;
@@ -98,10 +104,10 @@ const PAGE_RES: i64 = 40;          // … and its answer
 // The manager's thread (-1: none was free), and the tick of the clock
 pub var sv_tid: i64 = -1;
 
-fn sv_ticks() -> i64 { return p_mem_read32(TICKS32); }
+pub fn sv_ticks() -> i64 { return p_mem_read32(TICKS32); }
 
 // Ticks since `t` (the counter turns round after 49 days)
-fn sv_since(t: i64) -> i64 { return (sv_ticks() - t) & 0xFFFFFFFF; }
+pub fn sv_since(t: i64) -> i64 { return (sv_ticks() - t) & 0xFFFFFFFF; }
 
 fn sv_r(i: i64, off: i64) -> i64 { return p_mem_read64(LM_SERVICES + i * SV_ENTRY + off); }
 
@@ -146,6 +152,10 @@ fn sv_frame(i: i64, n: i64) -> i64 {
 
 // What the place `i` keeps: the pages of its image and of their lists
 fn sv_let_go(i: i64) -> void {
+    // The device's capability is given back with the place: what its gates
+    // checked is no longer anybody's to hold
+    var cap: i64 = sv_r(i, SV_DEVCAP);
+    if cap != 0 { capability_revoke(cap); }
     var n: i64 = 0;
     while n < sv_r(i, SV_PAGES) {
         vm_free_page(sv_frame(i, n));
@@ -227,12 +237,14 @@ fn sv_check_header(h: i64, size: i64) -> i64 {
 
 // Load a service from a file of the volume and keep it: `name` (as typed: copied
 // into the table), the file, the ports it may open (`port0`, `portn`: none
-// for a service without a device), and a function of ring 0 that stops its
+// for a service without a device), `dev` the PCI device it may have (packed
+// as kv.fd's bdf; 0: none — its config space, BARs and interrupt are then the
+// service's through its calls), and a function of ring 0 that stops its
 // device once the service is gone (0: none), given its process. It is not
 // started here (sv_start, or `service start`). A service of that name that
 // is kept already and not running is let go first. Returns its place (0
 // first), or -1 (said why; nothing is kept then).
-pub fn sv_load(name: i64, name_len: i64, file: i64, file_len: i64, port0: i64, portn: i64, quiesce: i64) -> i64 {
+pub fn sv_load(name: i64, name_len: i64, file: i64, file_len: i64, port0: i64, portn: i64, quiesce: i64, dev: i64, ro: i64) -> i64 {
     if name_len <= 0 || name_len >= SV_NAME_MAX {
         con_puts("service load: a name of 1 to 23 characters\n");
         return -1;
@@ -269,8 +281,8 @@ pub fn sv_load(name: i64, name_len: i64, file: i64, file_len: i64, port0: i64, p
         con_putc(10);
         return -1;
     }
-    var size: i64 = p_mem_read64(LM_FS_SIZE);
-    var ref: i64 = p_mem_read64(LM_FS_REF);
+    var size: i64 = fs_last_size();
+    var ref: i64 = fs_last_ref();
     var list0: i64 = vm_alloc_page();
     if list0 == 0 {
         con_puts("service load: no page left\n");
@@ -420,6 +432,32 @@ pub fn sv_load(name: i64, name_len: i64, file: i64, file_len: i64, port0: i64, p
     sv_w(i, SV_TABLE, 0);
     sv_w(i, SV_PORT0, port0);
     sv_w(i, SV_PORTN, portn);
+    sv_w(i, SV_DEV, dev);
+    // The device as a capability of its own (capability.fd): the one device
+    // the service may reach, and `ro` narrows it to read — no write of its
+    // config (the kernel sets the device up once, below), no write of its
+    // data routed through it (nvme.fd). The gates of its calls (user.fd:
+    // svc_pcfgr, svc_pcfgw, svc_mmio, svc_irq) and the disk's routing check
+    // it; `service unload` gives it back (sv_let_go). With no place in the
+    // table for it, the service is kept without the capability: its device
+    // calls are then refused, which is the safe way round a full table.
+    sv_w(i, SV_DEVCAP, 0);
+    if dev != 0 {
+        var perms: i64 = CAP_PERM_READ | CAP_PERM_GRANT;
+        if ro == 0 { perms = perms | CAP_PERM_WRITE; }
+        var cap: i64 = capability_create(CAP_TYPE_PCI, perms, dev, 1);
+        if cap == 0 {
+            con_puts("service load: no place for the device's capability (the table is full): its device calls will be refused\n");
+        } else {
+            sv_w(i, SV_DEVCAP, cap);
+            if ro == 1 {
+                // Read-only: the device is set up once by the kernel — memory
+                // space and bus mastering on, the bits its own config write
+                // would have set (its write of them is refused from now on)
+                kv_cmd_set(dev, 0x6);
+            }
+        }
+    }
     sv_w(i, SV_QUIESCE, quiesce);
     sv_w(i, SV_STATE, SV_NONE);
     con_puts("service ");
@@ -442,10 +480,25 @@ pub fn sv_load(name: i64, name_len: i64, file: i64, file_len: i64, port0: i64, p
         con_puts("; not started: `service start ");
     }
     sv_say_name(i);
-    con_puts("`)\n");
+    con_puts("`");
+    if dev != 0 {
+        con_puts("; its device ");
+        print_hex((dev >> 16) & 0xFF);
+        con_putc(58);
+        print_hex((dev >> 8) & 0xFF);
+        con_putc(46);
+        print_hex(dev & 0xFF);
+        if ro == 1 { con_puts(", read-only"); }
+    }
+    con_puts(")\n");
     sv_wake();
     return i;
 }
+
+// The capability of the device the service of place `i` was given (0: none,
+// or let go): what its gates check (user.fd) and what the disk's routing
+// checks of a write (nvme.fd)
+pub fn sv_devcap(i: i64) -> i64 { return sv_r(i, SV_DEVCAP); }
 
 // The address of page `n` in the lists `list0` and `list1`
 fn sv_frame_at(list0: i64, list1: i64, n: i64) -> i64 {
@@ -511,7 +564,7 @@ fn sv_start(i: i64) -> i64 {
         // An ELF program of Fid: loaded as a program's is, from the pages kept here
         pid = pr_start_service_elf(sv_r(i, SV_NAME), sv_r(i, SV_NAME_LEN), sv_r(i, SV_LIST0), sv_r(i, SV_LIST1), sv_r(i, SV_PAGES), sv_r(i, SV_LEN));
     } else {
-        pid = pr_start_service(sv_r(i, SV_NAME), sv_r(i, SV_NAME_LEN), sv_r(i, SV_LIST0), sv_r(i, SV_LIST1), sv_r(i, SV_PAGES), sv_r(i, SV_LEN), sv_r(i, SV_CODE), sv_r(i, SV_ENTRY_PT), sv_r(i, SV_TABLE), sv_r(i, SV_PORT0), sv_r(i, SV_PORTN));
+        pid = pr_start_service(sv_r(i, SV_NAME), sv_r(i, SV_NAME_LEN), sv_r(i, SV_LIST0), sv_r(i, SV_LIST1), sv_r(i, SV_PAGES), sv_r(i, SV_LEN), sv_r(i, SV_CODE), sv_r(i, SV_ENTRY_PT), sv_r(i, SV_TABLE), sv_r(i, SV_PORT0), sv_r(i, SV_PORTN), sv_r(i, SV_DEV), sv_r(i, SV_DEVCAP));
     }
     if pid < 0 {
         sv_w(i, SV_FAILS, sv_r(i, SV_FAILS) + 1);
@@ -529,6 +582,14 @@ fn sv_start(i: i64) -> i64 {
 fn sv_quiesce_none(z: i64, p: i64) -> i64 { return 0; }
 var sv_quiesce_f: fn(i64, i64) -> i64 = sv_quiesce_none;
 var sv_quiesce_at: i64 = 0;         // the address it was made of
+
+// The ring-0 function that stops the device of the service of place `i`
+// when its process ends: said by the module that knows the device (the
+// speaker's silence, kernel/audio.fd), once the service is kept
+pub fn sv_set_quiesce(i: i64, f: i64) -> void {
+    if i < 0 || i >= SV_MAX { return; }
+    sv_w(i, SV_QUIESCE, f);
+}
 
 // Said by user.fd when the process `p` of a service ended (from pr_exit, on
 // the thread that ended): `why` (0 by itself, 1 by a fault, 2 the kernel
@@ -577,6 +638,13 @@ pub fn sv_ended(p: i64, why: i64, code: i64) -> i64 {
         }
         var f: fn(i64, i64) -> i64 = sv_quiesce_f;
         f(0, p);
+    }
+    var dv: i64 = sv_r(place, SV_DEV);
+    if dv != 0 {
+        // Its device can no longer write anywhere — and an MSI is a write
+        // of memory too: the pages the service took for it are the pool's
+        // again from now on (bus mastering off: kv_cmd_clr's bit)
+        kv_cmd_clr(dv, 0x4);
     }
     sv_wake();
     return 0;
@@ -676,6 +744,81 @@ pub fn sv_init() -> i64 {
     return sv_tid;
 }
 
+// ─── Its device's interrupt ─────────────────────────────────────────────
+// (December 28, 2026) A service loaded with a PCI device (`service load
+// NAME FILE p0 pn dev …` or `cls …`) takes its interrupt by svc_irq: it is
+// routed to a vector of the service's own — 0x35 + the number of its map of
+// ports — and what the device raises lands here: the service's interrupt
+// bit is set among what waits for it (pr_wake; svc_wait takes it), and both
+// controllers are told it is over. The device itself the handler never
+// touches: how the service answers it is the service's.
+
+fn svc_irq_wake(slot: i64) -> void {
+    var i: i64 = 0;
+    while i < SV_MAX {
+        if sv_r(i, SV_USED) == 1 && sv_r(i, SV_STATE) == SV_RUN {
+            var p: i64 = pr_service_by_pid(sv_r(i, SV_PID));
+            if p != 0 && pr_slot_of(p) == slot { pr_wake(p, 2); }
+        }
+        i = i + 1;
+    }
+    intr_eoi();
+}
+
+@interrupt(0x35) fn svc_irq_vec0() -> void { svc_irq_wake(0); }
+@interrupt(0x36) fn svc_irq_vec1() -> void { svc_irq_wake(1); }
+@interrupt(0x37) fn svc_irq_vec2() -> void { svc_irq_wake(2); }
+@interrupt(0x38) fn svc_irq_vec3() -> void { svc_irq_wake(3); }
+
+// ─── The device it was given ────────────────────────────────────────────
+
+// The packed number (kv.fd's bdf) of the PCI function `cls` names (its
+// class and subclass, packed class * 256 + subclass), the first one no
+// other service was given; 0 when there is none
+fn sv_dev_of_class(cls: i64) -> i64 {
+    var class: i64 = cls / 256;
+    var sub: i64 = cls % 256;
+    var bus: i64 = 0;
+    while bus < 256 {
+        var dev: i64 = 0;
+        while dev < 32 {
+            var func: i64 = 0;
+            while func < 8 {
+                if pci_get_vendor(bus, dev, func) != 0xFFFF {
+                    if pci_get_class(bus, dev, func) == class && pci_get_subclass(bus, dev, func) == sub {
+                        var bdf: i64 = (bus << 16) | (dev << 8) | func;
+                        var taken: i64 = 0;
+                        var i: i64 = 0;
+                        while i < SV_MAX {
+                            if sv_r(i, SV_USED) == 1 && sv_r(i, SV_DEV) == bdf { taken = 1; }
+                            i = i + 1;
+                        }
+                        if taken == 0 { return bdf; }
+                    }
+                }
+                func = func + 1;
+            }
+            dev = dev + 1;
+        }
+        bus = bus + 1;
+    }
+    return 0;
+}
+
+// The packed number of the device `bdf` names (bus, dev, func apart), if it
+// is on the bus and no other service was given it; 0 else
+fn sv_dev_of_bdf(b: i64, d: i64, f: i64) -> i64 {
+    if b < 0 || b > 255 || d < 0 || d > 31 || f < 0 || f > 7 { return 0; }
+    if pci_get_vendor(b, d, f) == 0xFFFF { return 0; }
+    var bdf: i64 = (b << 16) | (d << 8) | f;
+    var i: i64 = 0;
+    while i < SV_MAX {
+        if sv_r(i, SV_USED) == 1 && sv_r(i, SV_DEV) == bdf { return 0; }
+        i = i + 1;
+    }
+    return bdf;
+}
+
 // ─── A request ──────────────────────────────────────────────────────────
 
 // Ask the service of place `i`: `op` with `a` and `b` go into the page it
@@ -707,6 +850,34 @@ pub fn sv_process(i: i64) -> i64 {
     return pr_service_by_pid(sv_r(i, SV_PID));
 }
 
+// The page the service shares with the kernel (svc_register; 0: none said
+// yet or none running)
+pub fn sv_page(i: i64) -> i64 {
+    var p: i64 = sv_process(i);
+    if p == 0 { return 0; }
+    return pr_page_of(p);
+}
+
+// A whole page after the one the service shares, for a driver's data: it
+// counts only if it is a page of a block the service took for DMA — else
+// what is there could be anybody's, and the kernel may not touch it
+pub fn sv_window(i: i64) -> i64 {
+    var p: i64 = sv_process(i);
+    if p == 0 { return 0; }
+    var page: i64 = pr_page_of(p);
+    if page == 0 { return 0; }
+    var w: i64 = page + 0x1000;
+    if pr_dma_has(p, w, 0x1000) == 1 { return w; }
+    return 0;
+}
+
+// The PCI device the service of place `i` was given (0: none kept, or none
+// given): what a kernel driver looks at to know the device is spoken for
+pub fn sv_dev(i: i64) -> i64 {
+    if i < 0 || i >= SV_MAX || sv_r(i, SV_USED) != 1 { return 0; }
+    return sv_r(i, SV_DEV);
+}
+
 // The number of the last process of the service of place `i`
 pub fn sv_pid(i: i64) -> i64 {
     if i < 0 || i >= SV_MAX { return 0; }
@@ -726,20 +897,38 @@ pub fn sv_request_in(i: i64, op: i64, a: i64, b: i64, answer_in: i64) -> i64 {
     }
     var p: i64 = pr_service_by_pid(sv_r(i, SV_PID));
     if p == 0 { return -1; }
+    // While the kernel's lock is held (a `mount` holds it over the whole
+    // mounting, so that no program touches the disk in the middle) the
+    // timer makes no context switch — yet the service's thread must run for
+    // its answer to come. This context's turns go to it, and only to it,
+    // until the answer: svc_wait_ctx, and the pick sched.fd makes of it.
+    var tid: i64 = p_mem_read64(p + PR_TID);
+    var locked: i64 = user_lock;
+    if locked != 0 {
+        var cur: i64 = p_mem_read32(SCHED_CURRENT_ADDR);
+        if cur == 0xFFFFFFFF { cur = -1; }
+        svc_wait_ctx = cur;
+    }
     // Just started, it may not have said its page yet: waited for, as an
     // answer is, and as little
     var t0: i64 = sv_ticks();
     var page: i64 = pr_page_of(p);
     while page == 0 {
-        if pr_state_of(p) != 1 { return -1; }
+        if pr_state_of(p) != 1 { svc_wait_ctx = -2; return -1; }
         if sv_since(t0) >= answer_in {
+            svc_wait_ctx = -2;
             con_putc(10);
             con_puts("service ");
             sv_say_name(i);
             con_puts(" (it has said no page it shares with the kernel)\n");
             return -1;
         }
-        p_hlt();
+        if locked != 0 && kthread_state(tid) == KTHREAD_READY {
+            sched_hint = tid + 1;
+            sched_raise();
+        } else {
+            p_hlt();
+        }
         page = pr_page_of(p);
     }
     var seq: i64 = sv_r(i, SV_SEQ) + 1;
@@ -771,9 +960,15 @@ pub fn sv_request_in(i: i64, op: i64, a: i64, b: i64, answer_in: i64) -> i64 {
                 con_puts(" ms: ended (it is started again, as after any end)\n");
                 break;
             }
-            p_hlt();
+            if locked != 0 && kthread_state(tid) == KTHREAD_READY {
+                sched_hint = tid + 1;
+                sched_raise();
+            } else {
+                p_hlt();
+            }
         }
     }
+    svc_wait_ctx = -2;
     sv_w(i, SV_REQ_AT, 0);
     if got == 0 { return -1; }
     return answer;
@@ -791,11 +986,17 @@ pub fn sv_request_in(i: i64, op: i64, a: i64, b: i64, answer_in: i64) -> i64 {
 // bytes go through: both where the kernel gave them (pr_block_of), never
 // where the reader says. What it answers is a number to who asks.
 //
-// There are four programs (RD_PICTURES: pictures.fd; RD_SECURE: tlsclient.fd;
-// RD_ANSWERS: answers.fd; RD_WEB: pages.fd), and RD_MAX readers at a time: a
-// page has one for as long as it is shown, and what it names may be fetched on
-// one secure connection while another is kept and a picture is read, each by
-// its own.
+// There are five programs kept from the kernel's sources (RD_PICTURES:
+// pictures.fd; RD_SECURE: tlsclient.fd; RD_ANSWERS: answers.fd; RD_WEB:
+// pages.fd; RD_PAINT: pages.fd too, from a file of the volume, webpaint.fd:
+// sv_reader_from), and the readers moved out of ring 0 (RD_WS: websocket.fd,
+// RD_WG: wireguard.fd, RD_WIFI: wifi.fd, RD_WPA: wpa.fd, RD_ZIP: zip.fd,
+// RD_MP3: mp3.fd, RD_WAV: wav.fd, RD_AVI: avi in mediaplay.fd, RD_SSH:
+// ssh2.fd, RD_MAIL: mailclient.fd/smtp.fd, RD_CHAT: matrixclient.fd,
+// RD_TORRENT: torrent.fd, RD_JQ: jq.fd/jsonval.fd, RD_RSS: netapps.fd), and
+// RD_MAX readers at a time: a page has one for as long as it is shown, and
+// what it names may be fetched on one secure connection while another is kept
+// and a picture is read, each by its own.
 
 const RD_BLOCK: i64 = 262144;       // what the second block holds
 const RD_START_IN: i64 = 5000;      // ticks: from its start to its first wait
@@ -806,7 +1007,26 @@ pub const RD_PICTURES: i64 = 0;
 pub const RD_SECURE: i64 = 1;
 pub const RD_ANSWERS: i64 = 2;
 pub const RD_WEB: i64 = 3;
-const RD_PROGS: i64 = 4;
+pub const RD_PAINT: i64 = 4;
+// The readers of hostile input moved out of ring 0 (Batch 8, WS7/C8), in the
+// order of what they expose: websocket, wireguard, wifi first; then zip;
+// then media; then the small clients' line-parsers; jq/rss last. Each has its
+// own program in ring 3 (services/<name>/) and its bytes in kernel/<name>_program.fd.
+pub const RD_WS: i64 = 5;           // WebSocket framing (websocket.fd)
+pub const RD_WG: i64 = 6;           // WireGuard datagrams (wireguard.fd)
+pub const RD_WIFI: i64 = 7;         // Wi-Fi's own frames (wifi.fd)
+pub const RD_WPA: i64 = 8;          // WPA frames (wpa.fd)
+pub const RD_ZIP: i64 = 9;          // an archive opened from a volume (zip.fd)
+pub const RD_MP3: i64 = 10;         // the sound container (mp3.fd)
+pub const RD_WAV: i64 = 11;         // the sound container (wav.fd)
+pub const RD_SSH: i64 = 12;         // the small client's lines (ssh2.fd)
+pub const RD_MAIL: i64 = 13;        // mail's lines and messages (mailclient.fd, smtp.fd)
+pub const RD_CHAT: i64 = 14;        // chat's lines and messages (matrixclient.fd)
+pub const RD_TORRENT: i64 = 15;     // torrents' messages (torrent.fd)
+pub const RD_JQ: i64 = 16;          // JSON (jq.fd)
+pub const RD_RSS: i64 = 17;         // feeds (rss)
+pub const RD_AVI: i64 = 18;         // the video container (avi in mediaplay.fd)
+const RD_PROGS: i64 = 19;
 
 pub const RD_FINE: i64 = 0;
 pub const RD_DIED: i64 = 1;         // it ended (a fault, or it exited)
@@ -827,6 +1047,7 @@ const RG_LIST: i64 = 0;             // the page of the addresses of the program'
 const RG_STARTS: i64 = 8;           // since the start: how many were started,
 const RG_DEATHS: i64 = 16;          // ended of themselves midway,
 const RG_LATES: i64 = 24;           // were late
+const RG_LIST1: i64 = 32;           // the addresses of its pages after the first 512 (0: none)
 
 pub var rd_how: i64 = 0;            // how the last request came out: RD_...
 pub var rd_code: i64 = 0;           // what it exited with, when it did
@@ -862,6 +1083,16 @@ pub fn sv_reader_keep(prog: i64, n: i64, text: i64, len: i64) -> i64 {
     return 0;
 }
 
+// A program that is kept elsewhere, and is longer: the addresses of its first
+// 512 pages, and of the rest
+pub fn sv_reader_from(prog: i64, list0: i64, list1: i64) -> void {
+    if prog != RD_PAINT { return; }
+    if rd_tab == 0 { rd_tab = vm_alloc_page(); }
+    if rd_tab == 0 { return; }
+    p_mem_write64(rg_at(prog, RG_LIST), list0);
+    p_mem_write64(rg_at(prog, RG_LIST1), list1);
+}
+
 // A reader of program `prog` started: `len` bytes of it (sv_reader_keep had
 // its pages). Its number once it waits for a request, or -1 (rd_how says why)
 pub fn sv_reader_start(prog: i64, name: i64, name_len: i64, len: i64) -> i64 {
@@ -873,7 +1104,7 @@ pub fn sv_reader_start(prog: i64, name: i64, name_len: i64, len: i64) -> i64 {
     var r: i64 = 0;
     while r < RD_MAX && rd_r(r, RD_P) != 0 { r = r + 1; }
     if r == RD_MAX { return -1; }
-    var pid: i64 = pr_start_reader(prog, name, name_len, list, (len + 0xFFF) / 0x1000, len);
+    var pid: i64 = pr_start_reader(prog, name, name_len, list, p_mem_read64(rg_at(prog, RG_LIST1)), (len + 0xFFF) / 0x1000, len);
     if pid < 0 { return -1; }
     var p: i64 = pr_service_by_pid(pid);
     if p == 0 { return -1; }
@@ -1204,7 +1435,7 @@ fn sv_kind(s: i64, e: i64) -> i64 {
 }
 
 fn sv_say_usage() -> void {
-    con_puts("service load NAME FILE | service start NAME | service stop NAME | service unload NAME\n");
+    con_puts("service load NAME FILE [P0 PN] [dev B D F | cls N] [ro] | service start NAME | service stop NAME | service unload NAME\n");
     con_puts("service crash NAME KIND | service req NAME OP A B | service waits NAME | services\n");
     con_puts("  KIND, for the toy service (services/toy): write (into the kernel's memory), div (by zero),\n");
     con_puts("  overflow, port (one it was not given), loop (for ever: ended when it does not answer), exit,\n");
@@ -1212,7 +1443,11 @@ fn sv_say_usage() -> void {
     con_puts("  wx (a write into its own code), row (at once at each of its next starts: left stopped after three in a row)\n");
 }
 
-// `service load NAME FILE`: kept from now on, not started;
+// `service load NAME FILE`: kept from now on, not started; P0 PN gives it
+//   the ports P0..P0+PN; `dev B D F` or `cls N` gives it a PCI function —
+//   its config space, BARs and interrupt are then the service's (as
+//   `devices` says the function; `cls N` the first free one of a class:
+//   N is class * 256 + subclass, NVMe's is 264);
 // `service start NAME`: started, and kept running from now on;
 // `service stop NAME`: ended if it runs, and not started again;
 // `service unload NAME`: let go (not running): the pages of its image back to the pool;
@@ -1234,6 +1469,8 @@ pub fn sv_cmd_service(input_len: i64) -> void {
     var e4: i64 = sv_word_end(s4, input_len);
     var s5: i64 = sv_word_start(e4, input_len);
     var e5: i64 = sv_word_end(s5, input_len);
+    var s6: i64 = sv_word_start(e5, input_len);
+    var e6: i64 = sv_word_end(s6, input_len);
     if s >= e || s2 >= e2 {
         sv_say_usage();
         return;
@@ -1245,15 +1482,75 @@ pub fn sv_cmd_service(input_len: i64) -> void {
         }
         var port0: i64 = 0;
         var portn: i64 = 0;
-        if s4 < e4 && s5 < e5 {
+        var a: i64 = s4;
+        var b: i64 = e4;
+        if s4 < e4 && sv_word_is(s4, e4, "dev" as i64) == 0 && sv_word_is(s4, e4, "cls" as i64) == 0 {
             port0 = sv_word_number(s4, e4);
             portn = sv_word_number(s5, e5);
             if port0 < 0 || portn < 0 {
                 con_puts("service load: the ports are two numbers (the first, and how many)\n");
                 return;
             }
+            a = s6;
+            b = e6;
         }
-        sv_load(INPUT_BUF_ADDR + s2, e2 - s2, INPUT_BUF_ADDR + s3, e3 - s3, port0, portn, 0);
+        var dev: i64 = 0;
+        var ro: i64 = 0;
+        if a < b {
+            var s7: i64 = sv_word_start(b, input_len);
+            var e7: i64 = sv_word_end(s7, input_len);
+            var s8: i64 = sv_word_start(e7, input_len);
+            var e8: i64 = sv_word_end(s8, input_len);
+            var s9: i64 = sv_word_start(e8, input_len);
+            var e9: i64 = sv_word_end(s9, input_len);
+            if sv_word_is(a, b, "cls" as i64) == 1 && s7 < e7 {
+                // `cls N`: the first device of that class (and subclass) that
+                // no service was given; N is class * 256 + subclass (NVMe's:
+                // 264). `ro` after it: the device is granted read-only
+                var cls: i64 = sv_word_number(s7, e7);
+                if cls < 0 || cls > 65535 {
+                    con_puts("service load: cls is one number (the device's class * 256 + its subclass)\n");
+                    return;
+                }
+                if s8 < e8 {
+                    if sv_word_is(s8, e8, "ro" as i64) == 0 {
+                        con_puts("service load: after cls N nothing but `ro` (the device read-only)\n");
+                        return;
+                    }
+                    ro = 1;
+                }
+                dev = sv_dev_of_class(cls);
+                if dev == 0 {
+                    con_puts("service load: no device of that class, or a service was given them all\n");
+                    return;
+                }
+            } else if sv_word_is(a, b, "dev" as i64) == 1 && s7 < e7 && s8 < e8 && s9 < e9 {
+                // `dev B D F`: the function at bus B, device D, function F
+                // (as `devices` says it), if it is on the bus and free. `ro`
+                // after it: the device is granted read-only
+                var bb: i64 = sv_word_number(s7, e7);
+                var dd: i64 = sv_word_number(s8, e8);
+                var ff: i64 = sv_word_number(s9, e9);
+                dev = sv_dev_of_bdf(bb, dd, ff);
+                if dev == 0 {
+                    con_puts("service load: no such device, or a service was given it\n");
+                    return;
+                }
+                var s10: i64 = sv_word_start(e9, input_len);
+                var e10: i64 = sv_word_end(s10, input_len);
+                if s10 < e10 {
+                    if sv_word_is(s10, e10, "ro" as i64) == 0 {
+                        con_puts("service load: after dev B D F nothing but `ro` (the device read-only)\n");
+                        return;
+                    }
+                    ro = 1;
+                }
+            } else {
+                con_puts("service load: a device is `dev B D F` (its function, as `devices` says it) or `cls N` (the first of a class: N is class * 256 + subclass), and `ro` after either makes it read-only\n");
+                return;
+            }
+        }
+        sv_load(INPUT_BUF_ADDR + s2, e2 - s2, INPUT_BUF_ADDR + s3, e3 - s3, port0, portn, 0, dev, ro);
         return;
     }
     if sv_word_is(s, e, "start" as i64) == 1 {
@@ -1291,7 +1588,7 @@ pub fn sv_cmd_service(input_len: i64) -> void {
             con_putn(path, 4 + (e2 - s2));
             con_putc(10);
             con_flush();
-            i = sv_load(INPUT_BUF_ADDR + s2, e2 - s2, path, 4 + (e2 - s2), 0, 0, 0);
+            i = sv_load(INPUT_BUF_ADDR + s2, e2 - s2, path, 4 + (e2 - s2), 0, 0, 0, 0, 0);
             if i < 0 { return; }
         }
         if sv_r(i, SV_STATE) == SV_RUN {

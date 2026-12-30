@@ -1,0 +1,231 @@
+// services/websocket/main.fd — WebSocket framing (RFC 6455), in ring 3
+//
+// Until Batch 8 the kernel's websocket.fd took apart and built frames itself:
+// a frame from a stranger is hostile bytes, and a mistake in reading them was
+// a mistake of ring 0. Here the framing is this program's: it has an address
+// space of its own, no file, no network, no device, and five calls (exit, the
+// break, dma, register, wait). The kernel (kernel/websocket.fd) keeps the
+// connection and the handshake and feeds this program raw frame bytes; this
+// program parses one frame at a time and builds one frame at a time. A frame
+// that ends it ends it alone.
+//
+// It is in the kernel's image (kernel/websocket_program.fd, made by
+// scripts/gen-service-program.py).
+//
+// Two blocks are shared: the requests' page and one of BLOCK bytes that raw
+// frame bytes come through and framed or parsed payload goes through.
+//
+//   1 (begin)   a: how many raw frame bytes are in the block -> 0
+//   2 (frame)   parses one RFC 6455 frame: opcode at OUT_OP, its length at
+//               OUT_LEN, the unmasked payload at the block's beginning; or -1
+//               when more input is wanted, REFUSED on a broken frame
+//   3 (build)   a: the opcode; the payload's length at OUT_LEN, the payload at
+//               the block's beginning; builds a masked frame at the block's
+//               beginning and returns its length, or REFUSED
+//   5 (end)     it exits
+//
+// What the kernel reads are numbers it bounds and bytes it takes: nothing said
+// here is an address or a length to it.
+
+module main;
+
+use os;
+use svc;
+
+const BLOCK: i64 = 262144;
+const REFUSED: i64 = -100;
+
+// Where the kernel finds the answers (offsets in the requests' page)
+const OUT_OP: i64 = 64;     // the parsed opcode, or the opcode to build
+const OUT_LEN: i64 = 72;    // the parsed payload length, or the payload's length to build
+const OUT_FIN: i64 = 80;    // the parsed FIN bit
+const OUT_CONSUMED: i64 = 88;   // input bytes consumed by the parsed frame
+
+var ask: i64 = 0;           // the requests' page
+var blk: i64 = 0;           // the data block
+var have: i64 = 0;          // raw bytes of the input in the block
+var pos: i64 = 0;           // how much of the input has been consumed
+var mask_seed: i64 = 1;     // for the mask key of a frame being built
+
+fn rd8(p: i64) -> i64 { return p_mem_read8(p); }
+fn wr8(p: i64, v: i64) -> void { p_mem_write8(p, v & 0xFF); }
+fn u16be(p: i64) -> i64 { return (rd8(p) << 8) | rd8(p + 1); }
+
+// A 64-bit big-endian length, capped at what a single block can carry
+fn u64be_cap(p: i64, max: i64) -> i64 {
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < 8 {
+        v = v * 256 + rd8(p + i);
+        i = i + 1;
+    }
+    if v < 0 { v = max; }
+    if v > max { v = max; }
+    return v;
+}
+
+// Copy `n` bytes from `from` to `to`
+fn copy(to: i64, from: i64, n: i64) -> void {
+    var i: i64 = 0;
+    while i + 8 <= n {
+        p_mem_write64(to + i, p_mem_read64(from + i));
+        i = i + 8;
+    }
+    while i < n {
+        p_mem_write8(to + i, p_mem_read8(from + i));
+        i = i + 1;
+    }
+}
+
+// One step of a tiny xorshift mask stream (enough to make a mask key)
+fn mask_next() -> i64 {
+    mask_seed = (mask_seed ^ (mask_seed << 13)) & 0x7FFFFFFFFFFFFFFF;
+    mask_seed = mask_seed ^ (mask_seed >> 7);
+    mask_seed = (mask_seed ^ (mask_seed << 17)) & 0x7FFFFFFFFFFFFFFF;
+    return mask_seed;
+}
+
+// ─── Parse one frame ─────────────────────────────────────────────────────
+
+// Returns the opcode (1 text, 2 binary, 0 continuation, 9 ping, 10 pong,
+// 8 close), -1 when more input is wanted, REFUSED on a broken frame.
+// On success: OUT_OP = opcode, OUT_LEN = payload length, payload (unmasked)
+// at the block's beginning, and pos advanced past the frame.
+fn frame() -> i64 {
+    if have - pos < 2 { return -1; }
+    var b0: i64 = rd8(blk + pos);
+    var b1: i64 = rd8(blk + pos + 1);
+    var op: i64 = b0 & 0x0F;
+    var masked: i64 = (b1 >> 7) & 1;
+    var plen: i64 = b1 & 0x7F;
+    var at: i64 = pos + 2;
+    if plen == 126 {
+        if have - at < 2 { return -1; }
+        plen = u16be(blk + at);
+        at = at + 2;
+    } else if plen == 127 {
+        if have - at < 8 { return -1; }
+        plen = u64be_cap(blk + at, BLOCK - 8);
+        at = at + 8;
+    }
+    var moff: i64 = 0;      // where the mask key starts, 0 when not masked
+    if masked != 0 {
+        if have - at < 4 { return -1; }
+        moff = at;
+        at = at + 4;
+    }
+    if plen < 0 || have - at < plen { return -1; }
+    // A control frame must not be fragmented and must fit one frame
+    if op > 7 && (b0 & 0x80) == 0 { return REFUSED; }
+    if plen > 125 && op > 7 { return REFUSED; }
+    // Reserve-control opcodes are refused
+    if op == 3 || op == 4 || (op >= 11 && op <= 15) { return REFUSED; }
+    var i: i64 = 0;
+    while i < plen {
+        var b: i64 = rd8(blk + at + i);
+        if masked != 0 { b = b ^ rd8(blk + moff + ((pos + 2 + i) & 3)); }
+        p_mem_write8(blk + i, b);
+        i = i + 1;
+    }
+    p_mem_write64(ask + OUT_OP, op);
+    p_mem_write64(ask + OUT_LEN, plen);
+    p_mem_write64(ask + OUT_FIN, (b0 >> 7) & 1);
+    p_mem_write64(ask + OUT_CONSUMED, (at + plen) - pos);
+    pos = at + plen;
+    return op;
+}
+
+// ─── Build one frame ─────────────────────────────────────────────────────
+
+// a: the opcode; OUT_LEN = the payload's length, the payload at the block's
+// beginning. Builds a masked frame at the block's beginning and returns its
+// length, or REFUSED when it does not fit or the opcode is broken.
+fn build(op: i64, n: i64) -> i64 {
+    if op == 3 || op == 4 || (op >= 11 && op <= 15) { return REFUSED; }
+    if n < 0 || n > BLOCK - 14 { return REFUSED; }
+    p_mem_write8(blk, 0x80 | (op & 0x0F));
+    var h: i64 = 1;
+    var i: i64 = 0;
+    if n < 126 {
+        wr8(blk + 1, 0x80 | n);
+        h = 2;
+    } else if n <= 65535 {
+        wr8(blk + 1, 0x80 | 126);
+        wr8(blk + 2, (n >> 8) & 0xFF);
+        wr8(blk + 3, n & 0xFF);
+        h = 4;
+    } else {
+        wr8(blk + 1, 0x80 | 127);
+        while i < 8 { wr8(blk + 2 + i, 0); i = i + 1; }
+        wr8(blk + 9, (n >> 24) & 0xFF);
+        wr8(blk + 10, (n >> 16) & 0xFF);
+        wr8(blk + 11, (n >> 8) & 0xFF);
+        wr8(blk + 12, n & 0xFF);
+        h = 14;
+    }
+    var mk: i64 = blk + h;
+    var r: i64 = mask_next();
+    wr8(blk + h, r & 0xFF);
+    wr8(blk + h + 1, (r >> 8) & 0xFF);
+    wr8(blk + h + 2, (r >> 16) & 0xFF);
+    wr8(blk + h + 3, (r >> 24) & 0xFF);
+    h = h + 4;
+    // Move the payload (already at blk .. blk+n) after the mask key
+    var k: i64 = 0;
+    while k < n {
+        p_mem_write8(blk + h + k, rd8(blk + k));
+        k = k + 1;
+    }
+    // Mask the payload in place with the key
+    var m: i64 = 0;
+    while m < n {
+        var b: i64 = rd8(blk + h + m);
+        b = b ^ rd8(blk + mk + (m & 3));
+        p_mem_write8(blk + h + m, b);
+        m = m + 1;
+    }
+    p_mem_write64(ask + OUT_OP, op);
+    p_mem_write64(ask + OUT_LEN, h + n);
+    return h + n;
+}
+
+fn answer(op: i64, a: i64) -> i64 {
+    if op == 1 {
+        have = a;
+        pos = 0;
+        if have < 0 || have > BLOCK { return REFUSED; }
+        return 0;
+    }
+    if op == 2 { return frame(); }
+    if op == 3 { return build(a, p_mem_read64(ask + OUT_LEN)); }
+    if op == 101 { p_mem_write64(0x300000, 1); }
+    if op == 102 { return 100 / (a - a); }
+    if op == 105 {
+        var x: i64 = 0;
+        while x >= 0 { x = x + 1; }
+    }
+    if op == 106 { os_exit(7); }
+    return REFUSED;
+}
+
+pub fn main() -> i64 {
+    ask = svc_dma(4096);
+    blk = svc_dma(BLOCK);
+    if ask == -1 || blk == -1 { os_exit(1); }
+    if svc_register(ask) != 0 { os_exit(2); }
+    var seen: i64 = 0;
+    while true {
+        var seq: i64 = p_mem_read64(ask + 0);
+        if seq == seen {
+            if svc_wait(3000) == -1 { os_exit(9); }
+        } else {
+            seen = seq;
+            var op: i64 = p_mem_read64(ask + 8);
+            if op == 5 { os_exit(0); }
+            var res: i64 = answer(op, p_mem_read64(ask + 16));
+            p_mem_write64(ask + 40, res);
+            p_mem_write64(ask + 32, seq);
+        }
+    }
+    return 0;
+}
